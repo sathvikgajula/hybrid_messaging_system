@@ -38,4 +38,6 @@ Create an account (username + passphrase, 8+ characters). Then find their `@user
 
 You can drop or attach ordinary files (pictures, PDFs). Files over 32 MB are sent as sealed chunks (up to 4 GB) and stay on the relay for 48 hours — the host does not need to stay in the chat window, but the relay must stay running. Use **Save as…** to pick where they land.
 
+Group chats can be larger; an audio call in a group is a sealed mesh of at most 6 people. The relay never hears the call.
+
 Do not post your keyfile (`~/.sealed_messenger/`) anywhere public.

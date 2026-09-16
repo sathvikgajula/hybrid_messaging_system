@@ -1,5 +1,7 @@
 const $ = (id) => document.getElementById(id);
 let iceServers = [];
+let meName = "";
+let maxCall = 6;
 
 function api() {
   if (window.pywebview && window.pywebview.api) return window.pywebview.api;
@@ -44,6 +46,8 @@ function renderSnapshot(snap) {
   $("auth").classList.add("hidden");
   $("app").classList.remove("hidden");
   if (Array.isArray(snap.ice_servers)) iceServers = snap.ice_servers;
+  if (snap.username) meName = snap.username;
+  if (snap.max_call_participants) maxCall = snap.max_call_participants;
   escapeText($("me-name"), "@" + snap.username);
   escapeText($("me-fp"), snap.fingerprint || "");
   const pill = $("presence");
@@ -76,7 +80,7 @@ function renderSnapshot(snap) {
   box.replaceChildren();
   if (!snap.active) {
     title.textContent = "Select a chat";
-    sub.textContent = "Find a friend by username, then Chat or Call. Voice is 1:1 only.";
+    sub.textContent = "Find a friend by username, then Chat or Call. Group audio is a sealed mesh of up to 6.";
     $("btn-call").classList.add("hidden");
     $("btn-invite").classList.add("hidden");
     renderCallChrome(snap.call);
@@ -85,11 +89,11 @@ function renderSnapshot(snap) {
   const a = snap.active;
   title.textContent = a.type === "group" ? a.title : "@" + a.title;
   if (a.type === "group") {
-    sub.textContent = (a.members || []).map((m) => "@" + m).join(" · ") + " · hidden from the relay";
+    sub.textContent = (a.members || []).map((m) => "@" + m).join(" · ") + " · hidden from the relay · voice mesh up to 6";
   } else {
     sub.textContent = "Safety number " + (a.fingerprint || "") + " · " + (a.members || []).length + " of you";
   }
-  $("btn-call").classList.toggle("hidden", a.type !== "dm");
+  $("btn-call").classList.toggle("hidden", !a.can_call);
   $("btn-invite").classList.toggle("hidden", !a.can_invite);
   (a.messages || []).forEach((m) => {
     const el = document.createElement("div");
@@ -326,32 +330,517 @@ async function boot() {
   }, 400);
 }
 
-let pc = null;
-let localStream = null;
 let callState = null;
+let localStream = null;
+let mesh = {};
+let iceHoldIn = {};
+let iceHoldOut = {};
+
+function namesList(names) {
+  return (names || []).map((n) => "@" + n).join(", ");
+}
+
+function callCaption(call) {
+  if (!call) return "";
+  const people = call.participants || (call.peer ? [call.peer] : []);
+  const others = people.filter((n) => n !== meName);
+  const shown = others.length ? namesList(others) : "waiting for others";
+  if (call.mode === "group") {
+    const n = Math.max(people.length, 1);
+    const head = call.title ? call.title + " · " : "";
+    if (call.status === "live") return "Sealed group call · " + head + shown + " · " + n + "/" + maxCall;
+    return "Calling " + (call.title || "group") + " · " + n + "/" + maxCall + " · mesh audio, relay hears nothing";
+  }
+  if (call.status === "live") return "Sealed voice call with @" + (call.peer || others[0] || "");
+  return "Calling @" + (call.peer || "") + "…";
+}
+
+function incomingCaption(call) {
+  if (!call) return "";
+  if (call.mode === "group") {
+    const n = (call.participants || []).length;
+    return (
+      (call.title ? "“" + call.title + "” · " : "") +
+      "@" + (call.initiator || call.from || "someone") +
+      " started a group call · " + n + "/" + maxCall +
+      " in the call. Mesh audio; the relay never hears you."
+    );
+  }
+  return "@" + (call.peer || call.from || "") + " is calling. Media is peer-to-peer; the relay only sees a sealed signal.";
+}
 
 function renderCallChrome(call) {
   const bar = $("call-bar");
   const incoming = $("incoming");
-  if (call && (call.status === "calling" || call.status === "live")) {
+  const active = (call && (call.status === "calling" || call.status === "live"))
+    ? call
+    : (callState && (callState.status === "calling" || callState.status === "live") ? callState : null);
+  if (active) {
     bar.classList.remove("hidden");
-    $("call-status").textContent =
-      call.status === "live" ? "Sealed voice call with @" + call.peer : "Calling @" + call.peer + "…";
-  } else if (callState && (callState.status === "calling" || callState.status === "live")) {
-    bar.classList.remove("hidden");
-    $("call-status").textContent =
-      callState.status === "live" ? "Sealed voice call with @" + callState.peer : "Calling @" + callState.peer + "…";
+    $("call-status").textContent = callCaption(active);
   } else {
     bar.classList.add("hidden");
   }
-  if (call && call.status === "ringing" && call.role === "callee") {
+  const ring = (call && call.status === "ringing")
+    ? call
+    : (callState && callState.status === "ringing" ? callState : null);
+  if (ring) {
     incoming.classList.remove("hidden");
-    $("incoming-from").textContent = "@" + call.peer + " is calling. Media is peer-to-peer; the relay only sees a sealed signal.";
-  } else if (callState && callState.status === "ringing") {
-    incoming.classList.remove("hidden");
-    $("incoming-from").textContent = "@" + callState.peer + " is calling. Media is peer-to-peer; the relay only sees a sealed signal.";
+    $("incoming-from").textContent = incomingCaption(ring);
   } else {
     incoming.classList.add("hidden");
+  }
+}
+
+function attachRemoteAudio(peer, stream) {
+  const box = $("remote-audios");
+  if (!box) return;
+  let el = document.getElementById("remote-audio-" + peer);
+  if (!el) {
+    el = document.createElement("audio");
+    el.id = "remote-audio-" + peer;
+    el.autoplay = true;
+    el.setAttribute("playsinline", "");
+    box.append(el);
+  }
+  el.srcObject = stream;
+  el.play().catch(() => {});
+}
+
+function dropPeer(peer, notify) {
+  const slot = mesh[peer];
+  if (slot && slot.pc) {
+    slot.pc.onicecandidate = null;
+    slot.pc.ontrack = null;
+    slot.pc.onconnectionstatechange = null;
+    try {
+      slot.pc.close();
+    } catch (_e) {
+      /* ignore */
+    }
+  }
+  delete mesh[peer];
+  delete iceHoldIn[peer];
+  delete iceHoldOut[peer];
+  const el = document.getElementById("remote-audio-" + peer);
+  if (el) el.remove();
+  if (notify && callState && callState.id) {
+    api().call_signal("hangup", callState.id, null, null, peer);
+  }
+}
+
+function closeMesh(stopMic) {
+  Object.keys(mesh).forEach((peer) => dropPeer(peer, false));
+  mesh = {};
+  iceHoldIn = {};
+  iceHoldOut = {};
+  const box = $("remote-audios");
+  if (box) box.replaceChildren();
+  if (stopMic && localStream) {
+    localStream.getTracks().forEach((t) => t.stop());
+    localStream = null;
+  }
+}
+
+function closeMedia() {
+  closeMesh(true);
+}
+
+function shouldOffer(peer) {
+  return Boolean(meName && peer && meName < peer);
+}
+
+function flushIceOut() {
+  if (!callState) return;
+  Object.keys(iceHoldOut).forEach((peer) => {
+    (iceHoldOut[peer] || []).forEach((cand) => api().call_signal("ice", callState.id, null, cand, peer));
+  });
+  iceHoldOut = {};
+}
+
+async function flushIceIn(peer) {
+  const slot = mesh[peer];
+  const queued = iceHoldIn[peer] || [];
+  iceHoldIn[peer] = [];
+  if (!slot || !slot.pc.remoteDescription) return;
+  for (const cand of queued) {
+    try {
+      await slot.pc.addIceCandidate(cand);
+    } catch (_e) {
+      /* ignore stale */
+    }
+  }
+}
+
+function ensurePeer(peerName) {
+  if (mesh[peerName]) return mesh[peerName];
+  const pc = new RTCPeerConnection({ iceServers: iceServers });
+  if (localStream) localStream.getTracks().forEach((t) => pc.addTrack(t, localStream));
+  pc.onicecandidate = (e) => {
+    if (!e.candidate) return;
+    const cand = e.candidate.toJSON();
+    if (!callState) {
+      iceHoldOut[peerName] = iceHoldOut[peerName] || [];
+      iceHoldOut[peerName].push(cand);
+      return;
+    }
+    api().call_signal("ice", callState.id, null, cand, peerName);
+  };
+  pc.ontrack = (e) => {
+    attachRemoteAudio(peerName, e.streams[0] || new MediaStream(e.track ? [e.track] : []));
+  };
+  pc.onconnectionstatechange = () => {
+    if (!mesh[peerName] || mesh[peerName].pc !== pc) return;
+    if (pc.connectionState === "connected" && callState) {
+      callState.status = "live";
+      renderCallChrome(callState);
+    }
+    if (pc.connectionState === "failed") {
+      dropPeer(peerName, true);
+      if (callState && callState.mode === "group") {
+        callState.participants = (callState.participants || []).filter((n) => n !== peerName);
+        renderCallChrome(callState);
+      } else if (callState) {
+        hangup(true);
+      }
+    }
+  };
+  mesh[peerName] = { pc };
+  return mesh[peerName];
+}
+
+async function offerTo(peer) {
+  const slot = ensurePeer(peer);
+  if (slot.pc.signalingState !== "stable") return;
+  const offer = await slot.pc.createOffer();
+  await slot.pc.setLocalDescription(offer);
+  const res = await api().call_signal("offer", callState.id, slot.pc.localDescription.sdp, null, peer);
+  if (!res || !res.ok) throw new Error((res && res.error) || "Could not send offer");
+}
+
+async function onRemoteOffer(from, sdp) {
+  const slot = ensurePeer(from);
+  await slot.pc.setRemoteDescription({ type: "offer", sdp: sdp });
+  const answer = await slot.pc.createAnswer();
+  await slot.pc.setLocalDescription(answer);
+  const res = await api().call_signal("answer", callState.id, slot.pc.localDescription.sdp, null, from);
+  if (!res || !res.ok) throw new Error((res && res.error) || "Could not send answer");
+  await flushIceIn(from);
+}
+
+async function onRemoteAnswer(from, sdp) {
+  const slot = mesh[from];
+  if (!slot) return;
+  await slot.pc.setRemoteDescription({ type: "answer", sdp: sdp });
+  await flushIceIn(from);
+}
+
+async function onRemoteIce(from, candidate) {
+  const slot = mesh[from];
+  if (slot && slot.pc.remoteDescription) {
+    try {
+      await slot.pc.addIceCandidate(candidate);
+    } catch (_e) {
+      /* ignore */
+    }
+    return;
+  }
+  iceHoldIn[from] = iceHoldIn[from] || [];
+  iceHoldIn[from].push(candidate);
+}
+
+async function startCall() {
+  try {
+    const snap = await api().snapshot();
+    if (snap.username) meName = snap.username;
+    if (snap.max_call_participants) maxCall = snap.max_call_participants;
+    if (!snap.active || !snap.active.can_call) {
+      alert("Open a direct chat or a group to start a sealed audio call.");
+      return;
+    }
+    if (snap.call) {
+      alert("Already in a call");
+      return;
+    }
+    localStream = await getMic();
+    if (snap.active.type === "group") {
+      const res = await api().call_start("");
+      if (!res.ok) {
+        closeMedia();
+        alert(res.error);
+        return;
+      }
+      callState = {
+        id: res.call_id,
+        mode: "group",
+        status: "calling",
+        participants: res.participants || [meName],
+        title: res.title || snap.active.title,
+        initiator: meName,
+      };
+      renderCallChrome(callState);
+      return;
+    }
+    const peer = (snap.active.members || []).find((m) => m !== snap.username);
+    if (!peer) {
+      closeMedia();
+      alert("No one to call");
+      return;
+    }
+    const slot = ensurePeer(peer);
+    const offer = await slot.pc.createOffer();
+    await slot.pc.setLocalDescription(offer);
+    const res = await api().call_start(slot.pc.localDescription.sdp);
+    if (!res.ok) {
+      closeMedia();
+      alert(res.error);
+      return;
+    }
+    callState = { id: res.call_id, mode: "dm", peer: res.peer || peer, role: "caller", status: "calling" };
+    flushIceOut();
+    renderCallChrome(callState);
+  } catch (err) {
+    closeMedia();
+    alert(err && err.message ? err.message : String(err));
+  }
+}
+
+async function acceptGroupCall() {
+  try {
+    if (!localStream) localStream = await getMic();
+    const res = await api().call_join();
+    if (!res.ok) {
+      closeMedia();
+      alert(res.error);
+      return;
+    }
+    callState = {
+      id: res.call_id,
+      mode: "group",
+      status: "live",
+      participants: res.participants || (callState && callState.participants) || [meName],
+      title: (callState && callState.title) || "",
+      initiator: callState && callState.initiator,
+    };
+    $("incoming").classList.add("hidden");
+    renderCallChrome(callState);
+    for (const peer of res.peers || []) {
+      await onMeshJoin(peer);
+    }
+  } catch (err) {
+    closeMedia();
+    alert(err && err.message ? err.message : String(err));
+  }
+}
+
+async function acceptCall() {
+  const snap = await api().snapshot();
+  if (snap.username) meName = snap.username;
+  const incoming = (callState && callState.status === "ringing") ? callState : (snap.call || null);
+  if (!incoming) return;
+  if ((incoming.mode || (snap.call && snap.call.mode)) === "group") {
+    if (!callState || callState.status !== "ringing") {
+      callState = {
+        id: incoming.id,
+        mode: "group",
+        status: "ringing",
+        participants: incoming.participants || [],
+        title: incoming.title,
+        initiator: incoming.initiator,
+        from: incoming.initiator,
+      };
+    }
+    await acceptGroupCall();
+    return;
+  }
+  if (!callState || !callState.sdp) {
+    if (!snap.call || snap.call.status !== "ringing" || !snap.call.sdp) return;
+    callState = {
+      id: snap.call.id,
+      mode: "dm",
+      peer: snap.call.peer,
+      role: "callee",
+      status: "ringing",
+      sdp: snap.call.sdp,
+    };
+  }
+  try {
+    localStream = await getMic();
+    const slot = ensurePeer(callState.peer);
+    await slot.pc.setRemoteDescription({ type: "offer", sdp: callState.sdp });
+    const answer = await slot.pc.createAnswer();
+    await slot.pc.setLocalDescription(answer);
+    const res = await api().call_signal("answer", callState.id, slot.pc.localDescription.sdp, null, callState.peer);
+    if (!res.ok) {
+      closeMedia();
+      alert(res.error);
+      return;
+    }
+    await flushIceIn(callState.peer);
+    flushIceOut();
+    callState.status = "live";
+    $("incoming").classList.add("hidden");
+    renderCallChrome(callState);
+  } catch (err) {
+    closeMedia();
+    alert(err && err.message ? err.message : String(err));
+  }
+}
+
+async function rejectCall() {
+  let id = callState && callState.id;
+  if (!id) {
+    const snap = await api().snapshot();
+    if (snap.call && snap.call.id) id = snap.call.id;
+  }
+  if (id) await api().call_signal("reject", id, null, null, null);
+  closeMedia();
+  callState = null;
+  $("incoming").classList.add("hidden");
+  renderCallChrome(null);
+}
+
+async function hangup(notify) {
+  if (notify && callState) {
+    try {
+      await api().call_hangup();
+    } catch (_e) {
+      /* ignore */
+    }
+  }
+  closeMedia();
+  callState = null;
+  renderCallChrome(null);
+}
+
+function rememberGroup(ev) {
+  if (!callState) return;
+  if (Array.isArray(ev.participants)) callState.participants = ev.participants;
+  if (ev.title) callState.title = ev.title;
+  if (ev.status) callState.status = ev.status;
+}
+
+async function onMeshJoin(from) {
+  if (!from || from === meName || !callState) return;
+  const parts = callState.participants || [];
+  if (!parts.includes(from)) callState.participants = parts.concat([from]);
+  renderCallChrome(callState);
+  if (callState.status !== "calling" && callState.status !== "live") return;
+  if (shouldOffer(from)) {
+    try {
+      await offerTo(from);
+    } catch (_err) {
+      dropPeer(from, false);
+    }
+  } else {
+    ensurePeer(from);
+  }
+}
+
+async function onCallEvent(ev) {
+  if (ev.event === "glare") {
+    closeMesh(false);
+    return;
+  }
+  if (ev.event === "ring") {
+    if (callState && (callState.status === "calling" || callState.status === "live") && !ev.auto_join) return;
+    if (!ev.auto_join) closeMedia();
+    callState = {
+      id: ev.call_id,
+      mode: "group",
+      status: "ringing",
+      participants: ev.participants || [ev.from],
+      title: ev.title,
+      initiator: ev.initiator || ev.from,
+      from: ev.from,
+    };
+    if (ev.auto_join) {
+      await acceptGroupCall();
+      return;
+    }
+    renderCallChrome(callState);
+    return;
+  }
+  if (ev.event === "busy") {
+    closeMedia();
+    callState = null;
+    renderCallChrome(null);
+    alert("This call is full (" + maxCall + " people).");
+    return;
+  }
+  if (ev.event === "offer" && ev.mode === "group") {
+    if (!callState || ev.call_id !== callState.id) return;
+    rememberGroup(ev);
+    try {
+      await onRemoteOffer(ev.from, ev.sdp);
+    } catch (_e) {
+      dropPeer(ev.from, true);
+    }
+    return;
+  }
+  if (ev.event === "offer") {
+    if (callState && (callState.status === "calling" || callState.status === "live")) return;
+    closeMedia();
+    callState = {
+      id: ev.call_id,
+      mode: "dm",
+      peer: ev.from,
+      role: "callee",
+      status: "ringing",
+      sdp: ev.sdp,
+    };
+    renderCallChrome(callState);
+    return;
+  }
+  if (!callState || ev.call_id !== callState.id) return;
+  if (ev.event === "join") {
+    rememberGroup(ev);
+    await onMeshJoin(ev.from);
+    return;
+  }
+  if (ev.event === "answer") {
+    rememberGroup(ev);
+    try {
+      await onRemoteAnswer(ev.from || callState.peer, ev.sdp);
+    } catch (_e) {
+      if (callState.mode === "group") dropPeer(ev.from, true);
+      else {
+        hangup(true);
+        alert("Call failed (bad answer).");
+      }
+    }
+    if (callState) {
+      callState.status = "live";
+      renderCallChrome(callState);
+    }
+    return;
+  }
+  if (ev.event === "ice" && ev.candidate) {
+    await onRemoteIce(ev.from || callState.peer, ev.candidate);
+    return;
+  }
+  if (ev.event === "peer-left") {
+    dropPeer(ev.from || ev.peer, false);
+    rememberGroup(ev);
+    renderCallChrome(callState);
+    return;
+  }
+  if (ev.event === "hangup" || ev.event === "reject") {
+    if (callState.mode === "group" && ev.from && ev.from !== meName) {
+      if (callState.status === "ringing" && Array.isArray(ev.participants) && ev.participants.length === 0) {
+        closeMedia();
+        callState = null;
+        renderCallChrome(null);
+        return;
+      }
+      dropPeer(ev.from, false);
+      rememberGroup(ev);
+      renderCallChrome(callState);
+      return;
+    }
+    closeMedia();
+    callState = null;
+    renderCallChrome(null);
   }
 }
 
@@ -623,204 +1112,6 @@ async function getMic() {
     audio: { echoCancellation: true, noiseSuppression: true },
     video: false,
   });
-}
-
-function closeMedia() {
-  if (localStream) {
-    localStream.getTracks().forEach((t) => t.stop());
-    localStream = null;
-  }
-  if (pc) {
-    pc.onicecandidate = null;
-    pc.ontrack = null;
-    pc.close();
-    pc = null;
-  }
-  $("remote-audio").srcObject = null;
-}
-
-let iceQueue = [];
-
-function flushIce() {
-  if (!callState) return;
-  iceQueue.forEach((cand) => api().call_signal("ice", callState.id, null, cand));
-  iceQueue = [];
-}
-
-function wirePeer(peerName) {
-  iceQueue = [];
-  pc = new RTCPeerConnection({ iceServers: iceServers });
-  localStream.getTracks().forEach((t) => pc.addTrack(t, localStream));
-  pc.onicecandidate = (e) => {
-    if (!e.candidate) return;
-    const cand = e.candidate.toJSON();
-    if (!callState) {
-      iceQueue.push(cand);
-      return;
-    }
-    api().call_signal("ice", callState.id, null, cand);
-  };
-  pc.ontrack = (e) => {
-    const audio = $("remote-audio");
-    audio.srcObject = e.streams[0];
-    audio.play().catch(() => {});
-  };
-  pc.onconnectionstatechange = () => {
-    if (!pc) return;
-    if (pc.connectionState === "connected" && callState) {
-      callState.status = "live";
-      renderCallChrome({ status: "live", peer: peerName || callState.peer });
-    }
-    if (pc.connectionState === "failed") {
-      if (callState) hangup(true);
-    }
-  };
-}
-
-async function startCall() {
-  try {
-    const snap = await api().snapshot();
-    if (!snap.active || !snap.active.can_call) {
-      alert("Voice calls are 1:1 only. Open a direct chat first.");
-      return;
-    }
-    if (snap.call) {
-      alert("Already in a call");
-      return;
-    }
-    localStream = await getMic();
-    wirePeer();
-    const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
-    const res = await api().call_start(pc.localDescription.sdp);
-    if (!res.ok) {
-      closeMedia();
-      alert(res.error);
-      return;
-    }
-    callState = { id: res.call_id, peer: res.peer, role: "caller", status: "calling" };
-    flushIce();
-    renderCallChrome(callState);
-  } catch (err) {
-    closeMedia();
-    alert(err && err.message ? err.message : String(err));
-  }
-}
-
-async function acceptCall() {
-  if (!callState || !callState.sdp) {
-    const snap = await api().snapshot();
-    if (!snap.call || snap.call.status !== "ringing" || !snap.call.sdp) return;
-    callState = {
-      id: snap.call.id,
-      peer: snap.call.peer,
-      role: "callee",
-      status: "ringing",
-      sdp: snap.call.sdp,
-      pendingIce: (callState && callState.pendingIce) || [],
-    };
-  }
-  try {
-    localStream = await getMic();
-    wirePeer(callState && callState.peer);
-    await pc.setRemoteDescription({ type: "offer", sdp: callState.sdp });
-    const answer = await pc.createAnswer();
-    await pc.setLocalDescription(answer);
-    const res = await api().call_signal("answer", callState.id, pc.localDescription.sdp, null);
-    if (!res.ok) {
-      closeMedia();
-      alert(res.error);
-      return;
-    }
-    for (const cand of callState.pendingIce || []) {
-      try {
-        await pc.addIceCandidate(cand);
-      } catch (_e) {
-        /* ignore stale candidates */
-      }
-    }
-    callState.status = "live";
-    callState.pendingIce = [];
-    $("incoming").classList.add("hidden");
-    renderCallChrome(callState);
-  } catch (err) {
-    closeMedia();
-    alert(err && err.message ? err.message : String(err));
-  }
-}
-
-async function rejectCall() {
-  let id = callState && callState.id;
-  if (!id) {
-    const snap = await api().snapshot();
-    if (snap.call && snap.call.id) id = snap.call.id;
-  }
-  if (id) await api().call_signal("reject", id, null, null);
-  closeMedia();
-  callState = null;
-  $("incoming").classList.add("hidden");
-  renderCallChrome(null);
-}
-
-async function hangup(notify) {
-  if (notify && callState) {
-    try {
-      await api().call_hangup();
-    } catch (_e) {
-      /* ignore */
-    }
-  }
-  closeMedia();
-  callState = null;
-  renderCallChrome(null);
-}
-
-async function onCallEvent(ev) {
-  if (ev.event === "offer") {
-    if (callState && (callState.status === "calling" || callState.status === "live")) return;
-    closeMedia();
-    callState = {
-      id: ev.call_id,
-      peer: ev.from,
-      role: "callee",
-      status: "ringing",
-      sdp: ev.sdp,
-      pendingIce: [],
-    };
-    renderCallChrome(callState);
-    return;
-  }
-  if (!callState || ev.call_id !== callState.id) return;
-  if (ev.event === "answer" && pc) {
-    try {
-      await pc.setRemoteDescription({ type: "answer", sdp: ev.sdp });
-    } catch (_e) {
-      hangup(true);
-      alert("Call failed (bad answer).");
-      return;
-    }
-    callState.status = "live";
-    renderCallChrome(callState);
-    return;
-  }
-  if (ev.event === "ice" && ev.candidate) {
-    if (pc && pc.remoteDescription) {
-      try {
-        await pc.addIceCandidate(ev.candidate);
-      } catch (_e) {
-        /* ignore */
-      }
-    } else {
-      callState.pendingIce = callState.pendingIce || [];
-      callState.pendingIce.push(ev.candidate);
-    }
-    return;
-  }
-  if (ev.event === "hangup" || ev.event === "reject") {
-    closeMedia();
-    callState = null;
-    renderCallChrome(null);
-  }
 }
 
 boot();

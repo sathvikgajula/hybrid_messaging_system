@@ -16,7 +16,7 @@ I used STRIDE as a checklist for this course project. This is not a production m
 | Elevation of privilege | Read someone else's mail | Inbox is an authenticated POST / WebSocket. Groups have no server-side member list. |
 | Membership privacy | Server learns who is in a group | Groups exist only on devices. Fan-out looks like 1:1. A burst of N envelopes can still hint at N recipients (pad later). |
 | Open signup | Anyone on the internet creates accounts | Registration is open. Rate-limited per IP. Group membership is invite-only by the creator. |
-| Call MITM | Relay swaps SDP and sits on the audio | Signaling is encrypt-then-sign. Media is DTLS-SRTP. STUN/TURN run on your VM; TURN auth is short-lived and issued only after identity auth. TURN is blocked from relaying to RFC1918/loopback. |
+| Call MITM | Relay swaps SDP and sits on the audio | Signaling is encrypt-then-sign. Media is DTLS-SRTP between devices (1:1 or a mesh of at most 6). STUN/TURN run on your VM; TURN auth is short-lived and issued only after identity auth. TURN is blocked from relaying to RFC1918/loopback. TURN may forward ciphertext; it cannot decrypt. |
 | Attachment disclosure | Server reads a file, or a filename path-escapes | Small files sit inside the hybrid ciphertext. Large files are AES-GCM chunks; the relay sees only opaque blobs and capability tokens (in headers, not URLs). Names are stripped to a basename. 32 MB in-chat / 4 GB chunked. Local small-file copies are re-encrypted at rest. |
 
 ## Crypto-specific notes

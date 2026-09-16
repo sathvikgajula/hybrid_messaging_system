@@ -147,6 +147,14 @@ input:focus, select:focus { outline: 2px solid #2a6d5c; }
   border-bottom: 1px solid #2a6d5c;
   font-size: 13px;
 }
+.call-bar span { line-height: 1.4; }
+#remote-audios {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+}
 .danger {
   border: 0;
   cursor: pointer;

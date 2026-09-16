@@ -91,7 +91,7 @@
       </form>
       <div id="drop-hint" class="drop-hint hidden">Drop to send a sealed file</div>
       <input id="file-input" class="hidden" type="file" multiple />
-      <audio id="remote-audio" autoplay playsinline></audio>
+      <div id="remote-audios"></div>
     </section>
   </div>
 
@@ -116,7 +116,7 @@
   <div id="incoming" class="modal hidden">
     <div class="modal-card">
       <h3>Incoming call</h3>
-      <p class="hint" id="incoming-from">Someone is calling you.</p>
+      <p class="hint" id="incoming-from">Someone is calling you. Media is peer-to-peer; the relay never hears the call.</p>
       <div class="row">
         <button class="ghost" type="button" id="btn-reject">Decline</button>
         <button class="primary" type="button" id="btn-accept">Accept</button>

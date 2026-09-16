@@ -29,6 +29,10 @@ MAX_PLAINTEXT_BYTES = MAX_FILE_BYTES * 4 // 3 + 256 * 1024
 # AES-GCM ciphertext of that inner JSON, then base64 again on the wire.
 MAX_ENVELOPE_BYTES = MAX_PLAINTEXT_BYTES * 4 // 3 + 2 * 1024 * 1024
 MAX_GROUP_MEMBERS = 32
+# Audio mesh: each pair is a 1:1 DTLS-SRTP call. 6 is the last size that
+# stays clean on mixed home/phone NAT with TURN on the host. Chat groups
+# may be larger; only this many may be in the voice call.
+MAX_CALL_PARTICIPANTS = 6
 # SimpleX XFTP-style large files: opaque fixed-size chunks on the relay,
 # keys only inside the sealed chat description. 4 GB cap.
 XFTP_CHUNK_SIZES = (256 * 1024, 1024 * 1024, 4 * 1024 * 1024)
@@ -38,7 +42,9 @@ XFTP_TAG_LEN = 16
 XFTP_PUSH_SLICE = 256 * 1024
 XFTP_FILE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 XFTP_SECRET_RE = re.compile(r"^[0-9a-f]{64}$")
-CALL_EVENTS = ("offer", "answer", "ice", "hangup", "reject")
+CALL_EVENTS = ("offer", "answer", "ice", "hangup", "reject", "ring", "join", "busy")
+CALL_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+GROUP_ID_RE = re.compile(r"^[0-9a-f]{64}$")
 GROUP_EVENTS = ("message", "invite", "update", "file", "xftp")
 MIME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]{0,40}/[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]{0,40}$")
 
@@ -318,7 +324,7 @@ def pack_xftp(offer):
 def pack_group(group_id, title, members, text, event="message", file=None, xftp=None):
     if event not in GROUP_EVENTS:
         raise ValueError("Invalid group event")
-    if not isinstance(group_id, str) or len(group_id) != 64:
+    if not valid_group_id(group_id):
         raise ValueError("Invalid group id")
     members = [normalize_username(m) for m in members]
     if len(members) < 2 or len(members) > MAX_GROUP_MEMBERS:
@@ -355,25 +361,66 @@ def pack_group(group_id, title, members, text, event="message", file=None, xftp=
     return json.dumps(body, separators=(',', ':'))
 
 
+def valid_group_id(group_id):
+    return isinstance(group_id, str) and bool(GROUP_ID_RE.fullmatch(group_id))
+
+
+def admit_call_participants(initiator, names):
+    """At most MAX_CALL_PARTICIPANTS. Initiator keeps a seat; extras drop in
+    username order so every honest client keeps the same six people."""
+    cleaned = []
+    seen = set()
+    for n in names or []:
+        try:
+            u = normalize_username(n)
+        except (ValueError, TypeError):
+            continue
+        if u not in seen:
+            seen.add(u)
+            cleaned.append(u)
+    try:
+        initiator = normalize_username(initiator) if initiator else None
+    except (ValueError, TypeError):
+        initiator = None
+    if len(cleaned) <= MAX_CALL_PARTICIPANTS:
+        return cleaned
+    if not initiator or initiator not in seen:
+        return sorted(cleaned)[:MAX_CALL_PARTICIPANTS]
+    rest = sorted(u for u in cleaned if u != initiator)
+    return [initiator] + rest[: MAX_CALL_PARTICIPANTS - 1]
+
+
 def new_call_id():
     return get_random_bytes(16).hex()
 
 
-def pack_call(event, call_id, sdp=None, candidate=None):
+def pack_call(event, call_id, sdp=None, candidate=None, group_id=None):
     if event not in CALL_EVENTS:
         raise ValueError("Invalid call event")
-    if not isinstance(call_id, str) or not re.fullmatch(r"[0-9a-f]{32}", call_id):
+    if not isinstance(call_id, str) or not CALL_ID_RE.fullmatch(call_id):
         raise ValueError("Invalid call id")
     body = {"v": 1, "kind": "call", "event": event, "call_id": call_id}
-    if event in ("offer", "answer"):
-        if not validate_sdp(sdp):
-            raise ValueError("Invalid SDP")
-        body["sdp"] = sdp
-    if event == "ice":
-        cleaned = sanitize_ice(candidate)
-        if not cleaned:
-            raise ValueError("Invalid ICE candidate")
-        body["candidate"] = cleaned
+    roster_events = ("ring", "join", "busy")
+    if event in roster_events:
+        if not valid_group_id(group_id):
+            raise ValueError("Group call signal needs a group id")
+        if sdp is not None or candidate is not None:
+            raise ValueError("Invalid call payload")
+        body["group_id"] = group_id
+    else:
+        if event in ("offer", "answer"):
+            if not validate_sdp(sdp):
+                raise ValueError("Invalid SDP")
+            body["sdp"] = sdp
+        if event == "ice":
+            cleaned = sanitize_ice(candidate)
+            if not cleaned:
+                raise ValueError("Invalid ICE candidate")
+            body["candidate"] = cleaned
+        if group_id is not None:
+            if not valid_group_id(group_id):
+                raise ValueError("Invalid group id")
+            body["group_id"] = group_id
     packed = json.dumps(body, separators=(',', ':'))
     if len(packed.encode()) > MAX_TEXT_BYTES:
         raise ValueError("Call signal too large")
@@ -410,9 +457,20 @@ def parse_inner(plaintext):
         call_id = data.get("call_id")
         if event not in CALL_EVENTS:
             return None
-        if not isinstance(call_id, str) or not re.fullmatch(r"[0-9a-f]{32}", call_id):
+        if not isinstance(call_id, str) or not CALL_ID_RE.fullmatch(call_id):
             return None
         out = {"kind": "call", "event": event, "call_id": call_id}
+        raw_gid = data.get("group_id")
+        if raw_gid is not None:
+            if not valid_group_id(raw_gid):
+                return None
+            out["group_id"] = raw_gid
+        if event in ("ring", "join", "busy"):
+            if "group_id" not in out:
+                return None
+            if data.get("sdp") is not None or data.get("candidate") is not None:
+                return None
+            return out
         if event in ("offer", "answer"):
             sdp = data.get("sdp")
             if not validate_sdp(sdp):
@@ -431,7 +489,7 @@ def parse_inner(plaintext):
             return None
         group_id = data.get("group_id")
         event = data.get("event", "message")
-        if not isinstance(group_id, str) or len(group_id) != 64:
+        if not valid_group_id(group_id):
             return None
         if event not in GROUP_EVENTS:
             return None

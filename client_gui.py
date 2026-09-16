@@ -282,7 +282,7 @@ class Messenger:
                     "members": ch.get("members", []),
                     "fingerprint": ch.get("fingerprint"),
                     "messages": messages,
-                    "can_call": ch["type"] == "dm",
+                    "can_call": ch["type"] in ("dm", "group") and len(ch.get("members") or []) >= 2,
                     "can_invite": ch["type"] == "group" and ch.get("creator") == self.username,
                 }
             return {
@@ -292,10 +292,11 @@ class Messenger:
                 "online": self.online,
                 "chats": chats,
                 "active": active,
-                "call": self.call,
+                "call": self._call_snapshot(),
                 "max_file_bytes": protocol.MAX_FILE_BYTES,
                 "max_xftp_bytes": protocol.MAX_XFTP_BYTES,
                 "xftp_slice": protocol.XFTP_PUSH_SLICE,
+                "max_call_participants": protocol.MAX_CALL_PARTICIPANTS,
                 "ice_servers": list(self.ice_servers),
                 "scheme": FRIEND_SCHEME,
             }
@@ -1018,68 +1019,281 @@ class Messenger:
                     pass
         return {"ok": False, "error": "Use Save as… then copy the file from that folder"}
 
-    def _active_dm_peer(self):
+    def _active_call_chat(self):
         chat_id = self.active_chat
         if not chat_id or chat_id not in self.state.get("chats", {}):
             return None, "Pick a conversation first"
         chat = self.state["chats"][chat_id]
-        if chat["type"] != "dm":
-            return None, "Voice calls are 1:1 only"
-        peers = [m for m in chat["members"] if m != self.username]
-        if not peers:
+        others = [m for m in chat.get("members", []) if m != self.username]
+        if not others:
             return None, "No one to call"
-        return peers[0], None
+        if chat["type"] == "dm":
+            return {"mode": "dm", "chat": chat, "peer": others[0]}, None
+        if chat["type"] == "group":
+            return {"mode": "group", "chat": chat, "members": list(chat["members"])}, None
+        return None, "Open a chat first"
 
-    def call_start(self, sdp):
-        peer, err = self._active_dm_peer()
+    def _call_snapshot(self):
+        c = self.call
+        if not c:
+            return None
+        out = {
+            "id": c.get("id"),
+            "mode": c.get("mode", "dm"),
+            "status": c.get("status"),
+            "role": c.get("role"),
+            "peer": c.get("peer"),
+            "group_id": c.get("group_id"),
+            "title": c.get("title"),
+            "initiator": c.get("initiator"),
+            "participants": list(c.get("participants") or []),
+        }
+        if c.get("status") == "ringing" and c.get("mode") == "dm":
+            out["sdp"] = c.get("sdp")
+        return out
+
+    def _group_chat(self, group_id):
+        if not protocol.valid_group_id(group_id):
+            return None
+        return self.state.get("chats", {}).get(f"grp:{group_id}")
+
+    def _call_busy(self):
+        return bool(self.call and self.call.get("status") in ("calling", "ringing", "live"))
+
+    def _pack_call(self, event, sdp=None, candidate=None, call_id=None, group_id=None):
+        cid = call_id or (self.call or {}).get("id")
+        gid = group_id if group_id is not None else (self.call or {}).get("group_id")
+        return protocol.pack_call(event, cid, sdp=sdp, candidate=candidate, group_id=gid)
+
+    def _fanout_call(self, usernames, packed):
+        sent = 0
+        for u in usernames or []:
+            if u == self.username:
+                continue
+            result = self._send_envelope(u, packed, "rsa")
+            if result.get("ok"):
+                sent += 1
+        return sent
+
+    def _notify_call(self, user, event, sdp=None, candidate=None, call_id=None, group_id=None):
+        try:
+            packed = self._pack_call(event, sdp=sdp, candidate=candidate, call_id=call_id, group_id=group_id)
+        except ValueError as e:
+            return {"ok": False, "error": str(e)}
+        return self._send_envelope(user, packed, "rsa")
+
+    def _clear_call(self):
+        self.call = None
+
+    def _emit_call(self, event, **extra):
+        payload = {"type": "call", "event": event}
+        if "from_user" in extra:
+            extra["from"] = extra.pop("from_user")
+        if self.call:
+            payload["call_id"] = self.call.get("id")
+            payload["mode"] = self.call.get("mode", "dm")
+            payload["peer"] = self.call.get("peer")
+            payload["group_id"] = self.call.get("group_id")
+            payload["title"] = self.call.get("title")
+            payload["initiator"] = self.call.get("initiator")
+            payload["participants"] = list(self.call.get("participants") or [])
+            payload["status"] = self.call.get("status")
+            payload["role"] = self.call.get("role")
+        payload.update(extra)
+        self._emit(payload)
+
+    def call_start(self, sdp=None):
+        if sdp == "":
+            sdp = None
+        target, err = self._active_call_chat()
         if err:
             return {"ok": False, "error": err}
-        if self.call and self.call.get("status") in ("calling", "ringing", "live"):
+        if self._call_busy():
             return {"ok": False, "error": "Already in a call"}
+        if target["mode"] == "dm":
+            if not sdp:
+                return {"ok": False, "error": "Missing call offer"}
+            call_id = protocol.new_call_id()
+            peer = target["peer"]
+            try:
+                packed = protocol.pack_call("offer", call_id, sdp=sdp)
+            except ValueError as e:
+                return {"ok": False, "error": str(e)}
+            result = self._send_envelope(peer, packed, "rsa")
+            if not result.get("ok"):
+                return result
+            self.call = {
+                "id": call_id,
+                "mode": "dm",
+                "peer": peer,
+                "role": "caller",
+                "status": "calling",
+                "sdp": sdp,
+                "participants": [self.username, peer],
+                "initiator": self.username,
+            }
+            self._emit_call("local-start", from_user=self.username)
+            return {"ok": True, "call_id": call_id, "peer": peer, "mode": "dm"}
+
+        chat = target["chat"]
         call_id = protocol.new_call_id()
         try:
-            packed = protocol.pack_call("offer", call_id, sdp=sdp)
+            packed = protocol.pack_call("ring", call_id, group_id=chat["group_id"])
         except ValueError as e:
             return {"ok": False, "error": str(e)}
-        result = self._send_envelope(peer, packed, "rsa")
-        if not result.get("ok"):
-            return result
-        self.call = {"id": call_id, "peer": peer, "role": "caller", "status": "calling", "sdp": sdp}
-        self._emit({"type": "call", "event": "local-start", "call_id": call_id, "peer": peer})
-        return {"ok": True, "call_id": call_id, "peer": peer}
+        members = [m for m in chat["members"] if m != self.username]
+        sent = self._fanout_call(members, packed)
+        if sent == 0 and members:
+            return {"ok": False, "error": "Could not reach anyone in the group"}
+        self.call = {
+            "id": call_id,
+            "mode": "group",
+            "group_id": chat["group_id"],
+            "title": chat.get("title") or "Group",
+            "role": "caller",
+            "status": "calling",
+            "initiator": self.username,
+            "participants": [self.username],
+        }
+        self._emit_call("local-start")
+        return {
+            "ok": True,
+            "call_id": call_id,
+            "mode": "group",
+            "participants": [self.username],
+            "title": self.call["title"],
+        }
 
-    def call_signal(self, event, call_id, sdp=None, candidate=None):
-        if event not in ("answer", "ice", "hangup", "reject"):
-            return {"ok": False, "error": "Invalid call event"}
-        if not self.call or self.call.get("id") != call_id or not self.call.get("peer"):
-            return {"ok": False, "error": "No matching call"}
-        peer = self.call["peer"]
+    def call_join(self):
+        if not self.call or self.call.get("mode") != "group" or self.call.get("status") != "ringing":
+            return {"ok": False, "error": "No incoming group call"}
+        chat = self._group_chat(self.call.get("group_id"))
+        if not chat or self.username not in chat.get("members", []):
+            return {"ok": False, "error": "You are not in this group"}
+        claimed = list(self.call.get("participants") or [])
+        if self.username not in claimed and len(claimed) >= protocol.MAX_CALL_PARTICIPANTS:
+            return {"ok": False, "error": f"Call is full ({protocol.MAX_CALL_PARTICIPANTS} people)"}
+        admitted = protocol.admit_call_participants(
+            self.call.get("initiator"), claimed + [self.username]
+        )
+        if self.username not in admitted:
+            return {"ok": False, "error": f"Call is full ({protocol.MAX_CALL_PARTICIPANTS} people)"}
+        hints = [p for p in admitted if p != self.username]
+        self.call["participants"] = [self.username]
+        self.call["role"] = "callee"
+        self.call["status"] = "live"
         try:
-            packed = protocol.pack_call(event, call_id, sdp=sdp, candidate=candidate)
+            packed = self._pack_call("join")
         except ValueError as e:
+            self._clear_call()
             return {"ok": False, "error": str(e)}
-        result = self._send_envelope(peer, packed, "rsa")
-        if not result.get("ok"):
-            return result
-        if event in ("hangup", "reject"):
-            self.call = None
-            self._emit({"type": "call", "event": event, "call_id": call_id, "from": self.username})
-        elif event == "answer":
-            self.call["status"] = "live"
-        return {"ok": True}
+        self._fanout_call(chat["members"], packed)
+        self._emit_call("local-join")
+        return {
+            "ok": True,
+            "call_id": self.call["id"],
+            "mode": "group",
+            "participants": [self.username],
+            "peers": hints,
+        }
+
+    def call_signal(self, event, call_id, sdp=None, candidate=None, peer=None):
+        if sdp == "":
+            sdp = None
+        if peer == "":
+            peer = None
+        if event not in ("answer", "ice", "hangup", "reject", "offer"):
+            return {"ok": False, "error": "Invalid call event"}
+        if not self.call or self.call.get("id") != call_id:
+            return {"ok": False, "error": "No matching call"}
+        if self.call.get("mode") == "dm":
+            dest = self.call.get("peer")
+            if not dest:
+                return {"ok": False, "error": "No matching call"}
+            if event == "offer":
+                return {"ok": False, "error": "Invalid call event"}
+            try:
+                packed = protocol.pack_call(event, call_id, sdp=sdp, candidate=candidate)
+            except ValueError as e:
+                return {"ok": False, "error": str(e)}
+            result = self._send_envelope(dest, packed, "rsa")
+            if not result.get("ok"):
+                return result
+            if event in ("hangup", "reject"):
+                self._clear_call()
+                self._emit_call_gone(event, call_id)
+            elif event == "answer":
+                self.call["status"] = "live"
+            return {"ok": True}
+
+        chat = self._group_chat(self.call.get("group_id"))
+        if not chat:
+            return {"ok": False, "error": "No matching call"}
+        if event == "reject":
+            dest = self.call.get("initiator") or peer
+            if dest and dest != self.username:
+                self._notify_call(dest, "reject")
+            gone_id = call_id
+            self._clear_call()
+            self._emit_call_gone("reject", gone_id)
+            return {"ok": True}
+        if event == "hangup":
+            if peer:
+                try:
+                    peer = protocol.normalize_username(peer)
+                except ValueError:
+                    return {"ok": False, "error": "Invalid peer"}
+                self._notify_call(peer, "hangup")
+                parts = [p for p in (self.call.get("participants") or []) if p != peer]
+                self.call["participants"] = parts
+                self._emit_call("peer-left", from_user=peer, peer=peer)
+                return {"ok": True}
+            members = list(chat.get("members") or [])
+            try:
+                packed = self._pack_call("hangup")
+            except ValueError:
+                packed = None
+            if packed:
+                self._fanout_call(members, packed)
+            gone_id = call_id
+            self._clear_call()
+            self._emit_call_gone("hangup", gone_id)
+            return {"ok": True}
+        if event in ("offer", "answer", "ice"):
+            if not peer:
+                return {"ok": False, "error": "Missing call peer"}
+            try:
+                peer = protocol.normalize_username(peer)
+            except ValueError:
+                return {"ok": False, "error": "Invalid peer"}
+            if peer == self.username or peer not in chat.get("members", []):
+                return {"ok": False, "error": "Invalid call peer"}
+            result = self._notify_call(peer, event, sdp=sdp, candidate=candidate)
+            if not result.get("ok"):
+                return result
+            if event == "answer":
+                self.call["status"] = "live"
+            return {"ok": True}
+        return {"ok": False, "error": "Invalid call event"}
+
+    def _emit_call_gone(self, event, call_id):
+        self._emit({"type": "call", "event": event, "call_id": call_id})
 
     def call_hangup(self):
         if not self.call:
             return {"ok": True}
         call_id = self.call["id"]
-        peer = self.call["peer"]
+        if self.call.get("mode") == "group":
+            return self.call_signal("hangup", call_id, None, None, None)
+        peer = self.call.get("peer")
         try:
             packed = protocol.pack_call("hangup", call_id)
-            self._send_envelope(peer, packed, "rsa")
+            if peer:
+                self._send_envelope(peer, packed, "rsa")
         except Exception:
             pass
-        self.call = None
-        self._emit({"type": "call", "event": "hangup", "call_id": call_id})
+        self._clear_call()
+        self._emit_call_gone("hangup", call_id)
         return {"ok": True}
 
     def create_group(self, title, usernames):
@@ -1201,12 +1415,24 @@ class Messenger:
     def _ingest_call(self, sender, payload, inner, fingerprint=None):
         event = inner["event"]
         call_id = inner["call_id"]
+        group_id = inner.get("group_id")
+        age = abs(int(time.time()) - int(payload.get("timestamp", 0)))
+        if group_id:
+            self._ingest_group_call(sender, inner, age)
+            return
+        if self.call and self.call.get("mode") == "group" and self._call_busy() and self.call.get("id") != call_id:
+            if event == "offer":
+                try:
+                    packed = protocol.pack_call("reject", call_id)
+                    self._send_envelope(sender, packed, "rsa")
+                except Exception:
+                    pass
+            return
         if event == "offer":
             self._ensure_dm(sender, fingerprint)
-            age = abs(int(time.time()) - int(payload.get("timestamp", 0)))
             if age > CALL_OFFER_SECONDS:
                 return
-            if self.call and self.call.get("status") in ("calling", "ringing", "live"):
+            if self._call_busy():
                 if self.call.get("id") != call_id:
                     try:
                         packed = protocol.pack_call("reject", call_id)
@@ -1216,18 +1442,15 @@ class Messenger:
                 return
             self.call = {
                 "id": call_id,
+                "mode": "dm",
                 "peer": sender,
                 "role": "callee",
                 "status": "ringing",
                 "sdp": inner.get("sdp"),
+                "participants": [sender, self.username],
+                "initiator": sender,
             }
-            self._emit({
-                "type": "call",
-                "event": "offer",
-                "from": sender,
-                "call_id": call_id,
-                "sdp": inner.get("sdp"),
-            })
+            self._emit_call("offer", from_user=sender, sdp=inner.get("sdp"))
             return
         if not self.call or self.call.get("id") != call_id or self.call.get("peer") != sender:
             return
@@ -1236,7 +1459,10 @@ class Messenger:
                 return
             self.call["status"] = "live"
         elif event in ("hangup", "reject"):
-            self.call = None
+            gone = call_id
+            self._clear_call()
+            self._emit({"type": "call", "event": event, "from": sender, "call_id": gone, "mode": "dm"})
+            return
         elif event != "ice":
             return
         self._emit({
@@ -1244,9 +1470,149 @@ class Messenger:
             "event": event,
             "from": sender,
             "call_id": call_id,
+            "mode": "dm",
             "sdp": inner.get("sdp"),
             "candidate": inner.get("candidate"),
         })
+
+    def _install_group_ring(self, sender, inner, auto_join=False):
+        chat = self._group_chat(inner.get("group_id"))
+        self.call = {
+            "id": inner["call_id"],
+            "mode": "group",
+            "group_id": inner["group_id"],
+            "title": (chat or {}).get("title") or "Group",
+            "role": "callee",
+            "status": "ringing",
+            "initiator": sender,
+            "participants": [sender],
+        }
+        self._emit_call("ring", from_user=sender, auto_join=auto_join)
+
+    def _abandon_group_call(self, reason="hangup"):
+        if not self.call or self.call.get("mode") != "group":
+            self._clear_call()
+            return
+        chat = self._group_chat(self.call.get("group_id"))
+        call_id = self.call.get("id")
+        members = list((chat or {}).get("members") or [])
+        try:
+            packed = self._pack_call("hangup")
+        except Exception:
+            packed = None
+        self._clear_call()
+        if packed:
+            self._fanout_call(members, packed)
+        self._emit({"type": "call", "event": reason, "call_id": call_id, "mode": "group"})
+
+    def _ingest_group_call(self, sender, inner, age):
+        event = inner["event"]
+        call_id = inner["call_id"]
+        group_id = inner["group_id"]
+        chat = self._group_chat(group_id)
+        if not chat or sender not in chat.get("members", []) or self.username not in chat.get("members", []):
+            return
+        if event == "ring":
+            if age > CALL_OFFER_SECONDS:
+                return
+            if not self._call_busy():
+                self._install_group_ring(sender, inner)
+                return
+            if self.call.get("id") == call_id:
+                return
+            same = self.call.get("mode") == "group" and self.call.get("group_id") == group_id
+            if same and call_id < self.call.get("id") and self.call.get("status") != "live":
+                was_calling = self.call.get("status") == "calling" and self.call.get("initiator") == self.username
+                self._abandon_group_call("glare")
+                self._install_group_ring(sender, inner, auto_join=was_calling)
+                return
+            try:
+                packed = protocol.pack_call("reject", call_id, group_id=group_id)
+                self._send_envelope(sender, packed, "rsa")
+            except Exception:
+                pass
+            return
+        if not self.call or self.call.get("id") != call_id or self.call.get("group_id") != group_id:
+            return
+        if event == "join":
+            if sender == self.username:
+                return
+            already = sender in (self.call.get("participants") or [])
+            if already:
+                return
+            if self.call.get("status") == "ringing":
+                parts = list(self.call.get("participants") or []) + [sender]
+                self.call["participants"] = protocol.admit_call_participants(self.call.get("initiator"), parts)
+                self._emit_call("join", from_user=sender)
+                return
+            if self.call.get("status") not in ("calling", "live"):
+                return
+            parts = list(self.call.get("participants") or []) + [sender]
+            admitted = protocol.admit_call_participants(self.call.get("initiator"), parts)
+            if sender not in admitted:
+                notifier = sorted(admitted)[0] if admitted else None
+                if notifier == self.username:
+                    try:
+                        packed = protocol.pack_call("busy", call_id, group_id=group_id)
+                        self._send_envelope(sender, packed, "rsa")
+                    except Exception:
+                        pass
+                return
+            self.call["participants"] = admitted
+            if self.call.get("status") == "calling":
+                self.call["status"] = "live"
+            try:
+                packed = self._pack_call("join")
+            except ValueError:
+                packed = None
+            if packed:
+                self._send_envelope(sender, packed, "rsa")
+            self._emit_call("join", from_user=sender)
+            return
+        if event == "busy":
+            others = [p for p in (self.call.get("participants") or []) if p != self.username]
+            if others:
+                return
+            gone = call_id
+            self._clear_call()
+            self._emit({"type": "call", "event": "busy", "from": sender, "call_id": gone, "mode": "group"})
+            return
+        if event == "reject":
+            return
+        if event == "hangup":
+            parts = [p for p in (self.call.get("participants") or []) if p != sender]
+            self.call["participants"] = parts
+            if self.call.get("status") == "ringing" and not parts:
+                gone = call_id
+                self._clear_call()
+                self._emit({
+                    "type": "call",
+                    "event": "hangup",
+                    "from": sender,
+                    "call_id": gone,
+                    "mode": "group",
+                    "participants": [],
+                })
+                return
+            if self.call.get("status") == "live" and parts == [self.username]:
+                self.call["status"] = "calling"
+            self._emit_call("hangup", from_user=sender)
+            return
+        if event in ("offer", "answer", "ice"):
+            if self.call.get("status") not in ("calling", "live"):
+                return
+            if sender not in (self.call.get("participants") or []):
+                parts = list(self.call.get("participants") or []) + [sender]
+                admitted = protocol.admit_call_participants(self.call.get("initiator"), parts)
+                if sender not in admitted:
+                    return
+                self.call["participants"] = admitted
+            self._emit_call(
+                event,
+                from_user=sender,
+                sdp=inner.get("sdp"),
+                candidate=inner.get("candidate"),
+            )
 
     def _ingest(self, sender, payload, persist=True):
         if not payload:
@@ -1410,11 +1776,14 @@ class JsBridge:
     def copy_file(self, digest):
         return self.m.copy_file(digest)
 
-    def call_start(self, sdp):
+    def call_start(self, sdp=None):
         return self.m.call_start(sdp)
 
-    def call_signal(self, event, call_id, sdp, candidate):
-        return self.m.call_signal(event, call_id, sdp, candidate)
+    def call_join(self):
+        return self.m.call_join()
+
+    def call_signal(self, event, call_id, sdp=None, candidate=None, peer=None):
+        return self.m.call_signal(event, call_id, sdp, candidate, peer)
 
     def call_hangup(self):
         return self.m.call_hangup()

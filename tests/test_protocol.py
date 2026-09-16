@@ -163,6 +163,45 @@ class TestProtocol(unittest.TestCase):
         bad_ice["candidate"]["candidate"] = "<script>x</script>"
         self.assertIsNone(protocol.parse_inner(json.dumps(bad_ice)))
 
+    def test_group_call_signals_need_group_id_and_stay_audio_only(self):
+        call_id = protocol.new_call_id()
+        gid = protocol.new_group_id()
+        sdp = (
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"
+            "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+            "a=fingerprint:sha-256 AA:BB:CC\r\n"
+        )
+        ring = protocol.parse_inner(protocol.pack_call("ring", call_id, group_id=gid))
+        self.assertEqual(ring["event"], "ring")
+        self.assertEqual(ring["group_id"], gid)
+        join = protocol.parse_inner(protocol.pack_call("join", call_id, group_id=gid))
+        self.assertEqual(join["event"], "join")
+        busy = protocol.parse_inner(protocol.pack_call("busy", call_id, group_id=gid))
+        self.assertEqual(busy["event"], "busy")
+        with self.assertRaises(ValueError):
+            protocol.pack_call("ring", call_id)
+        with self.assertRaises(ValueError):
+            protocol.pack_call("join", call_id, sdp=sdp, group_id=gid)
+        mesh_offer = protocol.pack_call("offer", call_id, sdp=sdp, group_id=gid)
+        self.assertEqual(protocol.parse_inner(mesh_offer)["group_id"], gid)
+        with self.assertRaises(ValueError):
+            protocol.pack_call("offer", call_id, sdp=sdp + "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n", group_id=gid)
+        self.assertIsNone(protocol.parse_inner(json.dumps({
+            "v": 1, "kind": "call", "event": "ring", "call_id": call_id,
+        })))
+
+    def test_admit_call_keeps_six_with_initiator_seat(self):
+        self.assertEqual(protocol.MAX_CALL_PARTICIPANTS, 6)
+        names = ["alice", "bob", "carol", "dave", "erin", "frank", "gina"]
+        kept = protocol.admit_call_participants("alice", names)
+        self.assertEqual(len(kept), 6)
+        self.assertIn("alice", kept)
+        self.assertNotIn("gina", kept)
+        self.assertEqual(
+            protocol.admit_call_participants("gina", names),
+            ["gina", "alice", "bob", "carol", "dave", "erin"],
+        )
+
 
 class TestKeyfile(unittest.TestCase):
     def test_encrypt_and_reload(self):
@@ -469,6 +508,182 @@ class TestGroupRoster(unittest.TestCase):
         self.assertTrue(ok.get("ok"), ok)
         self.assertIn("eve", self.m.state["chats"][cid]["members"])
         self.assertTrue(any(u == "eve" for u, _p, _s in sent))
+
+
+class TestGroupCall(unittest.TestCase):
+    def setUp(self):
+        import client_gui
+        self.m = client_gui.Messenger()
+        self.m.username = "alice"
+        self.m.state = {"tofu": {}, "chats": {}, "seen": []}
+        self.sent = []
+
+        def fake_lookup(username, trust_if_new=True):
+            username = protocol.normalize_username(username)
+            return {"ok": True, "username": username, "public_keys": {"rsa": "x"}, "fingerprint": "00"}
+
+        def fake_send(to_user, plaintext, scheme):
+            self.sent.append((to_user, json.loads(plaintext), scheme))
+            return {"ok": True}
+
+        self.m.lookup = fake_lookup
+        self.m._send_envelope = fake_send
+
+    def _group(self, members, creator="alice"):
+        gid = protocol.new_group_id()
+        cid = f"grp:{gid}"
+        self.m.state["chats"][cid] = {
+            "type": "group",
+            "group_id": gid,
+            "title": "Weekend",
+            "members": list(members),
+            "creator": creator,
+            "messages": [],
+            "updated": 0,
+        }
+        self.m.active_chat = cid
+        return gid, cid
+
+    def test_group_snapshot_allows_calls(self):
+        self._group(["alice", "bob", "carol"])
+        self.m.keys = protocol.generate_user_keys(1024, rsa_only=True)
+        snap = self.m.snapshot()
+        self.assertTrue(snap["active"]["can_call"])
+        self.assertEqual(snap["max_call_participants"], 6)
+
+    def test_start_group_call_rings_members_without_sdp(self):
+        gid, _cid = self._group(["alice", "bob", "carol"])
+        out = self.m.call_start("")
+        self.assertTrue(out.get("ok"), out)
+        self.assertEqual(out["mode"], "group")
+        self.assertEqual(self.m.call["participants"], ["alice"])
+        events = [body["event"] for _u, body, _s in self.sent]
+        self.assertEqual(events, ["ring", "ring"])
+        self.assertTrue(all(body["group_id"] == gid for _u, body, _s in self.sent))
+        self.assertTrue(all("sdp" not in body for _u, body, _s in self.sent))
+
+    def test_non_member_ring_is_ignored(self):
+        gid, _cid = self._group(["alice", "bob"])
+        inner = {"event": "ring", "call_id": protocol.new_call_id(), "group_id": gid}
+        self.m._ingest_group_call("mallory", inner, 0)
+        self.assertIsNone(self.m.call)
+
+    def test_seventh_join_is_busy(self):
+        gid, _cid = self._group(["alice", "bob", "carol", "dave", "erin", "frank", "gina"])
+        call_id = protocol.new_call_id()
+        self.m.call = {
+            "id": call_id,
+            "mode": "group",
+            "group_id": gid,
+            "title": "Weekend",
+            "role": "caller",
+            "status": "live",
+            "initiator": "alice",
+            "participants": ["alice", "bob", "carol", "dave", "erin", "frank"],
+        }
+        self.m._ingest_group_call("gina", {"event": "join", "call_id": call_id, "group_id": gid}, 0)
+        self.assertNotIn("gina", self.m.call["participants"])
+        self.assertEqual(len(self.m.call["participants"]), 6)
+        self.assertTrue(any(u == "gina" and body["event"] == "busy" for u, body, _s in self.sent))
+
+    def test_join_when_already_full_is_refused(self):
+        gid, _cid = self._group(["alice", "bob", "carol", "dave", "erin", "frank", "gina"])
+        call_id = protocol.new_call_id()
+        self.m.username = "gina"
+        self.m.call = {
+            "id": call_id,
+            "mode": "group",
+            "group_id": gid,
+            "title": "Weekend",
+            "role": "callee",
+            "status": "ringing",
+            "initiator": "alice",
+            "participants": ["alice", "bob", "carol", "dave", "erin", "frank"],
+        }
+        denied = self.m.call_join()
+        self.assertFalse(denied.get("ok"))
+        self.assertIn("full", denied.get("error", "").lower())
+
+    def test_join_returns_existing_peers_to_mesh(self):
+        gid, _cid = self._group(["alice", "bob", "carol"])
+        call_id = protocol.new_call_id()
+        self.m.username = "carol"
+        self.m.call = {
+            "id": call_id,
+            "mode": "group",
+            "group_id": gid,
+            "title": "Weekend",
+            "role": "callee",
+            "status": "ringing",
+            "initiator": "alice",
+            "participants": ["alice", "bob"],
+        }
+        out = self.m.call_join()
+        self.assertTrue(out.get("ok"), out)
+        self.assertEqual(set(out.get("peers") or []), {"alice", "bob"})
+        self.assertEqual(self.m.call["participants"], ["carol"])
+        self.assertTrue(any(body["event"] == "join" for _u, body, _s in self.sent))
+
+    def test_glare_keeps_lower_call_id(self):
+        gid, _cid = self._group(["alice", "bob"])
+        high = "f" * 32
+        low = "0" * 32
+        self.m.call = {
+            "id": high,
+            "mode": "group",
+            "group_id": gid,
+            "title": "Weekend",
+            "role": "caller",
+            "status": "calling",
+            "initiator": "alice",
+            "participants": ["alice"],
+        }
+        self.m._ingest_group_call("bob", {"event": "ring", "call_id": low, "group_id": gid}, 0)
+        self.assertEqual(self.m.call["id"], low)
+        self.assertEqual(self.m.call["status"], "ringing")
+        self.assertEqual(self.m.call["initiator"], "bob")
+        events = self.m.poll()
+        self.assertTrue(any(e.get("event") == "ring" and e.get("auto_join") for e in events))
+        self.assertTrue(any(body.get("event") == "hangup" and body.get("call_id") == high for _u, body, _s in self.sent))
+
+    def test_group_reject_does_not_end_initiator(self):
+        gid, _cid = self._group(["alice", "bob", "carol"])
+        call_id = protocol.new_call_id()
+        self.m.call = {
+            "id": call_id,
+            "mode": "group",
+            "group_id": gid,
+            "title": "Weekend",
+            "role": "caller",
+            "status": "calling",
+            "initiator": "alice",
+            "participants": ["alice"],
+        }
+        self.m._ingest_group_call("bob", {"event": "reject", "call_id": call_id, "group_id": gid}, 0)
+        self.assertIsNotNone(self.m.call)
+        self.assertEqual(self.m.call["status"], "calling")
+
+    def test_direct_call_still_needs_sdp(self):
+        cid = "dm:bob"
+        self.m.state["chats"][cid] = {
+            "type": "dm",
+            "title": "bob",
+            "members": ["alice", "bob"],
+            "messages": [],
+            "updated": 0,
+        }
+        self.m.active_chat = cid
+        denied = self.m.call_start("")
+        self.assertFalse(denied.get("ok"))
+        sdp = (
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"
+            "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+            "a=fingerprint:sha-256 AA:BB:CC\r\n"
+        )
+        ok = self.m.call_start(sdp)
+        self.assertTrue(ok.get("ok"), ok)
+        self.assertEqual(ok["mode"], "dm")
+        self.assertEqual(self.sent[0][1]["event"], "offer")
 
 
 class TestClientIp(unittest.TestCase):

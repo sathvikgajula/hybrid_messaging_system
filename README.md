@@ -62,7 +62,7 @@ If Let’s Encrypt fails, port 80 is not reachable from the internet (CGNAT or n
 - **Lookup:** the client verifies the identity signature. Safety numbers are TOFU.
 - **Chat / files:** AES-256-GCM, RSA-OAEP wrap of the AES key, encrypt-then-sign. Small files ride in the chat envelope (32 MB). Larger files use XFTP-style sealed chunks on the relay (up to 4 GB, 48 h). **Save as…** picks the folder; local copies of small files are encrypted at rest.
 - **Groups:** no groups table. Fan-out is sealed 1:1 envelopes. Only the creator can invite more people.
-- **Voice:** WebRTC DTLS-SRTP. Signaling is sealed like chat. STUN/TURN credentials come from the relay (TURN secret never ships in the app).
+- **Voice:** WebRTC DTLS-SRTP, audio only. 1:1 or a group mesh of at most 6 (the relay never hears the call; TURN only forwards ciphertext). Signaling is sealed like chat. STUN/TURN credentials come from the relay (TURN secret never ships in the app).
 - **Keyfiles:** PBKDF2 + AES-GCM. Use 8+ characters.
 
 The WebView is display-only. JavaScript never talks to the relay and never sees private keys as protocol objects.
