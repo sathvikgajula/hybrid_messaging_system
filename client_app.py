@@ -49,7 +49,7 @@ def load_or_generate_keys():
             print("Keyfile was plaintext. Re-saving it encrypted with your passphrase.")
             keyfile.save_keyfile(KEY_FILE, my_identity, my_keys, passphrase)
         fp = protocol.public_fingerprint(protocol.public_keys_from(my_keys))
-        print(f"Your public-key fingerprint: {fp}")
+        print(f"Your public-key fingerprint: {protocol.format_fingerprint_display(fp)}")
         _ensure_registered()
         return
 
@@ -65,7 +65,7 @@ def load_or_generate_keys():
     my_keys = protocol.generate_user_keys()
     my_identity = protocol.normalize_username(username)
     pubs, sig = protocol.sign_identity_bundle(my_identity, my_keys)
-    print(f"Your public-key fingerprint: {protocol.public_fingerprint(pubs)}")
+    print(f"Your public-key fingerprint: {protocol.format_fingerprint_display(protocol.public_fingerprint(pubs))}")
 
     try:
         resp = requests.post(f"{SERVER_URL}/register", json={
@@ -106,7 +106,7 @@ def send_msg_flow():
     if sig and not protocol.verify_identity_bundle(recipient, pubs, sig):
         print("Identity signature failed. Refusing to send.")
         return
-    print(f"Recipient fingerprint: {protocol.public_fingerprint(pubs)}")
+    print(f"Recipient fingerprint: {protocol.format_fingerprint_display(protocol.public_fingerprint(pubs))}")
 
     print("Networked messaging uses RSA only.")
     print("ElGamal/Rabin remain available in the local educational CLI (`python3 main.py local`).")

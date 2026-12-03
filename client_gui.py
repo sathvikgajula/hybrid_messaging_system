@@ -259,7 +259,7 @@ class Messenger:
                     "title": chat["title"],
                     "preview": last[:80],
                     "members": chat.get("members", []),
-                    "fingerprint": chat.get("fingerprint"),
+                    "fingerprint": self._fp_display(chat.get("fingerprint")),
                     "updated": chat.get("updated", 0),
                 })
             chats.sort(key=lambda c: c["updated"], reverse=True)
@@ -280,7 +280,7 @@ class Messenger:
                     "type": ch["type"],
                     "title": ch["title"],
                     "members": ch.get("members", []),
-                    "fingerprint": ch.get("fingerprint"),
+                    "fingerprint": self._fp_display(ch.get("fingerprint")),
                     "messages": messages,
                     "can_call": ch["type"] in ("dm", "group") and len(ch.get("members") or []) >= 2,
                     "can_invite": ch["type"] == "group" and ch.get("creator") == self.username,
@@ -288,7 +288,9 @@ class Messenger:
             return {
                 "authed": True,
                 "username": self.username,
-                "fingerprint": protocol.public_fingerprint(protocol.public_keys_from(self.keys)),
+                "fingerprint": self._fp_display(
+                    protocol.public_fingerprint(protocol.public_keys_from(self.keys))
+                ),
                 "online": self.online,
                 "chats": chats,
                 "active": active,
@@ -481,6 +483,14 @@ class Messenger:
         if typ == "error":
             self._emit({"type": "error", "error": data.get("detail")})
 
+    def _fp_display(self, fp):
+        if not fp:
+            return fp
+        try:
+            return protocol.format_fingerprint_display(fp)
+        except ValueError:
+            return fp
+
     def lookup(self, username, trust_if_new=True):
         try:
             username = protocol.normalize_username(username)
@@ -501,17 +511,22 @@ class Messenger:
             return {"ok": False, "error": "Identity signature failed — refusing this key bundle"}
         fp = protocol.public_fingerprint(pubs)
         known = self.state.get("tofu", {}).get(username)
-        if known and known != fp:
+        match = protocol.fingerprint_equal(known, fp) if known else None
+        if known and match is False:
             return {
                 "ok": False,
                 "error": "Safety number changed. This can mean a new device — or an attack. Confirm in person before trusting.",
                 "code": "tofu",
-                "fingerprint": fp,
-                "previous": known,
+                "fingerprint": self._fp_display(fp),
+                "previous": self._fp_display(known),
                 "username": username,
             }
-        if trust_if_new or known == fp:
+        if trust_if_new or match in (True, "upgrade"):
             self.state.setdefault("tofu", {})[username] = fp
+            if match == "upgrade":
+                cid = f"dm:{username}"
+                if cid in self.state.get("chats", {}):
+                    self.state["chats"][cid]["fingerprint"] = fp
             self._persist()
         return {"ok": True, "username": username, "public_keys": pubs, "fingerprint": fp}
 

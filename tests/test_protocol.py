@@ -82,6 +82,7 @@ class TestProtocol(unittest.TestCase):
             protocol.public_fingerprint(self.alice_pub),
             protocol.public_fingerprint(self.bob_pub),
         )
+        self.assertEqual(len(protocol.public_fingerprint(self.alice_pub)), 64)
 
     def test_file_roundtrip_and_filename_sanitized(self):
         packed = protocol.pack_file("../../secret.txt", b"hello-bytes", "text/plain")
@@ -202,6 +203,18 @@ class TestProtocol(unittest.TestCase):
             protocol.admit_call_participants("gina", names),
             ["gina", "alice", "bob", "carol", "dave", "erin"],
         )
+
+
+class TestFingerprints(unittest.TestCase):
+    def test_full_digest_and_legacy_upgrade(self):
+        pubs = {"rsa": "BEGIN PUBLIC KEY alice-test"}
+        full = protocol.public_fingerprint(pubs)
+        self.assertEqual(len(full), 64)
+        display = protocol.format_fingerprint_display(full)
+        self.assertEqual(display.count(":"), 7)
+        self.assertEqual(protocol.fingerprint_equal(full, full), True)
+        self.assertEqual(protocol.fingerprint_equal(display, full), "upgrade")
+        self.assertFalse(protocol.fingerprint_equal("00:11:22:33:44:55:66:77", full))
 
 
 class TestRsaOaep(unittest.TestCase):

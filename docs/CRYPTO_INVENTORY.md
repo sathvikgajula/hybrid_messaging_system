@@ -16,7 +16,7 @@
 | `aes_utils.*` | AES-256-GCM | Random **16-byte** nonce; 16-byte tag | Message body / local blobs | Symmetric | Keep; prefer 96-bit nonce in new protocol |
 | `protocol.xftp_*` | AES-256-GCM | Nonce = SHA256(key\|xftp\|index)[:16] | Large-file chunks | Symmetric | Keep with stronger binding |
 | `protocol.hybrid_*` | Hybrid encrypt-then-sign | Per-message AES; LT wrap | DM / group fan-out / signaling | No FS | Versioned PQ envelope (M04) + later ratchet (M10) |
-| `protocol.public_fingerprint` | SHA-256 truncated | **64-bit** display | TOFU safety number | Truncation weak | Full digest internal; UI may abbreviate |
+| `protocol.public_fingerprint` | SHA-256 full hex | **256-bit** stored; UI abbreviates via `format_fingerprint_display` | TOFU safety number | Classical hash only | Prefer SHA-384/SHA3-384 in PQ identity era |
 | `protocol.inbox_auth_*` | RSA signature | `sealed-auth-v1\|purpose\|user\|ts\|nonce` | Inbox/ICE/XFTP/WS auth | Classical RSA still | ML-DSA + same domain separation |
 | `keyfile.*` | PBKDF2-HMAC-SHA256 + AES-GCM | 200k iters; salt/nonce 16 B | Local key+state store | Offline passphrase attack | Harden KDF; atomic write |
 | `server._turn_credentials` | HMAC-SHA1 | Coturn time-limited | TURN REST creds | Protocol-standard | Keep for coturn interop |

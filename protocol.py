@@ -525,10 +525,38 @@ def new_group_id():
     return get_random_bytes(32).hex()
 
 
-def public_fingerprint(public_keys):
+def public_fingerprint_digest(public_keys):
+    """Full SHA-256 hex digest of canonical public-key JSON (256 bits)."""
     blob = json.dumps(public_keys, sort_keys=True, separators=(',', ':')).encode()
-    digest = SHA256.new(blob).hexdigest()
-    return ':'.join(digest[i:i + 2] for i in range(0, 16, 2))
+    return SHA256.new(blob).hexdigest()
+
+
+def format_fingerprint_display(digest, hex_chars=16):
+    """UI abbreviation only — never use for TOFU equality alone."""
+    digest = "".join(c for c in str(digest) if c in "0123456789abcdefABCDEF").lower()
+    if len(digest) < hex_chars:
+        raise ValueError("Fingerprint digest too short")
+    short = digest[:hex_chars]
+    return ':'.join(short[i:i + 2] for i in range(0, hex_chars, 2))
+
+
+def public_fingerprint(public_keys):
+    """Full fingerprint for storage and comparison (PQC-M01-05)."""
+    return public_fingerprint_digest(public_keys)
+
+
+def fingerprint_equal(stored, current_full):
+    """Compare stored TOFU value to a full digest. Returns True, False, or 'upgrade'."""
+    if not isinstance(stored, str) or not isinstance(current_full, str):
+        return False
+    if stored == current_full:
+        return True
+    try:
+        if stored == format_fingerprint_display(current_full):
+            return "upgrade"
+    except ValueError:
+        return False
+    return False
 
 
 def canonical_transcript(sender, recipient, scheme, timestamp, nonce, ciphertext, aes_key_enc):
