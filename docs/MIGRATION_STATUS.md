@@ -3,7 +3,7 @@
 **Last updated:** 2026-12-03  
 **Main:** `78e7797` (merge PR #31)  
 **Working branch:** `pqc/issue-43-group-membership-epoch`  
-**Open PRs:** [#54](https://github.com/sathvikgajula/hybrid_messaging_system/pull/54) COR-00–05 (**CI green**); [#55](https://github.com/sathvikgajula/hybrid_messaging_system/pull/55) COR-06/07/09 (**CI green**) — merge pending authorization  
+**Open PRs (CI green unless noted; merge pending authorization):** [#54](https://github.com/sathvikgajula/hybrid_messaging_system/pull/54) COR-00–05; [#55](https://github.com/sathvikgajula/hybrid_messaging_system/pull/55) COR-06/07/09; [#56](https://github.com/sathvikgajula/hybrid_messaging_system/pull/56) COR-10; [#57](https://github.com/sathvikgajula/hybrid_messaging_system/pull/57) COR-11 + CI suite fix  
 
 **Remote:** `https://github.com/sathvikgajula/hybrid_messaging_system.git`  
 **Corrective milestone:** [Corrective PQ migration (COR)](https://github.com/sathvikgajula/hybrid_messaging_system/milestone/17) (#33–#53)
