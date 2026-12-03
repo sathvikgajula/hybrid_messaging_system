@@ -24,3 +24,6 @@
 - Added `pq_auth.py` and dual-path relay register/keys/auth/send/WS so PQ identities authenticate with ML-DSA (`sealed-pq-auth-v1`, context `auth/<purpose>`) and send only `sealed-pq-v1` envelopes; classical RSA path unchanged; no cross-suite silent downgrade (`PQC-M05-02` / #15).
 - Relay request bounds sized for PQ material: auth signature ≤8192 b64 chars, identity bundle JSON ≤32 KiB, WS auth length checks (`PQC-M06-01`).
 - GUI/CLI activation via `pq_client.py`: new accounts default to `sealed-pq-v1`, keyfile round-trip for PQ seeds, suite-bound send/receive/auth with fail-closed mismatch (`PQC-M07-01`).
+- PQ performance harness `benchmark_pq.py` with fan-out N=32 budget gates (`PQC-M08-01` / #18).
+- Documented and tested XFTP/file-key confidentiality via outer `sealed-pq-v1` envelope (`PQC-M09-01` / #19).
+- ADR 0005: FS/PCS design spike — no novel ratchet; future suite-gated work only (`PQC-M10-01` / #20).

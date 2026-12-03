@@ -37,9 +37,9 @@ Status values: `pending` | `ready` | `in_progress` | `in_review` | `blocked` | `
 | PQC-M05-02 | PQ domain-separated relay auth (ML-DSA) | completed (#15 closed, PR #17) | M05-01 |
 | PQC-M06-01 | Relay/API DoS bounds for PQ key/envelope sizes | completed (PR #17) | M05-02 |
 | PQC-M07-01 | GUI/CLI PQ suite activation (no algo picker downgrade) | completed (PR #17) | M05-02 |
-| PQC-M08-01 | Formalize PQ group pairwise fan-out performance gates | ready (#18) | M07 |
-| PQC-M09-01 | XFTP / attachment PQ file-key distribution | ready (#19) | M07 |
-| PQC-M10-01 | Forward secrecy / PCS design spike | ready (#20) | M07 |
+| PQC-M08-01 | Formalize PQ group pairwise fan-out performance gates | in_progress (#18) | M07 |
+| PQC-M09-01 | XFTP / attachment PQ file-key distribution | in_progress (#19) | M07 |
+| PQC-M10-01 | Forward secrecy / PCS design spike | in_progress (#20) | M07 |
 
 ### Issue template fields (for GitHub sync)
 
