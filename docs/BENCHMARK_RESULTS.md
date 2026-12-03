@@ -41,3 +41,16 @@ Local CPU only on the migration host (`arm64`, Python 3.12, `cryptography==51.0.
 | PQ pairwise fan-out N=8 seals | 10 | 4.892 | 6.455 | 7.756 |
 
 Notes: PQ seal is ML-KEM-768 encaps + AES-GCM + ML-DSA-65 sign. Fan-out is eight independent seals (current group design). Re-run against RSA-2048 before comparing to `PERFORMANCE_BUDGETS.md` DM seal budget.
+
+## PQ gated harness — 2026-12-03 (M08 / `benchmark_pq.py`)
+
+Command: `python3 benchmark_pq.py` on migration host (`cryptography==51.0.0`). **All provisional gates passed** (`gate_failures: []`).
+
+| Operation | n | mean ms | p95 ms | Budget p95 |
+|---|---|---|---|---|
+| PQ DM seal 1 KiB | 25 | 0.605 | 0.922 | ≤ 50 |
+| PQ DM open 1 KiB | 25 | 0.222 | 0.226 | ≤ 50 |
+| Fan-out N=8 | 15 | 4.124 | 4.944 | (informational) |
+| Fan-out N=32 | 10 | 17.296 | 19.068 | ≤ 2000 |
+
+Single-host only; not a multi-platform release gate.

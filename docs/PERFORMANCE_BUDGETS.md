@@ -16,5 +16,10 @@ Derived from course-project desktop messenger expectations and classical RSA-204
 | GUI main thread | No >100 ms stalls for crypto | Use background workers |
 | Peak client RSS idle | Document; no hard fail yet | |
 | PQ vs classical DM seal | Document unavoidable KEM/SIG overhead separately from avoidable JSON/base64 waste | |
+| PQ DM seal (`sealed-pq-v1`, 1 KiB) | p95 ≤ 50 ms local CPU | Same absolute gate as classical DM seal |
+| PQ DM open (1 KiB) | p95 ≤ 50 ms | |
+| PQ pairwise fan-out N=32 | p95 ≤ 2 s seal wall | Harness: `benchmark_pq.py` |
 
 Do not loosen budgets after observing a regression merely to pass a gate.
+
+Re-run: `python3 benchmark_pq.py` (optional `SEALED_PQ_BENCH_OUT=path.json`). Gate failures exit non-zero.

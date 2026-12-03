@@ -149,6 +149,12 @@ ML-DSA context: `auth/<purpose>`.
 - Send/receive/auth select suite from local + peer identity — no UI algorithm picker.
 - Cross-suite DM attempts return an explicit suite-mismatch error.
 
+### Attachments / XFTP file-key distribution (M09)
+
+- Small in-chat files and XFTP **offers** (including the 32-byte file AES key, `get_secret`, and chunk metadata) are packed as inner plaintext and sealed with the same outer suite as chat (`sealed-pq-v1` or classical RSA hybrid).
+- Chunk bytes on the relay remain opaque AES-GCM under that file key; the relay never sees the key.
+- There is no separate classical wrap of the XFTP key for PQ peers — confidentiality is entirely from the outer PQ envelope. Suite mismatch still fails closed.
+
 ## Educational classical schemes
 
 ElGamal/Rabin remain in `protocol.py` / `*_utils.py` for local education only; rejected on networked paths.
