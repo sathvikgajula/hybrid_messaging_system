@@ -1,0 +1,15 @@
+---
+description: Sealed PQC migration operating rules
+alwaysApply: true
+---
+
+# Sealed PQC migration
+
+- Read `AGENTS.md` and `docs/MIGRATION_STATUS.md` before continuing work.
+- Treat source code as truth; do not invent APIs, results, or GitHub state.
+- Fail closed: no silent classical downgrade for operational messaging once PQ suites exist.
+- Do not implement lattice math or novel crypto for production paths.
+- Keep sensitive exploit detail in gitignored `private/`; public docs stay sanitized.
+- Prefer short-lived branches `pqc/issue-<id>-slug`; never force-push shared branches.
+- If `gh` auth fails, continue local work and record the blocker in `docs/MIGRATION_STATUS.md`.
+- Next ready work is listed in `docs/BACKLOG.md` and `docs/MIGRATION_STATUS.md`.
