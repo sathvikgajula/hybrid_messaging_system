@@ -1,12 +1,13 @@
 # Migration status
 
 **Last updated:** 2026-12-03  
-**Main:** `78e7797` (merge PR #31)  
-**Working branch:** `pqc/issue-43-group-membership-epoch`  
-**Open PRs (CI green unless noted; merge pending authorization):** [#54](https://github.com/sathvikgajula/hybrid_messaging_system/pull/54) COR-00–05; [#55](https://github.com/sathvikgajula/hybrid_messaging_system/pull/55) COR-06/07/09; [#56](https://github.com/sathvikgajula/hybrid_messaging_system/pull/56) COR-10; [#57](https://github.com/sathvikgajula/hybrid_messaging_system/pull/57) COR-11 + CI suite fix  
+**Main:** `78e7797` (unchanged; corrective stack not merged)  
+**Working branch:** `pqc/premerge-harden-54-57` (based on cumulative tip `0c240e9`)  
+**Open PRs (do not merge yet):** [#54](https://github.com/sathvikgajula/hybrid_messaging_system/pull/54)–[#57](https://github.com/sathvikgajula/hybrid_messaging_system/pull/57). Pre-merge harden supersedes the `SEALED_TESTING` CI bypass in #57 tip.  
 
 **Remote:** `https://github.com/sathvikgajula/hybrid_messaging_system.git`  
-**Corrective milestone:** [Corrective PQ migration (COR)](https://github.com/sathvikgajula/hybrid_messaging_system/milestone/17) (#33–#53)
+**Corrective milestone:** [Corrective PQ migration (COR)](https://github.com/sathvikgajula/hybrid_messaging_system/milestone/17) (#33–#53)  
+**GitHub CLI blocker:** `gh auth` keyring token invalid in this environment — local engineering continues; PR/issue sync queued.
 
 ## Completion taxonomy (mandatory)
 
@@ -52,31 +53,50 @@ Prior docs marked M00–M15 “complete.” Reality:
 | COR-01 | #34 | in_progress | Strict JSON + type checks; HTTP/WS ingress |
 | COR-02 | #35 | in_progress | Relay rejects PQ↔classical send mismatch |
 | COR-03 | #36 | in_progress | Separate `MESSAGE_MAX_AGE` from `AUTH_WINDOW` |
-| COR-04 | #37 | in_progress | Non-destructive inbox + `/inbox/ack` + durable msg replay |
+| COR-04 | #37 | in_progress | Store-before-WS + atomic accept + status-gated ack + inbox page (harden) |
 | COR-05 | #38 | in_progress | `confirm_key` pins reviewed bundle (no re-fetch) |
-| COR-06 | #39 | in_progress | API + CLI + GUI migrate (PR #55) |
-| COR-07 | #40 | in_progress | Networked CLI uses `pq_client` / PQ default |
+| COR-06 | #39 | in_progress | Persist-pending PQ keys before remote migrate (GUI/CLI harden) |
+| COR-07 | #40 | in_progress | Networked CLI uses `pq_client`; ack gating aligned |
 | COR-08 | #41 | pending | Env override still exists; owner cutover after migrate soak |
 | COR-09 | #42 | in_progress | Session-cached PBKDF2 for routine `_persist` |
-| COR-10 | #43 | in_progress | Membership epoch + removal (this branch) |
-| COR-11 | #44 | in_progress | Chunk AAD + identical resume (branch `pqc/issue-44-xftp-aad-resume`) |
+| COR-10 | #43 | in_progress | Epoch + durable pending membership fan-out / retry |
+| COR-11 | #44 | in_progress | AAD + client ciphertext retain + `xftp_suite` v2 + 429 retry |
 | COR-12–13 | #45–#46 | blocked/design | No reviewed session impl integrated |
 | COR-14 | #47 | blocked/design | No PQ media path |
 | COR-15 | #48 | designed | Staging/prod activation pending |
 | COR-16–20 | #49–#53 | pending | E2E benches, hardening, release |
 
-## Current Priority A implementation (this branch / PR #54)
+## Pre-merge harden (branch `pqc/premerge-harden-54-57`)
 
-**Files:** `protocol.py`, `pq_envelope.py`, `server.py`, `database.py`, `client_gui.py`, COR tests
+Base tip reviewed: `0c240e9` (PRs #54–#57 cumulative). Local full pytest: **158 passed** with production rate limiting enabled (no `SEALED_TESTING`).
 
-- Offline open uses `MESSAGE_MAX_AGE_SECONDS` (7d); submission still `AUTH_WINDOW_SECONDS` (300s).
-- Relay enforces sender/recipient suite consistency before queueing.
-- Duplicate JSON keys rejected via `protocol.strict_json_loads` on `/send` and WS frames; bool-as-int rejected for `v`/`timestamp`.
-- Inbox/WS queued delivery is non-destructive; `/inbox/ack` + WS `ack` delete by id for authenticated recipient only.
-- Message submission replay persisted in SQLite `replay_nonces`.
-- `confirm_key` confirms the reviewed lookup bundle/fingerprint without a second `/keys` fetch.
+### Findings disposition (this session)
 
-**Tests:** `.venv-pqc/bin/python -m pytest tests/test_cor_*.py tests/test_pq_relay.py tests/test_pq_envelope.py`
+| Finding | Status |
+|---|---|
+| `SEALED_TESTING` rate-limit bypass | **Corrected** — removed; fixture `reset_rate_limits`; real 429 tests |
+| Limiter memory / cleanup | **Corrected** — expire-on-touch; fail-closed at `MAX_RATE_KEYS`; single-worker documented |
+| WS skip durable store | **Corrected** — always `accept_message` then push with `id` |
+| Ack after failed ingest | **Corrected** — `_ingest` statuses; ack only ok/duplicate/reject |
+| Replay before accept / eviction | **Corrected** — atomic accept; fail-closed capacity; TTL=`MESSAGE_MAX_AGE` |
+| Unbounded inbox fetch | **Corrected** — count+byte page + `after_id` |
+| Migrate lockout ordering | **Corrected** — pending PQ keys persisted before `/identity/migrate-pq`; conditional server replace |
+| XFTP nonce reuse on retry | **Corrected** — retain pending ciphertext; abort on plaintext change |
+| XFTP format version | **Corrected** — authenticated `xftp_suite=sealed-xftp-v2` |
+| Group partial fan-out | **Partially corrected** — durable pending op + retry API; multi-client e2e still incomplete |
+| COR-08 classical cutover | **Still incomplete** |
+| COR-12–20 | **Still incomplete / blocked as before** |
+| Trusted-proxy / multi-worker shared limiter | Documented (`SEALED_TRUST_PROXY`; process-local limiter) — not a cluster design |
+
+### Local microbench (TestClient, this machine)
+
+- `/send` mean ≈ 3.1 ms (n=25 after warmup)
+- `/inbox` ≈ 3.0 ms for 30 queued msgs
+- 100 replay claims ≈ 62 ms
+
+These are not E2E scalability evidence (COR-16).
+
+**Tests:** `.venv-pqc/bin/python -m pytest tests/ -q --tb=line` → 158 passed.
 
 ## Requirements traceability (summary)
 
@@ -84,10 +104,11 @@ See [`docs/REQUIREMENTS_TRACEABILITY.md`](REQUIREMENTS_TRACEABILITY.md).
 
 ## Exact next action
 
-1. Owner merge authorization for CI-green PRs #54 and #55.
-2. Land COR-10 group membership epoch PR; then COR-11 XFTP.
-3. Keep COR-12–15 blocked/designed until reviewed implementations exist; COR-08 cutover after migrate soak.
+1. Restore `gh` auth; push `pqc/premerge-harden-54-57`; attach harden commits to the corrective stack (prefer updating cumulative #57 or one integration PR — do not merge #54–#57 as previously green).
+2. Multi-client group + crash-injection coverage; XFTP max-size/rate interaction under real limits.
+3. Owner merge authorization only after harden lands and pre-merge report acceptance.
+4. Then COR-08 / COR-12–20 per roadmap.
 
 ## Agent note
 
-Use `required_permissions: ["all"]` and `env -u GH_TOKEN` for `gh`. Parent sandboxed Shell may report Forbidden even when keyring auth works in an unsandboxed subagent.
+`gh auth` currently fails (invalid keyring token). Prefer `required_permissions: ["all"]` and `env -u GH_TOKEN` when credentials are restored. Do not merge without owner authorization.

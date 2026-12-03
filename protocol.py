@@ -267,8 +267,17 @@ def xftp_nonce(key, index):
     return SHA256.new(key + b"|xftp|" + int(index).to_bytes(8, "big")).digest()[:16]
 
 
-def xftp_chunk_aad(file_id, index, plain_len):
-    """Bind ciphertext to file id, chunk index, and plaintext length (COR-11)."""
+# Chunk AEAD format id carried in offers (COR-11). v2 binds AAD; v1 was pre-AAD.
+XFTP_SUITE_V1 = "sealed-xftp-v1"
+XFTP_SUITE_V2 = "sealed-xftp-v2"
+XFTP_SUITE_DEFAULT = XFTP_SUITE_V2
+XFTP_SUITES_SUPPORTED = frozenset({XFTP_SUITE_V2})
+
+
+def xftp_chunk_aad(file_id, index, plain_len, suite=XFTP_SUITE_DEFAULT):
+    """Bind ciphertext to suite, file id, chunk index, and plaintext length."""
+    if suite not in (XFTP_SUITE_V1, XFTP_SUITE_V2):
+        raise ValueError("Unsupported XFTP suite")
     if not isinstance(file_id, str) or not XFTP_FILE_ID_RE.fullmatch(file_id):
         raise ValueError("Bad file id")
     if type(index) is bool or type(plain_len) is bool:
@@ -277,17 +286,21 @@ def xftp_chunk_aad(file_id, index, plain_len):
     plain_len = int(plain_len)
     if index < 0 or plain_len < 0:
         raise ValueError("Bad chunk metadata")
-    return f"sealed-xftp-v1|{file_id}|{index}|{plain_len}".encode("ascii")
+    # v1 label retained only for isolated legacy decrypt if explicitly enabled.
+    label = "sealed-xftp-v1" if suite == XFTP_SUITE_V1 else "sealed-xftp-v2"
+    return f"{label}|{file_id}|{index}|{plain_len}".encode("ascii")
 
 
-def xftp_seal_chunk(plain, key, index, *, file_id):
+def xftp_seal_chunk(plain, key, index, *, file_id, suite=XFTP_SUITE_DEFAULT):
     from Crypto.Cipher import AES
     from aes_utils import AES_KEY_LEN, _GCM_TAG_LEN
+    if suite not in XFTP_SUITES_SUPPORTED:
+        raise ValueError("Unsupported XFTP suite for seal")
     if len(key) != AES_KEY_LEN:
         raise ValueError("Bad file key")
     if not isinstance(plain, (bytes, bytearray)):
         raise ValueError("Bad chunk plaintext")
-    aad = xftp_chunk_aad(file_id, index, len(plain))
+    aad = xftp_chunk_aad(file_id, index, len(plain), suite=suite)
     cipher = AES.new(key, AES.MODE_GCM, nonce=xftp_nonce(key, index))
     cipher.update(aad)
     ct, tag = cipher.encrypt_and_digest(plain)
@@ -296,15 +309,17 @@ def xftp_seal_chunk(plain, key, index, *, file_id):
     return tag + ct
 
 
-def xftp_open_chunk(blob, key, index, *, file_id, plain_len=None):
+def xftp_open_chunk(blob, key, index, *, file_id, plain_len=None, suite=XFTP_SUITE_DEFAULT):
     from Crypto.Cipher import AES
     from aes_utils import AES_KEY_LEN, _GCM_TAG_LEN
+    if suite not in XFTP_SUITES_SUPPORTED:
+        raise ValueError("Unsupported XFTP suite")
     if len(key) != AES_KEY_LEN or len(blob) < _GCM_TAG_LEN:
         raise ValueError("Bad chunk")
     tag, ct = blob[:_GCM_TAG_LEN], blob[_GCM_TAG_LEN:]
     if plain_len is None:
         plain_len = len(ct)
-    aad = xftp_chunk_aad(file_id, index, plain_len)
+    aad = xftp_chunk_aad(file_id, index, plain_len, suite=suite)
     cipher = AES.new(key, AES.MODE_GCM, nonce=xftp_nonce(key, index))
     cipher.update(aad)
     return cipher.decrypt_and_verify(ct, tag)
@@ -341,6 +356,9 @@ def _xftp_offer_fields(data):
         return None
     if type(expires) is not int or expires <= 0:
         return None
+    xftp_suite = data.get("xftp_suite") or XFTP_SUITE_V2
+    if xftp_suite not in XFTP_SUITES_SUPPORTED:
+        return None
     return {
         "name": name,
         "mime": mime,
@@ -352,6 +370,7 @@ def _xftp_offer_fields(data):
         "get_secret": get_secret,
         "key": key,
         "expires": expires,
+        "xftp_suite": xftp_suite,
     }
 
 

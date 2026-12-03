@@ -202,8 +202,25 @@ def migrate_to_pq_flow():
         print("Aborted.")
         return
     passphrase = keyfile.prompt_passphrase(confirm=True)
+    # Persist pending PQ keys before irreversible remote replacement (COR-06).
     new_keys = pq_identity.generate_pq_identity()
     pq_fp = pq_client.own_fingerprint(new_keys)
+    pending_state = {
+        "pending_migration": {
+            "target_fingerprint": pq_fp,
+            "pq_keys": pq_client.serialize_keys_for_keyfile(new_keys),
+            "phase": "local_persisted",
+        }
+    }
+    keyfile.save_keyfile(
+        KEY_FILE,
+        my_identity,
+        pq_client.serialize_keys_for_keyfile(my_keys)
+        if pq_client.is_pq_keys(my_keys)
+        else my_keys,
+        passphrase,
+        pending_state,
+    )
     auth = protocol.migrate_pq_authorization(
         my_identity, my_keys["rsa"]["priv"], pq_fp
     )
@@ -222,10 +239,19 @@ def migrate_to_pq_flow():
         )
     except requests.RequestException as e:
         print(f"Could not reach server: {e}")
+        print("Pending PQ keys were saved in the keyfile; re-run migrate after reconnect.")
         return
-    if resp.status_code != 200:
+    if resp.status_code == 400 and "already pq" in (resp.text or "").lower():
+        print("Server already holds PQ identity; finalizing local keys from pending state.")
+    elif resp.status_code != 200:
         print(f"Migration failed: {resp.text}")
+        print("Pending PQ keys remain in the keyfile for retry.")
         return
+    elif resp.status_code == 200:
+        server_fp = resp.json().get("fingerprint")
+        if server_fp and server_fp != pq_fp:
+            print("Server fingerprint mismatch; refusing to finalize.")
+            return
     my_keys = new_keys
     backup = KEY_FILE + ".classical.bak"
     if os.path.exists(KEY_FILE) and not os.path.exists(backup):
@@ -240,10 +266,12 @@ def migrate_to_pq_flow():
         my_identity,
         pq_client.serialize_keys_for_keyfile(my_keys),
         passphrase,
+        {},
     )
     print(f"Migrated. New fingerprint: {_fingerprint_display(my_keys, own=True)}")
     print(f"Classical keyfile backup (if created): {backup}")
-    print(resp.json().get("note", ""))
+    if resp.status_code == 200:
+        print(resp.json().get("note", ""))
 
 
 def check_inbox():
@@ -272,13 +300,13 @@ def check_inbox():
         try:
             key_resp = requests.get(f"{SERVER_URL}/keys/{sender}", timeout=15)
             if key_resp.status_code != 200:
-                print(f"[{idx}] From {sender}: sender key not found")
+                print(f"[{idx}] From {sender}: sender key not found (not acked)")
                 continue
             bundle = key_resp.json()
             pubs = bundle.get("public_keys", bundle)
             sig = bundle.get("identity_sig")
             if not pq_client.verify_peer_bundle(sender, pubs, sig):
-                print(f"[{idx}] From {sender}: identity signature failed")
+                print(f"[{idx}] From {sender}: identity signature failed (not acked)")
                 continue
             plaintext, ok, reason = pq_client.open_message(
                 data,
@@ -287,14 +315,16 @@ def check_inbox():
                 expected_recipient=my_identity,
             )
             if not ok:
-                print(f"[{idx}] From {sender}: failed ({reason})")
+                print(f"[{idx}] From {sender}: failed ({reason}) — terminal reject acked")
+                if mid is not None:
+                    ack_ids.append(mid)
                 continue
             suite = data.get("suite") or data.get("scheme")
             print(f"[{idx}] From {sender}: {plaintext} (Verified, {suite})")
             if mid is not None:
                 ack_ids.append(mid)
         except Exception as e:
-            print(f"[{idx}] From {sender}: Error ({e})")
+            print(f"[{idx}] From {sender}: Error ({e}) (not acked)")
 
     if ack_ids:
         ack = pq_client.relay_auth_payload(my_identity, my_keys, purpose="inbox-ack")

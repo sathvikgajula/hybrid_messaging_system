@@ -56,19 +56,42 @@ def _client_ip(request: Request):
     return "0.0.0.0"
 
 
-def _rate_ok(key, limit, window_s):
-    # Unit/integration tests share one process + TestClient IP; production
-    # must never set SEALED_TESTING.
-    if os.environ.get("SEALED_TESTING") == "1":
-        return True
-    now = time.time()
+# Injectable clock for rate-limit tests (production leaves as time.time).
+_rate_time = time.time
+MAX_RATE_KEYS = 10_000
+
+
+def reset_rate_limits():
+    """Clear process-local limiter state (tests only)."""
     with _rate_lock:
-        hits = _rate_hits.setdefault(key, [])
+        _rate_hits.clear()
+
+
+def _rate_ok(key, limit, window_s):
+    """Single-process IP/key rate limiter. Not shared across workers.
+
+    Deployment assumption: one uvicorn worker owns this in-memory state.
+    Multi-worker deployments need an external shared limiter.
+    """
+    now = float(_rate_time())
+    with _rate_lock:
+        hits = _rate_hits.get(key)
+        if hits is None:
+            if len(_rate_hits) >= MAX_RATE_KEYS:
+                # Opportunistic prune of fully expired keys only.
+                stale = [
+                    k
+                    for k, v in _rate_hits.items()
+                    if not v or all(now - t >= window_s for t in v)
+                ]
+                for k in stale[: max(1, len(stale) // 2 or 1)]:
+                    _rate_hits.pop(k, None)
+                if len(_rate_hits) >= MAX_RATE_KEYS:
+                    # Fail closed for new keys; do not erase active counters.
+                    return False
+            hits = []
+            _rate_hits[key] = hits
         hits[:] = [t for t in hits if now - t < window_s]
-        if len(_rate_hits) > 20000:
-            stale = [k for k, v in _rate_hits.items() if not v]
-            for k in stale[:5000]:
-                _rate_hits.pop(k, None)
         if len(hits) >= limit:
             return False
         hits.append(now)
@@ -88,13 +111,6 @@ def _fresh_nonce(nonce):
             return False
         _seen_nonces[nonce] = now + protocol.AUTH_WINDOW_SECONDS
         return True
-
-
-def _fresh_message_nonce(nonce):
-    """Durable submission replay (survives relay restart) — COR-04."""
-    return database.claim_replay_nonce(
-        "msg", str(nonce), protocol.AUTH_WINDOW_SECONDS
-    )
 
 
 def _turn_credentials(secret):
@@ -182,6 +198,7 @@ class InboxAuthRequest(BaseModel):
     timestamp: int
     nonce: str = Field(min_length=16, max_length=MAX_AUTH_NONCE_CHARS)
     signature: str = Field(min_length=20, max_length=MAX_AUTH_SIGNATURE_B64)
+    after_id: int = Field(default=0, ge=0)
 
 
 class InboxAckRequest(InboxAuthRequest):
@@ -332,8 +349,15 @@ def migrate_to_pq(req: MigratePqRequest, request: Request):
         raise HTTPException(status_code=401, detail="Classical migration authorization failed")
     if not _fresh_nonce("migrate-pq:" + username + ":" + str(req.nonce)):
         raise HTTPException(status_code=401, detail="Replayed migration")
-    if not database.replace_user_keys(username, bundle, bundle["signature"]):
-        raise HTTPException(status_code=500, detail="Migration failed")
+    # Conditional replace against the classical identity_sig observed at auth time.
+    expected_sig = existing.get("identity_sig") or ""
+    if not database.replace_user_keys_if(
+        username, expected_sig, bundle, bundle["signature"]
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Identity changed concurrently; migration aborted",
+        )
     return {
         "ok": True,
         "username": username,
@@ -407,9 +431,8 @@ def _accept_envelope(sender, recipient, payload):
         )
         if not ok:
             raise HTTPException(status_code=400, detail=reason)
-        if not _fresh_message_nonce(payload.get("msg_nonce")):
-            raise HTTPException(status_code=400, detail="Replayed envelope")
-        return sender, recipient, payload
+        # Replay claim is deferred until durable accept in _deliver (COR-04).
+        return sender, recipient, payload, payload.get("msg_nonce")
 
     if recipient_pq:
         raise HTTPException(
@@ -425,25 +448,37 @@ def _accept_envelope(sender, recipient, payload):
     )
     if not ok:
         raise HTTPException(status_code=400, detail=reason)
-    if not _fresh_message_nonce(payload.get("nonce")):
-        raise HTTPException(status_code=400, detail="Replayed envelope")
-    return sender, recipient, payload
+    return sender, recipient, payload, payload.get("nonce")
 
 
-async def _deliver(sender, recipient, payload):
+async def _deliver(sender, recipient, payload, replay_nonce):
+    """Durably queue first, then attempt live push (at-least-once)."""
     if not _rate_ok("in:" + recipient, 120, 60):
         raise HTTPException(status_code=429, detail="Recipient is receiving too fast")
     if not _rate_ok("pair:" + sender + ":" + recipient, 40, 60):
         raise HTTPException(status_code=429, detail="Too many messages to that user")
-    pushed = await manager.push(recipient, {"type": "msg", "from": sender, "payload": payload})
-    if pushed:
-        return sender, recipient, payload
     count, nbytes = database.inbox_usage(recipient)
     extra = json_size(payload)
     if count >= MAX_INBOX_MESSAGES or nbytes + extra > MAX_INBOX_BYTES:
         raise HTTPException(status_code=507, detail="Recipient inbox is full")
-    database.store_message(sender, recipient, payload)
-    return sender, recipient, payload
+    # Replay retention matches durable offline open window (not short auth window).
+    try:
+        mid = database.accept_message(
+            sender,
+            recipient,
+            payload,
+            replay_nonce,
+            ttl_seconds=protocol.MESSAGE_MAX_AGE_SECONDS,
+        )
+    except database.ReplayConflict:
+        raise HTTPException(status_code=400, detail="Replayed envelope") from None
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    await manager.push(
+        recipient,
+        {"type": "msg", "from": sender, "payload": payload, "id": mid},
+    )
+    return sender, recipient, payload, mid
 
 
 def json_size(payload):
@@ -461,11 +496,11 @@ async def send_message(request: Request):
         raise HTTPException(status_code=400, detail=f"invalid json: {e}") from e
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="invalid json object")
-    sender, recipient, payload = _accept_envelope(
+    sender, recipient, payload, replay_nonce = _accept_envelope(
         body.get("sender"), body.get("recipient"), body.get("payload")
     )
-    await _deliver(sender, recipient, payload)
-    return {"msg": "Message queued for delivery"}
+    _, _, _, mid = await _deliver(sender, recipient, payload, replay_nonce)
+    return {"msg": "Message queued for delivery", "id": mid}
 
 
 @app.post("/inbox")
@@ -475,9 +510,11 @@ def get_inbox(req: InboxAuthRequest, request: Request):
     username, _keys = _authed_user(req, purpose="inbox")
     if not _fresh_nonce("inbox:" + username + ":" + str(req.nonce)):
         raise HTTPException(status_code=401, detail="Replayed inbox auth")
-    # Non-destructive: client must /inbox/ack after durable local persistence (COR-04).
-    msgs = database.fetch_messages(username, consume=False)
-    return {"messages": msgs}
+    # Non-destructive bounded page; client must /inbox/ack after durable persistence.
+    after_id = getattr(req, "after_id", 0) or 0
+    msgs = database.fetch_messages(username, consume=False, after_id=after_id)
+    next_after = msgs[-1]["id"] if msgs else after_id
+    return {"messages": msgs, "next_after_id": next_after, "has_more": len(msgs) >= 50}
 
 
 @app.post("/inbox/ack")
@@ -636,9 +673,17 @@ async def websocket_endpoint(ws: WebSocket):
             return
         await manager.connect(username, ws)
         await ws.send_json({"type": "ok", "username": username})
-        queued = database.fetch_messages(username, consume=False)
+        # First bounded page only; remaining drain via /inbox pagination.
+        queued = database.fetch_messages(username, consume=False, limit=50)
         if queued:
-            await ws.send_json({"type": "queued", "messages": queued})
+            await ws.send_json(
+                {
+                    "type": "queued",
+                    "messages": queued,
+                    "has_more": len(queued) >= 50,
+                    "next_after_id": queued[-1]["id"],
+                }
+            )
         sent = 0
         window_start = time.time()
         while True:
@@ -661,19 +706,23 @@ async def websocket_endpoint(ws: WebSocket):
                     await ws.send_json({"type": "error", "detail": "Too many attempts"})
                     continue
                 try:
-                    sender, recipient, payload = _accept_envelope(
+                    sender, recipient, payload, replay_nonce = _accept_envelope(
                         username, data.get("to"), data.get("payload") or {}
                     )
                 except HTTPException as e:
                     await ws.send_json({"type": "error", "detail": e.detail})
                     continue
                 try:
-                    await _deliver(sender, recipient, payload)
+                    _, _, _, mid = await _deliver(
+                        sender, recipient, payload, replay_nonce
+                    )
                 except HTTPException as e:
                     await ws.send_json({"type": "error", "detail": e.detail})
                     continue
                 ack_nonce = payload.get("msg_nonce") or payload.get("nonce")
-                await ws.send_json({"type": "sent", "to": recipient, "nonce": ack_nonce})
+                await ws.send_json(
+                    {"type": "sent", "to": recipient, "nonce": ack_nonce, "id": mid}
+                )
     except (WebSocketDisconnect, ValueError):
         pass
     finally:
