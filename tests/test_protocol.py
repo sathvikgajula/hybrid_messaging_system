@@ -233,6 +233,40 @@ class TestKeyfile(unittest.TestCase):
         finally:
             os.unlink(path)
 
+    def test_atomic_replace_leaves_no_tmp(self):
+        keys = {"rsa": {"priv": "x", "pub": "y"}}
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "alice.key.json")
+            keyfile.save_keyfile(path, "alice", keys, "correct horse")
+            keyfile.save_keyfile(path, "alice", keys, "correct horse")
+            leftovers = [n for n in os.listdir(td) if n.endswith(".tmp") or n.startswith(".keyfile-")]
+            self.assertEqual(leftovers, [])
+            user, loaded, encrypted, _ = keyfile.load_keyfile(path, "correct horse")
+            self.assertEqual(user, "alice")
+            self.assertTrue(encrypted)
+            self.assertEqual(loaded, keys)
+
+    def test_rejects_extreme_iterations_before_derive(self):
+        keys = {"rsa": {"priv": "x", "pub": "y"}}
+        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
+            path = tmp.name
+        try:
+            keyfile.save_keyfile(path, "alice", keys, "correct horse")
+            with open(path) as f:
+                blob = json.load(f)
+            blob["iterations"] = keyfile.MAX_KDF_ITERATIONS + 1
+            with open(path, "w") as f:
+                json.dump(blob, f)
+            with self.assertRaises(ValueError):
+                keyfile.load_keyfile(path, "correct horse")
+            blob["iterations"] = keyfile.MIN_KDF_ITERATIONS - 1
+            with open(path, "w") as f:
+                json.dump(blob, f)
+            with self.assertRaises(ValueError):
+                keyfile.load_keyfile(path, "correct horse")
+        finally:
+            os.unlink(path)
+
 
 class TestServerAuth(unittest.TestCase):
     @classmethod

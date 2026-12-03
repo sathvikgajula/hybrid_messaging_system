@@ -11,3 +11,4 @@
 ### Security
 
 - Audit of classical cryptography at `adfcd9e` recorded in `docs/SECURITY_AUDIT.md` (sanitized).
+- Keyfiles are written atomically (`tempfile` + `fsync` + `os.replace`); KDF iteration counts are bounded before PBKDF2 runs (`PQC-M01-02`).

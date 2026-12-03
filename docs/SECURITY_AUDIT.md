@@ -20,7 +20,7 @@ Severity reflects operational impact on the networked GUI/relay path unless note
 | S-10 | CLI may skip unsigned bundle verify | Low–Med | Confirmed CLI-only |
 | S-11 | No forward secrecy | High (design) | Confirmed; M10 |
 | S-12 | AES-GCM 128-bit random nonces (messages) | Low (policy) | Confirmed; prefer 96-bit in new protocol |
-| S-13 | Non-atomic keyfile write | Medium | Confirmed; remediating `PQC-M01-02` |
+| S-13 | Non-atomic keyfile write | Medium | Fixed locally in `PQC-M01-02` (atomic replace + iteration bounds) |
 | S-14 | PBKDF2 200k only | Medium | Confirmed |
 | S-15 | Unpinned dependencies | Medium | Confirmed |
 | S-16 | Classical TLS / DTLS-SRTP only | High (HN-DR) | Confirmed; M12/M11 |
