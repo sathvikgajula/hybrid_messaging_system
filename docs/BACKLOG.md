@@ -19,7 +19,7 @@ Status values: `pending` | `ready` | `in_progress` | `in_review` | `blocked` | `
 | PQC-M01-03 | Fail-closed: block ElGamal/Rabin on networked operational paths | completed (local) | M00 |
 | PQC-M01-04 | RSA-OAEP SHA-256 (versioned classical hardening) | completed (local) | M00 |
 | PQC-M01-05 | Store full fingerprints; truncate only for display | completed (local) | M00 |
-| PQC-M01-06 | Pin dependencies; reproducible classical performance baseline | ready | M00 |
+| PQC-M01-06 | Pin dependencies; reproducible classical performance baseline | completed (local) | M00 |
 
 ## M02–M03 (seed)
 

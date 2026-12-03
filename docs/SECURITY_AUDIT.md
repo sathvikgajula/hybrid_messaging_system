@@ -22,7 +22,7 @@ Severity reflects operational impact on the networked GUI/relay path unless note
 | S-12 | AES-GCM 128-bit random nonces (messages) | Low (policy) | Confirmed; prefer 96-bit in new protocol |
 | S-13 | Non-atomic keyfile write | Medium | Fixed locally in `PQC-M01-02` (atomic replace + iteration bounds) |
 | S-14 | PBKDF2 200k only | Medium | Confirmed |
-| S-15 | Unpinned dependencies | Medium | Confirmed |
+| S-15 | Unpinned dependencies | Medium | Fixed locally in `PQC-M01-06` (pinned `requirements.txt`) |
 | S-16 | Classical TLS / DTLS-SRTP only | High (HN-DR) | Confirmed; M12/M11 |
 | S-17 | Open registration | Info | By design for course |
 | S-18 | In-memory rate limits | Low | Confirmed |

@@ -16,3 +16,4 @@
 - Networked relay and GUI accept only operational scheme `rsa`; ElGamal/Rabin remain for local educational use (`PQC-M01-03`).
 - RSA-OAEP key wrap now uses SHA-256 explicitly instead of PyCryptodome’s SHA-1 default (`PQC-M01-04`). **Breaking:** envelopes wrapped before this change will not decrypt.
 - Identity fingerprints are stored as full SHA-256 digests; the UI still shows a short safety number (`PQC-M01-05`). Legacy short TOFU records are upgraded on match.
+- Python dependencies pinned; classical microbenchmark harness records environment metadata (`PQC-M01-06`).

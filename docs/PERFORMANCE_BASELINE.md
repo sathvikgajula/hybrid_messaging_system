@@ -1,25 +1,25 @@
 # Performance baseline
 
-**Status:** Scaffold — controlled classical baseline not yet frozen.
+**Status:** Classical microbaseline recorded 2026-12-03 (`docs/BENCHMARK_RESULTS.md`).
 
 ## Environment (audit host)
 
 | Field | Value |
 |---|---|
-| OS | Darwin 24.5.0 (macOS) |
+| OS | macOS 15.5 (Darwin 24.5.0) |
 | Arch | arm64 |
 | Python | 3.12.0 |
 | PyCryptodome | 3.22.0 |
-| Commit | `adfcd9e` |
+| Commit at bench | `635d473` |
 
 ## Caveats
 
-- Existing `benchmark.py` times RSA-2048 vs ElGamal-**1024** vs Rabin-**1024**, while defaults for ElGamal/Rabin keygen are **512**-bit. Do not publish those numbers as the operational baseline.
+- Prior `benchmark.py` used ElGamal/Rabin **1024-bit** params while generators default to **512** — superseded.
 - GUI operational path is RSA-only wrap + AES-GCM + RSA sign.
+- End-to-end relay/group/XFTP baselines still pending.
 
-## Planned baseline suite (`PQC-M01-06`)
+## How to reproduce
 
-Micro: RSA keygen/wrap/sign/verify; AES-GCM; PBKDF2 unlock; serialization.  
-E2E: register, lookup, DM send/recv, inbox, group fan-out N∈{2,4,8,16,32}, XFTP 1/10/100 MB (local), startup.
-
-Record: commit, CPU, RAM, iterations, warm-up, p50/p95/p99, peak RSS, errors.
+```bash
+SEALED_BENCH_OUT=/tmp/sealed_bench.json python3 benchmark.py
+```
