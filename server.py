@@ -57,6 +57,10 @@ def _client_ip(request: Request):
 
 
 def _rate_ok(key, limit, window_s):
+    # Unit/integration tests share one process + TestClient IP; production
+    # must never set SEALED_TESTING.
+    if os.environ.get("SEALED_TESTING") == "1":
+        return True
     now = time.time()
     with _rate_lock:
         hits = _rate_hits.setdefault(key, [])
