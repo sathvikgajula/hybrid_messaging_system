@@ -45,11 +45,11 @@ Status values: `pending` | `ready` | `in_progress` | `in_review` | `blocked` | `
 
 | ID | Title | Status | Deps |
 |---|---|---|---|
-| PQC-M11-01 | Voice/media: PQ signaling path + SFrame evaluation (no false PQ media claims) | in_progress (#24) | M07, M10 |
-| PQC-M12-01 | TLS/infra: hybrid TLS options for Caddy/deploy (X25519MLKEM768 where available) | in_progress (#25) | M06 |
-| PQC-M13-01 | Security verification: PQ envelope/auth adversarial + known-answer tests expansion | in_progress (#26) | M04, M05, M06 |
-| PQC-M14-01 | Performance: PQ harness results vs budgets; optimize follow-ups (no param weakening) | in_progress (#27) | M08 |
-| PQC-M15-01 | Compatibility & release: migration runbook + packaging for PQ default accounts | in_progress (#28) | M05, M07, M14 |
+| PQC-M11-01 | Voice/media: PQ signaling path + SFrame evaluation (no false PQ media claims) | completed (#24 closed, PR #30) | M07, M10 |
+| PQC-M12-01 | TLS/infra: hybrid TLS options for Caddy/deploy (X25519MLKEM768 where available) | completed (#25 closed, PR #30) | M06 |
+| PQC-M13-01 | Security verification: PQ envelope/auth adversarial + known-answer tests expansion | completed (#26 closed, PR #30) | M04, M05, M06 |
+| PQC-M14-01 | Performance: PQ harness results vs budgets; optimize follow-ups (no param weakening) | completed (#27 closed, PR #30) | M08 |
+| PQC-M15-01 | Compatibility & release: migration runbook + packaging for PQ default accounts | completed (#28 closed, PR #30) | M05, M07, M14 |
 
 ### Issue template fields (for GitHub sync)
 
