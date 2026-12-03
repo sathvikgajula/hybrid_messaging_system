@@ -15,15 +15,38 @@ import pq_identity
 import protocol
 
 SUITE_PQ = pq_identity.SUITE_ID
-DEFAULT_SUITE_ENV = "SEALED_DEFAULT_SUITE"
+DEFAULT_SUITE_ENV = "SEALED_DEFAULT_SUITE"  # legacy; ignored for operational cutover
+ALLOW_CLASSICAL_SIGNUP_ENV = "SEALED_ALLOW_CLASSICAL_SIGNUP"
+
+
+def classical_signup_allowed() -> bool:
+    """Educational / recovery only — not the operational default (COR-08)."""
+    return (os.environ.get(ALLOW_CLASSICAL_SIGNUP_ENV) or "").strip() == "1"
 
 
 def default_suite_id() -> str:
-    """New accounts: PQ unless explicitly overridden to classical rsa."""
-    raw = (os.environ.get(DEFAULT_SUITE_ENV) or SUITE_PQ).strip().lower()
-    if raw in ("rsa", "classical", "sealed-classical-rsa"):
-        return "rsa"
+    """New operational accounts always mint sealed-pq-v1 (COR-08).
+
+    Classical RSA signup requires an explicit non-default
+    ``SEALED_ALLOW_CLASSICAL_SIGNUP=1`` (educational / isolated). The legacy
+    ``SEALED_DEFAULT_SUITE=rsa`` override is no longer sufficient alone.
+    """
+    if classical_signup_allowed():
+        raw = (os.environ.get(DEFAULT_SUITE_ENV) or "rsa").strip().lower()
+        if raw in ("rsa", "classical", "sealed-classical-rsa"):
+            return "rsa"
     return SUITE_PQ
+
+
+def require_pq_operational_keys(keys: dict | None, *, context: str = "operation") -> str | None:
+    """Return an error string if keys are not PQ for operational messaging."""
+    if is_pq_keys(keys):
+        return None
+    return (
+        f"{context} requires a sealed-pq-v1 identity. "
+        "Migrate with the classical→PQ flow, or set "
+        f"{ALLOW_CLASSICAL_SIGNUP_ENV}=1 only for isolated educational accounts."
+    )
 
 
 def is_pq_keys(keys: dict | None) -> bool:

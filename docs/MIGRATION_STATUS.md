@@ -1,9 +1,9 @@
 # Migration status
 
 **Last updated:** 2026-12-03  
-**Main:** (pending merge of PR #58)  
-**Integration candidate:** tip of `pqc/premerge-harden-54-57` — draft/ready PR [#58](https://github.com/sathvikgajula/hybrid_messaging_system/pull/58) (cumulative; do **not** merge #54–#57 independently)  
-**Prior reviewed tip:** `345b083` + gate fixes (persist rollback, stable send, group restart)  
+**Main:** `90ee85b` (PR [#58](https://github.com/sathvikgajula/hybrid_messaging_system/pull/58) merged; CI green on main)  
+**Active branch:** `pqc/cor-08-pq-only-cutover`  
+**Prior integrate tip:** `8ee8f0e` / merge `90ee85b`  
 
 **Remote:** `https://github.com/sathvikgajula/hybrid_messaging_system.git`  
 **Corrective milestone:** [Corrective PQ migration (COR)](https://github.com/sathvikgajula/hybrid_messaging_system/milestone/17) (#33–#53)  
@@ -57,7 +57,7 @@ Prior docs marked M00–M15 “complete.” Reality:
 | COR-05 | #38 | in_progress | `confirm_key` pins reviewed bundle (no re-fetch) |
 | COR-06 | #39 | in_progress | Persist-pending PQ keys before remote migrate (GUI/CLI harden) |
 | COR-07 | #40 | in_progress | Networked CLI uses `pq_client`; ack gating aligned |
-| COR-08 | #41 | pending | Env override still exists; owner cutover after migrate soak |
+| COR-08 | #41 | in_progress | PQ-only signup default; classical register requires explicit allow |
 | COR-09 | #42 | in_progress | Session-cached PBKDF2 for routine `_persist` |
 | COR-10 | #43 | in_progress | Epoch + durable pending membership fan-out / retry |
 | COR-11 | #44 | in_progress | AAD + client ciphertext retain + `xftp_suite` v2 + 429 retry |
@@ -101,9 +101,9 @@ See [`docs/REQUIREMENTS_TRACEABILITY.md`](REQUIREMENTS_TRACEABILITY.md).
 
 ## Exact next action
 
-1. Merge PR #58 when CI green on final tip (authorized).
-2. Close superseded #54–#57; close only COR issues with evidenced acceptance.
-3. COR-08 PQ-only operational cutover next.
+1. Finish COR-08 cutover PR (classical signup/register fail closed by default).
+2. Evaluate COR-12/13 reviewed session libraries (do not invent a ratchet).
+3. Continue COR-10/11/14–20 with scoped PRs.
 
 ## Agent note
 

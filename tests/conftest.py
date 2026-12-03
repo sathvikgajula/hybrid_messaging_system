@@ -1,5 +1,11 @@
 """Pytest fixtures shared across the suite."""
+import os
+
 import pytest
+
+# Process-wide for setUpClass classical migrate fixtures. Production relays leave
+# this unset (COR-08 refuses classical /register). Cutover tests clear it.
+os.environ.setdefault("SEALED_ALLOW_CLASSICAL_REGISTER", "1")
 
 
 @pytest.fixture(autouse=True)

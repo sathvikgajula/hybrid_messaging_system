@@ -149,8 +149,8 @@ def load_or_generate_keys():
     suite = pq_client.default_suite_id()
     if suite == "rsa":
         print(
-            "SEALED_DEFAULT_SUITE=rsa: generating classical RSA operational keys "
-            "(educational ElGamal/Rabin are not generated for networked accounts)."
+            "SEALED_ALLOW_CLASSICAL_SIGNUP=1: generating classical RSA keys "
+            "(educational / isolated — not the operational default)."
         )
         my_keys = protocol.generate_user_keys(rsa_only=True)
     else:
@@ -175,6 +175,11 @@ def load_or_generate_keys():
 
 
 def send_msg_flow():
+    err = pq_client.require_pq_operational_keys(my_keys, context="CLI send")
+    if err and not pq_client.classical_signup_allowed():
+        print(err)
+        print("Existing classical accounts: use Migrate to PQ, then send.")
+        return
     recipient = input("Recipient username: ").strip()
     if not recipient:
         print("Recipient cannot be empty.")

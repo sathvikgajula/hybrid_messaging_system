@@ -384,13 +384,29 @@ def register(req: RegisterRequest, request: Request):
             "suite": pq_identity.SUITE_ID,
         }
 
+    # COR-08: classical RSA registration is educational / recovery only.
+    if os.environ.get("SEALED_ALLOW_CLASSICAL_REGISTER", "").strip() != "1":
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Classical RSA registration disabled for operational cutover. "
+                "Register sealed-pq-v1, or set SEALED_ALLOW_CLASSICAL_REGISTER=1 "
+                "only for isolated educational relays."
+            ),
+        )
     if not protocol.verify_identity_bundle(username, pubs, req.identity_sig):
         raise HTTPException(status_code=400, detail="Identity signature invalid")
     success = database.register_user_db(username, pubs, req.identity_sig)
     if not success:
         raise HTTPException(status_code=400, detail="Username taken")
     fp = protocol.public_fingerprint(pubs)
-    return {"msg": "Registered successfully", "username": username, "fingerprint": fp}
+    return {
+        "msg": "Registered successfully",
+        "username": username,
+        "fingerprint": fp,
+        "suite": "classical-rsa",
+        "note": "Classical registration is non-default (SEALED_ALLOW_CLASSICAL_REGISTER=1).",
+    }
 
 
 class MigratePqRequest(BaseModel):

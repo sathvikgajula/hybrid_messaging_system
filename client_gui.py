@@ -415,7 +415,8 @@ class Messenger:
                     self._job["message"] = "Generating ML-DSA / ML-KEM identity keys…"
                     keys = pq_identity.generate_pq_identity()
                 else:
-                    self._job["message"] = "Generating RSA-2048 identity keys…"
+                    # Explicit SEALED_ALLOW_CLASSICAL_SIGNUP=1 educational path only.
+                    self._job["message"] = "Generating RSA-2048 educational identity…"
                     keys = protocol.generate_user_keys(rsa_only=True)
                 self._job["message"] = "Registering with the relay…"
                 body = pq_client.register_body(username, keys)

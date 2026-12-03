@@ -68,10 +68,15 @@ class TestPqClient(unittest.TestCase):
 
     def test_default_suite_pq(self):
         os.environ.pop(pq_client.DEFAULT_SUITE_ENV, None)
+        os.environ.pop(pq_client.ALLOW_CLASSICAL_SIGNUP_ENV, None)
         self.assertEqual(pq_client.default_suite_id(), pq_client.SUITE_PQ)
+        # Legacy env alone is insufficient after COR-08.
         os.environ[pq_client.DEFAULT_SUITE_ENV] = "rsa"
+        self.assertEqual(pq_client.default_suite_id(), pq_client.SUITE_PQ)
+        os.environ[pq_client.ALLOW_CLASSICAL_SIGNUP_ENV] = "1"
         self.assertEqual(pq_client.default_suite_id(), "rsa")
         os.environ.pop(pq_client.DEFAULT_SUITE_ENV, None)
+        os.environ.pop(pq_client.ALLOW_CLASSICAL_SIGNUP_ENV, None)
 
     def test_classical_roundtrip_still_works(self):
         alice = protocol.generate_user_keys(1024, rsa_only=True)
