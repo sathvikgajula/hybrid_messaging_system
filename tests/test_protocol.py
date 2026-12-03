@@ -614,7 +614,7 @@ class TestGroupRoster(unittest.TestCase):
         self.m.lookup = fake_lookup
         sent = []
 
-        def fake_send(to_user, plaintext, scheme):
+        def fake_send(to_user, plaintext, scheme=None, **kwargs):
             sent.append((to_user, plaintext, scheme))
             return {"ok": True}
 
@@ -637,7 +637,7 @@ class TestGroupCall(unittest.TestCase):
             username = protocol.normalize_username(username)
             return {"ok": True, "username": username, "public_keys": {"rsa": "x"}, "fingerprint": "00"}
 
-        def fake_send(to_user, plaintext, scheme):
+        def fake_send(to_user, plaintext, scheme=None, **kwargs):
             self.sent.append((to_user, json.loads(plaintext), scheme))
             return {"ok": True}
 

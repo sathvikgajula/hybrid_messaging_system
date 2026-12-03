@@ -1,4 +1,5 @@
 # client_app.py — networked operational CLI (shares pq_client / pq_migrate with GUI).
+import json
 import os
 import sys
 
@@ -331,6 +332,7 @@ def check_inbox():
             print("No messages.")
             return
         ack_ids = []
+        page_snap = json.loads(json.dumps(my_state))
         for idx, item in enumerate(messages):
             sender = item["from"]
             data = item["payload"]
@@ -356,8 +358,17 @@ def check_inbox():
             )
             if not ok:
                 print(f"[{idx}] From {sender}: failed ({reason}) — terminal reject")
-                if dkey:
-                    my_state.setdefault("rejected", []).append(dkey)
+                # Content-digest reject key (untrusted claimed nonce must not poison seen).
+                import hashlib
+
+                try:
+                    ckey = hashlib.sha256(
+                        json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
+                    ).hexdigest()
+                except Exception:
+                    ckey = dkey
+                if ckey:
+                    my_state.setdefault("rejected", []).append(ckey)
                 if mid is not None:
                     ack_ids.append(mid)
                 continue
@@ -370,7 +381,13 @@ def check_inbox():
                     my_state["seen"] = my_state["seen"][-400:]
             if mid is not None:
                 ack_ids.append(mid)
-        _persist()
+        try:
+            _persist()
+        except Exception as e:
+            my_state.clear()
+            my_state.update(page_snap)
+            print(f"Persist failed ({e}); inbox not acknowledged — will retry.")
+            return
         if ack_ids:
             ack = pq_client.relay_auth_payload(
                 my_identity,

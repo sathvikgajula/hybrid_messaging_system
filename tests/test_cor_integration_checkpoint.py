@@ -606,17 +606,19 @@ class TestMultiClientGroupFanout(unittest.TestCase):
 
             m.lookup = lookup
 
-            def send_envelope(to_user, plaintext, scheme=None):
+            def send_envelope(to_user, plaintext, scheme=None, *, op_key=None, sealed=None):
                 looked = m.lookup(to_user)
-                payload, err = pq_client.seal_message(
-                    plaintext,
-                    sender_keys=m.keys,
-                    recipient_pubs=looked["public_keys"],
-                    sender=m.username,
-                    recipient=looked["username"],
-                )
-                if err:
-                    return {"ok": False, "error": err}
+                payload = sealed
+                if payload is None:
+                    payload, err = pq_client.seal_message(
+                        plaintext,
+                        sender_keys=m.keys,
+                        recipient_pubs=looked["public_keys"],
+                        sender=m.username,
+                        recipient=looked["username"],
+                    )
+                    if err:
+                        return {"ok": False, "error": err}
                 resp = self.client.post(
                     "/send",
                     json={
@@ -626,8 +628,8 @@ class TestMultiClientGroupFanout(unittest.TestCase):
                     },
                 )
                 if resp.status_code != 200:
-                    return {"ok": False, "error": resp.text, "code": "rejected"}
-                return {"ok": True, "id": resp.json().get("id")}
+                    return {"ok": False, "error": resp.text, "code": "rejected", "payload": payload}
+                return {"ok": True, "id": resp.json().get("id"), "payload": payload}
 
             m._send_envelope = send_envelope
             return m
@@ -663,11 +665,11 @@ class TestMultiClientGroupFanout(unittest.TestCase):
         real_send = ma._send_envelope
         calls = {"n": 0}
 
-        def flaky(to_user, plaintext, scheme=None):
+        def flaky(to_user, plaintext, scheme=None, **kwargs):
             calls["n"] += 1
             if calls["n"] == 2:
                 return {"ok": False, "error": "forced", "code": "rejected"}
-            return real_send(to_user, plaintext, scheme)
+            return real_send(to_user, plaintext, scheme, **kwargs)
 
         ma._send_envelope = flaky
         removed = ma.remove_from_group("grpcarol")

@@ -1,9 +1,9 @@
 # Migration status
 
 **Last updated:** 2026-12-03  
-**Main:** `78e7797` (unchanged; do not merge without owner auth)  
-**Integration candidate:** `4669703` on `pqc/premerge-harden-54-57` — draft PR [#58](https://github.com/sathvikgajula/hybrid_messaging_system/pull/58) (CI green; cumulative; do **not** merge #54–#57 independently)  
-**Prior reviewed tip:** `ad6e472`  
+**Main:** (pending merge of PR #58)  
+**Integration candidate:** tip of `pqc/premerge-harden-54-57` — draft/ready PR [#58](https://github.com/sathvikgajula/hybrid_messaging_system/pull/58) (cumulative; do **not** merge #54–#57 independently)  
+**Prior reviewed tip:** `345b083` + gate fixes (persist rollback, stable send, group restart)  
 
 **Remote:** `https://github.com/sathvikgajula/hybrid_messaging_system.git`  
 **Corrective milestone:** [Corrective PQ migration (COR)](https://github.com/sathvikgajula/hybrid_messaging_system/milestone/17) (#33–#53)  
@@ -86,11 +86,14 @@ Base: `ad6e472` + P0/P1 corrections below. Full pytest: **179 passed**. Smoke: [
 | Stale reinvite cleared `left` | **Corrected** — require newer membership epoch |
 | Group XFTP missing epoch bind | **Corrected** |
 | XFTP push retry after exhausted put | **Corrected** — safe abort; fresh transfer required |
+| Persist fail left chat mutated / duplicate on redelivery | **Corrected** — snapshot rollback before ack |
+| HTTP send regenerated envelope after lost response | **Corrected** — sealed `pending_outbox` / op_key retry |
+| Group restart without real keyfile | **Corrected** — encrypted reload + retry test |
+| Smoke metric overclaim | **Corrected** — honest labels + warm persist sample |
 | COR-08 / COR-12–20 | **Still open** (mandatory for final acceptance) |
 | COR-10 scale / COR-11 restart-resume / COR-16 full benches | **Still open** (nonblocking for this integrate) |
 
-**Tests:** `.venv-pqc/bin/python -m pytest tests/ -q --tb=line` → 179 passed.  
-**Do not close incomplete COR issues. Do not merge without owner authorization.**
+**Tests:** `.venv-pqc/bin/python -m pytest tests/ -q --tb=line` → 184 passed.
 
 ## Requirements traceability (summary)
 
@@ -98,10 +101,10 @@ See [`docs/REQUIREMENTS_TRACEABILITY.md`](REQUIREMENTS_TRACEABILITY.md).
 
 ## Exact next action
 
-1. Keep cumulative draft PR open; **do not merge** without owner auth.
-2. After authorized integrate: COR-08, then COR-12–20.
-3. Broader group scale + XFTP resume + capacity study remain COR-10/11/16/17.
+1. Merge PR #58 when CI green on final tip (authorized).
+2. Close superseded #54–#57; close only COR issues with evidenced acceptance.
+3. COR-08 PQ-only operational cutover next.
 
 ## Agent note
 
-Do not merge without owner authorization. Use unsandboxed `env -u GH_TOKEN gh …` when keyring credentials are valid.
+Use unsandboxed `env -u GH_TOKEN gh …` when keyring credentials are valid.

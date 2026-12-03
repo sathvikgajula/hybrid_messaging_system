@@ -2,8 +2,10 @@
 """Real-process smoke benchmark for the pre-merge integration checkpoint.
 
 Spawns a local uvicorn relay with a temp SQLite DB, exercises PQ HTTP send/inbox,
-group fan-out, and a small XFTP session path. Prints JSON lines to stdout.
-Not a capacity study (COR-16/17); sample sizes are intentionally small.
+group fan-out, and a small XFTP create+put+get path. Prints JSON to stdout.
+
+Not a capacity study (COR-16/17). Sample sizes are intentionally small — do not
+invent p99 values from these runs.
 """
 from __future__ import annotations
 
@@ -21,7 +23,6 @@ import urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-import database
 import pq_auth
 import pq_envelope
 import pq_identity
@@ -47,6 +48,18 @@ def _post(url, body):
     )
     with urllib.request.urlopen(req, timeout=60) as resp:
         return resp.status, json.loads(resp.read().decode())
+
+
+def _put(url, data: bytes, headers: dict):
+    req = urllib.request.Request(url, data=data, headers=headers, method="PUT")
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return resp.status, resp.read()
+
+
+def _get(url, headers: dict):
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return resp.status, resp.read()
 
 
 def _register(base, name, ident):
@@ -78,11 +91,7 @@ def main():
     env.pop("SEALED_TESTING", None)
 
     proc = subprocess.Popen(
-        [
-            sys.executable,
-            "-c",
-            "import server; server.run_relay()",
-        ],
+        [sys.executable, "-c", "import server; server.run_relay()"],
         cwd=ROOT,
         env=env,
         stdout=subprocess.DEVNULL,
@@ -98,6 +107,15 @@ def main():
             "python": sys.version.split()[0],
         },
         "samples": {},
+        "metric_notes": {
+            "dm_relay_accept_ms": "HTTP /send durable relay acceptance only — not recipient decrypt/delivery",
+            "group_fanout_ms": "Two recipient pairwise submissions (not full membership protocol)",
+            "xftp_create_ms": "Transfer slot creation only — not end-to-end file throughput",
+            "xftp_small_transfer_ms": "One-chunk put+get of minimum chunk size",
+            "inbox_first_page": "Single page retrieval; not multi-page unless has_more",
+            "keyfile_persist_cold_ms": "Includes cold PBKDF2 derivation (200k iterations)",
+            "keyfile_persist_warm_ms": "Cached storage-key session — no PBKDF2",
+        },
     }
     try:
         _wait_http(base + "/")
@@ -133,32 +151,34 @@ def main():
             if status != 200:
                 raise RuntimeError(body)
             latencies.append(dt)
-        results["samples"]["dm_submit_ack_ms"] = {
+        results["samples"]["dm_relay_accept_ms"] = {
             "n": len(latencies),
             "mean": round(statistics.mean(latencies), 2),
             "p50": round(statistics.median(latencies), 2),
             "min": round(min(latencies), 2),
             "max": round(max(latencies), 2),
-            "note": "HTTP /send durable accept; n=12 insufficient for p99",
+            "measures": "relay durable accept via HTTP /send",
+            "note": "n=12 insufficient for p99; not recipient delivery latency",
         }
 
-        # Multi-page inbox
-        auth0 = pq_auth.auth_payload(
-            "smokebob", bob["sig"]["secret_seed"], purpose="inbox", params={"after_id": 0}
+        # First-page inbox retrieval (pair rate-limit prevents filling 50 msgs
+        # quickly for a second page in this smoke; multi-page is unit-tested).
+        t0 = time.perf_counter()
+        auth = pq_auth.auth_payload(
+            "smokebob",
+            bob["sig"]["secret_seed"],
+            purpose="inbox",
+            params={"after_id": 0},
         )
-        # auth_payload may not accept params the same way — fall back
-        try:
-            status, page = _post(f"{base}/inbox", auth0)
-        except Exception:
-            auth0 = pq_auth.auth_payload("smokebob", bob["sig"]["secret_seed"], purpose="inbox")
-            status, page = _post(f"{base}/inbox", auth0)
+        status, page = _post(f"{base}/inbox", auth)
         results["samples"]["inbox_first_page"] = {
             "status": status,
             "count": len(page.get("messages") or []),
             "has_more": page.get("has_more"),
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
+            "measures": "single authenticated inbox page — not a multi-page drain",
         }
 
-        # Concurrent sends
         import concurrent.futures
 
         def one(i):
@@ -182,13 +202,13 @@ def main():
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
             conc = list(ex.map(one, range(8)))
-        results["samples"]["concurrent_send"] = {
+        results["samples"]["concurrent_relay_accept"] = {
             "n": len(conc),
             "ok": sum(1 for s, _ in conc if s == 200),
             "mean_ms": round(statistics.mean(d for _, d in conc), 2),
+            "measures": "concurrent HTTP /send accepts (not client decrypt)",
         }
 
-        # Representative group fan-out (3 pairwise seals + sends)
         t0 = time.perf_counter()
         packed = protocol.pack_group(
             protocol.new_group_id(),
@@ -212,12 +232,12 @@ def main():
             )
             if st != 200:
                 raise RuntimeError("group fan-out failed")
-        results["samples"]["group_fanout_ms"] = {
-            "members": 2,
+        results["samples"]["group_fanout_two_recipients_ms"] = {
+            "recipients": 2,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
+            "measures": "two pairwise sealed submissions",
         }
 
-        # Tiny XFTP create + put round-trip timing
         chunk = protocol.XFTP_CHUNK_SIZES[0]
         auth = pq_auth.auth_payload(
             "smokealice",
@@ -225,42 +245,84 @@ def main():
             purpose="xftp-create",
             params={"chunk_size": chunk, "n_chunks": 1},
         )
-        # Compat if params binding differs
-        if "chunk_size" not in auth:
-            auth["chunk_size"] = chunk
-            auth["n_chunks"] = 1
         t0 = time.perf_counter()
-        try:
-            st, xf = _post(f"{base}/xftp/create", auth)
-            results["samples"]["xftp_create"] = {
-                "status": st,
-                "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
-                "file_id": xf.get("file_id"),
-            }
-        except urllib.error.HTTPError as e:
-            results["samples"]["xftp_create"] = {
-                "status": e.code,
-                "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
-                "error": e.read().decode()[:200],
-            }
+        st, xf = _post(f"{base}/xftp/create", auth)
+        results["samples"]["xftp_create_ms"] = {
+            "status": st,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
+            "file_id": xf.get("file_id"),
+            "measures": "XFTP slot creation only",
+        }
+        # Small one-chunk put + get (representative transfer, not max-size throughput).
+        file_id = xf["file_id"]
+        put_secret = xf["put_secret"]
+        get_secret = xf["get_secret"]
+        key = os.urandom(32)
+        plain = b"\x05" * chunk
+        blob = protocol.xftp_seal_chunk(
+            plain, key, 0, file_id=file_id, suite=protocol.XFTP_SUITE_V2
+        )
+        t0 = time.perf_counter()
+        put_st, _ = _put(
+            f"{base}/xftp/{file_id}/0",
+            blob,
+            {"X-Sealed-Put": put_secret, "Content-Type": "application/octet-stream"},
+        )
+        get_st, got = _get(
+            f"{base}/xftp/{file_id}/0",
+            {"X-Sealed-Get": get_secret},
+        )
+        open_plain = protocol.xftp_open_chunk(
+            got, key, 0, file_id=file_id, suite=protocol.XFTP_SUITE_V2
+        )
+        results["samples"]["xftp_small_transfer_ms"] = {
+            "put_status": put_st,
+            "get_status": get_st,
+            "chunk_bytes": chunk,
+            "roundtrip_ok": open_plain == plain,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
+            "measures": "one min-size chunk put+get+open",
+        }
 
-        # Client persistence cost (keyfile save)
         import keyfile
         import pq_client
 
         tmp = tempfile.NamedTemporaryFile(suffix=".key", delete=False)
         tmp.close()
         keys = pq_client.serialize_keys_for_keyfile(alice)
-        times = []
-        for _ in range(5):
+        cold = []
+        for _ in range(3):
             t0 = time.perf_counter()
             keyfile.save_keyfile(tmp.name, "smokealice", keys, "bench-pass", {"seen": []})
-            times.append((time.perf_counter() - t0) * 1000)
-        results["samples"]["keyfile_persist_ms"] = {
-            "n": len(times),
-            "mean": round(statistics.mean(times), 2),
-            "min": round(min(times), 2),
-            "max": round(max(times), 2),
+            cold.append((time.perf_counter() - t0) * 1000)
+        results["samples"]["keyfile_persist_cold_ms"] = {
+            "n": len(cold),
+            "mean": round(statistics.mean(cold), 2),
+            "min": round(min(cold), 2),
+            "max": round(max(cold), 2),
+            "measures": "cold PBKDF2 + encrypt + atomic write",
+        }
+        session = keyfile.save_keyfile(
+            tmp.name, "smokealice", keys, "bench-pass", {"seen": []}
+        )
+        warm = []
+        for i in range(5):
+            t0 = time.perf_counter()
+            keyfile.save_keyfile(
+                tmp.name,
+                "smokealice",
+                keys,
+                "bench-pass",
+                {"seen": [str(i)]},
+                session=session,
+            )
+            warm.append((time.perf_counter() - t0) * 1000)
+        results["samples"]["keyfile_persist_warm_ms"] = {
+            "n": len(warm),
+            "mean": round(statistics.mean(warm), 2),
+            "min": round(min(warm), 2),
+            "max": round(max(warm), 2),
+            "measures": "cached session key — no PBKDF2",
         }
     finally:
         proc.terminate()

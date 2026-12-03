@@ -117,7 +117,7 @@ class TestCorGroupEpoch(unittest.TestCase):
                 "fingerprint": "00",
             }
 
-        def fake_send(to_user, plaintext, scheme):
+        def fake_send(to_user, plaintext, scheme=None, **kwargs):
             sent.append((to_user, protocol.parse_inner(plaintext), scheme))
             return {"ok": True}
 
