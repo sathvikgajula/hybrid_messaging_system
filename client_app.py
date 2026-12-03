@@ -1,10 +1,13 @@
-# client_app.py
-import requests
+# client_app.py — networked operational CLI (shares pq_client with GUI).
 import os
 import sys
 
-import protocol
+import requests
+
 import keyfile
+import pq_client
+import pq_identity
+import protocol
 
 SERVER_URL = "http://127.0.0.1:8000"
 
@@ -13,16 +16,20 @@ my_keys = {}
 KEY_FILE = "my_private_keys.json"
 
 
+def _fingerprint_display(keys_or_pubs, *, own=False):
+    if own:
+        fp = pq_client.own_fingerprint(keys_or_pubs)
+    else:
+        fp = pq_client.peer_fingerprint(keys_or_pubs)
+    return protocol.format_fingerprint_display(fp)
+
+
 def _ensure_registered():
     try:
-        resp = requests.get(f"{SERVER_URL}/keys/{my_identity}")
+        resp = requests.get(f"{SERVER_URL}/keys/{my_identity}", timeout=15)
         if resp.status_code == 404:
-            pubs, sig = protocol.sign_identity_bundle(my_identity, my_keys)
-            reg = requests.post(f"{SERVER_URL}/register", json={
-                "username": my_identity,
-                "public_keys": pubs,
-                "identity_sig": sig,
-            })
+            body = pq_client.register_body(my_identity, my_keys)
+            reg = requests.post(f"{SERVER_URL}/register", json=body, timeout=15)
             if reg.status_code == 200:
                 print("Re-registered public keys on the server.")
             else:
@@ -44,12 +51,19 @@ def load_or_generate_keys():
         except Exception as e:
             print(f"Could not open keyfile: {e}")
             sys.exit(1)
+        my_keys = pq_client.deserialize_keys_from_keyfile(my_keys)
         print(f"Welcome back, {my_identity}!")
+        suite = "sealed-pq-v1" if pq_client.is_pq_keys(my_keys) else "classical-rsa"
+        print(f"Identity suite: {suite}")
         if not encrypted:
             print("Keyfile was plaintext. Re-saving it encrypted with your passphrase.")
-            keyfile.save_keyfile(KEY_FILE, my_identity, my_keys, passphrase)
-        fp = protocol.public_fingerprint(protocol.public_keys_from(my_keys))
-        print(f"Your public-key fingerprint: {protocol.format_fingerprint_display(fp)}")
+            keyfile.save_keyfile(
+                KEY_FILE,
+                my_identity,
+                pq_client.serialize_keys_for_keyfile(my_keys),
+                passphrase,
+            )
+        print(f"Your public-key fingerprint: {_fingerprint_display(my_keys, own=True)}")
         _ensure_registered()
         return
 
@@ -60,22 +74,30 @@ def load_or_generate_keys():
         sys.exit(1)
     passphrase = keyfile.prompt_passphrase(confirm=True)
 
-    print("Generating RSA-2048, ElGamal-512 (safe prime), and Rabin-512 keys...")
-    print("(safe-prime generation can take a few seconds)")
-    my_keys = protocol.generate_user_keys()
+    suite = pq_client.default_suite_id()
+    if suite == "rsa":
+        print(
+            "SEALED_DEFAULT_SUITE=rsa: generating classical RSA operational keys "
+            "(educational ElGamal/Rabin are not generated for networked accounts)."
+        )
+        my_keys = protocol.generate_user_keys(rsa_only=True)
+    else:
+        print("Generating ML-DSA-65 + ML-KEM-768 identity (sealed-pq-v1)...")
+        my_keys = pq_identity.generate_pq_identity()
     my_identity = protocol.normalize_username(username)
-    pubs, sig = protocol.sign_identity_bundle(my_identity, my_keys)
-    print(f"Your public-key fingerprint: {protocol.format_fingerprint_display(protocol.public_fingerprint(pubs))}")
+    print(f"Your public-key fingerprint: {_fingerprint_display(my_keys, own=True)}")
 
+    body = pq_client.register_body(my_identity, my_keys)
     try:
-        resp = requests.post(f"{SERVER_URL}/register", json={
-            "username": my_identity,
-            "public_keys": pubs,
-            "identity_sig": sig,
-        })
+        resp = requests.post(f"{SERVER_URL}/register", json=body, timeout=15)
         if resp.status_code == 200:
             print("Registered on server successfully.")
-            keyfile.save_keyfile(KEY_FILE, username, my_keys, passphrase)
+            keyfile.save_keyfile(
+                KEY_FILE,
+                my_identity,
+                pq_client.serialize_keys_for_keyfile(my_keys),
+                passphrase,
+            )
         else:
             print(f"Registration failed: {resp.text}")
             sys.exit(1)
@@ -91,7 +113,7 @@ def send_msg_flow():
         return
 
     try:
-        resp = requests.get(f"{SERVER_URL}/keys/{recipient}")
+        resp = requests.get(f"{SERVER_URL}/keys/{recipient}", timeout=15)
     except requests.RequestException as e:
         print(f"Could not reach server: {e}")
         return
@@ -103,34 +125,49 @@ def send_msg_flow():
     bundle = resp.json()
     pubs = bundle.get("public_keys", bundle)
     sig = bundle.get("identity_sig")
-    if sig and not protocol.verify_identity_bundle(recipient, pubs, sig):
+    if not pq_client.verify_peer_bundle(recipient, pubs, sig):
         print("Identity signature failed. Refusing to send.")
         return
-    print(f"Recipient fingerprint: {protocol.format_fingerprint_display(protocol.public_fingerprint(pubs))}")
+    print(f"Recipient fingerprint: {_fingerprint_display(pubs)}")
 
-    print("Networked messaging uses RSA only.")
-    print("ElGamal/Rabin remain available in the local educational CLI (`python3 main.py local`).")
-    choice = input("Press Enter to send with RSA, or type 'abort': ").strip().lower()
-    if choice not in ("", "rsa", "1"):
-        print("Aborted.")
+    if pq_client.is_pq_keys(my_keys) != pq_client.is_pq_public_keys(pubs):
+        print(
+            "Suite mismatch with that account (PQ vs classical). "
+            "No silent downgrade — both peers must match."
+        )
         return
-    scheme = "rsa"
+
+    if pq_client.is_pq_keys(my_keys):
+        print("Sending with sealed-pq-v1 (ML-KEM-768 + ML-DSA-65).")
+    else:
+        print("Sending with classical RSA hybrid (legacy account).")
 
     msg_text = input("Message: ")
     if not msg_text:
         print("Message cannot be empty.")
         return
 
-    payload = protocol.hybrid_encrypt(
-        msg_text, my_keys, pubs, scheme, my_identity, recipient
+    payload, err = pq_client.seal_message(
+        msg_text,
+        sender_keys=my_keys,
+        recipient_pubs=pubs,
+        sender=my_identity,
+        recipient=protocol.normalize_username(recipient),
     )
+    if err:
+        print(f"Seal failed: {err}")
+        return
 
     try:
-        send_resp = requests.post(f"{SERVER_URL}/send", json={
-            "sender": my_identity,
-            "recipient": recipient,
-            "payload": payload,
-        })
+        send_resp = requests.post(
+            f"{SERVER_URL}/send",
+            json={
+                "sender": my_identity,
+                "recipient": protocol.normalize_username(recipient),
+                "payload": payload,
+            },
+            timeout=30,
+        )
     except requests.RequestException as e:
         print(f"Could not reach server: {e}")
         return
@@ -141,11 +178,77 @@ def send_msg_flow():
         print(f"Send failed: {send_resp.text}")
 
 
+def migrate_to_pq_flow():
+    """Authenticated classical → sealed-pq-v1 upgrade keeping the username (COR-06)."""
+    global my_keys
+    if pq_client.is_pq_keys(my_keys):
+        print("This account is already sealed-pq-v1.")
+        return
+    if not isinstance(my_keys, dict) or "rsa" not in my_keys:
+        print("No classical RSA key available to authorize migration.")
+        return
+    print(
+        "This replaces your server identity with ML-DSA-65 + ML-KEM-768 while keeping "
+        f"username @{my_identity}."
+    )
+    print(
+        "Classical RSA proves continuity under current assumptions only — "
+        "contacts must re-verify your new PQ fingerprint out of band."
+    )
+    confirm = input("Type MIGRATE to continue: ").strip()
+    if confirm != "MIGRATE":
+        print("Aborted.")
+        return
+    passphrase = keyfile.prompt_passphrase(confirm=True)
+    new_keys = pq_identity.generate_pq_identity()
+    pq_fp = pq_client.own_fingerprint(new_keys)
+    auth = protocol.migrate_pq_authorization(
+        my_identity, my_keys["rsa"]["priv"], pq_fp
+    )
+    body = pq_client.register_body(my_identity, new_keys)
+    payload = {
+        "username": my_identity,
+        "timestamp": auth["timestamp"],
+        "nonce": auth["nonce"],
+        "classical_signature": auth["classical_signature"],
+        "public_keys": body["public_keys"],
+        "identity_sig": body["identity_sig"],
+    }
+    try:
+        resp = requests.post(
+            f"{SERVER_URL}/identity/migrate-pq", json=payload, timeout=30
+        )
+    except requests.RequestException as e:
+        print(f"Could not reach server: {e}")
+        return
+    if resp.status_code != 200:
+        print(f"Migration failed: {resp.text}")
+        return
+    my_keys = new_keys
+    backup = KEY_FILE + ".classical.bak"
+    if os.path.exists(KEY_FILE) and not os.path.exists(backup):
+        try:
+            import shutil
+
+            shutil.copy2(KEY_FILE, backup)
+        except OSError as e:
+            print(f"Warning: could not write classical keyfile backup ({e})")
+    keyfile.save_keyfile(
+        KEY_FILE,
+        my_identity,
+        pq_client.serialize_keys_for_keyfile(my_keys),
+        passphrase,
+    )
+    print(f"Migrated. New fingerprint: {_fingerprint_display(my_keys, own=True)}")
+    print(f"Classical keyfile backup (if created): {backup}")
+    print(resp.json().get("note", ""))
+
+
 def check_inbox():
     print(f"\n--- Inbox for {my_identity} ---")
-    auth = protocol.inbox_auth_payload(my_identity, my_keys['rsa']['priv'], purpose="inbox")
+    auth = pq_client.relay_auth_payload(my_identity, my_keys, purpose="inbox")
     try:
-        resp = requests.post(f"{SERVER_URL}/inbox", json=auth)
+        resp = requests.post(f"{SERVER_URL}/inbox", json=auth, timeout=30)
     except requests.RequestException as e:
         print(f"Could not reach server: {e}")
         return
@@ -159,32 +262,45 @@ def check_inbox():
         print("No messages.")
         return
 
+    ack_ids = []
     for idx, item in enumerate(messages):
-        sender = item['from']
-        data = item['payload']
+        sender = item["from"]
+        data = item["payload"]
+        mid = item.get("id")
         try:
-            key_resp = requests.get(f"{SERVER_URL}/keys/{sender}")
+            key_resp = requests.get(f"{SERVER_URL}/keys/{sender}", timeout=15)
             if key_resp.status_code != 200:
                 print(f"[{idx}] From {sender}: sender key not found")
                 continue
             bundle = key_resp.json()
             pubs = bundle.get("public_keys", bundle)
             sig = bundle.get("identity_sig")
-            if sig and not protocol.verify_identity_bundle(sender, pubs, sig):
+            if not pq_client.verify_peer_bundle(sender, pubs, sig):
                 print(f"[{idx}] From {sender}: identity signature failed")
                 continue
-            plaintext, ok, reason = protocol.hybrid_decrypt(
+            plaintext, ok, reason = pq_client.open_message(
                 data,
-                my_keys,
-                pubs['rsa'].encode(),
+                recipient_keys=my_keys,
+                sender_pubs=pubs,
                 expected_recipient=my_identity,
             )
             if not ok:
                 print(f"[{idx}] From {sender}: failed ({reason})")
                 continue
-            print(f"[{idx}] From {sender}: {plaintext} (Verified, {data.get('scheme')})")
+            suite = data.get("suite") or data.get("scheme")
+            print(f"[{idx}] From {sender}: {plaintext} (Verified, {suite})")
+            if mid is not None:
+                ack_ids.append(mid)
         except Exception as e:
             print(f"[{idx}] From {sender}: Error ({e})")
+
+    if ack_ids:
+        ack = pq_client.relay_auth_payload(my_identity, my_keys, purpose="inbox-ack")
+        ack["message_ids"] = ack_ids
+        try:
+            requests.post(f"{SERVER_URL}/inbox/ack", json=ack, timeout=15)
+        except requests.RequestException:
+            print("Warning: could not acknowledge inbox messages; they may reappear.")
 
 
 def run(keyfile_path="my_private_keys.json"):
@@ -194,13 +310,15 @@ def run(keyfile_path="my_private_keys.json"):
     load_or_generate_keys()
 
     while True:
-        print("\n1. Send Message  2. Check Inbox  3. Exit")
+        print("\n1. Send Message  2. Check Inbox  3. Migrate to PQ  4. Exit")
         c = input("> ").strip()
-        if c == '1':
+        if c == "1":
             send_msg_flow()
-        elif c == '2':
+        elif c == "2":
             check_inbox()
-        elif c == '3':
+        elif c == "3":
+            migrate_to_pq_flow()
+        elif c == "4":
             break
         else:
             print("Invalid choice.")

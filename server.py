@@ -275,6 +275,70 @@ def register(req: RegisterRequest, request: Request):
     return {"msg": "Registered successfully", "username": username, "fingerprint": fp}
 
 
+class MigratePqRequest(BaseModel):
+    username: str = Field(min_length=3, max_length=32)
+    timestamp: int
+    nonce: str = Field(min_length=16, max_length=MAX_AUTH_NONCE_CHARS)
+    classical_signature: str = Field(min_length=20, max_length=MAX_AUTH_SIGNATURE_B64)
+    public_keys: dict
+    identity_sig: str = Field(min_length=20, max_length=16384)
+
+
+@app.post("/identity/migrate-pq")
+def migrate_to_pq(req: MigratePqRequest, request: Request):
+    """Replace a classical RSA identity with sealed-pq-v1 (COR-06).
+
+    Requires a fresh classical RSA signature over the new PQ fingerprint.
+    Classical continuity does not establish quantum-resistant identity binding;
+    contacts should re-verify the new fingerprint out of band.
+    """
+    if not _rate_ok("mig:" + _client_ip(request), 10, 3600):
+        raise HTTPException(status_code=429, detail="Too many attempts")
+    try:
+        username = protocol.normalize_username(req.username)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    existing = database.get_user_bundle(username)
+    if not existing:
+        raise HTTPException(status_code=404, detail="User not found")
+    old_pubs = existing["public_keys"]
+    if pq_auth.is_pq_public_keys(old_pubs):
+        raise HTTPException(status_code=400, detail="Account is already PQ")
+    if not isinstance(old_pubs, dict) or "rsa" not in old_pubs:
+        raise HTTPException(status_code=400, detail="Classical RSA identity required")
+    if not isinstance(req.public_keys, dict) or not _public_keys_size_ok(req.public_keys):
+        raise HTTPException(status_code=400, detail="Identity bundle too large or invalid")
+    bundle = dict(req.public_keys)
+    if "signature" not in bundle:
+        bundle["signature"] = req.identity_sig
+    bundle["username"] = username
+    if bundle.get("suite") != pq_identity.SUITE_ID:
+        raise HTTPException(status_code=400, detail="Migration target must be sealed-pq-v1")
+    if not pq_identity.verify_identity_bundle(bundle):
+        raise HTTPException(status_code=400, detail="PQ identity signature invalid")
+    pq_fp = pq_identity.public_fingerprint(bundle)
+    if not protocol.verify_migrate_pq_authorization(
+        username,
+        req.timestamp,
+        req.nonce,
+        req.classical_signature,
+        old_pubs["rsa"],
+        pq_fp,
+    ):
+        raise HTTPException(status_code=401, detail="Classical migration authorization failed")
+    if not _fresh_nonce("migrate-pq:" + username + ":" + str(req.nonce)):
+        raise HTTPException(status_code=401, detail="Replayed migration")
+    if not database.replace_user_keys(username, bundle, bundle["signature"]):
+        raise HTTPException(status_code=500, detail="Migration failed")
+    return {
+        "ok": True,
+        "username": username,
+        "suite": pq_identity.SUITE_ID,
+        "fingerprint": pq_fp,
+        "note": "Contacts must re-verify this PQ fingerprint; classical continuity is not PQ-binding.",
+    }
+
+
 @app.get("/keys/{username}")
 def get_keys(username: str, request: Request):
     if not _rate_ok("keys:" + _client_ip(request), 120, 60):

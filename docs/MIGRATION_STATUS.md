@@ -2,7 +2,8 @@
 
 **Last updated:** 2026-12-03  
 **Main:** `78e7797` (merge PR #31)  
-**Working branch:** `pqc/cor-priority-a-offline-suite-parse` (PR [#54](https://github.com/sathvikgajula/hybrid_messaging_system/pull/54))  
+**Working branch:** `pqc/issue-40-cli-pq` (stacks Priority B on PR #54 base)  
+**Open PR:** [#54](https://github.com/sathvikgajula/hybrid_messaging_system/pull/54) (Priority A COR-00–05)  
 **Remote:** `https://github.com/sathvikgajula/hybrid_messaging_system.git`  
 **Corrective milestone:** [Corrective PQ migration (COR)](https://github.com/sathvikgajula/hybrid_messaging_system/milestone/17) (#33–#53)
 
@@ -52,9 +53,9 @@ Prior docs marked M00–M15 “complete.” Reality:
 | COR-03 | #36 | in_progress | Separate `MESSAGE_MAX_AGE` from `AUTH_WINDOW` |
 | COR-04 | #37 | in_progress | Non-destructive inbox + `/inbox/ack` + durable msg replay |
 | COR-05 | #38 | in_progress | `confirm_key` pins reviewed bundle (no re-fetch) |
-| COR-06 | #39 | pending | No classical→PQ account migration |
-| COR-07 | #40 | pending | `client_app.py` still RSA |
-| COR-08 | #41 | pending | `SEALED_DEFAULT_SUITE=rsa` still available |
+| COR-06 | #39 | in_progress | `/identity/migrate-pq` + CLI migrate (branch `pqc/issue-40-cli-pq`) |
+| COR-07 | #40 | in_progress | Networked CLI uses `pq_client` / PQ default |
+| COR-08 | #41 | pending | Env override still exists; wait for GUI migrate + owner cutover |
 | COR-09–11 | #42–#44 | pending | Persistence / groups / XFTP |
 | COR-12–13 | #45–#46 | blocked/design | No reviewed session impl integrated |
 | COR-14 | #47 | blocked/design | No PQ media path |
@@ -80,9 +81,9 @@ See [`docs/REQUIREMENTS_TRACEABILITY.md`](REQUIREMENTS_TRACEABILITY.md).
 
 ## Exact next action
 
-1. Land PR #54 (COR-00–05 Priority A slice).
-2. Priority B: COR-06 account migration (#39), COR-07 CLI PQ (#40), COR-08 classical fallback (#41).
-3. Continue COR-09–11; keep COR-12–15 accurately blocked/designed until reviewed implementations exist.
+1. Land PR #54 (COR-00–05), then PR for COR-06/07 (`pqc/issue-40-cli-pq`).
+2. GUI account migrate UX; then COR-08 classical cutover when authorized.
+3. COR-09–11 next; keep COR-12–15 blocked/designed until reviewed implementations exist.
 
 ## Agent note
 

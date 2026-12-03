@@ -61,6 +61,17 @@ def register_user_db(username, pub_keys_dict, identity_sig):
         return False
 
 
+def replace_user_keys(username, pub_keys_dict, identity_sig):
+    """Atomic identity replacement for authenticated migration (COR-06)."""
+    with sqlite3.connect(DB_NAME) as conn:
+        cur = conn.execute(
+            "UPDATE users SET public_keys=?, identity_sig=? WHERE username=?",
+            (json.dumps(pub_keys_dict), identity_sig, username),
+        )
+        conn.commit()
+        return int(cur.rowcount or 0) == 1
+
+
 def get_user_bundle(username):
     with sqlite3.connect(DB_NAME) as conn:
         c = conn.cursor()

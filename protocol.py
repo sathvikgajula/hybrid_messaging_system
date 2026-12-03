@@ -698,6 +698,52 @@ def hybrid_decrypt(payload, recipient_keys, sender_rsa_pub, expected_recipient):
 # authorize a different endpoint (S-08 / PQC-M01-01).
 AUTH_PURPOSES = ("inbox", "inbox-ack", "ice", "xftp-create", "ws")
 AUTH_TRANSCRIPT_PREFIX = "sealed-auth-v1"
+# Classical RSA proof authorizing replacement with a PQ identity (COR-06).
+# Continuity under classical assumptions only — contacts must re-verify PQ fp.
+MIGRATE_PQ_PREFIX = "sealed-migrate-pq-v1"
+
+
+def migrate_pq_transcript(username, timestamp, nonce, pq_fingerprint):
+    username = normalize_username(username)
+    return (
+        f"{MIGRATE_PQ_PREFIX}|{username}|{int(timestamp)}|{nonce}|{pq_fingerprint}"
+    ).encode()
+
+
+def migrate_pq_authorization(username, rsa_priv_pem, pq_fingerprint):
+    """Sign migration transcript with the existing classical RSA key."""
+    username = normalize_username(username)
+    timestamp = int(time.time())
+    nonce = get_random_bytes(16).hex()
+    signature = sign_message(
+        migrate_pq_transcript(username, timestamp, nonce, pq_fingerprint),
+        rsa_priv_pem.encode(),
+    )
+    return {
+        "username": username,
+        "timestamp": timestamp,
+        "nonce": nonce,
+        "classical_signature": signature,
+        "pq_fingerprint": pq_fingerprint,
+    }
+
+
+def verify_migrate_pq_authorization(
+    username, timestamp, nonce, classical_signature, rsa_pub_pem, pq_fingerprint
+):
+    try:
+        username = normalize_username(username)
+        transcript = migrate_pq_transcript(username, timestamp, nonce, pq_fingerprint)
+    except (ValueError, TypeError):
+        return False
+    now = int(time.time())
+    if abs(now - int(timestamp)) > AUTH_WINDOW_SECONDS:
+        return False
+    if not isinstance(nonce, str) or not (16 <= len(nonce) <= 128):
+        return False
+    if not isinstance(pq_fingerprint, str) or len(pq_fingerprint) != 64:
+        return False
+    return verify_signature(transcript, classical_signature, rsa_pub_pem.encode())
 
 
 def auth_transcript(purpose, username, timestamp, nonce):
