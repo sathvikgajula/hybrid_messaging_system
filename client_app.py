@@ -49,7 +49,7 @@ def load_or_generate_keys():
             print("Keyfile was plaintext. Re-saving it encrypted with your passphrase.")
             keyfile.save_keyfile(KEY_FILE, my_identity, my_keys, passphrase)
         fp = protocol.public_fingerprint(protocol.public_keys_from(my_keys))
-        print(f"Your public-key fingerprint: {fp}")
+        print(f"Your public-key fingerprint: {protocol.format_fingerprint_display(fp)}")
         _ensure_registered()
         return
 
@@ -65,7 +65,7 @@ def load_or_generate_keys():
     my_keys = protocol.generate_user_keys()
     my_identity = protocol.normalize_username(username)
     pubs, sig = protocol.sign_identity_bundle(my_identity, my_keys)
-    print(f"Your public-key fingerprint: {protocol.public_fingerprint(pubs)}")
+    print(f"Your public-key fingerprint: {protocol.format_fingerprint_display(protocol.public_fingerprint(pubs))}")
 
     try:
         resp = requests.post(f"{SERVER_URL}/register", json={
@@ -106,14 +106,15 @@ def send_msg_flow():
     if sig and not protocol.verify_identity_bundle(recipient, pubs, sig):
         print("Identity signature failed. Refusing to send.")
         return
-    print(f"Recipient fingerprint: {protocol.public_fingerprint(pubs)}")
+    print(f"Recipient fingerprint: {protocol.format_fingerprint_display(protocol.public_fingerprint(pubs))}")
 
-    print("Select Encryption Scheme:\n1. RSA\n2. ElGamal\n3. Rabin")
-    choice = input("Choice: ").strip()
-    schemes = {'1': 'rsa', '2': 'elgamal', '3': 'rabin'}
-    if choice not in schemes:
-        print("Invalid choice.")
+    print("Networked messaging uses RSA only.")
+    print("ElGamal/Rabin remain available in the local educational CLI (`python3 main.py local`).")
+    choice = input("Press Enter to send with RSA, or type 'abort': ").strip().lower()
+    if choice not in ("", "rsa", "1"):
+        print("Aborted.")
         return
+    scheme = "rsa"
 
     msg_text = input("Message: ")
     if not msg_text:
@@ -121,7 +122,7 @@ def send_msg_flow():
         return
 
     payload = protocol.hybrid_encrypt(
-        msg_text, my_keys, pubs, schemes[choice], my_identity, recipient
+        msg_text, my_keys, pubs, scheme, my_identity, recipient
     )
 
     try:
@@ -142,7 +143,7 @@ def send_msg_flow():
 
 def check_inbox():
     print(f"\n--- Inbox for {my_identity} ---")
-    auth = protocol.inbox_auth_payload(my_identity, my_keys['rsa']['priv'])
+    auth = protocol.inbox_auth_payload(my_identity, my_keys['rsa']['priv'], purpose="inbox")
     try:
         resp = requests.post(f"{SERVER_URL}/inbox", json=auth)
     except requests.RequestException as e:

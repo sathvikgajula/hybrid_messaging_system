@@ -20,6 +20,10 @@ DEFAULT_ELGAMAL_BITS = 512
 DEFAULT_RABIN_BITS = 512
 AUTH_WINDOW_SECONDS = 300
 SCHEMES = ("rsa", "elgamal", "rabin")
+# Networked/operational messaging allowlist. ElGamal/Rabin remain available for
+# local educational demos and tests only (PQC-M01-03).
+OPERATIONAL_SCHEMES = ("rsa",)
+EDUCATIONAL_SCHEMES = ("elgamal", "rabin")
 USERNAME_RE = re.compile(r"^[a-z][a-z0-9_]{2,31}$")
 MAX_TEXT_BYTES = 16 * 1024
 # Screenshots and ordinary docs; not a file-share for movies.
@@ -521,10 +525,38 @@ def new_group_id():
     return get_random_bytes(32).hex()
 
 
-def public_fingerprint(public_keys):
+def public_fingerprint_digest(public_keys):
+    """Full SHA-256 hex digest of canonical public-key JSON (256 bits)."""
     blob = json.dumps(public_keys, sort_keys=True, separators=(',', ':')).encode()
-    digest = SHA256.new(blob).hexdigest()
-    return ':'.join(digest[i:i + 2] for i in range(0, 16, 2))
+    return SHA256.new(blob).hexdigest()
+
+
+def format_fingerprint_display(digest, hex_chars=16):
+    """UI abbreviation only — never use for TOFU equality alone."""
+    digest = "".join(c for c in str(digest) if c in "0123456789abcdefABCDEF").lower()
+    if len(digest) < hex_chars:
+        raise ValueError("Fingerprint digest too short")
+    short = digest[:hex_chars]
+    return ':'.join(short[i:i + 2] for i in range(0, hex_chars, 2))
+
+
+def public_fingerprint(public_keys):
+    """Full fingerprint for storage and comparison (PQC-M01-05)."""
+    return public_fingerprint_digest(public_keys)
+
+
+def fingerprint_equal(stored, current_full):
+    """Compare stored TOFU value to a full digest. Returns True, False, or 'upgrade'."""
+    if not isinstance(stored, str) or not isinstance(current_full, str):
+        return False
+    if stored == current_full:
+        return True
+    try:
+        if stored == format_fingerprint_display(current_full):
+            return "upgrade"
+    except ValueError:
+        return False
+    return False
 
 
 def canonical_transcript(sender, recipient, scheme, timestamp, nonce, ciphertext, aes_key_enc):
@@ -641,32 +673,58 @@ def hybrid_decrypt(payload, recipient_keys, sender_rsa_pub, expected_recipient):
     return plaintext, True, "ok"
 
 
-def inbox_auth_payload(username, rsa_priv_pem):
+# Domain-separated relay authentication. A signature for one purpose must not
+# authorize a different endpoint (S-08 / PQC-M01-01).
+AUTH_PURPOSES = ("inbox", "ice", "xftp-create", "ws")
+AUTH_TRANSCRIPT_PREFIX = "sealed-auth-v1"
+
+
+def auth_transcript(purpose, username, timestamp, nonce):
+    if purpose not in AUTH_PURPOSES:
+        raise ValueError(f"Unknown auth purpose: {purpose}")
     username = normalize_username(username)
+    return (
+        f"{AUTH_TRANSCRIPT_PREFIX}|{purpose}|{username}|{int(timestamp)}|{nonce}"
+    ).encode()
+
+
+def inbox_auth_payload(username, rsa_priv_pem, purpose="inbox"):
+    username = normalize_username(username)
+    if purpose not in AUTH_PURPOSES:
+        raise ValueError(f"Unknown auth purpose: {purpose}")
     timestamp = int(time.time())
     nonce = get_random_bytes(16).hex()
-    signature = sign_message(f"{username}|{timestamp}|{nonce}".encode(), rsa_priv_pem.encode())
+    signature = sign_message(
+        auth_transcript(purpose, username, timestamp, nonce),
+        rsa_priv_pem.encode(),
+    )
     return {
         "username": username,
         "timestamp": timestamp,
         "nonce": nonce,
         "signature": signature,
+        "purpose": purpose,
     }
 
 
-def verify_inbox_auth(username, timestamp, nonce, signature, rsa_pub_pem):
+def verify_inbox_auth(username, timestamp, nonce, signature, rsa_pub_pem, purpose="inbox"):
     try:
         username = normalize_username(username)
-    except ValueError:
+        transcript = auth_transcript(purpose, username, timestamp, nonce)
+    except (ValueError, TypeError):
         return False
     now = int(time.time())
     if abs(now - int(timestamp)) > AUTH_WINDOW_SECONDS:
         return False
     return verify_signature(
-        f"{username}|{timestamp}|{nonce}".encode(),
+        transcript,
         signature,
         rsa_pub_pem.encode() if isinstance(rsa_pub_pem, str) else rsa_pub_pem,
     )
+
+
+def is_operational_scheme(scheme):
+    return scheme in OPERATIONAL_SCHEMES
 
 
 def verify_send_payload(sender, recipient, payload, sender_rsa_pub):
@@ -679,6 +737,8 @@ def verify_send_payload(sender, recipient, payload, sender_rsa_pub):
         return False, "bad username"
     if payload_sender != sender or payload_recipient != recipient:
         return False, "sender/recipient mismatch"
+    if not is_operational_scheme(payload.get("scheme")):
+        return False, "scheme not allowed on relay"
     if abs(int(time.time()) - int(payload.get("timestamp", 0))) > AUTH_WINDOW_SECONDS:
         return False, "stale timestamp"
     transcript = canonical_transcript(

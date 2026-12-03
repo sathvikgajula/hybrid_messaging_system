@@ -1,0 +1,20 @@
+# Compatibility
+
+## Current clients
+
+- Protocol has **no version field**. Mixed classical clients assume RSA/ElGamal/Rabin schemes and RSA identity signatures.
+- GUI friends builds bake `https://saled-max.duckdns.org` via `sealed.example.json`.
+- Platforms claimed: Windows exe / macOS (Intel or Apple Silicon via Rosetta) / Linux glibc 2.35+ via PyInstaller (`sealed.spec`). Packaging not re-verified this session (PyInstaller absent locally).
+
+## Planned breaks
+
+| Change | Impact |
+|---|---|
+| Auth domain separation (`PQC-M01-01`) | Old `user|ts|nonce` signatures rejected; clients must upgrade together with relay |
+| OAEP SHA-256 | Old RSA-wrapped envelopes undecryptable |
+| Full fingerprint storage | TOFU records need migration/re-verify |
+| PQ suite | Old classical clients cannot open PQ envelopes; fail closed with upgrade message |
+
+## Educational classical
+
+Retain ElGamal/Rabin for local/CLI education after isolation; not for networked friend path.

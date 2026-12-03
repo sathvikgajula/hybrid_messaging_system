@@ -7,6 +7,9 @@ import base64
 # Project floor for number-theoretic sizes. PyCryptodome still requires RSA >= 1024.
 MIN_BITS = 256
 MIN_RSA_BITS = 1024
+# Explicit hash: PyCryptodome defaults to SHA-1 when hashAlgo is omitted (PQC-M01-04).
+OAEP_HASH = SHA256
+
 
 def generate_rsa_keys(key_size=2048):
     if key_size < MIN_BITS:
@@ -17,14 +20,20 @@ def generate_rsa_keys(key_size=2048):
     key = RSA.generate(key_size)
     return key.export_key(), key.publickey().export_key()
 
+
+def _oaep_cipher(key):
+    return PKCS1_OAEP.new(key, hashAlgo=OAEP_HASH)
+
+
 def rsa_encrypt(message, public_key):
     recipient_key = RSA.import_key(public_key)
-    cipher_rsa = PKCS1_OAEP.new(recipient_key)
+    cipher_rsa = _oaep_cipher(recipient_key)
     return base64.b64encode(cipher_rsa.encrypt(message)).decode()
+
 
 def rsa_decrypt(ciphertext_b64, private_key):
     key = RSA.import_key(private_key)
-    cipher_rsa = PKCS1_OAEP.new(key)
+    cipher_rsa = _oaep_cipher(key)
     return cipher_rsa.decrypt(base64.b64decode(ciphertext_b64))
 
 def sign_message(message: bytes, private_key: bytes):

@@ -13,4 +13,7 @@ bob.json
 my_private_keys.json
 *.egg-info/
 .venv/
+.venv-pqc/
 venv/
+private/
+messenger.db

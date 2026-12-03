@@ -1,0 +1,20 @@
+# Changelog
+
+## Unreleased
+
+### Added
+
+- PQC migration planning documentation under `docs/` and `AGENTS.md`.
+- `SECURITY.md` private reporting guidance.
+- Local migration backlog with stable IDs (`docs/BACKLOG.md`).
+
+### Security
+
+- Audit of classical cryptography at `adfcd9e` recorded in `docs/SECURITY_AUDIT.md` (sanitized).
+- Keyfiles are written atomically (`tempfile` + `fsync` + `os.replace`); KDF iteration counts are bounded before PBKDF2 runs (`PQC-M01-02`).
+- Relay authentication signatures are purpose-bound (`sealed-auth-v1|<purpose>|...`) so inbox/ICE/XFTP/WS auths are not interchangeable (`PQC-M01-01`). **Breaking:** old clients cannot authenticate to a new relay.
+- Networked relay and GUI accept only operational scheme `rsa`; ElGamal/Rabin remain for local educational use (`PQC-M01-03`).
+- RSA-OAEP key wrap now uses SHA-256 explicitly instead of PyCryptodome’s SHA-1 default (`PQC-M01-04`). **Breaking:** envelopes wrapped before this change will not decrypt.
+- Identity fingerprints are stored as full SHA-256 digests; the UI still shows a short safety number (`PQC-M01-05`). Legacy short TOFU records are upgraded on match.
+- Python dependencies pinned; classical microbenchmark harness records environment metadata (`PQC-M01-06`).
+- Selected pyca `cryptography==51.0.0` for ML-KEM/ML-DSA (ADR 0003); optional `requirements-pqc.txt` (`PQC-M02-01`).

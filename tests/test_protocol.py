@@ -1,6 +1,7 @@
 import sys
 import os
 import json
+import base64
 import tempfile
 import time
 import unittest
@@ -81,6 +82,7 @@ class TestProtocol(unittest.TestCase):
             protocol.public_fingerprint(self.alice_pub),
             protocol.public_fingerprint(self.bob_pub),
         )
+        self.assertEqual(len(protocol.public_fingerprint(self.alice_pub)), 64)
 
     def test_file_roundtrip_and_filename_sanitized(self):
         packed = protocol.pack_file("../../secret.txt", b"hello-bytes", "text/plain")
@@ -203,6 +205,37 @@ class TestProtocol(unittest.TestCase):
         )
 
 
+class TestFingerprints(unittest.TestCase):
+    def test_full_digest_and_legacy_upgrade(self):
+        pubs = {"rsa": "BEGIN PUBLIC KEY alice-test"}
+        full = protocol.public_fingerprint(pubs)
+        self.assertEqual(len(full), 64)
+        display = protocol.format_fingerprint_display(full)
+        self.assertEqual(display.count(":"), 7)
+        self.assertEqual(protocol.fingerprint_equal(full, full), True)
+        self.assertEqual(protocol.fingerprint_equal(display, full), "upgrade")
+        self.assertFalse(protocol.fingerprint_equal("00:11:22:33:44:55:66:77", full))
+
+
+class TestRsaOaep(unittest.TestCase):
+    def test_oaep_uses_sha256_not_sha1_default(self):
+        from Crypto.Cipher import PKCS1_OAEP
+        from Crypto.PublicKey import RSA
+        from Crypto.Hash import SHA1
+        from Crypto.Random import get_random_bytes
+        from aes_utils import AES_KEY_LEN
+        import rsa_utils
+
+        priv, pub = rsa_utils.generate_rsa_keys(1024)
+        aes_key = get_random_bytes(AES_KEY_LEN)
+        wrapped = rsa_utils.rsa_encrypt(aes_key, pub)
+        self.assertEqual(rsa_utils.rsa_decrypt(wrapped, priv), aes_key)
+        # Ciphertexts produced with SHA-256 OAEP must not open under SHA-1 OAEP.
+        key = RSA.import_key(priv)
+        with self.assertRaises(ValueError):
+            PKCS1_OAEP.new(key, hashAlgo=SHA1).decrypt(base64.b64decode(wrapped))
+
+
 class TestKeyfile(unittest.TestCase):
     def test_encrypt_and_reload(self):
         keys = {"rsa": {"priv": "x", "pub": "y"}}
@@ -230,6 +263,40 @@ class TestKeyfile(unittest.TestCase):
             keyfile.save_keyfile(path, "alice", keys, "right")
             with self.assertRaises(Exception):
                 keyfile.load_keyfile(path, "wrong")
+        finally:
+            os.unlink(path)
+
+    def test_atomic_replace_leaves_no_tmp(self):
+        keys = {"rsa": {"priv": "x", "pub": "y"}}
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "alice.key.json")
+            keyfile.save_keyfile(path, "alice", keys, "correct horse")
+            keyfile.save_keyfile(path, "alice", keys, "correct horse")
+            leftovers = [n for n in os.listdir(td) if n.endswith(".tmp") or n.startswith(".keyfile-")]
+            self.assertEqual(leftovers, [])
+            user, loaded, encrypted, _ = keyfile.load_keyfile(path, "correct horse")
+            self.assertEqual(user, "alice")
+            self.assertTrue(encrypted)
+            self.assertEqual(loaded, keys)
+
+    def test_rejects_extreme_iterations_before_derive(self):
+        keys = {"rsa": {"priv": "x", "pub": "y"}}
+        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
+            path = tmp.name
+        try:
+            keyfile.save_keyfile(path, "alice", keys, "correct horse")
+            with open(path) as f:
+                blob = json.load(f)
+            blob["iterations"] = keyfile.MAX_KDF_ITERATIONS + 1
+            with open(path, "w") as f:
+                json.dump(blob, f)
+            with self.assertRaises(ValueError):
+                keyfile.load_keyfile(path, "correct horse")
+            blob["iterations"] = keyfile.MIN_KDF_ITERATIONS - 1
+            with open(path, "w") as f:
+                json.dump(blob, f)
+            with self.assertRaises(ValueError):
+                keyfile.load_keyfile(path, "correct horse")
         finally:
             os.unlink(path)
 
@@ -337,7 +404,7 @@ class TestServerAuth(unittest.TestCase):
     def test_ice_requires_inbox_auth(self):
         resp = self.client.post("/ice", json={})
         self.assertIn(resp.status_code, (401, 422))
-        auth = protocol.inbox_auth_payload("alice", self.alice["rsa"]["priv"])
+        auth = protocol.inbox_auth_payload("alice", self.alice["rsa"]["priv"], purpose="ice")
         from unittest.mock import patch
         with patch.dict(os.environ, {"SEALED_TURN_HOST": "sealed.example.com", "SEALED_TURN_SECRET": "s" * 24}):
             iced = self.client.post("/ice", json=auth)
@@ -346,10 +413,40 @@ class TestServerAuth(unittest.TestCase):
         self.assertTrue(any(u.startswith("stun:") for u in urls))
         self.assertTrue(any(u.startswith("turn:") for u in urls))
 
+    def test_auth_signature_not_reusable_across_endpoints(self):
+        inbox_auth = protocol.inbox_auth_payload("alice", self.alice["rsa"]["priv"], purpose="inbox")
+        from unittest.mock import patch
+        with patch.dict(os.environ, {"SEALED_TURN_HOST": "sealed.example.com", "SEALED_TURN_SECRET": "s" * 24}):
+            iced = self.client.post("/ice", json=inbox_auth)
+        self.assertEqual(iced.status_code, 401)
+        xftp_auth = dict(inbox_auth)
+        xftp_auth["chunk_size"] = protocol.XFTP_CHUNK_SIZES[0]
+        xftp_auth["n_chunks"] = 1
+        created = self.client.post("/xftp/create", json=xftp_auth)
+        self.assertEqual(created.status_code, 401)
+
+    def test_relay_rejects_educational_schemes(self):
+        for scheme in protocol.EDUCATIONAL_SCHEMES:
+            payload = protocol.hybrid_encrypt(
+                "educational only",
+                self.alice,
+                protocol.public_keys_from(self.bob),
+                scheme,
+                "alice",
+                "bob",
+            )
+            resp = self.client.post("/send", json={
+                "sender": "alice",
+                "recipient": "bob",
+                "payload": payload,
+            })
+            self.assertEqual(resp.status_code, 400, scheme)
+            self.assertIn("scheme", resp.json()["detail"])
+
     def test_xftp_chunk_put_get_and_rejects_bad_token(self):
         os.environ["SEALED_XFTP_DIR"] = self.xftdir
         chunk_size = protocol.XFTP_CHUNK_SIZES[0]
-        auth = protocol.inbox_auth_payload("alice", self.alice["rsa"]["priv"])
+        auth = protocol.inbox_auth_payload("alice", self.alice["rsa"]["priv"], purpose="xftp-create")
         auth["chunk_size"] = chunk_size
         auth["n_chunks"] = 1
         created = self.client.post("/xftp/create", json=auth)
