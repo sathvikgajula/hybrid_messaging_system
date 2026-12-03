@@ -696,7 +696,7 @@ def hybrid_decrypt(payload, recipient_keys, sender_rsa_pub, expected_recipient):
 
 # Domain-separated relay authentication. A signature for one purpose must not
 # authorize a different endpoint (S-08 / PQC-M01-01).
-AUTH_PURPOSES = ("inbox", "ice", "xftp-create", "ws")
+AUTH_PURPOSES = ("inbox", "inbox-ack", "ice", "xftp-create", "ws")
 AUTH_TRANSCRIPT_PREFIX = "sealed-auth-v1"
 
 

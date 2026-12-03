@@ -2,7 +2,7 @@
 
 **Last updated:** 2026-12-03  
 **Main:** `78e7797` (merge PR #31)  
-**Working branch:** `pqc/cor-priority-a-offline-suite-parse`  
+**Working branch:** `pqc/cor-priority-a-offline-suite-parse` (PR [#54](https://github.com/sathvikgajula/hybrid_messaging_system/pull/54))  
 **Remote:** `https://github.com/sathvikgajula/hybrid_messaging_system.git`  
 **Corrective milestone:** [Corrective PQ migration (COR)](https://github.com/sathvikgajula/hybrid_messaging_system/milestone/17) (#33–#53)
 
@@ -46,12 +46,12 @@ Prior docs marked M00–M15 “complete.” Reality:
 
 | COR | Issue | Status | Notes |
 |---|---|---|---|
-| COR-00 | #33 | in_progress | This status + traceability |
+| COR-00 | #33 | in_progress | This status + traceability (PR #54) |
 | COR-01 | #34 | in_progress | Strict JSON + type checks; HTTP/WS ingress |
 | COR-02 | #35 | in_progress | Relay rejects PQ↔classical send mismatch |
 | COR-03 | #36 | in_progress | Separate `MESSAGE_MAX_AGE` from `AUTH_WINDOW` |
-| COR-04 | #37 | pending | In-memory replay; consume-before-ack |
-| COR-05 | #38 | pending | `confirm_key` re-fetches bundle |
+| COR-04 | #37 | in_progress | Non-destructive inbox + `/inbox/ack` + durable msg replay |
+| COR-05 | #38 | in_progress | `confirm_key` pins reviewed bundle (no re-fetch) |
 | COR-06 | #39 | pending | No classical→PQ account migration |
 | COR-07 | #40 | pending | `client_app.py` still RSA |
 | COR-08 | #41 | pending | `SEALED_DEFAULT_SUITE=rsa` still available |
@@ -61,15 +61,18 @@ Prior docs marked M00–M15 “complete.” Reality:
 | COR-15 | #48 | designed | Staging/prod activation pending |
 | COR-16–20 | #49–#53 | pending | E2E benches, hardening, release |
 
-## Current Priority A implementation (this branch)
+## Current Priority A implementation (this branch / PR #54)
 
-**Files:** `protocol.py`, `pq_envelope.py`, `server.py`, `tests/test_cor_offline_and_suite.py`
+**Files:** `protocol.py`, `pq_envelope.py`, `server.py`, `database.py`, `client_gui.py`, COR tests
 
 - Offline open uses `MESSAGE_MAX_AGE_SECONDS` (7d); submission still `AUTH_WINDOW_SECONDS` (300s).
 - Relay enforces sender/recipient suite consistency before queueing.
 - Duplicate JSON keys rejected via `protocol.strict_json_loads` on `/send` and WS frames; bool-as-int rejected for `v`/`timestamp`.
+- Inbox/WS queued delivery is non-destructive; `/inbox/ack` + WS `ack` delete by id for authenticated recipient only.
+- Message submission replay persisted in SQLite `replay_nonces`.
+- `confirm_key` confirms the reviewed lookup bundle/fingerprint without a second `/keys` fetch.
 
-**Tests:** `.venv-pqc/bin/python -m pytest tests/test_cor_offline_and_suite.py tests/test_pq_relay.py tests/test_pq_envelope.py`
+**Tests:** `.venv-pqc/bin/python -m pytest tests/test_cor_*.py tests/test_pq_relay.py tests/test_pq_envelope.py`
 
 ## Requirements traceability (summary)
 
@@ -77,9 +80,9 @@ See [`docs/REQUIREMENTS_TRACEABILITY.md`](REQUIREMENTS_TRACEABILITY.md).
 
 ## Exact next action
 
-1. Finish Priority A tests/docs → commit → PR for COR-01/02/03 (#34–#36).
-2. Then COR-04 (#37) durable ack/replay, COR-05 (#38) pinned confirm.
-3. Continue Priority B (COR-06–11) without waiting on blocked FS/media/TLS.
+1. Land PR #54 (COR-00–05 Priority A slice).
+2. Priority B: COR-06 account migration (#39), COR-07 CLI PQ (#40), COR-08 classical fallback (#41).
+3. Continue COR-09–11; keep COR-12–15 accurately blocked/designed until reviewed implementations exist.
 
 ## Agent note
 

@@ -10,12 +10,12 @@ Historical M00–M15 rows below remain for audit trail. **Active work is COR-00�
 
 | ID | GH | Title | Status | Deps |
 |---|---|---|---|---|
-| COR-00 | #33 | Correct migration status / acceptance taxonomy | in_progress | — |
-| COR-01 | #34 | Strict protocol parsing / serialization | in_progress | COR-00 |
-| COR-02 | #35 | Relay suite + identity policy | in_progress | COR-01 |
-| COR-03 | #36 | Offline delivery / freshness separation | in_progress | COR-01 |
-| COR-04 | #37 | Durable replay + delivery acks | ready | COR-03 |
-| COR-05 | #38 | Identity verification + pinned key confirm | ready | COR-02 |
+| COR-00 | #33 | Correct migration status / acceptance taxonomy | in_review (PR #54) | — |
+| COR-01 | #34 | Strict protocol parsing / serialization | in_review (PR #54) | COR-00 |
+| COR-02 | #35 | Relay suite + identity policy | in_review (PR #54) | COR-01 |
+| COR-03 | #36 | Offline delivery / freshness separation | in_review (PR #54) | COR-01 |
+| COR-04 | #37 | Durable replay + delivery acks | in_review (PR #54) | COR-03 |
+| COR-05 | #38 | Identity verification + pinned key confirm | in_review (PR #54) | COR-02 |
 | COR-06 | #39 | Classical→PQ account migration | pending | COR-05 |
 | COR-07 | #40 | Networked CLI PQ | pending | COR-02, COR-06 |
 | COR-08 | #41 | Eliminate operational classical fallback | pending | COR-06, COR-07 |

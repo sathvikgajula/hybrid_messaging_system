@@ -96,7 +96,7 @@ A message accepted into durable storage must remain openable for the retention w
 |---|---|
 | Chat / file inner payloads | `chat-message` |
 | Identity bundle | `identity-bundle` |
-| Relay auth (PQ) | `auth/<purpose>` where purpose ∈ {inbox, ice, xftp-create, ws} |
+| Relay auth (PQ) | `auth/<purpose>` where purpose ∈ {inbox, inbox-ack, ice, xftp-create, ws} |
 
 ## PQ identity bundles (`pq_identity.py`, M05)
 

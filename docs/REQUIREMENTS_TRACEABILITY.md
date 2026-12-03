@@ -13,8 +13,8 @@ Maps original / corrective requirements to verified source state at main `78e779
 | Suite policy relay | COR-02 | sender∩recipient check | `server._accept_envelope` | `test_cor_offline_and_suite` | regression | — | #35 | Implemented (branch) |
 | Offline open | COR-03 | `MESSAGE_MAX_AGE` | `pq_envelope.open_envelope` | `test_cor_*` | regression | Ack/retention DB | #36/#37 | Implemented (branch) |
 | Strict parse | COR-01 | `strict_json_loads` | `protocol.py`, `/send`, WS | `test_cor_*` | regression | All endpoints | #34 | Partial (branch) |
-| Durable delivery/ack | COR-04 | consume-on-fetch | `database.fetch_messages` | — | source | Ack protocol | #37 | Incomplete |
-| Identity confirm pin | COR-05 | re-fetch on confirm | `client_gui.confirm_key` | — | source | Pin reviewed bundle | #38 | Incomplete |
+| Durable delivery/ack | COR-04 | non-destructive fetch + ack | `database.py`, `server.py`, GUI ack | `test_cor_durable_ack` | regression | Crash mid-ack paths still expanding | #37 | Partial (PR #54) |
+| Identity confirm pin | COR-05 | pin reviewed bundle | `client_gui.confirm_key` | `test_cor_confirm_key` | regression | Full rotation/revocation UX | #38 | Partial (PR #54) |
 | Classical→PQ migrate | COR-06 | none | registration uniqueness | — | source | Auth migration | #39 | Incomplete |
 | No classical fallback | COR-08 | env override exists | `SEALED_DEFAULT_SUITE` | — | source | Remove after migrate | #41 | Incomplete |
 | Groups security/scale | M08/COR-10 | pairwise fan-out | GUI group paths | limited | — | Membership auth + benches | #43 | Partial |

@@ -72,6 +72,7 @@ def _rate_ok(key, limit, window_s):
 
 
 def _fresh_nonce(nonce):
+    """In-memory short-lived auth replay cache (process-local)."""
     if not isinstance(nonce, str) or not (16 <= len(nonce) <= 128):
         return False
     now = int(time.time())
@@ -83,6 +84,13 @@ def _fresh_nonce(nonce):
             return False
         _seen_nonces[nonce] = now + protocol.AUTH_WINDOW_SECONDS
         return True
+
+
+def _fresh_message_nonce(nonce):
+    """Durable submission replay (survives relay restart) — COR-04."""
+    return database.claim_replay_nonce(
+        "msg", str(nonce), protocol.AUTH_WINDOW_SECONDS
+    )
 
 
 def _turn_credentials(secret):
@@ -170,6 +178,10 @@ class InboxAuthRequest(BaseModel):
     timestamp: int
     nonce: str = Field(min_length=16, max_length=MAX_AUTH_NONCE_CHARS)
     signature: str = Field(min_length=20, max_length=MAX_AUTH_SIGNATURE_B64)
+
+
+class InboxAckRequest(InboxAuthRequest):
+    message_ids: list = Field(default_factory=list, max_length=400)
 
 
 class XftpCreateRequest(InboxAuthRequest):
@@ -327,7 +339,7 @@ def _accept_envelope(sender, recipient, payload):
         )
         if not ok:
             raise HTTPException(status_code=400, detail=reason)
-        if not _fresh_nonce("msg:" + str(payload.get("msg_nonce"))):
+        if not _fresh_message_nonce(payload.get("msg_nonce")):
             raise HTTPException(status_code=400, detail="Replayed envelope")
         return sender, recipient, payload
 
@@ -345,7 +357,7 @@ def _accept_envelope(sender, recipient, payload):
     )
     if not ok:
         raise HTTPException(status_code=400, detail=reason)
-    if not _fresh_nonce("msg:" + str(payload.get("nonce"))):
+    if not _fresh_message_nonce(payload.get("nonce")):
         raise HTTPException(status_code=400, detail="Replayed envelope")
     return sender, recipient, payload
 
@@ -395,8 +407,20 @@ def get_inbox(req: InboxAuthRequest, request: Request):
     username, _keys = _authed_user(req, purpose="inbox")
     if not _fresh_nonce("inbox:" + username + ":" + str(req.nonce)):
         raise HTTPException(status_code=401, detail="Replayed inbox auth")
-    msgs = database.fetch_messages(username, consume=True)
+    # Non-destructive: client must /inbox/ack after durable local persistence (COR-04).
+    msgs = database.fetch_messages(username, consume=False)
     return {"messages": msgs}
+
+
+@app.post("/inbox/ack")
+def ack_inbox(req: InboxAckRequest, request: Request):
+    if not _rate_ok("inbox-ack:" + _client_ip(request), 60, 60):
+        raise HTTPException(status_code=429, detail="Too many attempts")
+    username, _keys = _authed_user(req, purpose="inbox-ack")
+    if not _fresh_nonce("inbox-ack:" + username + ":" + str(req.nonce)):
+        raise HTTPException(status_code=401, detail="Replayed inbox ack auth")
+    deleted = database.ack_messages(username, req.message_ids)
+    return {"ok": True, "deleted": deleted}
 
 
 @app.post("/ice")
@@ -544,7 +568,7 @@ async def websocket_endpoint(ws: WebSocket):
             return
         await manager.connect(username, ws)
         await ws.send_json({"type": "ok", "username": username})
-        queued = database.fetch_messages(username, consume=True)
+        queued = database.fetch_messages(username, consume=False)
         if queued:
             await ws.send_json({"type": "queued", "messages": queued})
         sent = 0
@@ -553,6 +577,11 @@ async def websocket_endpoint(ws: WebSocket):
             data = await _ws_receive_object(ws)
             if data.get("type") == "ping":
                 await ws.send_json({"type": "pong"})
+                continue
+            if data.get("type") == "ack":
+                ids = data.get("message_ids") or []
+                deleted = database.ack_messages(username, ids)
+                await ws.send_json({"type": "acked", "deleted": deleted})
                 continue
             if data.get("type") == "send":
                 now = time.time()

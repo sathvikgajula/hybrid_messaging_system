@@ -478,6 +478,24 @@ class Messenger:
             return "Could not authenticate to the relay. Is the server running?"
         return None
 
+    def _ack_queued(self, message_ids):
+        """Acknowledge durable queue ids after local persistence (COR-04)."""
+        ids = [int(x) for x in (message_ids or []) if str(x).isdigit() or isinstance(x, int)]
+        if not ids:
+            return
+        if self.ws and self.online:
+            try:
+                self.ws.send(json.dumps({"type": "ack", "message_ids": ids}))
+                return
+            except Exception:
+                pass
+        try:
+            auth = self._relay_auth("inbox-ack")
+            auth["message_ids"] = ids
+            requests.post(urljoin(SERVER, "/inbox/ack"), json=auth, timeout=15)
+        except requests.RequestException:
+            pass
+
     def _on_ws(self, data, opened, fail):
         typ = data.get("type")
         if typ == "ok":
@@ -485,9 +503,14 @@ class Messenger:
             opened.set()
             return
         if typ == "queued":
+            ack_ids = []
             for item in data.get("messages") or []:
+                mid = item.get("id")
                 self._ingest(item.get("from"), item.get("payload"), persist=False)
+                if mid is not None:
+                    ack_ids.append(mid)
             self._persist()
+            self._ack_queued(ack_ids)
             self._emit({"type": "inbox"})
             return
         if typ == "msg":
@@ -538,8 +561,11 @@ class Messenger:
                 "error": "Safety number changed. This can mean a new device — or an attack. Confirm in person before trusting.",
                 "code": "tofu",
                 "fingerprint": self._fp_display(fp),
+                "fingerprint_full": fp,
                 "previous": self._fp_display(known),
                 "username": username,
+                "public_keys": pubs,
+                "identity_sig": sig,
             }
         if trust_if_new or match in (True, "upgrade"):
             self.state.setdefault("tofu", {})[username] = fp
@@ -550,7 +576,8 @@ class Messenger:
             self._persist()
         return {"ok": True, "username": username, "public_keys": pubs, "fingerprint": fp}
 
-    def confirm_key(self, username):
+    def confirm_key(self, username, *, public_keys=None, fingerprint=None, identity_sig=None):
+        """Pin the exact reviewed bundle/fingerprint — never re-fetch (COR-05)."""
         result = self.lookup(username, trust_if_new=False)
         if result.get("code") != "tofu":
             return result
@@ -558,16 +585,33 @@ class Messenger:
             username = protocol.normalize_username(username)
         except ValueError as e:
             return {"ok": False, "error": str(e)}
-        resp = requests.get(urljoin(SERVER, f"/keys/{username}"), timeout=15)
-        bundle = resp.json()
-        if not pq_client.verify_peer_bundle(
-            username, bundle["public_keys"], bundle.get("identity_sig")
-        ):
+        pubs = public_keys if isinstance(public_keys, dict) else result.get("public_keys")
+        sig = identity_sig if identity_sig is not None else result.get("identity_sig")
+        shown_display = result.get("fingerprint")
+        shown_full = result.get("fingerprint_full")
+        if not isinstance(pubs, dict) or not sig:
+            return {"ok": False, "error": "No reviewed key bundle to confirm"}
+        if not pq_client.verify_peer_bundle(username, pubs, sig):
             return {"ok": False, "error": "Identity signature failed"}
-        fp = pq_client.peer_fingerprint(bundle["public_keys"])
+        fp = pq_client.peer_fingerprint(pubs)
+        display = self._fp_display(fp)
+        # Confirmation must apply to the exact material the user reviewed.
+        if shown_full and not protocol.fingerprint_equal(shown_full, fp):
+            return {"ok": False, "error": "Confirmation fingerprint mismatch"}
+        if shown_display and shown_display not in (display, fp):
+            return {"ok": False, "error": "Confirmation fingerprint mismatch"}
+        if fingerprint is not None:
+            if not (
+                protocol.fingerprint_equal(fingerprint, fp)
+                or fingerprint in (display, fp)
+            ):
+                return {"ok": False, "error": "Confirmation fingerprint mismatch"}
         self.state.setdefault("tofu", {})[username] = fp
+        cid = f"dm:{username}"
+        if cid in self.state.get("chats", {}):
+            self.state["chats"][cid]["fingerprint"] = fp
         self._persist()
-        return {"ok": True, "username": username, "fingerprint": fp}
+        return {"ok": True, "username": username, "fingerprint": fp, "public_keys": pubs}
 
     def start_dm(self, username):
         looked = self.lookup(username)
