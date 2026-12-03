@@ -2,22 +2,18 @@
 
 **Last updated:** 2026-12-03  
 **main tip (local):** `b65d2ad` (PR #16 / M05-01 merged)  
-**Working branch:** `pqc/issue-15-pq-relay-auth`  
 **Remote:** `https://github.com/sathvikgajula/hybrid_messaging_system.git`
 
 ## Current stage
 
-**M05 — Identity & trust** (M05-02 PQ relay auth in progress)
+**M06 — Relay / API / DB** (DoS bounds for PQ wire sizes), after completing M05-02 locally.
 
-## Current issue
+## Active branches
 
-| Field | Value |
-|---|---|
-| ID | `PQC-M05-02` |
-| GitHub | https://github.com/sathvikgajula/hybrid_messaging_system/issues/15 |
-| Branch | `pqc/issue-15-pq-relay-auth` |
-| PR | *blocked — `gh` token invalid; local implementation complete, awaiting auth to open PR* |
-| Status | local complete / remote sync blocked |
+| Branch | Purpose | Remote | PR |
+|---|---|---|---|
+| `pqc/issue-15-pq-relay-auth` @ `ca7e21c` | M05-02 PQ relay auth (#15) | **pushed** | **Blocked** — agent sandbox proxies deny `api.github.com` / `gh`; open manually: https://github.com/sathvikgajula/hybrid_messaging_system/compare/main...pqc/issue-15-pq-relay-auth?expand=1 |
+| `pqc/issue-m06-relay-bounds` (from #15 tip) | M06-01 wire-size caps | not pushed yet | depends on #15 landing or stacked PR |
 
 ## Merged (verified on main)
 
@@ -28,21 +24,26 @@
 
 ## Exact next action
 
-1. Re-authenticate `gh` (`gh auth login -h github.com`) — current keyring token is invalid.
-2. Push `pqc/issue-15-pq-relay-auth`, open PR closing #15, wait for CI green + review.
-3. Then M06 relay/DoS bounds for larger PQ material and/or M07 GUI PQ activation (no silent downgrade).
+1. **Human/approval:** open PR for `pqc/issue-15-pq-relay-auth` (compare link above) or grant sandbox `full_network`/`all` so `gh pr create` can reach `api.github.com`. Also refresh `gh auth login` if keyring token stays invalid.
+2. Land #15 when CI green.
+3. Push/open PR for `pqc/issue-m06-relay-bounds` (auth signature ≤8192, identity JSON ≤32KiB, WS checks).
+4. Then M07 GUI PQ activation (no silent downgrade).
 
-## Local evidence for #15 (this branch)
+## Local evidence
 
-- `pq_auth.py` — ML-DSA purpose-bound auth (`sealed-pq-auth-v1`, context `auth/<purpose>`)
-- `server.py` — dual-path register/keys/auth/send/WS; suite selected by stored identity
-- `pq_envelope.verify_send_envelope` — relay-side ML-DSA without decapsulation
-- Tests: `tests/test_pq_auth.py` (6), `tests/test_pq_relay.py` (7); classical `TestServerAuth` (10) still pass
-- CI workflow runs the new modules
+### #15 / M05-02 (`ca7e21c`)
 
-## Notes
+- `pq_auth.py`, dual-path `server.py`, `verify_send_envelope`, tests `test_pq_auth` + `test_pq_relay`
+- Classical `TestServerAuth` still passes
 
-- Production **GUI** messaging still classical RSA (hardened) until M07.
-- Relay now accepts PQ registrations and PQ envelopes when identity is PQ.
-- Do not claim full PQ operational messenger until GUI + packaging activation land.
-- **GitHub blocker:** `gh auth status` reports invalid keyring/`GH_TOKEN` (2026-12-03). Git `ls-remote` to origin still works.
+### M06-01 (this branch)
+
+- Measured: PQ auth sig b64 ≈4412; bundle JSON ≈8.7 KiB; text envelope ≈6.1 KiB
+- Caps: `MAX_AUTH_SIGNATURE_B64=8192`, `MAX_PUBLIC_KEYS_JSON=32768`; WS auth length checks
+- Tests: `tests/test_relay_bounds.py`
+
+## Blockers
+
+- **GitHub API from agent shell:** CONNECT tunnel to `api.github.com` → 403 (sandbox allowlist). `git push`/`ls-remote` to `github.com` works.
+- **`gh` keyring token:** reported invalid; git credential PAT still pushes.
+- **Computer Use / Accessibility:** needed for GUI PR creation; not enabled.

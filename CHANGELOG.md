@@ -22,3 +22,4 @@
 - Added `pq_envelope.py` implementing versioned `sealed-pq-v1` seal/open with downgrade-resistant suite checks (`PQC-M04-01` / #12). GUI/relay default remains classical RSA until M05–M07 wire identity and activation.
 - Added `pq_identity.py` for independent ML-DSA / ML-KEM identity keys and signed bundles (`PQC-M05-01` / #14).
 - Added `pq_auth.py` and dual-path relay register/keys/auth/send/WS so PQ identities authenticate with ML-DSA (`sealed-pq-auth-v1`, context `auth/<purpose>`) and send only `sealed-pq-v1` envelopes; classical RSA path unchanged; no cross-suite silent downgrade (`PQC-M05-02` / #15).
+- Relay request bounds sized for PQ material: auth signature ≤8192 b64 chars, identity bundle JSON ≤32 KiB, WS auth length checks (`PQC-M06-01`).

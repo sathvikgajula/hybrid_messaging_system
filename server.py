@@ -25,6 +25,12 @@ MAX_INBOX_MESSAGES = 400
 MAX_INBOX_BYTES = 8 * protocol.MAX_ENVELOPE_BYTES
 WS_MAX_BYTES = protocol.MAX_ENVELOPE_BYTES
 TURN_TTL_SECONDS = 6 * 3600
+# PQ wire budgets (measured ML-DSA-65 / ML-KEM-768 + margin). Classical RSA
+# signatures are much smaller; shared caps must still admit PQ material.
+MAX_AUTH_SIGNATURE_B64 = 8192  # ML-DSA-65 sig ≈ 4412 b64 chars
+MAX_AUTH_NONCE_CHARS = 128
+MAX_IDENTITY_BUNDLE_JSON = 32768  # measured PQ bundle ≈ 8.7 KiB
+MAX_PUBLIC_KEYS_JSON = MAX_IDENTITY_BUNDLE_JSON
 _HOST_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}$")
 _nonce_lock = threading.Lock()
 _seen_nonces = {}
@@ -147,28 +153,28 @@ def _authed_user(req, purpose):
 
 
 class RegisterRequest(BaseModel):
-    username: str
+    username: str = Field(min_length=3, max_length=32)
     public_keys: dict
     identity_sig: str = Field(min_length=20, max_length=16384)
     invite: str = Field(default="", max_length=128)
 
 
 class MessageRequest(BaseModel):
-    sender: str
-    recipient: str
+    sender: str = Field(min_length=3, max_length=32)
+    recipient: str = Field(min_length=3, max_length=32)
     payload: dict
 
 
 class InboxAuthRequest(BaseModel):
-    username: str
+    username: str = Field(min_length=3, max_length=32)
     timestamp: int
-    nonce: str
-    signature: str
+    nonce: str = Field(min_length=16, max_length=MAX_AUTH_NONCE_CHARS)
+    signature: str = Field(min_length=20, max_length=MAX_AUTH_SIGNATURE_B64)
 
 
 class XftpCreateRequest(InboxAuthRequest):
-    chunk_size: int
-    n_chunks: int
+    chunk_size: int = Field(gt=0)
+    n_chunks: int = Field(gt=0)
 
 
 class ConnectionManager:
@@ -211,6 +217,13 @@ def home():
     }
 
 
+def _public_keys_size_ok(pubs) -> bool:
+    try:
+        return len(json.dumps(pubs, separators=(",", ":"))) <= MAX_PUBLIC_KEYS_JSON
+    except (TypeError, ValueError):
+        return False
+
+
 @app.post("/register")
 def register(req: RegisterRequest, request: Request):
     if not _rate_ok("reg:" + _client_ip(request), 8, 3600):
@@ -221,6 +234,8 @@ def register(req: RegisterRequest, request: Request):
         raise HTTPException(status_code=400, detail=str(e))
 
     pubs = req.public_keys
+    if not isinstance(pubs, dict) or not _public_keys_size_ok(pubs):
+        raise HTTPException(status_code=400, detail="Identity bundle too large or invalid")
     if isinstance(pubs, dict) and pubs.get("suite") == pq_identity.SUITE_ID:
         bundle = dict(pubs)
         if "signature" not in bundle:
@@ -464,11 +479,21 @@ async def websocket_endpoint(ws: WebSocket):
         if not keys:
             await ws.close(code=1008)
             return
+        nonce = first.get("nonce")
+        signature = first.get("signature")
+        if not isinstance(nonce, str) or not (16 <= len(nonce) <= MAX_AUTH_NONCE_CHARS):
+            await ws.close(code=1008)
+            return
+        if not isinstance(signature, str) or not (
+            20 <= len(signature) <= MAX_AUTH_SIGNATURE_B64
+        ):
+            await ws.close(code=1008)
+            return
         if not _verify_relay_auth(
             username,
             first.get("timestamp"),
-            first.get("nonce"),
-            first.get("signature"),
+            nonce,
+            signature,
             keys,
             "ws",
         ):

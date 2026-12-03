@@ -31,3 +31,4 @@ jobs:
         python3 tests/test_pq_identity.py
         python3 tests/test_pq_auth.py
         python3 tests/test_pq_relay.py
+        python3 tests/test_relay_bounds.py
