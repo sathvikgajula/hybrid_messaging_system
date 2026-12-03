@@ -29,3 +29,15 @@ Command: `SEALED_BENCH_OUT=... python3 benchmark.py`
 | AES-256-GCM 1 KiB roundtrip | ~0.088 | |
 
 Limitations: single host; no end-to-end relay/GUI numbers yet; educational Rabin timing is not a security endorsement.
+
+## PQ vs classical seal microbench — 2026-12-03 (M08 seed)
+
+Local CPU only on the migration host (`arm64`, Python 3.12, `cryptography==51.0.0`). **Not** a release gate. Classical path here used **RSA-1024 test keys** (faster than production RSA-2048); do not treat the classical column as the hardened baseline above.
+
+| Operation | n | mean ms | p95 ms | max ms |
+|---|---|---|---|---|
+| Classical RSA-1024 hybrid seal, 1 KiB | 25 | 11.358 | 12.635 | 14.117 |
+| `sealed-pq-v1` seal, 1 KiB | 25 | 1.233 | 3.950 | 10.288 |
+| PQ pairwise fan-out N=8 seals | 10 | 4.892 | 6.455 | 7.756 |
+
+Notes: PQ seal is ML-KEM-768 encaps + AES-GCM + ML-DSA-65 sign. Fan-out is eight independent seals (current group design). Re-run against RSA-2048 before comparing to `PERFORMANCE_BUDGETS.md` DM seal budget.
