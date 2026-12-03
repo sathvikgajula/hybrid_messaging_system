@@ -26,11 +26,13 @@ Status values: `pending` | `ready` | `in_progress` | `in_review` | `blocked` | `
 | ID | Title | Status | Deps |
 |---|---|---|---|
 | PQC-M02-01 | ADR: select PQ library (`cryptography` ≥48 evaluation) | completed (local) | M01-06 |
-| PQC-M03-01 | Introduce crypto backend abstraction (KEM/SIG/AEAD/KDF/suites) | in_progress (#9) | M02-01 |
+| PQC-M03-01 | Introduce crypto backend abstraction (KEM/SIG/AEAD/KDF/suites) | completed (#9, PR #11) | M02-01 |
 
-## M04+ 
+## M04+
 
-Additional issues created after M02/M03 land; do not speculate dozens of empty issues yet.
+| ID | Title | Status | Deps |
+|---|---|---|---|
+| PQC-M04-01 | Versioned sealed-pq-v1 message envelope | in_progress (#12) | M03 |
 
 ### Issue template fields (for GitHub sync)
 
