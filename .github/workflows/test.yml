@@ -34,3 +34,4 @@ jobs:
         python3 tests/test_relay_bounds.py
         python3 tests/test_pq_client.py
         python3 tests/test_pq_xftp_offer.py
+        python3 tests/test_pq_adversarial.py

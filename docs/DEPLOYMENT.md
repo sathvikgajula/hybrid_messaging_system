@@ -17,8 +17,10 @@ python3 main.py          # GUI → http://127.0.0.1:8000
 
 ## PQC notes
 
-- Upgrading OpenSSL on the Mac does not automatically enable PQ hybrid TLS in Caddy/Go stacks — verify negotiated groups separately (M12).
-- Native PQ libs must ship with PyInstaller builds (M15).
+- Upgrading OpenSSL on the Mac does not automatically enable PQ hybrid TLS in Caddy/Go stacks — verify negotiated groups separately (see ADR 0007 / M12).
+- Prefer documenting negotiated TLS groups after any Caddy upgrade; application `sealed-pq-v1` remains mandatory regardless of transport hybrid KEMs.
+- Native PQ libs must ship with PyInstaller builds (M15 / migration runbook).
+- Voice **media** remains DTLS-SRTP (classical); only signaling rides PQ envelopes (ADR 0006).
 
 ## Do not
 
