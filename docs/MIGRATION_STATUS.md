@@ -1,39 +1,39 @@
 # Migration status
 
 **Last updated:** 2026-12-03  
-**main tip (local):** `b65d2ad` (PR #16 / M05-01 merged)  
+**main tip:** `b65d2ad` (PR #16 / M05-01)  
 **Remote:** `https://github.com/sathvikgajula/hybrid_messaging_system.git`
 
-## Current stage
+## Verdict
 
-**M07 — GUI / CLI PQ activation** (stacked on M05-02 + M06 local branches)
+Core PQ path through **M07** is implemented and **pushed** on stacked branches. Further safe progress is **blocked** on opening/landing GitHub PRs: the agent sandbox denies `api.github.com` (CONNECT 403), so `gh pr create` / issue sync cannot run. `git push` to `github.com` works.
 
-## Active branches (pushed unless noted)
+## Stacked branches (open these as PRs)
 
-| Branch | Tip | Purpose | PR |
+| Order | Branch | Tip | Closes / covers |
 |---|---|---|---|
-| `pqc/issue-15-pq-relay-auth` | `ca7e21c` | M05-02 PQ relay auth (#15) | **Blocked** — open manually: https://github.com/sathvikgajula/hybrid_messaging_system/compare/main...pqc/issue-15-pq-relay-auth?expand=1 |
-| `pqc/issue-m06-relay-bounds` | `4bc0389` | M06-01 wire-size caps | Stacked on #15; open after #15 or as stacked PR |
-| `pqc/issue-m07-gui-pq-activation` | (this work) | M07-01 GUI PQ default | Stacked on M06 |
+| 1 | `pqc/issue-15-pq-relay-auth` | `ca7e21c` | #15 M05-02 PQ relay auth |
+| 2 | `pqc/issue-m06-relay-bounds` | `4bc0389` | M06-01 DoS wire bounds |
+| 3 | `pqc/issue-m07-gui-pq-activation` | `43e3f0e` | M07-01 GUI PQ default + fan-out microbench notes |
+
+**Preferred:** one PR from `pqc/issue-m07-gui-pq-activation` → `main` (includes #15+#06+#07), or three sequential PRs.
+
+Compare links:
+
+- https://github.com/sathvikgajula/hybrid_messaging_system/compare/main...pqc/issue-15-pq-relay-auth?expand=1
+- https://github.com/sathvikgajula/hybrid_messaging_system/compare/main...pqc/issue-m06-relay-bounds?expand=1
+- https://github.com/sathvikgajula/hybrid_messaging_system/compare/main...pqc/issue-m07-gui-pq-activation?expand=1
 
 ## Merged on main
 
-- PR #10 (M00–M02), #11 (M03), #13 (M04), #16 (M05-01)
+PR #10, #11, #13, #16 (through M05-01).
 
-## Exact next action
+## Remaining after PRs land
 
-1. **Unblock GitHub API** (`gh auth login` + agent `full_network`/`all`) or open PRs manually from compare links.
-2. Land #15 → M06 → M07 in order (or one stacked PR from M07 tip onto main).
-3. Remaining roadmap: M08 groups fan-out measure, M09 XFTP PQ, M10 FS/PCS, M11–M15.
+M08 formalize fan-out gates · M09 XFTP PQ · M10 FS/PCS · M11–M15 (voice, TLS, verification, perf, release).
 
-## Blockers
+## Unblock checklist
 
-- Agent sandbox CONNECT to `api.github.com` → 403 (git push to `github.com` works).
-- `gh` keyring token invalid; git credential PAT pushes only.
-- Computer Use for browser PR creation Auto-review–gated as out of workflow scope.
-
-## Local evidence (M07)
-
-- `pq_client.py` — serialize/auth/seal/open; cross-suite refuse
-- `client_gui.py` — PQ signup default, dual auth/send/ingest
-- Tests: `tests/test_pq_client.py`
+1. `gh auth login -h github.com` (keyring token currently invalid for API).
+2. Grant agent shell `full_network` / `all` (sandbox currently strips elevated network).
+3. Open/merge PRs; confirm CI green; do not bypass reviews.
