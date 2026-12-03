@@ -9,7 +9,7 @@
 | Location | Algorithm | Parameters | Purpose | Quantum notes | Proposed replacement |
 |---|---|---|---|---|---|
 | `rsa_utils.generate_rsa_keys` | RSA keygen | Default 2048; floor 1024 | Identity + wrap + sign | Shor | ML-DSA-65 identity; ML-KEM-768 encap key |
-| `rsa_utils.rsa_encrypt/decrypt` | RSA-OAEP | **Default hash SHA-1** (PyCryptodome when `hashAlgo` omitted) | Wrap AES-256 key | Shor | ML-KEM-768 + HKDF |
+| `rsa_utils.rsa_encrypt/decrypt` | RSA-OAEP | **SHA-256** explicit (`PQC-M01-04`) | Wrap AES-256 key | Shor | ML-KEM-768 + HKDF |
 | `rsa_utils.sign/verify` | RSA PKCS#1 v1.5 + SHA-256 | Same RSA key | Envelope, identity, auth | Shor | ML-DSA-65 |
 | `elgamal_utils.*` | Schnorr-group ElGamal | Default **512-bit** `p` | AES key wrap (CLI/tests) | Broken classically | Educational isolation only |
 | `rabin_utils.*` | Textbook Rabin | 512-bit primes → ~1024-bit `n`; raw `m²` | AES key wrap (CLI/tests) | Short-message square leak | Educational isolation only |

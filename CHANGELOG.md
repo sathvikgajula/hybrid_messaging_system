@@ -14,3 +14,4 @@
 - Keyfiles are written atomically (`tempfile` + `fsync` + `os.replace`); KDF iteration counts are bounded before PBKDF2 runs (`PQC-M01-02`).
 - Relay authentication signatures are purpose-bound (`sealed-auth-v1|<purpose>|...`) so inbox/ICE/XFTP/WS auths are not interchangeable (`PQC-M01-01`). **Breaking:** old clients cannot authenticate to a new relay.
 - Networked relay and GUI accept only operational scheme `rsa`; ElGamal/Rabin remain for local educational use (`PQC-M01-03`).
+- RSA-OAEP key wrap now uses SHA-256 explicitly instead of PyCryptodome’s SHA-1 default (`PQC-M01-04`). **Breaking:** envelopes wrapped before this change will not decrypt.

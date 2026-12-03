@@ -1,6 +1,7 @@
 import sys
 import os
 import json
+import base64
 import tempfile
 import time
 import unittest
@@ -201,6 +202,25 @@ class TestProtocol(unittest.TestCase):
             protocol.admit_call_participants("gina", names),
             ["gina", "alice", "bob", "carol", "dave", "erin"],
         )
+
+
+class TestRsaOaep(unittest.TestCase):
+    def test_oaep_uses_sha256_not_sha1_default(self):
+        from Crypto.Cipher import PKCS1_OAEP
+        from Crypto.PublicKey import RSA
+        from Crypto.Hash import SHA1
+        from Crypto.Random import get_random_bytes
+        from aes_utils import AES_KEY_LEN
+        import rsa_utils
+
+        priv, pub = rsa_utils.generate_rsa_keys(1024)
+        aes_key = get_random_bytes(AES_KEY_LEN)
+        wrapped = rsa_utils.rsa_encrypt(aes_key, pub)
+        self.assertEqual(rsa_utils.rsa_decrypt(wrapped, priv), aes_key)
+        # Ciphertexts produced with SHA-256 OAEP must not open under SHA-1 OAEP.
+        key = RSA.import_key(priv)
+        with self.assertRaises(ValueError):
+            PKCS1_OAEP.new(key, hashAlgo=SHA1).decrypt(base64.b64decode(wrapped))
 
 
 class TestKeyfile(unittest.TestCase):

@@ -10,7 +10,7 @@ Severity reflects operational impact on the networked GUI/relay path unless note
 |---|---|---|---|
 | S-01 | Textbook Rabin wrap of short AES key (educational path) | Critical if enabled | Confirmed; relay/GUI reject educational schemes (`PQC-M01-03`); local demos only |
 | S-02 | ElGamal 512-bit modulus + malleable encoding | High if enabled | Confirmed; same fail-closed allowlist (`PQC-M01-03`) |
-| S-03 | RSA-OAEP uses SHA-1 default | Medium | Confirmed |
+| S-03 | RSA-OAEP uses SHA-1 default | Medium | Fixed locally in `PQC-M01-04` (explicit SHA-256); old wraps incompatible |
 | S-04 | Same RSA key for encrypt + sign | High (design) | Confirmed; address in M05/PQ |
 | S-05 | RSA PKCS#1 v1.5 signatures | Medium | Confirmed |
 | S-06 | Safety number truncated to 64 bits | Medium | Confirmed |
