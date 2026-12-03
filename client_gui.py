@@ -766,8 +766,18 @@ class Messenger:
             self._emit({"type": "ready"})
             return {"ok": True}
         # group: fan-out 1:1 envelopes; relay never sees a group object
+        if chat.get("left"):
+            return {"ok": False, "error": "You are no longer a member of this group"}
         members = [m for m in chat["members"] if m != self.username]
-        packed = protocol.pack_group(chat["group_id"], chat["title"], chat["members"], text, event="message")
+        epoch = int(chat.get("membership_epoch") or 1)
+        packed = protocol.pack_group(
+            chat["group_id"],
+            chat["title"],
+            chat["members"],
+            text,
+            event="message",
+            membership_epoch=epoch,
+        )
         for member in members:
             result = self._send_envelope(member, packed, scheme)
             if not result.get("ok"):
@@ -802,6 +812,8 @@ class Messenger:
             if not result.get("ok"):
                 return result
         else:
+            if chat.get("left"):
+                return {"ok": False, "error": "You are no longer a member of this group"}
             members = [m for m in chat["members"] if m != self.username]
             packed = protocol.pack_group(
                 chat["group_id"],
@@ -810,6 +822,7 @@ class Messenger:
                 fields["name"],
                 event="file",
                 file={"name": name, "data": data, "mime": mime},
+                membership_epoch=int(chat.get("membership_epoch") or 1),
             )
             for member in members:
                 result = self._send_envelope(member, packed, scheme)
@@ -1478,8 +1491,11 @@ class Messenger:
                 return {"ok": False, "error": f"@{u}: {looked.get('error')}"}
             pubs_ok.append(u)
         group_id = protocol.new_group_id()
+        epoch = 1
         try:
-            packed = protocol.pack_group(group_id, title, members, "", event="invite")
+            packed = protocol.pack_group(
+                group_id, title, members, "", event="invite", membership_epoch=epoch
+            )
         except ValueError as e:
             return {"ok": False, "error": str(e)}
         cid = f"grp:{group_id}"
@@ -1489,6 +1505,7 @@ class Messenger:
                 "group_id": group_id,
                 "title": (title or "Group").strip()[:40] or "Group",
                 "members": members,
+                "membership_epoch": epoch,
                 "creator": self.username,
                 "messages": [],
                 "updated": time.time(),
@@ -1512,6 +1529,8 @@ class Messenger:
         chat = self.state["chats"][chat_id]
         if chat["type"] != "group":
             return {"ok": False, "error": "Invites are for groups only"}
+        if chat.get("left"):
+            return {"ok": False, "error": "You are no longer a member of this group"}
         if chat.get("creator") != self.username:
             return {"ok": False, "error": "Only the group creator can invite"}
         raw = [u.strip() for u in (usernames or "").replace(",", " ").split() if u.strip()]
@@ -1529,9 +1548,14 @@ class Messenger:
             looked = self.lookup(u)
             if not looked.get("ok"):
                 return {"ok": False, "error": f"@{u}: {looked.get('error')}"}
+        epoch = int(chat.get("membership_epoch") or 1) + 1
         try:
-            packed_invite = protocol.pack_group(chat["group_id"], chat["title"], members, "", event="invite")
-            packed_update = protocol.pack_group(chat["group_id"], chat["title"], members, "", event="update")
+            packed_invite = protocol.pack_group(
+                chat["group_id"], chat["title"], members, "", event="invite", membership_epoch=epoch
+            )
+            packed_update = protocol.pack_group(
+                chat["group_id"], chat["title"], members, "", event="update", membership_epoch=epoch
+            )
         except ValueError as e:
             return {"ok": False, "error": str(e)}
         existing = [m for m in chat["members"] if m != self.username]
@@ -1544,11 +1568,65 @@ class Messenger:
             if not result.get("ok"):
                 return {"ok": False, "error": f"Could not update @{u}: {result.get('error')}"}
         chat["members"] = members
+        chat["membership_epoch"] = epoch
         names = ", ".join("@" + u for u in newcomers)
         self._append_local(chat_id, self.username, "Invited " + names + ".", self._suite_label())
         self._persist()
         self._emit({"type": "ready"})
-        return {"ok": True, "id": chat_id, "members": members}
+        return {"ok": True, "id": chat_id, "members": members, "membership_epoch": epoch}
+
+    def remove_from_group(self, usernames):
+        """Creator-only membership removal; advances membership_epoch (COR-10)."""
+        if not self.username:
+            return {"ok": False, "error": "Not signed in"}
+        chat_id = self.active_chat
+        if not chat_id or chat_id not in self.state.get("chats", {}):
+            return {"ok": False, "error": "Open a group first"}
+        chat = self.state["chats"][chat_id]
+        if chat["type"] != "group":
+            return {"ok": False, "error": "Removals are for groups only"}
+        if chat.get("creator") != self.username:
+            return {"ok": False, "error": "Only the group creator can remove members"}
+        raw = [u.strip() for u in (usernames or "").replace(",", " ").split() if u.strip()]
+        try:
+            victims = [protocol.normalize_username(u) for u in raw]
+        except ValueError as e:
+            return {"ok": False, "error": str(e)}
+        victims = [
+            u
+            for u in dict.fromkeys(victims)
+            if u in chat["members"] and u != self.username
+        ]
+        if not victims:
+            return {"ok": False, "error": "Name members to remove (not yourself)"}
+        members = [m for m in chat["members"] if m not in victims]
+        if len(members) < 1:
+            return {"ok": False, "error": "Refusing to empty the group"}
+        epoch = int(chat.get("membership_epoch") or 1) + 1
+        try:
+            packed_update = protocol.pack_group(
+                chat["group_id"],
+                chat["title"],
+                members,
+                "",
+                event="update",
+                membership_epoch=epoch,
+            )
+        except ValueError as e:
+            return {"ok": False, "error": str(e)}
+        # Notify remaining members and removed users (so they mark left).
+        notify = [m for m in chat["members"] if m != self.username]
+        for u in notify:
+            result = self._send_envelope(u, packed_update, self._suite_label())
+            if not result.get("ok"):
+                return {"ok": False, "error": f"Could not update @{u}: {result.get('error')}"}
+        chat["members"] = members
+        chat["membership_epoch"] = epoch
+        names = ", ".join("@" + u for u in victims)
+        self._append_local(chat_id, self.username, "Removed " + names + ".", self._suite_label())
+        self._persist()
+        self._emit({"type": "ready"})
+        return {"ok": True, "id": chat_id, "members": members, "membership_epoch": epoch}
 
     def _append_local(self, chat_id, sender, text, scheme, extra=None):
         chat = self.state["chats"][chat_id]
@@ -1833,9 +1911,31 @@ class Messenger:
         cid = f"grp:{gid}"
         chats = self.state.setdefault("chats", {})
         packet_members = inner["members"]
+        packet_epoch = int(inner.get("membership_epoch") or 1)
+        event = inner.get("event")
+        # Removal notice: creator update that omits the local user.
+        if (
+            cid in chats
+            and event == "update"
+            and self.username not in packet_members
+            and sender == chats[cid].get("creator")
+            and sender in (chats[cid].get("members") or [])
+        ):
+            chat = chats[cid]
+            local_epoch = int(chat.get("membership_epoch") or 1)
+            if packet_epoch > local_epoch:
+                chat["membership_epoch"] = packet_epoch
+                chat["members"] = list(packet_members)
+                chat["left"] = True
+                self._append_local(
+                    cid,
+                    sender,
+                    "You were removed from this group. Future messages will be ignored.",
+                    scheme,
+                )
+            return
         if self.username not in packet_members or sender not in packet_members:
             return
-        event = inner.get("event")
         if cid not in chats:
             if event != "invite":
                 return
@@ -1844,6 +1944,7 @@ class Messenger:
                 "group_id": gid,
                 "title": inner["title"],
                 "members": packet_members,
+                "membership_epoch": packet_epoch,
                 "creator": sender,
                 "messages": [],
                 "updated": time.time(),
@@ -1858,13 +1959,22 @@ class Messenger:
                 )
             return
         chat = chats[cid]
+        if chat.get("left"):
+            return
         if sender not in chat["members"]:
             return
+        local_epoch = int(chat.get("membership_epoch") or 1)
         creator = chat.get("creator")
         if event in ("invite", "update"):
-            if creator and sender == creator:
+            if creator and sender == creator and packet_epoch > local_epoch:
                 chat["members"] = packet_members
                 chat["title"] = inner["title"]
+                chat["membership_epoch"] = packet_epoch
+            return
+        # Content events must bind to the current membership epoch.
+        if packet_epoch != local_epoch:
+            return
+        if self.username not in chat["members"] or sender not in chat["members"]:
             return
         if event == "file" and inner.get("file"):
             self._handle_file(cid, sender, scheme, inner["file"])
@@ -1956,6 +2066,9 @@ class JsBridge:
 
     def invite_to_group(self, usernames):
         return self.m.invite_to_group(usernames)
+
+    def remove_from_group(self, usernames):
+        return self.m.remove_from_group(usernames)
 
     def confirm_key(self, username):
         return self.m.confirm_key(username)

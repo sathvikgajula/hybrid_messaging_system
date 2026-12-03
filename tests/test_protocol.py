@@ -547,13 +547,14 @@ class TestGroupRoster(unittest.TestCase):
         self.m.username = "alice"
         self.m.state = {"tofu": {}, "chats": {}, "seen": []}
 
-    def _group(self, gid, members, creator="alice"):
+    def _group(self, gid, members, creator="alice", epoch=1):
         cid = f"grp:{gid}"
         self.m.state["chats"][cid] = {
             "type": "group",
             "group_id": gid,
             "title": "G",
             "members": members,
+            "membership_epoch": epoch,
             "creator": creator,
             "messages": [],
             "updated": 0,
@@ -569,6 +570,7 @@ class TestGroupRoster(unittest.TestCase):
             "group_id": gid,
             "title": "G",
             "members": ["alice", "mallory", "eve"],
+            "membership_epoch": 2,
             "text": "",
         }
         self.m._ingest_group("mallory", inner, "rsa")
@@ -583,10 +585,12 @@ class TestGroupRoster(unittest.TestCase):
             "group_id": gid,
             "title": "G",
             "members": ["alice", "mallory", "eve"],
+            "membership_epoch": 2,
             "text": "",
         }
         self.m._ingest_group("alice", inner, "rsa")
         self.assertEqual(self.m.state["chats"][cid]["members"], ["alice", "mallory", "eve"])
+        self.assertEqual(self.m.state["chats"][cid]["membership_epoch"], 2)
 
     def test_only_creator_can_invite_to_existing_group(self):
         gid = protocol.new_group_id()

@@ -19,7 +19,7 @@ Maps original / corrective requirements to verified source state at main `78e779
 | Networked CLI PQ | COR-07 | shared `pq_client` | `client_app.py` | `test_cor_cli_pq` | regression | Interop soak with GUI | #40 | Partial |
 | No classical fallback | COR-08 | env override exists | `SEALED_DEFAULT_SUITE` | — | source | Remove after migrate | #41 | Incomplete |
 | Local persist perf | COR-09 | session-cached KDF | `keyfile.py`, `client_gui._persist` | `test_cor_persist_session` | unit | Dirty-flag / state split | #42 | Partial |
-| Groups security/scale | M08/COR-10 | pairwise fan-out | GUI group paths | limited | — | Membership auth + benches | #43 | Partial |
+| Groups security/scale | M08/COR-10 | pairwise fan-out + epoch | `protocol.pack_group`, `client_gui._ingest_group` | `test_cor_group_epoch` | unit | Scale benches | #43 | Partial |
 | XFTP complete | M09/COR-11 | chunked AES + PQ key | `xftp.py` | offer tests | unit | Capacity/integrity E2E | #44 | Partial |
 | Forward secrecy | M10/COR-12 | none in path | ADR 0005 | — | ADR only | Reviewed session | #45 | Designed |
 | Post-compromise | COR-13 | none | — | — | — | Depends #45 | #46 | Designed |

@@ -346,16 +346,36 @@ def pack_xftp(offer):
     return packed
 
 
-def pack_group(group_id, title, members, text, event="message", file=None, xftp=None):
+def pack_group(
+    group_id,
+    title,
+    members,
+    text,
+    event="message",
+    file=None,
+    xftp=None,
+    membership_epoch=1,
+):
     if event not in GROUP_EVENTS:
         raise ValueError("Invalid group event")
     if not valid_group_id(group_id):
         raise ValueError("Invalid group id")
     members = [normalize_username(m) for m in members]
-    if len(members) < 2 or len(members) > MAX_GROUP_MEMBERS:
+    # Removal updates may leave a singleton roster on the wire so remaining
+    # clients learn who was dropped; chat messages still require 2+ members.
+    if event in ("invite", "update"):
+        if len(members) < 1 or len(members) > MAX_GROUP_MEMBERS:
+            raise ValueError(f"Group roster must have 1–{MAX_GROUP_MEMBERS} members")
+    elif len(members) < 2 or len(members) > MAX_GROUP_MEMBERS:
         raise ValueError(f"Groups must have 2–{MAX_GROUP_MEMBERS} members")
     if len(set(members)) != len(members):
         raise ValueError("Duplicate group members")
+    try:
+        membership_epoch = int(membership_epoch)
+    except (TypeError, ValueError) as e:
+        raise ValueError("Invalid membership epoch") from e
+    if membership_epoch < 1 or membership_epoch > 2**31 - 1:
+        raise ValueError("Invalid membership epoch")
     title = (title or "Group").strip()[:40]
     if not title:
         title = "Group"
@@ -366,6 +386,7 @@ def pack_group(group_id, title, members, text, event="message", file=None, xftp=
         "group_id": group_id,
         "title": title,
         "members": members,
+        "membership_epoch": membership_epoch,
         "text": text or "",
     }
     if file is not None:
@@ -520,12 +541,29 @@ def parse_inner(plaintext):
             return None
         if not isinstance(data.get("text", ""), str):
             return None
+        raw_epoch = data.get("membership_epoch", 1)
+        if type(raw_epoch) is bool:
+            return None
+        try:
+            membership_epoch = int(raw_epoch)
+        except (TypeError, ValueError):
+            return None
+        if membership_epoch < 1:
+            return None
+        if event in ("invite", "update"):
+            if not (1 <= len(members) <= MAX_GROUP_MEMBERS):
+                return None
+        elif not (2 <= len(members) <= MAX_GROUP_MEMBERS):
+            return None
+        if len(set(members)) != len(members):
+            return None
         out = {
             "kind": "group",
             "event": event,
             "group_id": group_id,
             "title": str(data.get("title") or "Group")[:40],
             "members": members,
+            "membership_epoch": membership_epoch,
             "text": data.get("text") or "",
         }
         if event == "file":

@@ -2,8 +2,9 @@
 
 **Last updated:** 2026-12-03  
 **Main:** `78e7797` (merge PR #31)  
-**Working branch:** `pqc/issue-40-cli-pq` (stacks Priority B on PR #54 base)  
-**Open PR:** [#54](https://github.com/sathvikgajula/hybrid_messaging_system/pull/54) (Priority A COR-00–05)  
+**Working branch:** `pqc/issue-43-group-membership-epoch`  
+**Open PRs:** [#54](https://github.com/sathvikgajula/hybrid_messaging_system/pull/54) COR-00–05 (**CI green**); [#55](https://github.com/sathvikgajula/hybrid_messaging_system/pull/55) COR-06/07/09 (**CI green**) — merge pending authorization  
+
 **Remote:** `https://github.com/sathvikgajula/hybrid_messaging_system.git`  
 **Corrective milestone:** [Corrective PQ migration (COR)](https://github.com/sathvikgajula/hybrid_messaging_system/milestone/17) (#33–#53)
 
@@ -57,7 +58,8 @@ Prior docs marked M00–M15 “complete.” Reality:
 | COR-07 | #40 | in_progress | Networked CLI uses `pq_client` / PQ default |
 | COR-08 | #41 | pending | Env override still exists; owner cutover after migrate soak |
 | COR-09 | #42 | in_progress | Session-cached PBKDF2 for routine `_persist` |
-| COR-10–11 | #43–#44 | pending | Groups / XFTP |
+| COR-10 | #43 | in_progress | Membership epoch + removal (this branch) |
+| COR-11 | #44 | pending | XFTP completeness |
 | COR-12–13 | #45–#46 | blocked/design | No reviewed session impl integrated |
 | COR-14 | #47 | blocked/design | No PQ media path |
 | COR-15 | #48 | designed | Staging/prod activation pending |
@@ -82,9 +84,9 @@ See [`docs/REQUIREMENTS_TRACEABILITY.md`](REQUIREMENTS_TRACEABILITY.md).
 
 ## Exact next action
 
-1. Land PR #54 (COR-00–05), then PR for COR-06/07 (`pqc/issue-40-cli-pq`).
-2. GUI account migrate UX; then COR-08 classical cutover when authorized.
-3. COR-09–11 next; keep COR-12–15 blocked/designed until reviewed implementations exist.
+1. Owner merge authorization for CI-green PRs #54 and #55.
+2. Land COR-10 group membership epoch PR; then COR-11 XFTP.
+3. Keep COR-12–15 blocked/designed until reviewed implementations exist; COR-08 cutover after migrate soak.
 
 ## Agent note
 
