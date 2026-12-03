@@ -1,38 +1,35 @@
 # Migration status
 
 **Last updated:** 2026-12-03  
-**Baseline commit:** `adfcd9e347729049d2989b9b95193d587b8a9b5d`  
-**main tip:** `b82ad80` (PR #10 merged)  
+**main tip:** `8be5bad` (PR #11 merged)  
 **Remote:** `https://github.com/sathvikgajula/hybrid_messaging_system.git`
 
 ## Current stage
 
-**M03 — Cryptographic primitives and backend abstraction**
+**M04 — Versioned PQ messaging protocol**
 
 ## Current issue
 
 | Field | Value |
 |---|---|
-| ID | `PQC-M03-01` |
-| GitHub | https://github.com/sathvikgajula/hybrid_messaging_system/issues/9 |
-| Branch | `pqc/issue-9-crypto-backend` |
-| PR | https://github.com/sathvikgajula/hybrid_messaging_system/pull/11 |
+| ID | `PQC-M04-01` |
+| GitHub | https://github.com/sathvikgajula/hybrid_messaging_system/issues/12 |
+| Branch | `pqc/issue-12-pq-envelope` |
+| PR | https://github.com/sathvikgajula/hybrid_messaging_system/pull/13 |
 | Status | in review / CI |
 
-## Completed
+## Merged
 
-| Issue | Result |
-|---|---|
-| #1–#8 | Merged in PR #10; milestones M00–M02 closed |
-| Labels | Migration labels created |
-| Milestones | M00–M15 created; M00–M02 closed |
+- PR #10 — M00–M02 (closes #1–#8)
+- PR #11 — M03 crypto_backend (closes #9)
 
 ## Exact next action
 
-1. Land PR #11 when CI green.
-2. Begin `PQC-M04-01` versioned PQ envelope protocol (new issue).
+1. Land PR #13 when CI green.
+2. M05 identity bundles with separate ML-DSA / ML-KEM keys.
+3. Then wire relay/GUI activation without downgrade.
 
 ## Notes
 
 - Production messaging still classical RSA (hardened).
-- `crypto_backend` inactive for GUI/relay until M04.
+- `pq_envelope.seal/open_envelope` ready for M05+ integration; not GUI default.
