@@ -1,7 +1,7 @@
 # Cryptographic protocol specification
 
-**Status:** `sealed-pq-v1` envelope implemented in `pq_envelope.py` (M04).  
-**Operational default:** Networked GUI/relay still use hardened classical RSA until explicitly switched (M05–M07).  
+**Status:** `sealed-pq-v1` envelope + PQ identity + PQ relay auth implemented (M04–M05-02).  
+**Operational default:** Networked GUI still uses hardened classical RSA until M07 activation; relay accepts dual classical RSA and PQ identities without cross-suite downgrade.  
 **Access date for standards:** 2026-12-03
 
 ## Suite allowlist
@@ -86,7 +86,7 @@ sealed-pq-v1|v1|<sender>|<recipient>|<timestamp>|<msg_nonce>|<b64(kem_ct)>|<b64(
 |---|---|
 | Chat / file inner payloads | `chat-message` |
 | Identity bundle | `identity-bundle` |
-| Auth (PQ relay auth — follow-on) | `auth/<purpose>` |
+| Relay auth (PQ) | `auth/<purpose>` where purpose ∈ {inbox, ice, xftp-create, ws} |
 
 ## PQ identity bundles (`pq_identity.py`, M05)
 
@@ -110,7 +110,39 @@ Fingerprint: full SHA-256 hex over `{v,suite,key_id,sig_public,kem_public}`.
 
 Self-signature proves key possession only — TOFU / out-of-band verification still required for first contact.
 
-Relay inbox/ICE auth remains classical RSA until a dedicated PQ auth issue lands; do not claim PQ-authenticated relay control plane yet.
+## PQ relay authentication (`pq_auth.py`, M05-02 / #15)
+
+Distinct from classical `sealed-auth-v1` (RSA). Suite is selected by the **stored identity** on the relay — never by client assertion alone.
+
+### Auth payload fields
+
+| Field | Type | Description |
+|---|---|---|
+| `username` | str | Normalized |
+| `timestamp` | int | Unix seconds |
+| `nonce` | str | 16–128 hex chars |
+| `signature` | str | Base64 ML-DSA-65 signature |
+| `purpose` | str | Client hint only; relay binds purpose by endpoint |
+| `suite` | str | `sealed-pq-v1` |
+| `auth` | str | `sealed-pq-auth-v1` |
+
+### Transcript / context
+
+```text
+sealed-pq-auth-v1|sealed-pq-v1|<purpose>|<username>|<timestamp>|<nonce>
+```
+
+ML-DSA context: `auth/<purpose>`.
+
+### Fail-closed rules
+
+- PQ identity → must authenticate with ML-DSA (`pq_auth`); classical RSA auth rejected.
+- Classical RSA identity → must authenticate with `sealed-auth-v1`; PQ auth rejected.
+- PQ sender → must send `sealed-pq-v1` envelopes (`pq_envelope.verify_send_envelope`); classical envelopes rejected.
+- Classical sender → cannot send `sealed-pq-v1` envelopes.
+- Relay verifies ML-DSA on send without decapsulating (untrusted relay).
+
+GUI activation of PQ identities remains M07.
 
 ## Educational classical schemes
 

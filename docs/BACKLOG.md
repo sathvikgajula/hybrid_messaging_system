@@ -32,7 +32,11 @@ Status values: `pending` | `ready` | `in_progress` | `in_review` | `blocked` | `
 
 | ID | Title | Status | Deps |
 |---|---|---|---|
-| PQC-M04-01 | Versioned sealed-pq-v1 message envelope | in_progress (#12) | M03 |
+| PQC-M04-01 | Versioned sealed-pq-v1 message envelope | completed (#12, PR #13) | M03 |
+| PQC-M05-01 | PQ identity bundles (separate SIG/KEM) | completed (#14, PR #16) | M04 |
+| PQC-M05-02 | PQ domain-separated relay auth (ML-DSA) | local complete (#15); PR blocked on gh auth | M05-01 |
+| PQC-M06-01 | Relay/API DoS bounds for PQ key/envelope sizes | ready (create GH issue when auth works) | M05-02 |
+| PQC-M07-01 | GUI/CLI PQ suite activation (no algo picker downgrade) | pending | M05-02 |
 
 ### Issue template fields (for GitHub sync)
 
