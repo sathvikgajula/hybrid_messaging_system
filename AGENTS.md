@@ -32,18 +32,30 @@ Sensitive exploit details belong under gitignored `private/` (never commit). Pub
 - Prefer reviewed libraries: evaluate `cryptography` (pyca) ≥ 48.0.0 for ML-KEM/ML-DSA on wheels with OpenSSL ≥ 3.5; treat liboqs as experimental unless upstream guidance changes.
 - Prefer ML-KEM-768 + ML-DSA-65 for the initial operational profile unless measured evidence justifies otherwise.
 
-## GitHub blocker
+## Completion honesty (corrective)
 
-If `gh auth status` fails, continue local analysis, docs, branches, commits, and tests. Record remote sync as blocked in `docs/MIGRATION_STATUS.md`. Never claim issues/PRs were created or merged without verification.
+- Taxonomy: Designed / Implemented / Integrated / Tested / Benchmarked / Verified / Blocked / Deferred / **Complete** — see `docs/MIGRATION_STATUS.md`.
+- An ADR, utility module, unit test, microbenchmark, green CI run, merged PR, or closed issue alone does **not** make a requirement Complete.
+- Do not mark required features Deferred without explicit owner authorization.
+- Do not declare “migration complete” while open COR issues (#33–#53) for mandatory gaps remain unmet.
+- Prefer implementation + evidence over additional roadmaps. Keep `docs/MIGRATION_STATUS.md` and `docs/REQUIREMENTS_TRACEABILITY.md` synchronized with checkout reality.
+
+## Corrective backlog
+
+GitHub milestone **Corrective PQ migration (COR)** (#33–#53). Priority: A correctness/security (COR-00–05) → B operational migration (COR-06–11) → C advanced PQ (COR-12–15) → D verification (COR-16–20). Continue autonomously through safely actionable work; record genuine blockers only.
+
+## GitHub access
+
+If `gh auth status` fails in the parent sandbox, retry with `required_permissions: ["all"]` and `env -u GH_TOKEN` (inherited `GH_TOKEN` can override keyring). Continue local engineering if API access is temporarily unavailable; never fabricate issue/PR results.
 
 ## Execution loop
 
 1. Read this file and `docs/MIGRATION_STATUS.md`.
 2. Reconcile GitHub state when authenticated.
-3. Take the next dependency-ready backlog item.
-4. Work on an isolated branch `pqc/issue-<id>-slug`.
+3. Take the next dependency-ready COR / backlog item.
+4. Work on an isolated branch `pqc/cor-*` or `pqc/issue-<id>-slug`.
 5. Implement → test → document → commit → PR when possible → merge when authorized.
-6. Update status and continue.
+6. Close issues only when acceptance criteria are evidenced; update status and continue.
 
 ## Baseline commit
 

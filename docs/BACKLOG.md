@@ -4,6 +4,34 @@ Sync to GitHub issues when `gh auth` works. Search before creating duplicates.
 
 Status values: `pending` | `ready` | `in_progress` | `in_review` | `blocked` | `completed`
 
+## Corrective COR (GitHub milestone #17)
+
+Historical M00–M15 rows below remain for audit trail. **Active work is COR-00–COR-20** → issues **#33–#53**. M10–M15 “completed” entries mean design/docs/partial code only where noted in `docs/MIGRATION_STATUS.md` — not full acceptance.
+
+| ID | GH | Title | Status | Deps |
+|---|---|---|---|---|
+| COR-00 | #33 | Correct migration status / acceptance taxonomy | in_progress | — |
+| COR-01 | #34 | Strict protocol parsing / serialization | in_progress | COR-00 |
+| COR-02 | #35 | Relay suite + identity policy | in_progress | COR-01 |
+| COR-03 | #36 | Offline delivery / freshness separation | in_progress | COR-01 |
+| COR-04 | #37 | Durable replay + delivery acks | ready | COR-03 |
+| COR-05 | #38 | Identity verification + pinned key confirm | ready | COR-02 |
+| COR-06 | #39 | Classical→PQ account migration | pending | COR-05 |
+| COR-07 | #40 | Networked CLI PQ | pending | COR-02, COR-06 |
+| COR-08 | #41 | Eliminate operational classical fallback | pending | COR-06, COR-07 |
+| COR-09 | #42 | Encrypted local persistence performance | pending | — |
+| COR-10 | #43 | Group messaging security + scale | pending | COR-02, COR-04 |
+| COR-11 | #44 | Attachments / XFTP completeness | pending | COR-04 |
+| COR-12 | #45 | PQ session / forward secrecy | blocked/design | COR-04 |
+| COR-13 | #46 | Post-compromise security / ratchet | blocked/design | COR-12 |
+| COR-14 | #47 | PQ voice media | blocked/design | COR-12 |
+| COR-15 | #48 | Hybrid PQ TLS verification | designed | — |
+| COR-16 | #49 | End-to-end application benchmarks | pending | COR-01+ |
+| COR-17 | #50 | Profiling / capacity / optimization | pending | COR-16 |
+| COR-18 | #51 | Security verification / fuzz / review | pending | COR-01–05 |
+| COR-19 | #52 | Packaging / cross-platform / migration | pending | COR-06 |
+| COR-20 | #53 | Final acceptance / release readiness | pending | all |
+
 ## M00
 
 | ID | Title | Status | Deps |

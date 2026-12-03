@@ -1,27 +1,86 @@
 # Migration status
 
 **Last updated:** 2026-12-03  
-**Main:** `b7ff9c8` (merge PR #30)  
-**Remote:** `https://github.com/sathvikgajula/hybrid_messaging_system.git`
+**Main:** `78e7797` (merge PR #31)  
+**Working branch:** `pqc/cor-priority-a-offline-suite-parse`  
+**Remote:** `https://github.com/sathvikgajula/hybrid_messaging_system.git`  
+**Corrective milestone:** [Corrective PQ migration (COR)](https://github.com/sathvikgajula/hybrid_messaging_system/milestone/17) (#33–#53)
 
-## Current stage
+## Completion taxonomy (mandatory)
 
-**M00–M15 roadmap complete** at the shipped operational-doc/test level for this repository (PR #10–#17, #21–#23, #29, #30; issues #24–#28 closed).
+| Status | Meaning |
+|---|---|
+| Designed | Architecture/spec/ADR exists |
+| Implemented | Operational code exists |
+| Integrated | Application uses the implementation |
+| Tested | Relevant tests executed successfully |
+| Benchmarked | Relevant workloads measured |
+| Verified | Acceptance criteria supported by evidence |
+| Blocked | Unresolved dependency prevents completion |
+| Deferred | Owner explicitly approved postponement |
+| **Complete** | All applicable acceptance criteria satisfied |
 
-## Merged on main
+An ADR is not an implementation. A merged PR / closed issue is not proof that milestone objectives are met.
 
-PR #10–#17 (through M07), #21–#23 (M08–M10 + docs), #29 (opened #24–#28), **#30** (M11–M15 closeout: ADRs 0006/0007, `test_pq_adversarial.py`, runbook, benchmark/compatibility notes).
+## Honest reassessment of M00–M15
 
-## Out of scope / not implemented (honest)
+Prior docs marked M00–M15 “complete.” Reality:
 
-- **Forward secrecy / PCS ratchet** — design spike only (M10); not in message path.
-- **SFrame / PQ media encryption** — ADR 0006 documents signaling; no PQ media layer.
-- **Live hybrid TLS deploy** — ADR 0007 documents Caddy/options; repo does not ship enabled hybrid TLS in production configs.
+| Milestone | Honest status | Evidence / gap |
+|---|---|---|
+| M00–M02 | **Complete** (audit, classical remediations, library ADR) | PR #10 |
+| M03–M05 | **Complete** (crypto backend, envelope, identities, PQ auth) | PR #11/#13/#16/#17 |
+| M06–M07 | **Mostly complete** (bounds, GUI PQ default) | CLI still classical (`client_app.py`) → COR-07 |
+| M08 groups | **Partial** | Pairwise fan-out exists; security/scalability incomplete → COR-10 |
+| M09 XFTP | **Partial** | PQ file-key in envelope tested; full transfer/security incomplete → COR-11 |
+| M10 FS/PCS | **Designed only** | ADR/spike; not in message path → COR-12/#13 |
+| M11 voice media | **Partial** | PQ signaling; **no** PQ media → COR-14 |
+| M12 hybrid TLS | **Designed only** | ADR 0007; not verified deployed → COR-15 |
+| M13 security verify | **Partial** | Adversarial unit tests; fuzz/review incomplete → COR-18 |
+| M14 performance | **Partial** | Microbenchmarks only; no E2E app harness → COR-16/#17 |
+| M15 release | **Partial** | Docs/runbook; account migration + packaging incomplete → COR-06/#19/#20 |
+
+**Do not claim “migration complete” or production-ready PQ while COR-12–15, COR-06–08, and COR-16–20 remain unmet.**
+
+## Corrective work (COR → GitHub)
+
+| COR | Issue | Status | Notes |
+|---|---|---|---|
+| COR-00 | #33 | in_progress | This status + traceability |
+| COR-01 | #34 | in_progress | Strict JSON + type checks; HTTP/WS ingress |
+| COR-02 | #35 | in_progress | Relay rejects PQ↔classical send mismatch |
+| COR-03 | #36 | in_progress | Separate `MESSAGE_MAX_AGE` from `AUTH_WINDOW` |
+| COR-04 | #37 | pending | In-memory replay; consume-before-ack |
+| COR-05 | #38 | pending | `confirm_key` re-fetches bundle |
+| COR-06 | #39 | pending | No classical→PQ account migration |
+| COR-07 | #40 | pending | `client_app.py` still RSA |
+| COR-08 | #41 | pending | `SEALED_DEFAULT_SUITE=rsa` still available |
+| COR-09–11 | #42–#44 | pending | Persistence / groups / XFTP |
+| COR-12–13 | #45–#46 | blocked/design | No reviewed session impl integrated |
+| COR-14 | #47 | blocked/design | No PQ media path |
+| COR-15 | #48 | designed | Staging/prod activation pending |
+| COR-16–20 | #49–#53 | pending | E2E benches, hardening, release |
+
+## Current Priority A implementation (this branch)
+
+**Files:** `protocol.py`, `pq_envelope.py`, `server.py`, `tests/test_cor_offline_and_suite.py`
+
+- Offline open uses `MESSAGE_MAX_AGE_SECONDS` (7d); submission still `AUTH_WINDOW_SECONDS` (300s).
+- Relay enforces sender/recipient suite consistency before queueing.
+- Duplicate JSON keys rejected via `protocol.strict_json_loads` on `/send` and WS frames; bool-as-int rejected for `v`/`timestamp`.
+
+**Tests:** `.venv-pqc/bin/python -m pytest tests/test_cor_offline_and_suite.py tests/test_pq_relay.py tests/test_pq_envelope.py`
+
+## Requirements traceability (summary)
+
+See [`docs/REQUIREMENTS_TRACEABILITY.md`](REQUIREMENTS_TRACEABILITY.md).
 
 ## Exact next action
 
-No open PQC migration milestones in `docs/BACKLOG.md`. Follow-ups are product/ops (enable hybrid TLS in deploy, implement FS/PCS or SFrame only with explicit authorization and new ADRs).
+1. Finish Priority A tests/docs → commit → PR for COR-01/02/03 (#34–#36).
+2. Then COR-04 (#37) durable ack/replay, COR-05 (#38) pinned confirm.
+3. Continue Priority B (COR-06–11) without waiting on blocked FS/media/TLS.
 
 ## Agent note
 
-Parent Cursor Shell is sandboxed for `api.github.com`. Use `required_permissions: ["all"]` with `unset GH_TOKEN`, or a subagent that does, for `gh`.
+Use `required_permissions: ["all"]` and `env -u GH_TOKEN` for `gh`. Parent sandboxed Shell may report Forbidden even when keyring auth works in an unsandboxed subagent.

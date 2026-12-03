@@ -309,7 +309,17 @@ def _accept_envelope(sender, recipient, payload):
     if len(raw) > MAX_ENVELOPE_BYTES:
         raise HTTPException(status_code=400, detail="Envelope too large")
 
-    if pq_auth.is_pq_public_keys(sender_keys):
+    recipient_keys = database.get_public_keys(recipient)
+    # Enforce sender∩recipient suite policy on the relay (COR-02), not only GUI.
+    sender_pq = pq_auth.is_pq_public_keys(sender_keys)
+    recipient_pq = pq_auth.is_pq_public_keys(recipient_keys)
+
+    if sender_pq:
+        if not recipient_pq:
+            raise HTTPException(
+                status_code=400,
+                detail="PQ sender cannot deliver to classical recipient",
+            )
         if not isinstance(payload, dict) or payload.get("suite") != pq_envelope.SUITE_ID:
             raise HTTPException(status_code=400, detail="PQ identity requires sealed-pq-v1 envelope")
         ok, reason = pq_envelope.verify_send_envelope(
@@ -321,6 +331,11 @@ def _accept_envelope(sender, recipient, payload):
             raise HTTPException(status_code=400, detail="Replayed envelope")
         return sender, recipient, payload
 
+    if recipient_pq:
+        raise HTTPException(
+            status_code=400,
+            detail="Classical sender cannot deliver to PQ recipient",
+        )
     if isinstance(payload, dict) and payload.get("suite") == pq_envelope.SUITE_ID:
         raise HTTPException(status_code=400, detail="Classical identity cannot send PQ envelope")
     if "rsa" not in sender_keys:
@@ -356,10 +371,19 @@ def json_size(payload):
 
 
 @app.post("/send")
-async def send_message(req: MessageRequest, request: Request):
+async def send_message(request: Request):
+    # Parse raw body with duplicate-key rejection before pydantic/framework merge (COR-01).
     if not _rate_ok("send:" + _client_ip(request), 90, 60):
         raise HTTPException(status_code=429, detail="Too many attempts")
-    sender, recipient, payload = _accept_envelope(req.sender, req.recipient, req.payload)
+    try:
+        body = protocol.strict_json_loads(await request.body())
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError) as e:
+        raise HTTPException(status_code=400, detail=f"invalid json: {e}") from e
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="invalid json object")
+    sender, recipient, payload = _accept_envelope(
+        body.get("sender"), body.get("recipient"), body.get("payload")
+    )
     await _deliver(sender, recipient, payload)
     return {"msg": "Message queued for delivery"}
 
@@ -465,13 +489,29 @@ def xftp_delete(file_id: str, request: Request):
     return {"ok": True}
 
 
+async def _ws_receive_object(ws: WebSocket):
+    """Strict JSON object receive — reject duplicate fields (COR-01)."""
+    message = await ws.receive()
+    if message.get("type") == "websocket.disconnect":
+        raise WebSocketDisconnect(message.get("code") or 1000)
+    text = message.get("text")
+    if text is None and message.get("bytes") is not None:
+        text = message["bytes"].decode("utf-8")
+    if not isinstance(text, str):
+        raise ValueError("expected text frame")
+    data = protocol.strict_json_loads(text)
+    if not isinstance(data, dict):
+        raise ValueError("expected json object")
+    return data
+
+
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket):
     await ws.accept()
     username = None
     try:
-        first = await ws.receive_json()
-        if not isinstance(first, dict) or first.get("type") != "auth":
+        first = await _ws_receive_object(ws)
+        if first.get("type") != "auth":
             await ws.close(code=1008)
             return
         username = protocol.normalize_username(first.get("username"))
@@ -510,9 +550,7 @@ async def websocket_endpoint(ws: WebSocket):
         sent = 0
         window_start = time.time()
         while True:
-            data = await ws.receive_json()
-            if not isinstance(data, dict):
-                continue
+            data = await _ws_receive_object(ws)
             if data.get("type") == "ping":
                 await ws.send_json({"type": "pong"})
                 continue

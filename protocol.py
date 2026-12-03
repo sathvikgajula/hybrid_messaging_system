@@ -18,7 +18,28 @@ DEFAULT_RSA_BITS = 2048
 # 512-bit is the floor that still wraps an AES-256 key.
 DEFAULT_ELGAMAL_BITS = 512
 DEFAULT_RABIN_BITS = 512
+# Short-lived request auth / relay submission freshness (API, WS auth, send-time check).
 AUTH_WINDOW_SECONDS = 300
+# Durable chat envelopes may be opened after offline delay; not for request auth.
+# Bound future skew separately so malicious far-future timestamps fail closed.
+MESSAGE_MAX_AGE_SECONDS = 7 * 24 * 3600
+MESSAGE_CLOCK_SKEW_SECONDS = AUTH_WINDOW_SECONDS
+
+
+def strict_json_loads(raw):
+    """Parse JSON and reject duplicate object keys at every nesting level."""
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8")
+
+    def _no_dupes(pairs):
+        out = {}
+        for key, value in pairs:
+            if key in out:
+                raise ValueError(f"duplicate field: {key}")
+            out[key] = value
+        return out
+
+    return json.loads(raw, object_pairs_hook=_no_dupes)
 SCHEMES = ("rsa", "elgamal", "rabin")
 # Networked/operational messaging allowlist. ElGamal/Rabin remain available for
 # local educational demos and tests only (PQC-M01-03).

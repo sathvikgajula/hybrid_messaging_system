@@ -1,0 +1,30 @@
+# Requirements traceability (corrective)
+
+Maps original / corrective requirements to verified source state at main `78e7797` plus Priority A branch work. Status uses the taxonomy in `MIGRATION_STATUS.md`.
+
+| Requirement | Milestone | Implementation | Sources | Tests | Evidence | Gap | Issue | Status |
+|---|---|---|---|---|---|---|---|---|
+| ML-KEM-768 / ML-DSA-65 backend | M03 | pyca cryptography backend | `crypto_backend/` | `test_crypto_backend*` | CI + unit | — | — | Complete |
+| sealed-pq-v1 envelope | M04 | seal/open/verify | `pq_envelope.py` | `test_pq_envelope` | unit | Strict ingress residual | #34 | Partial→fixing |
+| PQ identities | M05 | dual SIG/KEM bundles | `pq_identity.py` | `test_pq_identity` | unit | Rotation/migration | #38/#39 | Partial |
+| PQ relay auth | M05-02 | ML-DSA auth | `pq_auth.py`, `server.py` | `test_pq_auth`, `test_pq_relay` | unit | Durable replay | #37 | Partial |
+| GUI PQ messaging | M07 | GUI uses `pq_client` | `client_gui.py`, `pq_client.py` | `test_pq_client` | unit/integ | Persistence cost | #42 | Partial |
+| Networked CLI PQ | M07 | — | `client_app.py` still RSA | — | source review | Full CLI PQ | #40 | Incomplete |
+| Suite policy relay | COR-02 | sender∩recipient check | `server._accept_envelope` | `test_cor_offline_and_suite` | regression | — | #35 | Implemented (branch) |
+| Offline open | COR-03 | `MESSAGE_MAX_AGE` | `pq_envelope.open_envelope` | `test_cor_*` | regression | Ack/retention DB | #36/#37 | Implemented (branch) |
+| Strict parse | COR-01 | `strict_json_loads` | `protocol.py`, `/send`, WS | `test_cor_*` | regression | All endpoints | #34 | Partial (branch) |
+| Durable delivery/ack | COR-04 | consume-on-fetch | `database.fetch_messages` | — | source | Ack protocol | #37 | Incomplete |
+| Identity confirm pin | COR-05 | re-fetch on confirm | `client_gui.confirm_key` | — | source | Pin reviewed bundle | #38 | Incomplete |
+| Classical→PQ migrate | COR-06 | none | registration uniqueness | — | source | Auth migration | #39 | Incomplete |
+| No classical fallback | COR-08 | env override exists | `SEALED_DEFAULT_SUITE` | — | source | Remove after migrate | #41 | Incomplete |
+| Groups security/scale | M08/COR-10 | pairwise fan-out | GUI group paths | limited | — | Membership auth + benches | #43 | Partial |
+| XFTP complete | M09/COR-11 | chunked AES + PQ key | `xftp.py` | offer tests | unit | Capacity/integrity E2E | #44 | Partial |
+| Forward secrecy | M10/COR-12 | none in path | ADR 0005 | — | ADR only | Reviewed session | #45 | Designed |
+| Post-compromise | COR-13 | none | — | — | — | Depends #45 | #46 | Designed |
+| PQ voice media | M11/COR-14 | signaling only | ADR 0006 | signaling tests | ADR | Media encryption | #47 | Designed |
+| Hybrid PQ TLS | M12/COR-15 | docs | ADR 0007, deploy notes | — | ADR | Staging handshake | #48 | Designed |
+| E2E benchmarks | M14/COR-16 | micro only | `benchmark_pq.py` | gates micro | micro | App harness | #49 | Incomplete |
+| Capacity/profile | COR-17 | — | — | — | — | After #49 | #50 | Incomplete |
+| Security verification | M13/COR-18 | adversarial unit | `test_pq_adversarial` | unit | unit | Fuzz + review | #51 | Partial |
+| Packaging/platforms | M15/COR-19 | notes | docs/runbook | — | docs | Matrix runs | #52 | Incomplete |
+| Release readiness | COR-20 | — | — | — | — | Final matrix | #53 | Incomplete |
