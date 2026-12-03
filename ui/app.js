@@ -294,7 +294,7 @@ async function boot() {
   $("composer").addEventListener("submit", async (e) => {
     e.preventDefault();
     const text = $("draft").value;
-    const res = await bridge.send(text, "rsa");
+    const res = await bridge.send(text, (snapshot && snapshot.scheme) || "rsa");
     if (!res.ok) {
       alert(res.error);
       return;
@@ -915,7 +915,7 @@ async function sendLocalFile(file) {
   showBusy("Sealing attachment…");
   try {
     const data = await readFileB64(file);
-    const res = await api().send_file(file.name || "attachment", data, file.type || "application/octet-stream", "rsa");
+    const res = await api().send_file(file.name || "attachment", data, file.type || "application/octet-stream", (snapshot && snapshot.scheme) || "rsa");
     hideBusy();
     if (!res.ok) alert(res.error);
     else await refresh();

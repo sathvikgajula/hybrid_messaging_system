@@ -1,7 +1,7 @@
 # Cryptographic protocol specification
 
 **Status:** `sealed-pq-v1` envelope + PQ identity + PQ relay auth implemented (M04–M05-02).  
-**Operational default:** Networked GUI still uses hardened classical RSA until M07 activation; relay accepts dual classical RSA and PQ identities without cross-suite downgrade.  
+**Operational default:** New GUI accounts generate `sealed-pq-v1` identities (override with `SEALED_DEFAULT_SUITE=rsa`). Mixed classical↔PQ peers fail closed. Relay accepts dual identities without cross-suite downgrade.  
 **Access date for standards:** 2026-12-03
 
 ## Suite allowlist
@@ -142,7 +142,12 @@ ML-DSA context: `auth/<purpose>`.
 - Classical sender → cannot send `sealed-pq-v1` envelopes.
 - Relay verifies ML-DSA on send without decapsulating (untrusted relay).
 
-GUI activation of PQ identities remains M07.
+### GUI activation (M07 / `pq_client.py`)
+
+- New signups default to PQ (`SEALED_DEFAULT_SUITE`, default `sealed-pq-v1`).
+- Keyfiles store PQ seeds as base64; classical keyfiles unchanged.
+- Send/receive/auth select suite from local + peer identity — no UI algorithm picker.
+- Cross-suite DM attempts return an explicit suite-mismatch error.
 
 ## Educational classical schemes
 

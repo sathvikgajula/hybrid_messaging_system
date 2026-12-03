@@ -35,8 +35,8 @@ Status values: `pending` | `ready` | `in_progress` | `in_review` | `blocked` | `
 | PQC-M04-01 | Versioned sealed-pq-v1 message envelope | completed (#12, PR #13) | M03 |
 | PQC-M05-01 | PQ identity bundles (separate SIG/KEM) | completed (#14, PR #16) | M04 |
 | PQC-M05-02 | PQ domain-separated relay auth (ML-DSA) | branch pushed (`pqc/issue-15-pq-relay-auth`); PR open blocked (sandbox denies `api.github.com`) | M05-01 |
-| PQC-M06-01 | Relay/API DoS bounds for PQ key/envelope sizes | in_progress (`pqc/issue-m06-relay-bounds`) | M05-02 |
-| PQC-M07-01 | GUI/CLI PQ suite activation (no algo picker downgrade) | pending | M05-02 |
+| PQC-M06-01 | Relay/API DoS bounds for PQ key/envelope sizes | local complete (`pqc/issue-m06-relay-bounds` pushed) | M05-02 |
+| PQC-M07-01 | GUI/CLI PQ suite activation (no algo picker downgrade) | in_progress (`pqc/issue-m07-gui-pq-activation`) | M05-02 |
 
 ### Issue template fields (for GitHub sync)
 
