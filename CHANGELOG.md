@@ -17,3 +17,4 @@
 - RSA-OAEP key wrap now uses SHA-256 explicitly instead of PyCryptodome’s SHA-1 default (`PQC-M01-04`). **Breaking:** envelopes wrapped before this change will not decrypt.
 - Identity fingerprints are stored as full SHA-256 digests; the UI still shows a short safety number (`PQC-M01-05`). Legacy short TOFU records are upgraded on match.
 - Python dependencies pinned; classical microbenchmark harness records environment metadata (`PQC-M01-06`).
+- Selected pyca `cryptography==51.0.0` for ML-KEM/ML-DSA (ADR 0003); optional `requirements-pqc.txt` (`PQC-M02-01`).
