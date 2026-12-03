@@ -28,3 +28,4 @@ jobs:
         python3 tests/test_protocol.py
         python3 tests/test_crypto_backend.py
         python3 tests/test_pq_envelope.py
+        python3 tests/test_pq_identity.py

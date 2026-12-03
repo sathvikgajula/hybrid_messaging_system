@@ -85,8 +85,32 @@ sealed-pq-v1|v1|<sender>|<recipient>|<timestamp>|<msg_nonce>|<b64(kem_ct)>|<b64(
 | Purpose | Context bytes |
 |---|---|
 | Chat / file inner payloads | `chat-message` |
-| Identity bundle (M05) | `identity-bundle` |
-| Auth (future PQ auth) | `auth/<purpose>` |
+| Identity bundle | `identity-bundle` |
+| Auth (PQ relay auth — follow-on) | `auth/<purpose>` |
+
+## PQ identity bundles (`pq_identity.py`, M05)
+
+Signing key and KEM key are generated independently.
+
+### Bundle fields
+
+| Field | Type | Description |
+|---|---|---|
+| `v` | int | `1` |
+| `suite` | str | `sealed-pq-v1` |
+| `username` | str | Normalized username |
+| `sig_public` | str | Base64 ML-DSA-65 public (1952 bytes) |
+| `kem_public` | str | Base64 ML-KEM-768 public (1184 bytes) |
+| `key_id` | str | 16 hex chars |
+| `signature` | str | Base64 ML-DSA-65 signature over canonical transcript |
+
+Transcript JSON (sorted keys) excludes `signature`; signed with context `identity-bundle`.
+
+Fingerprint: full SHA-256 hex over `{v,suite,key_id,sig_public,kem_public}`.
+
+Self-signature proves key possession only — TOFU / out-of-band verification still required for first contact.
+
+Relay inbox/ICE auth remains classical RSA until a dedicated PQ auth issue lands; do not claim PQ-authenticated relay control plane yet.
 
 ## Educational classical schemes
 
