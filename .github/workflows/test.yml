@@ -27,3 +27,4 @@ jobs:
         python3 tests/test_fuzz.py
         python3 tests/test_protocol.py
         python3 tests/test_crypto_backend.py
+        python3 tests/test_pq_envelope.py

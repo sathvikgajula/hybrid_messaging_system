@@ -19,3 +19,4 @@
 - Python dependencies pinned; classical microbenchmark harness records environment metadata (`PQC-M01-06`).
 - Selected pyca `cryptography==51.0.0` for ML-KEM/ML-DSA (ADR 0003); optional `requirements-pqc.txt` (`PQC-M02-01`).
 - Added `crypto_backend` package (ML-KEM-768, ML-DSA-65, AES-256-GCM, HKDF-SHA-384) behind suite allowlist `sealed-pq-v1` — not yet enabled for networked messaging (`PQC-M03-01` / #9).
+- Added `pq_envelope.py` implementing versioned `sealed-pq-v1` seal/open with downgrade-resistant suite checks (`PQC-M04-01` / #12). GUI/relay default remains classical RSA until M05–M07 wire identity and activation.

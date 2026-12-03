@@ -1,47 +1,93 @@
-# Cryptographic protocol specification (draft)
+# Cryptographic protocol specification
 
-**Status:** Draft — target architecture; current wire protocol remains classical hybrid (`scheme` ∈ {rsa, elgamal, rabin}).  
-**Access date:** 2026-12-03
+**Status:** `sealed-pq-v1` envelope implemented in `pq_envelope.py` (M04).  
+**Operational default:** Networked GUI/relay still use hardened classical RSA until explicitly switched (M05–M07).  
+**Access date for standards:** 2026-12-03
 
-## Current wire protocol (as implemented)
-
-- Envelope fields: `ciphertext`, `aes_key_enc`, `scheme`, `timestamp`, `nonce`, `signature`, `sender`, `recipient`
-- Transcript: canonical JSON with sorted keys over those fields (excluding `signature`)
-- Signature: RSA PKCS#1 v1.5 over SHA-256 of transcript
-- Auth (inbox/ICE/XFTP/WS): `f"{username}|{timestamp}|{nonce}"` — **to be domain-separated**
-- No protocol version field today
-
-## Target PQ envelope (M04 — not yet implemented)
-
-### Suite allowlist
+## Suite allowlist
 
 | Suite ID | KEM | SIG | AEAD | KDF |
 |---|---|---|---|---|
-| `sealed-pq-v1` | ML-KEM-768 | ML-DSA-65 | AES-256-GCM | HKDF-SHA-384 |
+| `sealed-pq-v1` | ML-KEM-768 | ML-DSA-65 | AES-256-GCM (96-bit nonce, 128-bit tag) | HKDF-SHA-384 |
 
-Reject unknown suites. Authenticate suite ID inside signed transcript / AAD. No silent negotiation of weaker suites.
+Unknown suites and versions are rejected. Suite IDs are authenticated inside the signed transcript and AEAD AAD.
 
-### Conceptual send flow
+## Classical operational path (current production)
 
-1. Authenticate recipient ML-KEM public key (signed identity bundle).
-2. Encapsulate → `(kem_ct, shared_secret)`.
-3. `key = HKDF(shared_secret, info=context)` where context binds version, suite, sender, recipient, message type.
-4. AES-256-GCM encrypt with 96-bit unique nonce; bind metadata in AAD.
-5. ML-DSA sign defined transcript.
-6. Serialize versioned envelope.
+- Envelope fields: `ciphertext`, `aes_key_enc`, `scheme`, `timestamp`, `nonce`, `signature`, `sender`, `recipient`
+- Scheme allowlist on relay/GUI: `rsa` only
+- RSA-OAEP SHA-256 wrap; RSA PKCS#1 v1.5 signatures
+- Auth: `sealed-auth-v1|<purpose>|username|timestamp|nonce`
 
-### Receive flow
+## PQ envelope `sealed-pq-v1` (M04)
 
-Parse/limit → version/suite allowlist → resolve keys → signature + replay checks → decapsulate → derive → decrypt → release plaintext only after all checks.
+### Fields (JSON object)
 
-### Domain separation labels (planned)
+| Field | Type | Description |
+|---|---|---|
+| `v` | int | Protocol version; must be `1` |
+| `suite` | str | Must be `sealed-pq-v1` |
+| `sender` | str | Normalized username |
+| `recipient` | str | Normalized username |
+| `timestamp` | int | Unix seconds |
+| `msg_nonce` | str | 32 hex chars (16 bytes) replay id |
+| `kem_ct` | str | Base64 raw ML-KEM-768 ciphertext (1088 bytes) |
+| `aes_nonce` | str | Base64 12-byte AES-GCM nonce |
+| `ciphertext` | str | Base64 AES-GCM ciphertext\|\|tag |
+| `signature` | str | Base64 ML-DSA-65 signature (3309 bytes) |
 
-`identity-bundle`, `chat-message`, `auth/<endpoint>`, `key-rotation`, `prekey`, `session`, `ratchet`, `group`, `file-offer`, `file-key`, `voice-signal`, `media-key`, `local-storage`.
+Reject unknown critical fields. No duplicate keys (use strict JSON load).
 
-### Implicit rejection
+### Key schedule
 
-ML-KEM decapsulation of invalid same-length ciphertexts may yield a pseudorandom shared secret; authentication must fail via AEAD/signature, not distinguishable oracles.
+1. `shared_secret, kem_ct = Encapsulate(recipient_mlkem_pk)`  
+   (**Order:** shared secret first per pyca API.)
+2. `info = "sealed|sealed-pq-v1|v1|chat-message|<sender>|<recipient>"` (UTF-8)
+3. `key = HKDF-SHA-384(ikm=shared_secret, salt=None, info=info, L=32)`
+4. `aes_nonce ← 12 random bytes` (unique per key; new key each message)
+5. `aad = UTF-8 canonical metadata string` (see below)
+6. `ct = AESGCM.encrypt(key, aes_nonce, plaintext, aad)`
+7. Sign transcript with sender ML-DSA-65 and context `b"chat-message"`
 
-## Classical educational schemes
+### AAD / transcript
 
-ElGamal/Rabin remain available only under explicit educational/local modes after M01-03. Not for production networked messaging.
+AAD (bytes):
+
+```text
+sealed-pq-v1|v1|<sender>|<recipient>|<timestamp>|<msg_nonce>|<sha256(kem_ct) hex>
+```
+
+Signed transcript (bytes), ML-DSA context `chat-message`:
+
+```text
+sealed-pq-v1|v1|<sender>|<recipient>|<timestamp>|<msg_nonce>|<b64(kem_ct)>|<b64(aes_nonce)>|<b64(ciphertext)>
+```
+
+### Receive order
+
+1. Parse JSON; enforce field set and size limits  
+2. Reject bad `v` / `suite`  
+3. Normalize usernames; check recipient  
+4. Verify ML-DSA signature (fail closed)  
+5. Freshness window (`AUTH_WINDOW_SECONDS`)  
+6. Decapsulate (implicit rejection possible)  
+7. Derive key; AEAD decrypt with AAD  
+8. Release plaintext only after AEAD success  
+
+### Downgrade resistance
+
+- PQ peers must not accept classical envelopes once policy requires PQ (enforcement in M06/M07).  
+- This module never silently falls back to RSA.  
+- Classical and PQ envelopes use distinct field shapes (`scheme` vs `suite`).
+
+### Domain separation contexts (ML-DSA `context`)
+
+| Purpose | Context bytes |
+|---|---|
+| Chat / file inner payloads | `chat-message` |
+| Identity bundle (M05) | `identity-bundle` |
+| Auth (future PQ auth) | `auth/<purpose>` |
+
+## Educational classical schemes
+
+ElGamal/Rabin remain in `protocol.py` / `*_utils.py` for local education only; rejected on networked paths.
