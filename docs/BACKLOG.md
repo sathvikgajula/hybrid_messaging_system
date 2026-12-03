@@ -32,7 +32,14 @@ Status values: `pending` | `ready` | `in_progress` | `in_review` | `blocked` | `
 
 | ID | Title | Status | Deps |
 |---|---|---|---|
-| PQC-M04-01 | Versioned sealed-pq-v1 message envelope | in_progress (#12) | M03 |
+| PQC-M04-01 | Versioned sealed-pq-v1 message envelope | completed (#12, PR #13) | M03 |
+| PQC-M05-01 | PQ identity bundles (separate SIG/KEM) | completed (#14, PR #16) | M04 |
+| PQC-M05-02 | PQ domain-separated relay auth (ML-DSA) | branch pushed (`pqc/issue-15-pq-relay-auth`); PR open blocked (sandbox denies `api.github.com`) | M05-01 |
+| PQC-M06-01 | Relay/API DoS bounds for PQ key/envelope sizes | local complete (`pqc/issue-m06-relay-bounds` pushed) | M05-02 |
+| PQC-M07-01 | GUI/CLI PQ suite activation (no algo picker downgrade) | local complete (`pqc/issue-m07-gui-pq-activation` pushed) | M05-02 |
+| PQC-M08-01 | Group pairwise fan-out measure (PQ) | seed numbers in BENCHMARK_RESULTS; GH issue TBD | M07 |
+| PQC-M09-01 | XFTP / attachment PQ file-key distribution | pending | M07 |
+| PQC-M10-01 | Forward secrecy / PCS design spike | pending | M07 |
 
 ### Issue template fields (for GitHub sync)
 

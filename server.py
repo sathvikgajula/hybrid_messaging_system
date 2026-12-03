@@ -14,6 +14,9 @@ from pydantic import BaseModel, Field
 
 import database
 import protocol
+import pq_auth
+import pq_envelope
+import pq_identity
 import xftp
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -22,6 +25,12 @@ MAX_INBOX_MESSAGES = 400
 MAX_INBOX_BYTES = 8 * protocol.MAX_ENVELOPE_BYTES
 WS_MAX_BYTES = protocol.MAX_ENVELOPE_BYTES
 TURN_TTL_SECONDS = 6 * 3600
+# PQ wire budgets (measured ML-DSA-65 / ML-KEM-768 + margin). Classical RSA
+# signatures are much smaller; shared caps must still admit PQ material.
+MAX_AUTH_SIGNATURE_B64 = 8192  # ML-DSA-65 sig ≈ 4412 b64 chars
+MAX_AUTH_NONCE_CHARS = 128
+MAX_IDENTITY_BUNDLE_JSON = 32768  # measured PQ bundle ≈ 8.7 KiB
+MAX_PUBLIC_KEYS_JSON = MAX_IDENTITY_BUNDLE_JSON
 _HOST_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}$")
 _nonce_lock = threading.Lock()
 _seen_nonces = {}
@@ -103,6 +112,31 @@ def ice_servers():
     return servers
 
 
+def _pq_sig_public(keys):
+    try:
+        return base64.b64decode(keys["sig_public"], validate=True)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail="Stored PQ identity is corrupt") from e
+
+
+def _verify_relay_auth(username, timestamp, nonce, signature, keys, purpose):
+    """Authenticate by stored identity type. No cross-suite silent downgrade."""
+    if pq_auth.is_pq_public_keys(keys):
+        return pq_auth.verify_auth(
+            username,
+            timestamp,
+            nonce,
+            signature,
+            _pq_sig_public(keys),
+            purpose=purpose,
+        )
+    if not isinstance(keys, dict) or "rsa" not in keys:
+        return False
+    return protocol.verify_inbox_auth(
+        username, timestamp, nonce, signature, keys["rsa"], purpose=purpose
+    )
+
+
 def _authed_user(req, purpose):
     try:
         username = protocol.normalize_username(req.username)
@@ -111,36 +145,36 @@ def _authed_user(req, purpose):
     keys = database.get_public_keys(username)
     if not keys:
         raise HTTPException(status_code=404, detail="User not found")
-    if not protocol.verify_inbox_auth(
-        username, req.timestamp, req.nonce, req.signature, keys["rsa"], purpose=purpose
+    if not _verify_relay_auth(
+        username, req.timestamp, req.nonce, req.signature, keys, purpose
     ):
         raise HTTPException(status_code=401, detail="Authentication failed")
     return username, keys
 
 
 class RegisterRequest(BaseModel):
-    username: str
+    username: str = Field(min_length=3, max_length=32)
     public_keys: dict
-    identity_sig: str = Field(min_length=20, max_length=8192)
+    identity_sig: str = Field(min_length=20, max_length=16384)
     invite: str = Field(default="", max_length=128)
 
 
 class MessageRequest(BaseModel):
-    sender: str
-    recipient: str
+    sender: str = Field(min_length=3, max_length=32)
+    recipient: str = Field(min_length=3, max_length=32)
     payload: dict
 
 
 class InboxAuthRequest(BaseModel):
-    username: str
+    username: str = Field(min_length=3, max_length=32)
     timestamp: int
-    nonce: str
-    signature: str
+    nonce: str = Field(min_length=16, max_length=MAX_AUTH_NONCE_CHARS)
+    signature: str = Field(min_length=20, max_length=MAX_AUTH_SIGNATURE_B64)
 
 
 class XftpCreateRequest(InboxAuthRequest):
-    chunk_size: int
-    n_chunks: int
+    chunk_size: int = Field(gt=0)
+    n_chunks: int = Field(gt=0)
 
 
 class ConnectionManager:
@@ -183,6 +217,13 @@ def home():
     }
 
 
+def _public_keys_size_ok(pubs) -> bool:
+    try:
+        return len(json.dumps(pubs, separators=(",", ":"))) <= MAX_PUBLIC_KEYS_JSON
+    except (TypeError, ValueError):
+        return False
+
+
 @app.post("/register")
 def register(req: RegisterRequest, request: Request):
     if not _rate_ok("reg:" + _client_ip(request), 8, 3600):
@@ -191,12 +232,34 @@ def register(req: RegisterRequest, request: Request):
         username = protocol.normalize_username(req.username)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    if not protocol.verify_identity_bundle(username, req.public_keys, req.identity_sig):
+
+    pubs = req.public_keys
+    if not isinstance(pubs, dict) or not _public_keys_size_ok(pubs):
+        raise HTTPException(status_code=400, detail="Identity bundle too large or invalid")
+    if isinstance(pubs, dict) and pubs.get("suite") == pq_identity.SUITE_ID:
+        bundle = dict(pubs)
+        if "signature" not in bundle:
+            bundle["signature"] = req.identity_sig
+        bundle["username"] = username
+        if not pq_identity.verify_identity_bundle(bundle):
+            raise HTTPException(status_code=400, detail="Identity signature invalid")
+        success = database.register_user_db(username, bundle, bundle["signature"])
+        if not success:
+            raise HTTPException(status_code=400, detail="Username taken")
+        fp = pq_identity.public_fingerprint(bundle)
+        return {
+            "msg": "Registered successfully",
+            "username": username,
+            "fingerprint": fp,
+            "suite": pq_identity.SUITE_ID,
+        }
+
+    if not protocol.verify_identity_bundle(username, pubs, req.identity_sig):
         raise HTTPException(status_code=400, detail="Identity signature invalid")
-    success = database.register_user_db(username, req.public_keys, req.identity_sig)
+    success = database.register_user_db(username, pubs, req.identity_sig)
     if not success:
         raise HTTPException(status_code=400, detail="Username taken")
-    fp = protocol.public_fingerprint(req.public_keys)
+    fp = protocol.public_fingerprint(pubs)
     return {"msg": "Registered successfully", "username": username, "fingerprint": fp}
 
 
@@ -211,9 +274,23 @@ def get_keys(username: str, request: Request):
     bundle = database.get_user_bundle(username)
     if not bundle:
         raise HTTPException(status_code=404, detail="User not found")
-    if not protocol.verify_identity_bundle(username, bundle["public_keys"], bundle["identity_sig"]):
+    pubs = bundle["public_keys"]
+    if pq_auth.is_pq_public_keys(pubs):
+        full = dict(pubs)
+        if "signature" not in full:
+            full["signature"] = bundle["identity_sig"]
+        if not pq_identity.verify_identity_bundle(full):
+            raise HTTPException(status_code=500, detail="Stored identity bundle is corrupt")
+        return {
+            "username": username,
+            "public_keys": full,
+            "identity_sig": full["signature"],
+            "fingerprint": pq_identity.public_fingerprint(full),
+            "suite": pq_identity.SUITE_ID,
+        }
+    if not protocol.verify_identity_bundle(username, pubs, bundle["identity_sig"]):
         raise HTTPException(status_code=500, detail="Stored identity bundle is corrupt")
-    bundle["fingerprint"] = protocol.public_fingerprint(bundle["public_keys"])
+    bundle["fingerprint"] = protocol.public_fingerprint(pubs)
     return bundle
 
 
@@ -231,7 +308,26 @@ def _accept_envelope(sender, recipient, payload):
     raw = str(payload)
     if len(raw) > MAX_ENVELOPE_BYTES:
         raise HTTPException(status_code=400, detail="Envelope too large")
-    ok, reason = protocol.verify_send_payload(sender, recipient, payload, sender_keys["rsa"].encode())
+
+    if pq_auth.is_pq_public_keys(sender_keys):
+        if not isinstance(payload, dict) or payload.get("suite") != pq_envelope.SUITE_ID:
+            raise HTTPException(status_code=400, detail="PQ identity requires sealed-pq-v1 envelope")
+        ok, reason = pq_envelope.verify_send_envelope(
+            sender, recipient, payload, _pq_sig_public(sender_keys)
+        )
+        if not ok:
+            raise HTTPException(status_code=400, detail=reason)
+        if not _fresh_nonce("msg:" + str(payload.get("msg_nonce"))):
+            raise HTTPException(status_code=400, detail="Replayed envelope")
+        return sender, recipient, payload
+
+    if isinstance(payload, dict) and payload.get("suite") == pq_envelope.SUITE_ID:
+        raise HTTPException(status_code=400, detail="Classical identity cannot send PQ envelope")
+    if "rsa" not in sender_keys:
+        raise HTTPException(status_code=400, detail="Sender identity incomplete")
+    ok, reason = protocol.verify_send_payload(
+        sender, recipient, payload, sender_keys["rsa"].encode()
+    )
     if not ok:
         raise HTTPException(status_code=400, detail=reason)
     if not _fresh_nonce("msg:" + str(payload.get("nonce"))):
@@ -383,13 +479,23 @@ async def websocket_endpoint(ws: WebSocket):
         if not keys:
             await ws.close(code=1008)
             return
-        if not protocol.verify_inbox_auth(
+        nonce = first.get("nonce")
+        signature = first.get("signature")
+        if not isinstance(nonce, str) or not (16 <= len(nonce) <= MAX_AUTH_NONCE_CHARS):
+            await ws.close(code=1008)
+            return
+        if not isinstance(signature, str) or not (
+            20 <= len(signature) <= MAX_AUTH_SIGNATURE_B64
+        ):
+            await ws.close(code=1008)
+            return
+        if not _verify_relay_auth(
             username,
             first.get("timestamp"),
-            first.get("nonce"),
-            first.get("signature"),
-            keys["rsa"],
-            purpose="ws",
+            nonce,
+            signature,
+            keys,
+            "ws",
         ):
             await ws.close(code=1008)
             return
@@ -431,7 +537,8 @@ async def websocket_endpoint(ws: WebSocket):
                 except HTTPException as e:
                     await ws.send_json({"type": "error", "detail": e.detail})
                     continue
-                await ws.send_json({"type": "sent", "to": recipient, "nonce": payload.get("nonce")})
+                ack_nonce = payload.get("msg_nonce") or payload.get("nonce")
+                await ws.send_json({"type": "sent", "to": recipient, "nonce": ack_nonce})
     except (WebSocketDisconnect, ValueError):
         pass
     finally:

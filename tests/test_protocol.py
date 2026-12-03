@@ -345,7 +345,11 @@ class TestServerAuth(unittest.TestCase):
 
     def test_inbox_rejects_bad_signature(self):
         auth = protocol.inbox_auth_payload("alice", self.alice['rsa']['priv'])
+        # Structurally too short → request validation (422); long garbage → auth fail (401).
         auth["signature"] = "AAAA"
+        resp = self.client.post("/inbox", json=auth)
+        self.assertEqual(resp.status_code, 422)
+        auth["signature"] = "A" * 64
         resp = self.client.post("/inbox", json=auth)
         self.assertEqual(resp.status_code, 401)
 

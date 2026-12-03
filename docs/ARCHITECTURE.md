@@ -46,6 +46,9 @@ Group membership is client-side; fan-out of N 1:1 envelopes can still leak cardi
 | Group members | ≤32 |
 | Call mesh | ≤6 |
 | Auth window | 300 s |
+| Auth signature (b64) | ≤8192 (admits ML-DSA-65 ≈4412) |
+| Identity bundle JSON | ≤32768 (measured PQ ≈8.7 KiB) |
+| Envelope JSON | `protocol.MAX_ENVELOPE_BYTES` (~62 MiB; file path) |
 
 ## Data-flow index
 

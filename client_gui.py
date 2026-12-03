@@ -17,6 +17,8 @@ from websocket import WebSocketApp
 
 import keyfile
 import netconfig
+import pq_client
+import pq_identity
 import protocol
 from aes_utils import aes_decrypt_bytes, aes_encrypt
 from Crypto.Random import get_random_bytes
@@ -27,6 +29,7 @@ DATA_DIR = os.path.join(os.path.expanduser("~"), ".sealed_messenger")
 MAX_SEEN = 400
 CALL_OFFER_SECONDS = 90
 _BLOB_ID_RE = re.compile(r"^[0-9a-f]{64}$")
+# Classical label retained for UI metadata on RSA accounts; PQ accounts report suite id.
 FRIEND_SCHEME = "rsa"
 MAX_CHAT_MESSAGES = 400
 
@@ -168,7 +171,18 @@ class Messenger:
     def _persist(self):
         if not (self.username and self.keys and self.passphrase):
             return
-        keyfile.save_keyfile(_key_path(self.username), self.username, self.keys, self.passphrase, self.state)
+        stored = pq_client.serialize_keys_for_keyfile(self.keys)
+        keyfile.save_keyfile(
+            _key_path(self.username), self.username, stored, self.passphrase, self.state
+        )
+
+    def _suite_label(self):
+        if pq_client.is_pq_keys(self.keys):
+            return pq_client.SUITE_PQ
+        return FRIEND_SCHEME
+
+    def _relay_auth(self, purpose):
+        return pq_client.relay_auth_payload(self.username, self.keys, purpose=purpose)
 
     def _mark_seen(self, nonce):
         if not nonce:
@@ -288,9 +302,7 @@ class Messenger:
             return {
                 "authed": True,
                 "username": self.username,
-                "fingerprint": self._fp_display(
-                    protocol.public_fingerprint(protocol.public_keys_from(self.keys))
-                ),
+                "fingerprint": self._fp_display(pq_client.own_fingerprint(self.keys)),
                 "online": self.online,
                 "chats": chats,
                 "active": active,
@@ -300,7 +312,7 @@ class Messenger:
                 "xftp_slice": protocol.XFTP_PUSH_SLICE,
                 "max_call_participants": protocol.MAX_CALL_PARTICIPANTS,
                 "ice_servers": list(self.ice_servers),
-                "scheme": FRIEND_SCHEME,
+                "scheme": self._suite_label(),
             }
 
     def poll(self):
@@ -333,17 +345,18 @@ class Messenger:
 
         def work():
             try:
-                self._job["message"] = "Generating RSA-2048 identity keys…"
-                keys = protocol.generate_user_keys(rsa_only=True)
+                suite = pq_client.default_suite_id()
+                if suite == pq_client.SUITE_PQ:
+                    self._job["message"] = "Generating ML-DSA / ML-KEM identity keys…"
+                    keys = pq_identity.generate_pq_identity()
+                else:
+                    self._job["message"] = "Generating RSA-2048 identity keys…"
+                    keys = protocol.generate_user_keys(rsa_only=True)
                 self._job["message"] = "Registering with the relay…"
-                pubs, sig = protocol.sign_identity_bundle(username, keys)
+                body = pq_client.register_body(username, keys)
                 resp = requests.post(
                     urljoin(SERVER, "/register"),
-                    json={
-                        "username": username,
-                        "public_keys": pubs,
-                        "identity_sig": sig,
-                    },
+                    json=body,
                     timeout=30,
                 )
                 if resp.status_code != 200:
@@ -386,6 +399,7 @@ class Messenger:
             return {"ok": False, "error": "No keyfile for that username on this device"}
         try:
             stored_user, keys, _, state = keyfile.load_keyfile(path, passphrase, require_encrypted=True)
+            keys = pq_client.deserialize_keys_from_keyfile(keys)
         except Exception:
             return {"ok": False, "error": "Could not unlock keyfile (wrong passphrase or corrupt file)"}
         if protocol.normalize_username(stored_user) != username:
@@ -411,7 +425,7 @@ class Messenger:
             self.ice_servers = []
             return
         try:
-            auth = protocol.inbox_auth_payload(self.username, self.keys["rsa"]["priv"], purpose="ice")
+            auth = self._relay_auth("ice")
             resp = requests.post(urljoin(SERVER, "/ice"), json=auth, timeout=15)
             if resp.status_code != 200:
                 self.ice_servers = []
@@ -422,7 +436,7 @@ class Messenger:
             self.ice_servers = []
 
     def _connect_ws(self):
-        auth = protocol.inbox_auth_payload(self.username, self.keys["rsa"]["priv"], purpose="ws")
+        auth = self._relay_auth("ws")
         auth["type"] = "auth"
         opened = threading.Event()
         fail = []
@@ -507,9 +521,15 @@ class Messenger:
         bundle = resp.json()
         pubs = bundle.get("public_keys")
         sig = bundle.get("identity_sig")
-        if not protocol.verify_identity_bundle(username, pubs, sig):
+        if not pq_client.verify_peer_bundle(username, pubs, sig):
             return {"ok": False, "error": "Identity signature failed — refusing this key bundle"}
-        fp = protocol.public_fingerprint(pubs)
+        if pq_client.is_pq_keys(self.keys) != pq_client.is_pq_public_keys(pubs):
+            return {
+                "ok": False,
+                "error": "Suite mismatch with that account (PQ vs classical). No silent downgrade.",
+                "code": "suite",
+            }
+        fp = pq_client.peer_fingerprint(pubs)
         known = self.state.get("tofu", {}).get(username)
         match = protocol.fingerprint_equal(known, fp) if known else None
         if known and match is False:
@@ -540,9 +560,11 @@ class Messenger:
             return {"ok": False, "error": str(e)}
         resp = requests.get(urljoin(SERVER, f"/keys/{username}"), timeout=15)
         bundle = resp.json()
-        if not protocol.verify_identity_bundle(username, bundle["public_keys"], bundle["identity_sig"]):
+        if not pq_client.verify_peer_bundle(
+            username, bundle["public_keys"], bundle.get("identity_sig")
+        ):
             return {"ok": False, "error": "Identity signature failed"}
-        fp = protocol.public_fingerprint(bundle["public_keys"])
+        fp = pq_client.peer_fingerprint(bundle["public_keys"])
         self.state.setdefault("tofu", {})[username] = fp
         self._persist()
         return {"ok": True, "username": username, "fingerprint": fp}
@@ -574,19 +596,25 @@ class Messenger:
         self._emit({"type": "ready"})
         return {"ok": True}
 
-    def _send_envelope(self, to_user, plaintext, scheme):
-        if not protocol.is_operational_scheme(scheme):
-            return {"ok": False, "error": "Scheme not allowed for networked messaging"}
+    def _send_envelope(self, to_user, plaintext, scheme=None):
         looked = self.lookup(to_user)
         if not looked.get("ok"):
             return looked
-        payload = protocol.hybrid_encrypt(
-            plaintext, self.keys, looked["public_keys"], scheme, self.username, looked["username"]
+        # Scheme argument is ignored for operational sends — suite is bound to identities.
+        payload, err = pq_client.seal_message(
+            plaintext,
+            sender_keys=self.keys,
+            recipient_pubs=looked["public_keys"],
+            sender=self.username,
+            recipient=looked["username"],
         )
+        if err:
+            return {"ok": False, "error": err}
+        ack_nonce = pq_client.envelope_replay_id(payload)
         if self.ws and self.online:
             try:
                 self.ws.send(json.dumps({"type": "send", "to": looked["username"], "payload": payload}))
-                return {"ok": True, "nonce": payload["nonce"]}
+                return {"ok": True, "nonce": ack_nonce}
             except Exception:
                 pass
         try:
@@ -599,12 +627,12 @@ class Messenger:
             return {"ok": False, "error": str(e)}
         if resp.status_code != 200:
             return {"ok": False, "error": _http_error(resp)}
-        return {"ok": True, "nonce": payload["nonce"]}
+        return {"ok": True, "nonce": ack_nonce}
 
     def send(self, text, scheme="rsa"):
         if not self.username:
             return {"ok": False, "error": "Not signed in"}
-        scheme = FRIEND_SCHEME
+        scheme = self._suite_label()
         text = (text or "").strip()
         if not text:
             return {"ok": False, "error": "Message cannot be empty"}
@@ -637,7 +665,7 @@ class Messenger:
     def send_file(self, name, data_b64, mime="", scheme="rsa"):
         if not self.username:
             return {"ok": False, "error": "Not signed in"}
-        scheme = FRIEND_SCHEME
+        scheme = self._suite_label()
         chat_id = self.active_chat
         if not chat_id or chat_id not in self.state["chats"]:
             return {"ok": False, "error": "Pick a conversation first"}
@@ -698,9 +726,7 @@ class Messenger:
         self._xftp_abort()
         chunk_size = protocol.choose_xftp_chunk_size(size)
         n_chunks = protocol.xftp_chunk_count(size, chunk_size)
-        auth = protocol.inbox_auth_payload(
-            self.username, self.keys["rsa"]["priv"], purpose="xftp-create"
-        )
+        auth = self._relay_auth("xftp-create")
         auth["chunk_size"] = chunk_size
         auth["n_chunks"] = n_chunks
         try:
@@ -820,7 +846,7 @@ class Messenger:
             if chat["type"] == "dm":
                 other = [m for m in chat["members"] if m != self.username][0]
                 packed = protocol.pack_xftp(offer)
-                result = self._send_envelope(other, packed, FRIEND_SCHEME)
+                result = self._send_envelope(other, packed, self._suite_label())
                 if not result.get("ok"):
                     return result
             else:
@@ -833,11 +859,11 @@ class Messenger:
                     xftp=offer,
                 )
                 for member in [m for m in chat["members"] if m != self.username]:
-                    result = self._send_envelope(member, packed, FRIEND_SCHEME)
+                    result = self._send_envelope(member, packed, self._suite_label())
                     if not result.get("ok"):
                         return {"ok": False, "error": f"Could not reach @{member}: {result.get('error')}"}
             published = True
-            self._append_local(tx["chat_id"], self.username, preview, FRIEND_SCHEME, extra)
+            self._append_local(tx["chat_id"], self.username, preview, self._suite_label(), extra)
             self._persist()
             self._emit({"type": "ready"})
             self._xftp_tx = None
@@ -1089,7 +1115,7 @@ class Messenger:
         for u in usernames or []:
             if u == self.username:
                 continue
-            result = self._send_envelope(u, packed, "rsa")
+            result = self._send_envelope(u, packed, self._suite_label())
             if result.get("ok"):
                 sent += 1
         return sent
@@ -1099,7 +1125,7 @@ class Messenger:
             packed = self._pack_call(event, sdp=sdp, candidate=candidate, call_id=call_id, group_id=group_id)
         except ValueError as e:
             return {"ok": False, "error": str(e)}
-        return self._send_envelope(user, packed, "rsa")
+        return self._send_envelope(user, packed, self._suite_label())
 
     def _clear_call(self):
         self.call = None
@@ -1138,7 +1164,7 @@ class Messenger:
                 packed = protocol.pack_call("offer", call_id, sdp=sdp)
             except ValueError as e:
                 return {"ok": False, "error": str(e)}
-            result = self._send_envelope(peer, packed, "rsa")
+            result = self._send_envelope(peer, packed, self._suite_label())
             if not result.get("ok"):
                 return result
             self.call = {
@@ -1235,7 +1261,7 @@ class Messenger:
                 packed = protocol.pack_call(event, call_id, sdp=sdp, candidate=candidate)
             except ValueError as e:
                 return {"ok": False, "error": str(e)}
-            result = self._send_envelope(dest, packed, "rsa")
+            result = self._send_envelope(dest, packed, self._suite_label())
             if not result.get("ok"):
                 return result
             if event in ("hangup", "reject"):
@@ -1308,7 +1334,7 @@ class Messenger:
         try:
             packed = protocol.pack_call("hangup", call_id)
             if peer:
-                self._send_envelope(peer, packed, "rsa")
+                self._send_envelope(peer, packed, self._suite_label())
         except Exception:
             pass
         self._clear_call()
@@ -1354,10 +1380,10 @@ class Messenger:
             }
             self.active_chat = cid
         for u in pubs_ok:
-            result = self._send_envelope(u, packed, "rsa")
+            result = self._send_envelope(u, packed, self._suite_label())
             if not result.get("ok"):
                 return {"ok": False, "error": f"Invite to @{u} failed: {result.get('error')}"}
-        self._append_local(cid, self.username, "Created an encrypted group. The relay cannot see the member list.", "rsa")
+        self._append_local(cid, self.username, "Created an encrypted group. The relay cannot see the member list.", self._suite_label())
         self._persist()
         self._emit({"type": "ready"})
         return {"ok": True, "id": cid}
@@ -1395,16 +1421,16 @@ class Messenger:
             return {"ok": False, "error": str(e)}
         existing = [m for m in chat["members"] if m != self.username]
         for u in newcomers:
-            result = self._send_envelope(u, packed_invite, "rsa")
+            result = self._send_envelope(u, packed_invite, self._suite_label())
             if not result.get("ok"):
                 return {"ok": False, "error": f"Invite to @{u} failed: {result.get('error')}"}
         for u in existing:
-            result = self._send_envelope(u, packed_update, "rsa")
+            result = self._send_envelope(u, packed_update, self._suite_label())
             if not result.get("ok"):
                 return {"ok": False, "error": f"Could not update @{u}: {result.get('error')}"}
         chat["members"] = members
         names = ", ".join("@" + u for u in newcomers)
-        self._append_local(chat_id, self.username, "Invited " + names + ".", "rsa")
+        self._append_local(chat_id, self.username, "Invited " + names + ".", self._suite_label())
         self._persist()
         self._emit({"type": "ready"})
         return {"ok": True, "id": chat_id, "members": members}
@@ -1443,7 +1469,7 @@ class Messenger:
             if event == "offer":
                 try:
                     packed = protocol.pack_call("reject", call_id)
-                    self._send_envelope(sender, packed, "rsa")
+                    self._send_envelope(sender, packed, self._suite_label())
                 except Exception:
                     pass
             return
@@ -1455,7 +1481,7 @@ class Messenger:
                 if self.call.get("id") != call_id:
                     try:
                         packed = protocol.pack_call("reject", call_id)
-                        self._send_envelope(sender, packed, "rsa")
+                        self._send_envelope(sender, packed, self._suite_label())
                     except Exception:
                         pass
                 return
@@ -1547,7 +1573,7 @@ class Messenger:
                 return
             try:
                 packed = protocol.pack_call("reject", call_id, group_id=group_id)
-                self._send_envelope(sender, packed, "rsa")
+                self._send_envelope(sender, packed, self._suite_label())
             except Exception:
                 pass
             return
@@ -1573,7 +1599,7 @@ class Messenger:
                 if notifier == self.username:
                     try:
                         packed = protocol.pack_call("busy", call_id, group_id=group_id)
-                        self._send_envelope(sender, packed, "rsa")
+                        self._send_envelope(sender, packed, self._suite_label())
                     except Exception:
                         pass
                 return
@@ -1585,7 +1611,7 @@ class Messenger:
             except ValueError:
                 packed = None
             if packed:
-                self._send_envelope(sender, packed, "rsa")
+                self._send_envelope(sender, packed, self._suite_label())
             self._emit_call("join", from_user=sender)
             return
         if event == "busy":
@@ -1636,7 +1662,7 @@ class Messenger:
     def _ingest(self, sender, payload, persist=True):
         if not payload:
             return
-        nonce = payload.get("nonce")
+        nonce = pq_client.envelope_replay_id(payload)
         with self.lock:
             if nonce and nonce in self.state.get("seen", []):
                 return
@@ -1646,17 +1672,17 @@ class Messenger:
                 self._mark_seen(nonce)
                 return
             looked = self.lookup(sender)
-            if looked.get("code") == "tofu":
+            if looked.get("code") in ("tofu", "suite"):
                 self._mark_seen(nonce)
                 self._emit({"type": "error", "error": looked.get("error")})
                 return
             if not looked.get("ok"):
                 return
-            if not protocol.is_operational_scheme(payload.get("scheme")):
-                self._mark_seen(nonce)
-                return
-            plaintext, ok, reason = protocol.hybrid_decrypt(
-                payload, self.keys, looked["public_keys"]["rsa"].encode(), expected_recipient=self.username
+            plaintext, ok, reason = pq_client.open_message(
+                payload,
+                recipient_keys=self.keys,
+                sender_pubs=looked["public_keys"],
+                expected_recipient=self.username,
             )
             if not ok:
                 self._mark_seen(nonce)
@@ -1665,7 +1691,7 @@ class Messenger:
             if not inner:
                 self._mark_seen(nonce)
                 return
-            scheme = payload.get("scheme")
+            scheme = payload.get("suite") or payload.get("scheme")
             if inner["kind"] == "call":
                 self._ingest_call(sender, payload, inner, looked.get("fingerprint"))
                 self._mark_seen(nonce)

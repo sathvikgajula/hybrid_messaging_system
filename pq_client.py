@@ -1,0 +1,200 @@
+"""Client-side PQ identity helpers for GUI/CLI activation (M07).
+
+Serializes PQ secrets for keyfile JSON, builds relay auth, and seals/opens
+envelopes without silent classical↔PQ downgrade.
+"""
+from __future__ import annotations
+
+import base64
+import os
+from typing import Any
+
+import pq_auth
+import pq_envelope
+import pq_identity
+import protocol
+
+SUITE_PQ = pq_identity.SUITE_ID
+DEFAULT_SUITE_ENV = "SEALED_DEFAULT_SUITE"
+
+
+def default_suite_id() -> str:
+    """New accounts: PQ unless explicitly overridden to classical rsa."""
+    raw = (os.environ.get(DEFAULT_SUITE_ENV) or SUITE_PQ).strip().lower()
+    if raw in ("rsa", "classical", "sealed-classical-rsa"):
+        return "rsa"
+    return SUITE_PQ
+
+
+def is_pq_keys(keys: dict | None) -> bool:
+    return isinstance(keys, dict) and keys.get("suite") == SUITE_PQ
+
+
+def is_pq_public_keys(pubs: dict | None) -> bool:
+    return pq_auth.is_pq_public_keys(pubs or {})
+
+
+def serialize_keys_for_keyfile(keys: dict) -> dict:
+    """Return a JSON-safe copy of local keys (PQ seeds as base64)."""
+    if not is_pq_keys(keys):
+        return keys
+    return {
+        "suite": SUITE_PQ,
+        "key_id": keys["key_id"],
+        "sig": {
+            "public": base64.b64encode(keys["sig"]["public"]).decode("ascii"),
+            "secret_seed": base64.b64encode(keys["sig"]["secret_seed"]).decode("ascii"),
+        },
+        "kem": {
+            "public": base64.b64encode(keys["kem"]["public"]).decode("ascii"),
+            "secret_seed": base64.b64encode(keys["kem"]["secret_seed"]).decode("ascii"),
+        },
+    }
+
+
+def deserialize_keys_from_keyfile(keys: dict) -> dict:
+    """Restore PQ byte keys after keyfile unlock."""
+    if not is_pq_keys(keys):
+        return keys
+    sig_pub = keys["sig"]["public"]
+    sig_seed = keys["sig"]["secret_seed"]
+    kem_pub = keys["kem"]["public"]
+    kem_seed = keys["kem"]["secret_seed"]
+    if isinstance(sig_pub, str):
+        sig_pub = base64.b64decode(sig_pub, validate=True)
+    if isinstance(sig_seed, str):
+        sig_seed = base64.b64decode(sig_seed, validate=True)
+    if isinstance(kem_pub, str):
+        kem_pub = base64.b64decode(kem_pub, validate=True)
+    if isinstance(kem_seed, str):
+        kem_seed = base64.b64decode(kem_seed, validate=True)
+    return {
+        "suite": SUITE_PQ,
+        "key_id": keys["key_id"],
+        "sig": {"public": sig_pub, "secret_seed": sig_seed},
+        "kem": {"public": kem_pub, "secret_seed": kem_seed},
+    }
+
+
+def own_fingerprint(keys: dict) -> str:
+    if is_pq_keys(keys):
+        material = {
+            "v": 1,
+            "suite": SUITE_PQ,
+            "key_id": keys["key_id"],
+            "sig_public": base64.b64encode(keys["sig"]["public"]).decode("ascii"),
+            "kem_public": base64.b64encode(keys["kem"]["public"]).decode("ascii"),
+        }
+        return pq_identity.public_fingerprint(material)
+    return protocol.public_fingerprint(protocol.public_keys_from(keys))
+
+
+def verify_peer_bundle(username: str, pubs: dict, identity_sig: str | None) -> bool:
+    if is_pq_public_keys(pubs):
+        full = dict(pubs)
+        if "signature" not in full and identity_sig:
+            full["signature"] = identity_sig
+        full["username"] = protocol.normalize_username(username)
+        return pq_identity.verify_identity_bundle(full)
+    return protocol.verify_identity_bundle(username, pubs, identity_sig)
+
+
+def peer_fingerprint(pubs: dict) -> str:
+    if is_pq_public_keys(pubs):
+        return pq_identity.public_fingerprint(pubs)
+    return protocol.public_fingerprint(pubs)
+
+
+def relay_auth_payload(username: str, keys: dict, *, purpose: str) -> dict[str, Any]:
+    if is_pq_keys(keys):
+        return pq_auth.auth_payload(username, keys["sig"]["secret_seed"], purpose=purpose)
+    return protocol.inbox_auth_payload(username, keys["rsa"]["priv"], purpose=purpose)
+
+
+def register_body(username: str, keys: dict) -> dict[str, Any]:
+    if is_pq_keys(keys):
+        bundle = pq_identity.sign_identity_bundle(username, keys)
+        return {
+            "username": username,
+            "public_keys": bundle,
+            "identity_sig": bundle["signature"],
+        }
+    pubs, sig = protocol.sign_identity_bundle(username, keys)
+    return {"username": username, "public_keys": pubs, "identity_sig": sig}
+
+
+def seal_message(
+    plaintext: str | bytes,
+    *,
+    sender_keys: dict,
+    recipient_pubs: dict,
+    sender: str,
+    recipient: str,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Seal for peer suite. Refuse mixed classical↔PQ (no silent downgrade)."""
+    self_pq = is_pq_keys(sender_keys)
+    peer_pq = is_pq_public_keys(recipient_pubs)
+    if self_pq != peer_pq:
+        return None, (
+            "Suite mismatch: both peers must use sealed-pq-v1 or both classical RSA. "
+            "No silent downgrade."
+        )
+    if self_pq:
+        raw = plaintext.encode("utf-8") if isinstance(plaintext, str) else plaintext
+        env_keys = pq_identity.keys_for_envelope(sender_keys)
+        kem_public = base64.b64decode(recipient_pubs["kem_public"], validate=True)
+        env = pq_envelope.seal(
+            raw,
+            sender=sender,
+            recipient=recipient,
+            recipient_kem_public=kem_public,
+            sender_sig_secret_seed=env_keys["sig_secret_seed"],
+        )
+        return env, None
+    if not protocol.is_operational_scheme("rsa"):
+        return None, "Scheme not allowed for networked messaging"
+    payload = protocol.hybrid_encrypt(
+        plaintext, sender_keys, recipient_pubs, "rsa", sender, recipient
+    )
+    return payload, None
+
+
+def open_message(
+    payload: dict,
+    *,
+    recipient_keys: dict,
+    sender_pubs: dict,
+    expected_recipient: str,
+) -> tuple[str | None, bool, str]:
+    """Return plaintext as str for parse_inner compatibility."""
+    self_pq = is_pq_keys(recipient_keys)
+    peer_pq = is_pq_public_keys(sender_pubs)
+    payload_pq = isinstance(payload, dict) and payload.get("suite") == SUITE_PQ
+    if self_pq != peer_pq or self_pq != payload_pq:
+        return None, False, "suite mismatch"
+    if self_pq:
+        env_keys = pq_identity.keys_for_envelope(recipient_keys)
+        sender_sig = base64.b64decode(sender_pubs["sig_public"], validate=True)
+        pt, ok, reason = pq_envelope.open_envelope(
+            payload,
+            expected_recipient=expected_recipient,
+            recipient_kem_secret_seed=env_keys["kem_secret_seed"],
+            sender_sig_public=sender_sig,
+        )
+        if not ok:
+            return None, False, reason
+        return pt.decode("utf-8"), True, reason
+    if not protocol.is_operational_scheme(payload.get("scheme")):
+        return None, False, "scheme blocked"
+    return protocol.hybrid_decrypt(
+        payload,
+        recipient_keys,
+        sender_pubs["rsa"].encode(),
+        expected_recipient=expected_recipient,
+    )
+
+
+def envelope_replay_id(payload: dict) -> str | None:
+    if not isinstance(payload, dict):
+        return None
+    return payload.get("msg_nonce") or payload.get("nonce")

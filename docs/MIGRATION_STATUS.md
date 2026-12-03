@@ -1,35 +1,39 @@
 # Migration status
 
 **Last updated:** 2026-12-03  
-**main tip:** `8be5bad` (PR #11 merged)  
+**main tip:** `b65d2ad` (PR #16 / M05-01)  
 **Remote:** `https://github.com/sathvikgajula/hybrid_messaging_system.git`
 
-## Current stage
+## Verdict
 
-**M04 — Versioned PQ messaging protocol**
+Core PQ path through **M07** is implemented and **pushed** on stacked branches. Further safe progress is **blocked** on opening/landing GitHub PRs: the agent sandbox denies `api.github.com` (CONNECT 403), so `gh pr create` / issue sync cannot run. `git push` to `github.com` works.
 
-## Current issue
+## Stacked branches (open these as PRs)
 
-| Field | Value |
-|---|---|
-| ID | `PQC-M04-01` |
-| GitHub | https://github.com/sathvikgajula/hybrid_messaging_system/issues/12 |
-| Branch | `pqc/issue-12-pq-envelope` |
-| PR | https://github.com/sathvikgajula/hybrid_messaging_system/pull/13 |
-| Status | in review / CI |
+| Order | Branch | Tip | Closes / covers |
+|---|---|---|---|
+| 1 | `pqc/issue-15-pq-relay-auth` | `ca7e21c` | #15 M05-02 PQ relay auth |
+| 2 | `pqc/issue-m06-relay-bounds` | `4bc0389` | M06-01 DoS wire bounds |
+| 3 | `pqc/issue-m07-gui-pq-activation` | `43e3f0e` | M07-01 GUI PQ default + fan-out microbench notes |
 
-## Merged
+**Preferred:** one PR from `pqc/issue-m07-gui-pq-activation` → `main` (includes #15+#06+#07), or three sequential PRs.
 
-- PR #10 — M00–M02 (closes #1–#8)
-- PR #11 — M03 crypto_backend (closes #9)
+Compare links:
 
-## Exact next action
+- https://github.com/sathvikgajula/hybrid_messaging_system/compare/main...pqc/issue-15-pq-relay-auth?expand=1
+- https://github.com/sathvikgajula/hybrid_messaging_system/compare/main...pqc/issue-m06-relay-bounds?expand=1
+- https://github.com/sathvikgajula/hybrid_messaging_system/compare/main...pqc/issue-m07-gui-pq-activation?expand=1
 
-1. Land PR #13 when CI green.
-2. M05 identity bundles with separate ML-DSA / ML-KEM keys.
-3. Then wire relay/GUI activation without downgrade.
+## Merged on main
 
-## Notes
+PR #10, #11, #13, #16 (through M05-01).
 
-- Production messaging still classical RSA (hardened).
-- `pq_envelope.seal/open_envelope` ready for M05+ integration; not GUI default.
+## Remaining after PRs land
+
+M08 formalize fan-out gates · M09 XFTP PQ · M10 FS/PCS · M11–M15 (voice, TLS, verification, perf, release).
+
+## Unblock checklist
+
+1. `gh auth login -h github.com` (keyring token currently invalid for API).
+2. Grant agent shell `full_network` / `all` (sandbox currently strips elevated network).
+3. Open/merge PRs; confirm CI green; do not bypass reviews.

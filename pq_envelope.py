@@ -235,6 +235,69 @@ def open_envelope(
     return plaintext, True, "ok"
 
 
+def verify_send_envelope(
+    sender: str,
+    recipient: str,
+    payload: dict[str, Any],
+    sender_sig_public: bytes,
+) -> tuple[bool, str]:
+    """Relay-side checks: structure, freshness, ML-DSA — never decapsulates."""
+    if not isinstance(payload, dict):
+        return False, "not an object"
+    if any(k not in payload for k in REQUIRED_FIELDS):
+        return False, "missing fields"
+    if set(payload.keys()) - set(REQUIRED_FIELDS):
+        return False, "unexpected fields"
+    try:
+        if int(payload["v"]) != PROTOCOL_VERSION or payload["suite"] != SUITE_ID:
+            return False, "unsupported suite/version"
+        payload_sender = protocol.normalize_username(payload["sender"])
+        payload_recipient = protocol.normalize_username(payload["recipient"])
+        sender = protocol.normalize_username(sender)
+        recipient = protocol.normalize_username(recipient)
+    except (TypeError, ValueError):
+        return False, "bad username"
+    if payload_sender != sender or payload_recipient != recipient:
+        return False, "sender/recipient mismatch"
+    try:
+        timestamp = int(payload["timestamp"])
+    except (TypeError, ValueError):
+        return False, "bad timestamp"
+    if abs(int(time.time()) - timestamp) > protocol.AUTH_WINDOW_SECONDS:
+        return False, "stale timestamp"
+    msg_nonce = payload["msg_nonce"]
+    if not isinstance(msg_nonce, str) or len(msg_nonce) != 32:
+        return False, "bad msg_nonce"
+    try:
+        int(msg_nonce, 16)
+        _b64d(payload["kem_ct"], expect_len=SEALED_PQ_V1.kem_ciphertext_bytes, label="kem_ct")
+        _b64d(payload["aes_nonce"], expect_len=SEALED_PQ_V1.aead_nonce_bytes, label="aes_nonce")
+        _b64d(payload["ciphertext"], label="ciphertext")
+        signature = _b64d(
+            payload["signature"], expect_len=SEALED_PQ_V1.sig_signature_bytes, label="signature"
+        )
+    except ValueError as e:
+        return False, str(e)
+    transcript = _transcript(
+        sender,
+        recipient,
+        timestamp,
+        msg_nonce,
+        payload["kem_ct"],
+        payload["aes_nonce"],
+        payload["ciphertext"],
+    )
+    try:
+        signatures.verify(
+            sender_sig_public, signature, transcript, context=SIG_CONTEXT, suite_id=SUITE_ID
+        )
+    except AuthenticationFailed:
+        return False, "bad signature"
+    except (InvalidKeyMaterial, CryptoBackendError, UnsupportedSuite):
+        return False, "bad signature key"
+    return True, "ok"
+
+
 def dumps(envelope: dict[str, Any]) -> str:
     """Deterministic JSON serialization for tests/wire helpers."""
     return json.dumps(envelope, sort_keys=True, separators=(",", ":"))
