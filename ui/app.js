@@ -53,6 +53,10 @@ function renderSnapshot(snap) {
   const pill = $("presence");
   pill.textContent = snap.online ? "sealed · online" : "offline";
   pill.classList.toggle("off", !snap.online);
+  const migrateBtn = $("btn-migrate-pq");
+  if (migrateBtn) {
+    migrateBtn.classList.toggle("hidden", !snap.needs_pq_migration);
+  }
 
   const list = $("chat-list");
   list.replaceChildren();
@@ -268,6 +272,28 @@ async function boot() {
     $("find-user").value = "";
     await refresh();
     await startCall();
+  });
+
+  $("btn-migrate-pq").addEventListener("click", async () => {
+    const ok = confirm(
+      "Upgrade this account to sealed-pq-v1 (ML-DSA / ML-KEM)?\n\n" +
+        "Your username stays the same. Contacts must re-verify your new safety number. " +
+        "A classical keyfile backup is kept on this device."
+    );
+    if (!ok) return;
+    showBusy("Migrating identity…");
+    const res = await bridge.migrate_to_pq("MIGRATE");
+    hideBusy();
+    if (!res.ok) {
+      alert(res.error || "Migration failed");
+      return;
+    }
+    alert(
+      "Migrated to post-quantum.\nNew fingerprint: " +
+        (res.fingerprint || "") +
+        (res.note ? "\n\n" + res.note : "")
+    );
+    await refresh();
   });
 
   $("btn-group").addEventListener("click", () => openGroupModal("create"));

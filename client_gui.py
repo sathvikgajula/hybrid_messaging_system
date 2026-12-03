@@ -1,5 +1,6 @@
 """Desktop messenger client. Crypto stays in this process; the WebView is display-only."""
 import base64
+import hmac
 import json
 import os
 import queue
@@ -25,7 +26,11 @@ from Crypto.Random import get_random_bytes
 from Crypto.Hash import SHA256
 
 SERVER, WS_URL = netconfig.load_relay_urls()
-DATA_DIR = os.path.join(os.path.expanduser("~"), ".sealed_messenger")
+DATA_DIR = os.environ.get("SEALED_DATA_DIR") or os.path.join(
+    os.path.expanduser("~"), ".sealed_messenger"
+)
+# Authenticated seen keys and content-digest rejects. Bounded FIFO retention in
+# the encrypted keyfile; not a durable global replay DB (see COR-16/17).
 MAX_SEEN = 400
 CALL_OFFER_SECONDS = 90
 _BLOB_ID_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -104,7 +109,17 @@ def _key_path(username):
 
 
 def _empty_state():
-    return {"tofu": {}, "chats": {}, "seen": []}
+    return {
+        "tofu": {},
+        "chats": {},
+        "seen": [],
+        "rejected": [],
+        "pending_membership": {},
+        "pending_outbox": {},
+    }
+
+
+MAX_PENDING_OUTBOX = 64
 
 
 def _size_label(n):
@@ -164,6 +179,9 @@ class Messenger:
         self.ice_servers = []
         self._job = {"status": "idle"}
         self._xftp_tx = None
+        self._inbox_drain_lock = threading.Lock()
+        self._inbox_drain_gen = 0
+        self._session_gen = 0
 
     def _emit(self, event):
         self.events.put(event)
@@ -172,28 +190,74 @@ class Messenger:
         if not (self.username and self.keys and self.passphrase):
             return
         stored = pq_client.serialize_keys_for_keyfile(self.keys)
-        keyfile.save_keyfile(
-            _key_path(self.username), self.username, stored, self.passphrase, self.state
+        session = keyfile.save_keyfile(
+            _key_path(self.username),
+            self.username,
+            stored,
+            self.passphrase,
+            self.state,
+            session=getattr(self, "_key_session", None),
         )
+        # Cache KDF result so routine messaging does not re-run PBKDF2 (COR-09).
+        self._key_session = session
+
+    def _clone_state(self):
+        """Deep-copy durable client state for transactional ingest rollback."""
+        return json.loads(json.dumps(self.state))
+
+    def _restore_state(self, snapshot):
+        if snapshot is None:
+            return
+        self.state = snapshot
 
     def _suite_label(self):
         if pq_client.is_pq_keys(self.keys):
             return pq_client.SUITE_PQ
         return FRIEND_SCHEME
 
-    def _relay_auth(self, purpose):
-        return pq_client.relay_auth_payload(self.username, self.keys, purpose=purpose)
+    def _relay_auth(self, purpose, params=None):
+        return pq_client.relay_auth_payload(
+            self.username, self.keys, purpose=purpose, params=params
+        )
+
+    def _dedupe_key(self, sender, nonce):
+        if not nonce:
+            return None
+        return f"{sender or ''}:{nonce}"
+
+    def _mark_processed(self, key, *, bucket="seen"):
+        """Record authenticated processing outcome. Rejects do not share `seen`."""
+        if not key:
+            return False
+        items = self.state.setdefault(bucket, [])
+        if key in items:
+            return True
+        items.append(key)
+        if len(items) > MAX_SEEN:
+            self.state[bucket] = items[-MAX_SEEN:]
+        return False
+
+    def _remember_outbox(self, op_key, recipient, payload):
+        if not op_key or not isinstance(payload, dict):
+            return
+        box = self.state.setdefault("pending_outbox", {})
+        box[op_key] = {
+            "recipient": recipient,
+            "payload": payload,
+            "ts": int(time.time()),
+        }
+        # Bound outgoing sealed retries (FIFO by insertion order).
+        while len(box) > MAX_PENDING_OUTBOX:
+            box.pop(next(iter(box)), None)
+
+    def _clear_outbox(self, op_key):
+        if not op_key:
+            return
+        (self.state.get("pending_outbox") or {}).pop(op_key, None)
 
     def _mark_seen(self, nonce):
-        if not nonce:
-            return False
-        seen = self.state.setdefault("seen", [])
-        if nonce in seen:
-            return True
-        seen.append(nonce)
-        if len(seen) > MAX_SEEN:
-            self.state["seen"] = seen[-MAX_SEEN:]
-        return False
+        # Legacy helper — prefer _mark_processed with sender-scoped keys.
+        return self._mark_processed(nonce, bucket="seen")
 
     def _blob_dir(self):
         path = os.path.join(DATA_DIR, f"{self.username}.blobs")
@@ -313,6 +377,7 @@ class Messenger:
                 "max_call_participants": protocol.MAX_CALL_PARTICIPANTS,
                 "ice_servers": list(self.ice_servers),
                 "scheme": self._suite_label(),
+                "needs_pq_migration": not pq_client.is_pq_keys(self.keys),
             }
 
     def poll(self):
@@ -368,6 +433,7 @@ class Messenger:
                     self.keys = keys
                     self.passphrase = passphrase
                     self.state = _empty_state()
+                    self._key_session = None
                     self._persist()
                 self._job["message"] = "Connecting…"
                 err = self._connect_ws()
@@ -398,20 +464,25 @@ class Messenger:
         if not os.path.exists(path):
             return {"ok": False, "error": "No keyfile for that username on this device"}
         try:
-            stored_user, keys, _, state = keyfile.load_keyfile(path, passphrase, require_encrypted=True)
+            stored_user, keys, _, state, session = keyfile.load_keyfile(
+                path, passphrase, require_encrypted=True
+            )
             keys = pq_client.deserialize_keys_from_keyfile(keys)
         except Exception:
             return {"ok": False, "error": "Could not unlock keyfile (wrong passphrase or corrupt file)"}
         if protocol.normalize_username(stored_user) != username:
             return {"ok": False, "error": "Keyfile username mismatch"}
         with self.lock:
+            self._session_gen += 1
             self.username = username
             self.keys = keys
             self.passphrase = passphrase
+            self._key_session = session
             self.state = state or _empty_state()
             self.state.setdefault("tofu", {})
             self.state.setdefault("chats", {})
             self.state.setdefault("seen", [])
+            self.state.setdefault("rejected", [])
             self.call = None
         err = self._connect_ws()
         if err:
@@ -419,6 +490,120 @@ class Messenger:
         self._refresh_ice()
         self._emit({"type": "ready"})
         return {"ok": True, "username": username}
+
+    def migrate_to_pq(self, confirm_token=""):
+        """Upgrade classical RSA account to sealed-pq-v1 keeping username (COR-06)."""
+        import pq_migrate
+
+        if not (self.username and self.keys and self.passphrase):
+            return {"ok": False, "error": "Not signed in"}
+        if pq_client.is_pq_keys(self.keys):
+            pending = pq_migrate.pending_from_state(self.state)
+            if pending:
+                return self._finalize_pending_migration()
+            return {"ok": False, "error": "Already using sealed-pq-v1"}
+        if not isinstance(self.keys, dict) or "rsa" not in self.keys:
+            return {"ok": False, "error": "Classical RSA key required to authorize migration"}
+        if confirm_token != "MIGRATE":
+            return {
+                "ok": False,
+                "error": "Confirm by passing MIGRATE. Contacts must re-verify your new PQ fingerprint.",
+                "code": "confirm",
+            }
+
+        def persist():
+            self._persist()
+
+        with self.lock:
+            new_keys, pq_fp, _pending = pq_migrate.ensure_pending(
+                username=self.username,
+                classical_keys=self.keys,
+                state=self.state,
+                persist=persist,
+            )
+        status, data, detail = pq_migrate.run_migrate_http(
+            server_url=SERVER,
+            username=self.username,
+            classical_keys=self.keys,
+            pq_keys=new_keys,
+            pq_fp=pq_fp,
+        )
+        if status == "ok":
+            return self._finalize_pending_migration(
+                server_fp=(data or {}).get("fingerprint"),
+                note=(data or {}).get("note"),
+            )
+        if status == "already_pq":
+            # Must independently verify remote fingerprint — do not trust local expected.
+            return self._finalize_pending_migration(server_fp=None, note=detail)
+        if status == "conflict":
+            return {"ok": False, "error": detail, "code": "conflict"}
+        if status == "offline":
+            return {
+                "ok": False,
+                "error": f"Relay offline ({detail}); pending PQ keys retained for retry",
+                "code": "pending",
+            }
+        return {"ok": False, "error": detail, "code": "pending"}
+
+    def _finalize_pending_migration(self, server_fp=None, note=None):
+        import pq_migrate
+
+        pending = pq_migrate.pending_from_state(self.state) or {}
+        raw_keys = pending.get("pq_keys")
+        if not raw_keys:
+            return {"ok": False, "error": "No pending migration"}
+        new_keys = pq_migrate.load_pending_keys(pending)
+        expected = pending.get("target_fingerprint")
+        local_fp = pq_client.own_fingerprint(new_keys)
+        if expected and local_fp != expected:
+            return {
+                "ok": False,
+                "error": "Pending PQ keys do not match stored target fingerprint",
+                "code": "mismatch",
+            }
+        ok, reason = pq_migrate.verify_remote_matches_pending(
+            server_url=SERVER,
+            username=self.username,
+            expected_fp=expected or local_fp,
+            response_fp=server_fp,
+        )
+        if not ok:
+            return {"ok": False, "error": reason, "code": "mismatch"}
+        path = _key_path(self.username)
+        # Close classical WS before switching keys.
+        try:
+            if self.ws:
+                self.ws.close()
+        except Exception:
+            pass
+        self.online = False
+        backup = pq_migrate.finalize_keyfile(
+            path=path,
+            username=self.username,
+            pq_keys=new_keys,
+            passphrase=self.passphrase,
+            state=self.state,
+            session=None,
+        )
+        with self.lock:
+            self.keys = new_keys
+            self._key_session = None
+            self.state.pop("pending_migration", None)
+            # Reload session cache from finalized keyfile write above.
+            self._persist()
+        err = self._connect_ws()
+        if err:
+            self._emit({"type": "error", "error": err})
+        self._emit({"type": "ready"})
+        return {
+            "ok": True,
+            "username": self.username,
+            "fingerprint": expected or local_fp,
+            "suite": pq_client.SUITE_PQ,
+            "note": note,
+            "backup": backup,
+        }
 
     def _refresh_ice(self):
         if not (self.username and self.keys):
@@ -478,25 +663,137 @@ class Messenger:
             return "Could not authenticate to the relay. Is the server running?"
         return None
 
+    def _ack_queued(self, message_ids):
+        """Acknowledge durable queue ids after local persistence (COR-04)."""
+        ids = [int(x) for x in (message_ids or []) if str(x).isdigit() or isinstance(x, int)]
+        if not ids:
+            return
+        if self.ws and self.online:
+            try:
+                self.ws.send(json.dumps({"type": "ack", "message_ids": ids}))
+                return
+            except Exception:
+                pass
+        try:
+            params = {"message_ids": ids}
+            auth = self._relay_auth("inbox-ack", params=params)
+            requests.post(urljoin(SERVER, "/inbox/ack"), json=auth, timeout=15)
+        except requests.RequestException:
+            pass
+
+    def drain_inbox(self, *, max_pages=50):
+        """Paginated HTTP inbox drain — at most one active drain per session."""
+        if not self._inbox_drain_lock.acquire(blocking=False):
+            return {"ok": True, "drained": 0, "skipped": True}
+        gen = self._session_gen
+        try:
+            after_id = 0
+            total = 0
+            for _ in range(max_pages):
+                if gen != self._session_gen or not self.username:
+                    return {"ok": False, "error": "session changed", "drained": total}
+                params = {"after_id": int(after_id)}
+                auth = self._relay_auth("inbox", params=params)
+                try:
+                    resp = requests.post(
+                        urljoin(SERVER, "/inbox"), json=auth, timeout=30
+                    )
+                except requests.RequestException:
+                    break
+                if resp.status_code != 200:
+                    break
+                body = resp.json()
+                msgs = body.get("messages") or []
+                ack_ids = []
+                deferred = False
+                with self.lock:
+                    if gen != self._session_gen:
+                        return {
+                            "ok": False,
+                            "error": "session changed",
+                            "drained": total,
+                        }
+                    page_snap = self._clone_state()
+                for item in msgs:
+                    mid = item.get("id")
+                    status = self._ingest(
+                        item.get("from"), item.get("payload"), persist=False
+                    )
+                    if status in ("ok", "duplicate", "reject") and mid is not None:
+                        ack_ids.append(mid)
+                    elif status in ("retry", "blocked") and mid is not None:
+                        deferred = True
+                try:
+                    with self.lock:
+                        if gen != self._session_gen:
+                            self._restore_state(page_snap)
+                            return {
+                                "ok": False,
+                                "error": "session changed",
+                                "drained": total,
+                            }
+                        self._persist()
+                except Exception:
+                    with self.lock:
+                        self._restore_state(page_snap)
+                    # Do not ack — relay must redeliver; in-memory chat/seen rolled back.
+                    return {"ok": False, "error": "persist failed", "drained": total}
+                self._ack_queued(ack_ids)
+                total += len(ack_ids)
+                if not body.get("has_more"):
+                    break
+                after_id = int(body.get("next_after_id") or after_id)
+                if deferred and not msgs:
+                    break
+            self._emit({"type": "inbox"})
+            return {"ok": True, "drained": total}
+        finally:
+            self._inbox_drain_lock.release()
+
+    def _schedule_inbox_drain(self):
+        threading.Thread(target=self.drain_inbox, daemon=True).start()
+
     def _on_ws(self, data, opened, fail):
         typ = data.get("type")
         if typ == "ok":
             self.online = True
             opened.set()
+            if self.state.get("pending_membership"):
+                self.retry_pending_membership()
+            self._schedule_inbox_drain()
             return
         if typ == "queued":
+            ack_ids = []
+            with self.lock:
+                page_snap = self._clone_state()
             for item in data.get("messages") or []:
-                self._ingest(item.get("from"), item.get("payload"), persist=False)
-            self._persist()
+                mid = item.get("id")
+                status = self._ingest(
+                    item.get("from"), item.get("payload"), persist=False
+                )
+                if mid is not None and status in ("ok", "duplicate", "reject"):
+                    ack_ids.append(mid)
+            try:
+                self._persist()
+            except Exception:
+                with self.lock:
+                    self._restore_state(page_snap)
+                self._emit({"type": "inbox"})
+                return
+            self._ack_queued(ack_ids)
+            if data.get("has_more"):
+                self._schedule_inbox_drain()
             self._emit({"type": "inbox"})
             return
         if typ == "msg":
-            self._ingest(data.get("from"), data.get("payload"), persist=True)
+            status = self._ingest(data.get("from"), data.get("payload"), persist=True)
+            mid = data.get("id")
+            if mid is not None and status in ("ok", "duplicate", "reject"):
+                self._ack_queued([mid])
             self._emit({"type": "inbox"})
             return
         if typ == "error":
             self._emit({"type": "error", "error": data.get("detail")})
-
     def _fp_display(self, fp):
         if not fp:
             return fp
@@ -518,18 +815,21 @@ class Messenger:
             return {"ok": False, "error": f"Relay offline ({e})"}
         if resp.status_code != 200:
             return {"ok": False, "error": "No user with that username"}
-        bundle = resp.json()
-        pubs = bundle.get("public_keys")
-        sig = bundle.get("identity_sig")
-        if not pq_client.verify_peer_bundle(username, pubs, sig):
-            return {"ok": False, "error": "Identity signature failed — refusing this key bundle"}
-        if pq_client.is_pq_keys(self.keys) != pq_client.is_pq_public_keys(pubs):
-            return {
-                "ok": False,
-                "error": "Suite mismatch with that account (PQ vs classical). No silent downgrade.",
-                "code": "suite",
-            }
-        fp = pq_client.peer_fingerprint(pubs)
+        try:
+            bundle = resp.json()
+        except Exception:
+            return {"ok": False, "error": "Invalid identity response"}
+        expect = pq_client.SUITE_PQ if pq_client.is_pq_keys(self.keys) else "rsa"
+        pubs, fp, err = pq_client.validate_relay_identity_response(
+            username, bundle, expect_suite=expect
+        )
+        if err:
+            code = "suite" if "suite" in err.lower() or "expected" in err.lower() else None
+            out = {"ok": False, "error": err}
+            if code:
+                out["code"] = code
+            return out
+        sig = bundle.get("identity_sig") or pubs.get("signature")
         known = self.state.get("tofu", {}).get(username)
         match = protocol.fingerprint_equal(known, fp) if known else None
         if known and match is False:
@@ -538,8 +838,11 @@ class Messenger:
                 "error": "Safety number changed. This can mean a new device — or an attack. Confirm in person before trusting.",
                 "code": "tofu",
                 "fingerprint": self._fp_display(fp),
+                "fingerprint_full": fp,
                 "previous": self._fp_display(known),
                 "username": username,
+                "public_keys": pubs,
+                "identity_sig": sig,
             }
         if trust_if_new or match in (True, "upgrade"):
             self.state.setdefault("tofu", {})[username] = fp
@@ -550,7 +853,8 @@ class Messenger:
             self._persist()
         return {"ok": True, "username": username, "public_keys": pubs, "fingerprint": fp}
 
-    def confirm_key(self, username):
+    def confirm_key(self, username, *, public_keys=None, fingerprint=None, identity_sig=None):
+        """Pin the exact reviewed bundle/fingerprint — never re-fetch (COR-05)."""
         result = self.lookup(username, trust_if_new=False)
         if result.get("code") != "tofu":
             return result
@@ -558,16 +862,33 @@ class Messenger:
             username = protocol.normalize_username(username)
         except ValueError as e:
             return {"ok": False, "error": str(e)}
-        resp = requests.get(urljoin(SERVER, f"/keys/{username}"), timeout=15)
-        bundle = resp.json()
-        if not pq_client.verify_peer_bundle(
-            username, bundle["public_keys"], bundle.get("identity_sig")
-        ):
+        pubs = public_keys if isinstance(public_keys, dict) else result.get("public_keys")
+        sig = identity_sig if identity_sig is not None else result.get("identity_sig")
+        shown_display = result.get("fingerprint")
+        shown_full = result.get("fingerprint_full")
+        if not isinstance(pubs, dict) or not sig:
+            return {"ok": False, "error": "No reviewed key bundle to confirm"}
+        if not pq_client.verify_peer_bundle(username, pubs, sig):
             return {"ok": False, "error": "Identity signature failed"}
-        fp = pq_client.peer_fingerprint(bundle["public_keys"])
+        fp = pq_client.peer_fingerprint(pubs)
+        display = self._fp_display(fp)
+        # Confirmation must apply to the exact material the user reviewed.
+        if shown_full and not protocol.fingerprint_equal(shown_full, fp):
+            return {"ok": False, "error": "Confirmation fingerprint mismatch"}
+        if shown_display and shown_display not in (display, fp):
+            return {"ok": False, "error": "Confirmation fingerprint mismatch"}
+        if fingerprint is not None:
+            if not (
+                protocol.fingerprint_equal(fingerprint, fp)
+                or fingerprint in (display, fp)
+            ):
+                return {"ok": False, "error": "Confirmation fingerprint mismatch"}
         self.state.setdefault("tofu", {})[username] = fp
+        cid = f"dm:{username}"
+        if cid in self.state.get("chats", {}):
+            self.state["chats"][cid]["fingerprint"] = fp
         self._persist()
-        return {"ok": True, "username": username, "fingerprint": fp}
+        return {"ok": True, "username": username, "fingerprint": fp, "public_keys": pubs}
 
     def start_dm(self, username):
         looked = self.lookup(username)
@@ -596,38 +917,112 @@ class Messenger:
         self._emit({"type": "ready"})
         return {"ok": True}
 
-    def _send_envelope(self, to_user, plaintext, scheme=None):
+    def _send_envelope(self, to_user, plaintext, scheme=None, *, op_key=None, sealed=None):
+        """Seal and submit via HTTP so success means durable relay acceptance.
+
+        Live WebSocket push is performed by the relay after accept; local WS
+        transmission alone is not treated as acceptance.
+
+        When ``op_key`` / ``sealed`` is provided, retries retransmit the same
+        ciphertext so relay idempotency can recognize an already-accepted
+        submission after a lost HTTP response.
+
+        Result codes:
+        - ok: relay accepted (or identical prior accept)
+        - rejected: definitive refusal for this envelope (do not keep retrying it)
+        - retryable: transient (429/507/503) — same sealed envelope may be retried
+        - ambiguous: transport failure after submission may or may not have landed
+        - offline: could not reach relay before/during submit (treat as retryable sealed)
+        """
         looked = self.lookup(to_user)
         if not looked.get("ok"):
             return looked
-        # Scheme argument is ignored for operational sends — suite is bound to identities.
-        payload, err = pq_client.seal_message(
-            plaintext,
-            sender_keys=self.keys,
-            recipient_pubs=looked["public_keys"],
-            sender=self.username,
-            recipient=looked["username"],
-        )
-        if err:
-            return {"ok": False, "error": err}
+        recipient = looked["username"]
+        payload = sealed
+        if payload is None and op_key:
+            pending = (self.state.get("pending_outbox") or {}).get(op_key)
+            if (
+                isinstance(pending, dict)
+                and pending.get("recipient") == recipient
+                and isinstance(pending.get("payload"), dict)
+            ):
+                payload = pending["payload"]
+        if payload is None:
+            payload, err = pq_client.seal_message(
+                plaintext,
+                sender_keys=self.keys,
+                recipient_pubs=looked["public_keys"],
+                sender=self.username,
+                recipient=recipient,
+            )
+            if err:
+                return {"ok": False, "error": err}
+            if op_key:
+                with self.lock:
+                    self._remember_outbox(op_key, recipient, payload)
+                    try:
+                        self._persist()
+                    except Exception:
+                        pass
         ack_nonce = pq_client.envelope_replay_id(payload)
-        if self.ws and self.online:
-            try:
-                self.ws.send(json.dumps({"type": "send", "to": looked["username"], "payload": payload}))
-                return {"ok": True, "nonce": ack_nonce}
-            except Exception:
-                pass
         try:
             resp = requests.post(
                 urljoin(SERVER, "/send"),
-                json={"sender": self.username, "recipient": looked["username"], "payload": payload},
+                json={
+                    "sender": self.username,
+                    "recipient": recipient,
+                    "payload": payload,
+                },
                 timeout=180,
             )
         except requests.RequestException as e:
-            return {"ok": False, "error": str(e)}
-        if resp.status_code != 200:
-            return {"ok": False, "error": _http_error(resp)}
-        return {"ok": True, "nonce": ack_nonce}
+            if op_key:
+                with self.lock:
+                    self._remember_outbox(op_key, recipient, payload)
+            return {
+                "ok": False,
+                "error": str(e),
+                "code": "ambiguous",
+                "payload": payload,
+                "nonce": ack_nonce,
+            }
+        if resp.status_code == 200:
+            if op_key:
+                with self.lock:
+                    self._clear_outbox(op_key)
+                    try:
+                        self._persist()
+                    except Exception:
+                        pass
+            mid = None
+            try:
+                mid = resp.json().get("id")
+            except Exception:
+                pass
+            return {"ok": True, "nonce": ack_nonce, "id": mid, "payload": payload}
+        detail = _http_error(resp)
+        if resp.status_code in (429, 503, 507):
+            if op_key:
+                with self.lock:
+                    self._remember_outbox(op_key, recipient, payload)
+            return {
+                "ok": False,
+                "error": detail,
+                "code": "retryable",
+                "payload": payload,
+                "nonce": ack_nonce,
+            }
+        # Definitive rejection for this ciphertext — drop pending retry of it.
+        if op_key:
+            with self.lock:
+                self._clear_outbox(op_key)
+        return {
+            "ok": False,
+            "error": detail,
+            "code": "rejected",
+            "payload": payload,
+            "nonce": ack_nonce,
+        }
 
     def send(self, text, scheme="rsa"):
         if not self.username:
@@ -643,7 +1038,8 @@ class Messenger:
         if chat["type"] == "dm":
             other = [m for m in chat["members"] if m != self.username][0]
             packed = protocol.pack_direct(text)
-            result = self._send_envelope(other, packed, scheme)
+            op_key = f"dm:{chat_id}:{get_random_bytes(8).hex()}"
+            result = self._send_envelope(other, packed, scheme, op_key=op_key)
             if not result.get("ok"):
                 return result
             self._append_local(chat_id, self.username, text, scheme)
@@ -651,12 +1047,24 @@ class Messenger:
             self._emit({"type": "ready"})
             return {"ok": True}
         # group: fan-out 1:1 envelopes; relay never sees a group object
+        if chat.get("left"):
+            return {"ok": False, "error": "You are no longer a member of this group"}
         members = [m for m in chat["members"] if m != self.username]
-        packed = protocol.pack_group(chat["group_id"], chat["title"], chat["members"], text, event="message")
+        epoch = int(chat.get("membership_epoch") or 1)
+        packed = protocol.pack_group(
+            chat["group_id"],
+            chat["title"],
+            chat["members"],
+            text,
+            event="message",
+            membership_epoch=epoch,
+        )
+        send_id = get_random_bytes(8).hex()
         for member in members:
-            result = self._send_envelope(member, packed, scheme)
+            op_key = f"gmsg:{chat_id}:{send_id}:{member}"
+            result = self._send_envelope(member, packed, scheme, op_key=op_key)
             if not result.get("ok"):
-                return {"ok": False, "error": f"Could not reach @{member}: {result.get('error')}"}
+                return {"ok": False, "error": f"Could not reach @{member}: {result.get('error')}", "code": result.get("code")}
         self._append_local(chat_id, self.username, text, scheme)
         self._persist()
         self._emit({"type": "ready"})
@@ -687,6 +1095,8 @@ class Messenger:
             if not result.get("ok"):
                 return result
         else:
+            if chat.get("left"):
+                return {"ok": False, "error": "You are no longer a member of this group"}
             members = [m for m in chat["members"] if m != self.username]
             packed = protocol.pack_group(
                 chat["group_id"],
@@ -695,6 +1105,7 @@ class Messenger:
                 fields["name"],
                 event="file",
                 file={"name": name, "data": data, "mime": mime},
+                membership_epoch=int(chat.get("membership_epoch") or 1),
             )
             for member in members:
                 result = self._send_envelope(member, packed, scheme)
@@ -726,9 +1137,10 @@ class Messenger:
         self._xftp_abort()
         chunk_size = protocol.choose_xftp_chunk_size(size)
         n_chunks = protocol.xftp_chunk_count(size, chunk_size)
-        auth = self._relay_auth("xftp-create")
-        auth["chunk_size"] = chunk_size
-        auth["n_chunks"] = n_chunks
+        auth = self._relay_auth(
+            "xftp-create",
+            params={"chunk_size": chunk_size, "n_chunks": n_chunks},
+        )
         try:
             resp = requests.post(urljoin(SERVER, "/xftp/create"), json=auth, timeout=30)
         except requests.RequestException as e:
@@ -776,40 +1188,98 @@ class Messenger:
             pass
 
     def _xftp_put_plain(self, plain):
+        """Seal once per index; retries retransmit the same ciphertext (nonce safety)."""
         tx = self._xftp_tx
-        blob = protocol.xftp_seal_chunk(plain, tx["key"], tx["index"])
-        resp = requests.put(
-            self._xftp_url(tx["file_id"], tx["index"]),
-            headers={"X-Sealed-Put": tx["put_secret"]},
-            data=blob,
-            timeout=180,
-        )
-        if resp.status_code != 200:
-            raise RuntimeError(_http_error(resp))
-        tx["index"] += 1
+        index = tx["index"]
+        pending = tx.setdefault("pending_cipher", {})
+        if index in pending:
+            blob = pending[index]
+            if pending.get("_plain_hash", {}).get(index) is not None:
+                expected = pending["_plain_hash"][index]
+                actual = SHA256.new(plain).digest()
+                if not hmac.compare_digest(expected, actual):
+                    raise RuntimeError(
+                        "Source chunk changed under an in-flight key/nonce; abort transfer"
+                    )
+        else:
+            blob = protocol.xftp_seal_chunk(
+                plain,
+                tx["key"],
+                index,
+                file_id=tx["file_id"],
+                suite=protocol.XFTP_SUITE_V2,
+            )
+            pending[index] = blob
+            pending.setdefault("_plain_hash", {})[index] = SHA256.new(plain).digest()
+        last_err = None
+        for attempt in range(5):
+            try:
+                resp = requests.put(
+                    self._xftp_url(tx["file_id"], index),
+                    headers={"X-Sealed-Put": tx["put_secret"]},
+                    data=blob,
+                    timeout=180,
+                )
+            except requests.RequestException as e:
+                last_err = e
+                time.sleep(min(2 ** attempt, 8))
+                continue
+            if resp.status_code == 429:
+                retry_after = resp.headers.get("Retry-After")
+                try:
+                    delay = float(retry_after) if retry_after else 2 ** attempt
+                except ValueError:
+                    delay = 2 ** attempt
+                time.sleep(min(max(delay, 0.5), 30))
+                continue
+            if resp.status_code != 200:
+                raise RuntimeError(_http_error(resp))
+            pending.pop(index, None)
+            if "_plain_hash" in pending:
+                pending["_plain_hash"].pop(index, None)
+            tx["index"] = index + 1
+            return
+        raise RuntimeError(f"XFTP upload failed after retries ({last_err})")
 
     def xftp_push(self, file_id, data_b64):
+        """Append plaintext and upload complete chunks.
+
+        On exhausted put retries the transfer is aborted (fresh file_id/key
+        required). Callers must not retry the same slice after abort — that
+        would double-append hasher/received state. In-transfer chunk retries
+        reuse pending ciphertext via `_xftp_put_plain` only.
+        """
         tx = self._xftp_tx
         if not tx or tx["file_id"] != file_id:
             return {"ok": False, "error": "No large-file upload in progress"}
+        lock = tx.setdefault("_lock", threading.Lock())
+        if not lock.acquire(blocking=False):
+            return {"ok": False, "error": "Upload already in progress", "code": "busy"}
         try:
-            data = base64.b64decode(data_b64 or "", validate=True)
-        except (ValueError, TypeError):
-            return {"ok": False, "error": "Could not read the file"}
-        if tx["received"] + len(data) > tx["size"]:
-            return {"ok": False, "error": "File was larger than announced"}
-        try:
+            try:
+                data = base64.b64decode(data_b64 or "", validate=True)
+            except (ValueError, TypeError):
+                return {"ok": False, "error": "Could not read the file"}
+            if tx["received"] + len(data) > tx["size"]:
+                return {"ok": False, "error": "File was larger than announced"}
+            # Apply slice only after we can attempt puts; on abort discard tx.
             tx["hasher"].update(data)
             tx["received"] += len(data)
             tx["buf"].extend(data)
-            while len(tx["buf"]) >= tx["chunk_size"]:
-                block = bytes(tx["buf"][: tx["chunk_size"]])
-                del tx["buf"][: tx["chunk_size"]]
-                self._xftp_put_plain(block)
-        except Exception as e:
-            return {"ok": False, "error": str(e)}
-        pct = int(100 * tx["received"] / tx["size"]) if tx["size"] else 100
-        return {"ok": True, "pct": pct}
+            try:
+                while len(tx["buf"]) >= tx["chunk_size"]:
+                    block = bytes(tx["buf"][: tx["chunk_size"]])
+                    # Do not drop buffered plaintext until the chunk is accepted.
+                    self._xftp_put_plain(block)
+                    del tx["buf"][: tx["chunk_size"]]
+            except Exception as e:
+                # Exhausted retries or hard failure — safe abort, not ambiguous retry.
+                self._xftp_abort()
+                return {"ok": False, "error": str(e), "code": "aborted"}
+            pct = int(100 * tx["received"] / tx["size"]) if tx["size"] else 100
+            return {"ok": True, "pct": pct}
+        finally:
+            lock.release()
 
     def xftp_finish(self, file_id):
         tx = self._xftp_tx
@@ -822,8 +1292,8 @@ class Messenger:
             published = False
             if tx["buf"]:
                 pad = tx["chunk_size"] - len(tx["buf"])
-                tx["buf"].extend(b"\x00" * pad)
-                self._xftp_put_plain(bytes(tx["buf"]))
+                last = bytes(tx["buf"]) + (b"\x00" * pad)
+                self._xftp_put_plain(last)
                 tx["buf"].clear()
             if tx["index"] != tx["n_chunks"]:
                 self._xftp_abort()
@@ -839,6 +1309,7 @@ class Messenger:
                 "get_secret": tx["get_secret"],
                 "key": tx["key"].hex(),
                 "expires": tx["expires"],
+                "xftp_suite": protocol.XFTP_SUITE_V2,
             }
             chat = self.state["chats"][tx["chat_id"]]
             extra = {"xftp": dict(offer)}
@@ -857,6 +1328,7 @@ class Messenger:
                     offer["name"],
                     event="xftp",
                     xftp=offer,
+                    membership_epoch=int(chat.get("membership_epoch") or 1),
                 )
                 for member in [m for m in chat["members"] if m != self.username]:
                     result = self._send_envelope(member, packed, self._suite_label())
@@ -897,6 +1369,8 @@ class Messenger:
         parent = os.path.dirname(path)
         if not parent or not os.path.isdir(parent):
             return {"ok": False, "error": "That folder does not exist"}
+        if int(parsed.get("expires") or 0) < int(time.time()):
+            return {"ok": False, "error": "File offer has expired"}
         key = bytes.fromhex(parsed["key"])
         hasher = SHA256.new()
         written = 0
@@ -911,7 +1385,16 @@ class Messenger:
                     )
                     if resp.status_code != 200:
                         raise RuntimeError(_http_error(resp) if resp.text is not None else "Download failed")
-                    plain = protocol.xftp_open_chunk(resp.content, key, index)
+                    # Full chunks are padded to chunk_size except possibly the last.
+                    expect_len = parsed["chunk_size"]
+                    plain = protocol.xftp_open_chunk(
+                        resp.content,
+                        key,
+                        index,
+                        file_id=parsed["file_id"],
+                        plain_len=expect_len,
+                        suite=parsed.get("xftp_suite") or protocol.XFTP_SUITE_V2,
+                    )
                     remain = parsed["size"] - written
                     if remain <= 0:
                         raise RuntimeError("File was larger than announced")
@@ -1363,8 +1846,11 @@ class Messenger:
                 return {"ok": False, "error": f"@{u}: {looked.get('error')}"}
             pubs_ok.append(u)
         group_id = protocol.new_group_id()
+        epoch = 1
         try:
-            packed = protocol.pack_group(group_id, title, members, "", event="invite")
+            packed = protocol.pack_group(
+                group_id, title, members, "", event="invite", membership_epoch=epoch
+            )
         except ValueError as e:
             return {"ok": False, "error": str(e)}
         cid = f"grp:{group_id}"
@@ -1374,13 +1860,20 @@ class Messenger:
                 "group_id": group_id,
                 "title": (title or "Group").strip()[:40] or "Group",
                 "members": members,
+                "membership_epoch": epoch,
                 "creator": self.username,
                 "messages": [],
                 "updated": time.time(),
             }
             self.active_chat = cid
+        create_id = get_random_bytes(8).hex()
         for u in pubs_ok:
-            result = self._send_envelope(u, packed, self._suite_label())
+            result = self._send_envelope(
+                u,
+                packed,
+                self._suite_label(),
+                op_key=f"gcreate:{group_id}:{create_id}:{u}",
+            )
             if not result.get("ok"):
                 return {"ok": False, "error": f"Invite to @{u} failed: {result.get('error')}"}
         self._append_local(cid, self.username, "Created an encrypted group. The relay cannot see the member list.", self._suite_label())
@@ -1397,6 +1890,8 @@ class Messenger:
         chat = self.state["chats"][chat_id]
         if chat["type"] != "group":
             return {"ok": False, "error": "Invites are for groups only"}
+        if chat.get("left"):
+            return {"ok": False, "error": "You are no longer a member of this group"}
         if chat.get("creator") != self.username:
             return {"ok": False, "error": "Only the group creator can invite"}
         raw = [u.strip() for u in (usernames or "").replace(",", " ").split() if u.strip()]
@@ -1414,26 +1909,208 @@ class Messenger:
             looked = self.lookup(u)
             if not looked.get("ok"):
                 return {"ok": False, "error": f"@{u}: {looked.get('error')}"}
+        epoch = int(chat.get("membership_epoch") or 1) + 1
         try:
-            packed_invite = protocol.pack_group(chat["group_id"], chat["title"], members, "", event="invite")
-            packed_update = protocol.pack_group(chat["group_id"], chat["title"], members, "", event="update")
+            packed_invite = protocol.pack_group(
+                chat["group_id"], chat["title"], members, "", event="invite", membership_epoch=epoch
+            )
+            packed_update = protocol.pack_group(
+                chat["group_id"], chat["title"], members, "", event="update", membership_epoch=epoch
+            )
         except ValueError as e:
             return {"ok": False, "error": str(e)}
         existing = [m for m in chat["members"] if m != self.username]
-        for u in newcomers:
-            result = self._send_envelope(u, packed_invite, self._suite_label())
-            if not result.get("ok"):
-                return {"ok": False, "error": f"Invite to @{u} failed: {result.get('error')}"}
-        for u in existing:
-            result = self._send_envelope(u, packed_update, self._suite_label())
-            if not result.get("ok"):
-                return {"ok": False, "error": f"Could not update @{u}: {result.get('error')}"}
+        # Persist intended membership before fan-out so crash/retry cannot diverge locally.
+        op = {
+            "op_id": get_random_bytes(8).hex(),
+            "chat_id": chat_id,
+            "kind": "invite",
+            "prev_epoch": int(chat.get("membership_epoch") or 1),
+            "epoch": epoch,
+            "members": list(members),
+            "pending": (
+                [{"user": u, "event": "invite"} for u in newcomers]
+                + [{"user": u, "event": "update"} for u in existing]
+            ),
+            "done": [],
+        }
         chat["members"] = members
+        chat["membership_epoch"] = epoch
+        self.state.setdefault("pending_membership", {})[op["op_id"]] = op
+        self._persist()
+        fail = self._fanout_membership_op(op, packed_invite, packed_update)
+        if fail:
+            self._persist()
+            return {
+                "ok": False,
+                "error": fail,
+                "code": "partial",
+                "membership_epoch": epoch,
+                "op_id": op["op_id"],
+            }
+        self.state.get("pending_membership", {}).pop(op["op_id"], None)
         names = ", ".join("@" + u for u in newcomers)
         self._append_local(chat_id, self.username, "Invited " + names + ".", self._suite_label())
         self._persist()
         self._emit({"type": "ready"})
-        return {"ok": True, "id": chat_id, "members": members}
+        return {"ok": True, "id": chat_id, "members": members, "membership_epoch": epoch}
+
+    def remove_from_group(self, usernames):
+        """Creator-only membership removal; advances membership_epoch (COR-10)."""
+        if not self.username:
+            return {"ok": False, "error": "Not signed in"}
+        chat_id = self.active_chat
+        if not chat_id or chat_id not in self.state.get("chats", {}):
+            return {"ok": False, "error": "Open a group first"}
+        chat = self.state["chats"][chat_id]
+        if chat["type"] != "group":
+            return {"ok": False, "error": "Removals are for groups only"}
+        if chat.get("creator") != self.username:
+            return {"ok": False, "error": "Only the group creator can remove members"}
+        raw = [u.strip() for u in (usernames or "").replace(",", " ").split() if u.strip()]
+        try:
+            victims = [protocol.normalize_username(u) for u in raw]
+        except ValueError as e:
+            return {"ok": False, "error": str(e)}
+        victims = [
+            u
+            for u in dict.fromkeys(victims)
+            if u in chat["members"] and u != self.username
+        ]
+        if not victims:
+            return {"ok": False, "error": "Name members to remove (not yourself)"}
+        members = [m for m in chat["members"] if m not in victims]
+        if len(members) < 1:
+            return {"ok": False, "error": "Refusing to empty the group"}
+        epoch = int(chat.get("membership_epoch") or 1) + 1
+        try:
+            packed_update = protocol.pack_group(
+                chat["group_id"],
+                chat["title"],
+                members,
+                "",
+                event="update",
+                membership_epoch=epoch,
+            )
+        except ValueError as e:
+            return {"ok": False, "error": str(e)}
+        notify = [m for m in chat["members"] if m != self.username]
+        op = {
+            "op_id": get_random_bytes(8).hex(),
+            "chat_id": chat_id,
+            "kind": "remove",
+            "prev_epoch": int(chat.get("membership_epoch") or 1),
+            "epoch": epoch,
+            "members": list(members),
+            "pending": [{"user": u, "event": "update"} for u in notify],
+            "done": [],
+        }
+        chat["members"] = members
+        chat["membership_epoch"] = epoch
+        self.state.setdefault("pending_membership", {})[op["op_id"]] = op
+        self._persist()
+        fail = self._fanout_membership_op(op, None, packed_update)
+        if fail:
+            self._persist()
+            return {
+                "ok": False,
+                "error": fail,
+                "code": "partial",
+                "membership_epoch": epoch,
+                "op_id": op["op_id"],
+            }
+        self.state.get("pending_membership", {}).pop(op["op_id"], None)
+        names = ", ".join("@" + u for u in victims)
+        self._append_local(chat_id, self.username, "Removed " + names + ".", self._suite_label())
+        self._persist()
+        self._emit({"type": "ready"})
+        return {"ok": True, "id": chat_id, "members": members, "membership_epoch": epoch}
+
+    def _fanout_membership_op(self, op, packed_invite, packed_update):
+        """Send remaining membership notices; returns error string on first failure.
+
+        Progress advances only after durable relay acceptance. Sealed ciphertext for
+        each pending recipient is retained across retries / process restart.
+        """
+        remaining = list(op.get("pending") or [])
+        while remaining:
+            item = remaining[0]
+            u = item["user"]
+            packed = packed_invite if item.get("event") == "invite" else packed_update
+            if packed is None:
+                return f"Missing packed membership payload for @{u}"
+            op_key = f"memb:{op['op_id']}:{u}:{item.get('event')}"
+            sealed = item.get("sealed")
+            result = self._send_envelope(
+                u,
+                packed,
+                self._suite_label(),
+                op_key=op_key,
+                sealed=sealed,
+            )
+            if not result.get("ok"):
+                if result.get("payload"):
+                    item["sealed"] = result["payload"]
+                op["pending"] = remaining
+                self._persist()
+                return f"Could not notify @{u}: {result.get('error')}"
+            item.pop("sealed", None)
+            op.setdefault("done", []).append(item)
+            remaining = remaining[1:]
+            op["pending"] = remaining
+            self._persist()
+        op["pending"] = []
+        return None
+
+    def retry_pending_membership(self, op_id=None):
+        """Retry durable membership fan-out after partial failure (COR-10)."""
+        pending_map = self.state.get("pending_membership") or {}
+        if op_id:
+            ops = [pending_map[op_id]] if op_id in pending_map else []
+        else:
+            ops = list(pending_map.values())
+        if not ops:
+            return {"ok": True, "retried": 0}
+        retried = 0
+        errors = []
+        for op in ops:
+            chat = self.state.get("chats", {}).get(op["chat_id"])
+            if not chat:
+                continue
+            try:
+                packed_invite = protocol.pack_group(
+                    chat["group_id"],
+                    chat["title"],
+                    op["members"],
+                    "",
+                    event="invite",
+                    membership_epoch=op["epoch"],
+                )
+                packed_update = protocol.pack_group(
+                    chat["group_id"],
+                    chat["title"],
+                    op["members"],
+                    "",
+                    event="update",
+                    membership_epoch=op["epoch"],
+                )
+            except ValueError as e:
+                errors.append(str(e))
+                continue
+            # Only unfinished recipients remain in pending.
+            fail = self._fanout_membership_op(op, packed_invite, packed_update)
+            retried += 1
+            if fail:
+                errors.append(fail)
+                self._persist()
+            else:
+                pending_map.pop(op["op_id"], None)
+                self._persist()
+        return {
+            "ok": not errors,
+            "retried": retried,
+            "error": "; ".join(errors) if errors else None,
+        }
 
     def _append_local(self, chat_id, sender, text, scheme, extra=None):
         chat = self.state["chats"][chat_id]
@@ -1659,25 +2336,45 @@ class Messenger:
                 candidate=inner.get("candidate"),
             )
 
+    def _payload_content_key(self, payload):
+        """Unauthenticated content identity for poison rejection (not msg_nonce)."""
+        import hashlib
+        import json as _json
+
+        try:
+            blob = _json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        except Exception:
+            blob = repr(payload)
+        return hashlib.sha256(blob.encode("utf-8", errors="replace")).hexdigest()
+
     def _ingest(self, sender, payload, persist=True):
+        """Process one envelope. Returns status for ack gating.
+
+        Dedup of successful messages uses authenticated sender+msg_nonce only
+        after cryptographic open succeeds. Terminal rejects are keyed by content
+        digest so an unauthenticated claimed nonce cannot suppress a later valid
+        envelope that happens to reuse that identifier string.
+
+        When persist=True, in-memory chat/membership/seen mutations are applied
+        against a snapshot and rolled back if keyfile persistence fails so
+        redelivery cannot create duplicate user-visible messages.
+        """
         if not payload:
-            return
-        nonce = pq_client.envelope_replay_id(payload)
+            return "reject"
         with self.lock:
-            if nonce and nonce in self.state.get("seen", []):
-                return
             try:
                 sender = protocol.normalize_username(sender or payload.get("sender"))
             except ValueError:
-                self._mark_seen(nonce)
-                return
+                return "reject"
+            content_key = self._payload_content_key(payload)
+            if content_key in self.state.get("rejected", []):
+                return "reject"
             looked = self.lookup(sender)
             if looked.get("code") in ("tofu", "suite"):
-                self._mark_seen(nonce)
                 self._emit({"type": "error", "error": looked.get("error")})
-                return
+                return "blocked"
             if not looked.get("ok"):
-                return
+                return "retry"
             plaintext, ok, reason = pq_client.open_message(
                 payload,
                 recipient_keys=self.keys,
@@ -1685,50 +2382,115 @@ class Messenger:
                 expected_recipient=self.username,
             )
             if not ok:
-                self._mark_seen(nonce)
-                return
+                snap = self._clone_state() if persist else None
+                self._mark_processed(content_key, bucket="rejected")
+                if persist:
+                    try:
+                        self._persist()
+                    except Exception:
+                        self._restore_state(snap)
+                        return "retry"
+                return "reject"
+            # Authenticated only after successful open.
+            nonce = pq_client.envelope_replay_id(payload)
+            dkey = self._dedupe_key(sender, nonce)
+            if dkey and dkey in self.state.get("seen", []):
+                return "duplicate"
             inner = protocol.parse_inner(plaintext)
             if not inner:
-                self._mark_seen(nonce)
-                return
+                snap = self._clone_state() if persist else None
+                self._mark_processed(content_key, bucket="rejected")
+                if persist:
+                    try:
+                        self._persist()
+                    except Exception:
+                        self._restore_state(snap)
+                        return "retry"
+                return "reject"
+            snap = self._clone_state() if persist else None
+            call_snap = getattr(self, "call", None)
             scheme = payload.get("suite") or payload.get("scheme")
             if inner["kind"] == "call":
                 self._ingest_call(sender, payload, inner, looked.get("fingerprint"))
-                self._mark_seen(nonce)
-                if persist:
-                    self._persist()
-                return
-            if inner["kind"] == "file":
+                status = "ok"
+            elif inner["kind"] == "file":
                 cid = self._ensure_dm(sender, looked["fingerprint"])
                 self._handle_file(cid, sender, scheme, inner)
+                status = "ok"
             elif inner["kind"] == "xftp":
                 cid = self._ensure_dm(sender, looked["fingerprint"])
                 self._handle_xftp(cid, sender, scheme, inner)
+                status = "ok"
             elif inner["kind"] == "direct":
                 cid = self._ensure_dm(sender, looked["fingerprint"])
                 self._append_local(cid, sender, inner["text"], scheme)
+                status = "ok"
             else:
-                self._ingest_group(sender, inner, scheme, looked.get("fingerprint"))
-            self._mark_seen(nonce)
-            if persist:
-                self._persist()
+                status = self._ingest_group(
+                    sender, inner, scheme, looked.get("fingerprint")
+                )
+            if status == "ok":
+                self._mark_processed(dkey, bucket="seen")
+                if persist:
+                    try:
+                        self._persist()
+                    except Exception:
+                        self._restore_state(snap)
+                        if hasattr(self, "call"):
+                            self.call = call_snap
+                        return "retry"
+            elif status == "reject" and persist:
+                try:
+                    self._persist()
+                except Exception:
+                    self._restore_state(snap)
+                    if hasattr(self, "call"):
+                        self.call = call_snap
+                    return "retry"
+            return status
 
     def _ingest_group(self, sender, inner, scheme, fingerprint=None):
+        """Apply group control/content. Returns ingest status (never silent ok)."""
         gid = inner["group_id"]
         cid = f"grp:{gid}"
         chats = self.state.setdefault("chats", {})
         packet_members = inner["members"]
-        if self.username not in packet_members or sender not in packet_members:
-            return
+        packet_epoch = int(inner.get("membership_epoch") or 1)
         event = inner.get("event")
+        # Removal notice: creator update that omits the local user.
+        if (
+            cid in chats
+            and event == "update"
+            and self.username not in packet_members
+            and sender == chats[cid].get("creator")
+            and sender in (chats[cid].get("members") or [])
+        ):
+            chat = chats[cid]
+            local_epoch = int(chat.get("membership_epoch") or 1)
+            if packet_epoch > local_epoch:
+                chat["membership_epoch"] = packet_epoch
+                chat["members"] = list(packet_members)
+                chat["left"] = True
+                self._append_local(
+                    cid,
+                    sender,
+                    "You were removed from this group. Future messages will be ignored.",
+                    scheme,
+                )
+                return "ok"
+            return "duplicate"
+        if self.username not in packet_members or sender not in packet_members:
+            return "reject"
         if cid not in chats:
             if event != "invite":
-                return
+                # Future content before invite — keep queued.
+                return "blocked"
             chats[cid] = {
                 "type": "group",
                 "group_id": gid,
                 "title": inner["title"],
                 "members": packet_members,
+                "membership_epoch": packet_epoch,
                 "creator": sender,
                 "messages": [],
                 "updated": time.time(),
@@ -1737,28 +2499,63 @@ class Messenger:
                 self._append_local(cid, sender, inner["text"], scheme)
             else:
                 self._append_local(
-                    cid, sender,
+                    cid,
+                    sender,
                     f"Added you to “{inner['title']}”. Member list stays on your device.",
                     scheme,
                 )
-            return
+            return "ok"
         chat = chats[cid]
-        if sender not in chat["members"]:
-            return
+        if chat.get("left"):
+            # Controlled reinvitation: only a newer-epoch invite from the creator
+            # clears left. Equal/older epochs are not idempotent rejoin transitions.
+            local_epoch = int(chat.get("membership_epoch") or 1)
+            if (
+                event == "invite"
+                and sender == chat.get("creator")
+                and packet_epoch > local_epoch
+            ):
+                chat["left"] = False
+                chat["members"] = list(packet_members)
+                chat["membership_epoch"] = packet_epoch
+                chat["title"] = inner["title"]
+                self._append_local(
+                    cid, sender, f"Rejoined “{inner['title']}”.", scheme
+                )
+                return "ok"
+            if event == "invite" and packet_epoch <= local_epoch:
+                return "reject"
+            return "reject"
+        if sender not in chat["members"] and event not in ("invite", "update"):
+            return "reject"
+        local_epoch = int(chat.get("membership_epoch") or 1)
         creator = chat.get("creator")
         if event in ("invite", "update"):
-            if creator and sender == creator:
+            if creator and sender == creator and packet_epoch > local_epoch:
                 chat["members"] = packet_members
                 chat["title"] = inner["title"]
-            return
+                chat["membership_epoch"] = packet_epoch
+                return "ok"
+            if packet_epoch <= local_epoch:
+                return "duplicate"
+            return "blocked"
+        # Content events must bind to the current membership epoch.
+        if packet_epoch > local_epoch:
+            return "blocked"
+        if packet_epoch < local_epoch:
+            return "reject"
+        if self.username not in chat["members"] or sender not in chat["members"]:
+            return "reject"
         if event == "file" and inner.get("file"):
             self._handle_file(cid, sender, scheme, inner["file"])
-            return
+            return "ok"
         if event == "xftp" and inner.get("xftp"):
             self._handle_xftp(cid, sender, scheme, inner["xftp"])
-            return
+            return "ok"
         if inner.get("text"):
             self._append_local(cid, sender, inner["text"], scheme)
+            return "ok"
+        return "reject"
 
     def _handle_xftp(self, chat_id, sender, scheme, offer):
         parsed = protocol._xftp_offer_fields(offer)
@@ -1842,8 +2639,14 @@ class JsBridge:
     def invite_to_group(self, usernames):
         return self.m.invite_to_group(usernames)
 
+    def remove_from_group(self, usernames):
+        return self.m.remove_from_group(usernames)
+
     def confirm_key(self, username):
         return self.m.confirm_key(username)
+
+    def migrate_to_pq(self, confirm_token=""):
+        return self.m.migrate_to_pq(confirm_token)
 
 
 def run_gui():

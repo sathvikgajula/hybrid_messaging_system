@@ -155,7 +155,7 @@ def open_envelope(
         return None, False, "unexpected fields"
 
     try:
-        if int(payload["v"]) != PROTOCOL_VERSION:
+        if type(payload["v"]) is not int or payload["v"] != PROTOCOL_VERSION:
             return None, False, "unsupported version"
         if payload["suite"] != SUITE_ID:
             return None, False, "unsupported suite"
@@ -168,12 +168,15 @@ def open_envelope(
     if recipient != expected_recipient:
         return None, False, "wrong recipient"
 
-    try:
-        timestamp = int(payload["timestamp"])
-    except (TypeError, ValueError):
+    if type(payload.get("timestamp")) is not int:
         return None, False, "bad timestamp"
-    if abs(int(time.time()) - timestamp) > protocol.AUTH_WINDOW_SECONDS:
-        return None, False, "stale timestamp"
+    timestamp = payload["timestamp"]
+    now = int(time.time())
+    # Durable offline open: MESSAGE_MAX_AGE. Submission freshness stays AUTH_WINDOW.
+    if timestamp > now + protocol.MESSAGE_CLOCK_SKEW_SECONDS:
+        return None, False, "future timestamp"
+    if now - timestamp > protocol.MESSAGE_MAX_AGE_SECONDS:
+        return None, False, "expired message"
 
     msg_nonce = payload["msg_nonce"]
     if not isinstance(msg_nonce, str) or len(msg_nonce) != 32:
@@ -249,7 +252,9 @@ def verify_send_envelope(
     if set(payload.keys()) - set(REQUIRED_FIELDS):
         return False, "unexpected fields"
     try:
-        if int(payload["v"]) != PROTOCOL_VERSION or payload["suite"] != SUITE_ID:
+        if type(payload.get("v")) is not int or payload["v"] != PROTOCOL_VERSION:
+            return False, "unsupported suite/version"
+        if payload["suite"] != SUITE_ID:
             return False, "unsupported suite/version"
         payload_sender = protocol.normalize_username(payload["sender"])
         payload_recipient = protocol.normalize_username(payload["recipient"])
@@ -259,10 +264,10 @@ def verify_send_envelope(
         return False, "bad username"
     if payload_sender != sender or payload_recipient != recipient:
         return False, "sender/recipient mismatch"
-    try:
-        timestamp = int(payload["timestamp"])
-    except (TypeError, ValueError):
+    if type(payload.get("timestamp")) is not int:
         return False, "bad timestamp"
+    timestamp = payload["timestamp"]
+    # Relay acceptance: short AUTH_WINDOW (not durable MESSAGE_MAX_AGE).
     if abs(int(time.time()) - timestamp) > protocol.AUTH_WINDOW_SECONDS:
         return False, "stale timestamp"
     msg_nonce = payload["msg_nonce"]
@@ -304,6 +309,5 @@ def dumps(envelope: dict[str, Any]) -> str:
 
 
 def loads(raw: str | bytes) -> dict[str, Any]:
-    if isinstance(raw, bytes):
-        raw = raw.decode("utf-8")
-    return json.loads(raw)
+    """Strict JSON load: reject duplicate object keys (COR-01)."""
+    return protocol.strict_json_loads(raw)

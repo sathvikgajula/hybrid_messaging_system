@@ -117,8 +117,9 @@ class TestProtocol(unittest.TestCase):
         key = os.urandom(32)
         plain = b"hello-xftp" + os.urandom(200)
         padded = plain + b"\x00" * (protocol.XFTP_CHUNK_SIZES[0] - len(plain))
-        blob = protocol.xftp_seal_chunk(padded, key, 0)
-        out = protocol.xftp_open_chunk(blob, key, 0)
+        file_id = "ab" * 16
+        blob = protocol.xftp_seal_chunk(padded, key, 0, file_id=file_id)
+        out = protocol.xftp_open_chunk(blob, key, 0, file_id=file_id)
         self.assertEqual(out[: len(plain)], plain)
         offer = {
             "name": "movie.bin",
@@ -247,7 +248,9 @@ class TestKeyfile(unittest.TestCase):
                 blob = json.load(f)
             self.assertEqual(blob["kdf"], "pbkdf2-sha256")
             self.assertNotIn("keys", blob)
-            user, loaded, encrypted, state = keyfile.load_keyfile(path, "correct horse")
+            user, loaded, encrypted, state, _session = keyfile.load_keyfile(
+                path, "correct horse"
+            )
             self.assertTrue(encrypted)
             self.assertEqual(user, "alice")
             self.assertEqual(loaded, keys)
@@ -274,7 +277,9 @@ class TestKeyfile(unittest.TestCase):
             keyfile.save_keyfile(path, "alice", keys, "correct horse")
             leftovers = [n for n in os.listdir(td) if n.endswith(".tmp") or n.startswith(".keyfile-")]
             self.assertEqual(leftovers, [])
-            user, loaded, encrypted, _ = keyfile.load_keyfile(path, "correct horse")
+            user, loaded, encrypted, _, _session = keyfile.load_keyfile(
+                path, "correct horse"
+            )
             self.assertEqual(user, "alice")
             self.assertTrue(encrypted)
             self.assertEqual(loaded, keys)
@@ -450,16 +455,19 @@ class TestServerAuth(unittest.TestCase):
     def test_xftp_chunk_put_get_and_rejects_bad_token(self):
         os.environ["SEALED_XFTP_DIR"] = self.xftdir
         chunk_size = protocol.XFTP_CHUNK_SIZES[0]
-        auth = protocol.inbox_auth_payload("alice", self.alice["rsa"]["priv"], purpose="xftp-create")
-        auth["chunk_size"] = chunk_size
-        auth["n_chunks"] = 1
+        auth = protocol.inbox_auth_payload(
+            "alice",
+            self.alice["rsa"]["priv"],
+            purpose="xftp-create",
+            params={"chunk_size": chunk_size, "n_chunks": 1},
+        )
         created = self.client.post("/xftp/create", json=auth)
         self.assertEqual(created.status_code, 200, created.text)
         info = created.json()
         key = os.urandom(32)
         plain = os.urandom(1000)
         padded = plain + b"\x00" * (chunk_size - len(plain))
-        blob = protocol.xftp_seal_chunk(padded, key, 0)
+        blob = protocol.xftp_seal_chunk(padded, key, 0, file_id=info["file_id"])
         put = self.client.put(
             f"/xftp/{info['file_id']}/0",
             headers={"X-Sealed-Put": info["put_secret"]},
@@ -476,7 +484,9 @@ class TestServerAuth(unittest.TestCase):
             headers={"X-Sealed-Get": info["get_secret"]},
         )
         self.assertEqual(got.status_code, 200)
-        opened = protocol.xftp_open_chunk(got.content, key, 0)
+        opened = protocol.xftp_open_chunk(
+            got.content, key, 0, file_id=info["file_id"]
+        )
         self.assertEqual(opened[: len(plain)], plain)
         gone = self.client.delete(
             f"/xftp/{info['file_id']}",
@@ -543,13 +553,14 @@ class TestGroupRoster(unittest.TestCase):
         self.m.username = "alice"
         self.m.state = {"tofu": {}, "chats": {}, "seen": []}
 
-    def _group(self, gid, members, creator="alice"):
+    def _group(self, gid, members, creator="alice", epoch=1):
         cid = f"grp:{gid}"
         self.m.state["chats"][cid] = {
             "type": "group",
             "group_id": gid,
             "title": "G",
             "members": members,
+            "membership_epoch": epoch,
             "creator": creator,
             "messages": [],
             "updated": 0,
@@ -565,6 +576,7 @@ class TestGroupRoster(unittest.TestCase):
             "group_id": gid,
             "title": "G",
             "members": ["alice", "mallory", "eve"],
+            "membership_epoch": 2,
             "text": "",
         }
         self.m._ingest_group("mallory", inner, "rsa")
@@ -579,10 +591,12 @@ class TestGroupRoster(unittest.TestCase):
             "group_id": gid,
             "title": "G",
             "members": ["alice", "mallory", "eve"],
+            "membership_epoch": 2,
             "text": "",
         }
         self.m._ingest_group("alice", inner, "rsa")
         self.assertEqual(self.m.state["chats"][cid]["members"], ["alice", "mallory", "eve"])
+        self.assertEqual(self.m.state["chats"][cid]["membership_epoch"], 2)
 
     def test_only_creator_can_invite_to_existing_group(self):
         gid = protocol.new_group_id()
@@ -600,7 +614,7 @@ class TestGroupRoster(unittest.TestCase):
         self.m.lookup = fake_lookup
         sent = []
 
-        def fake_send(to_user, plaintext, scheme):
+        def fake_send(to_user, plaintext, scheme=None, **kwargs):
             sent.append((to_user, plaintext, scheme))
             return {"ok": True}
 
@@ -623,7 +637,7 @@ class TestGroupCall(unittest.TestCase):
             username = protocol.normalize_username(username)
             return {"ok": True, "username": username, "public_keys": {"rsa": "x"}, "fingerprint": "00"}
 
-        def fake_send(to_user, plaintext, scheme):
+        def fake_send(to_user, plaintext, scheme=None, **kwargs):
             self.sent.append((to_user, json.loads(plaintext), scheme))
             return {"ok": True}
 

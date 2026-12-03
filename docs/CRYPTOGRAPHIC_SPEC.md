@@ -63,13 +63,23 @@ Signed transcript (bytes), ML-DSA context `chat-message`:
 sealed-pq-v1|v1|<sender>|<recipient>|<timestamp>|<msg_nonce>|<b64(kem_ct)>|<b64(aes_nonce)>|<b64(ciphertext)>
 ```
 
+### Freshness policies (COR-03)
+
+| Operation | Window | Constant |
+|---|---|---|
+| Relay auth (inbox / ICE / XFTP / WS) | ±300s | `AUTH_WINDOW_SECONDS` |
+| Message *submission* to relay (`verify_send_envelope`) | ±300s | `AUTH_WINDOW_SECONDS` |
+| Recipient *open* of queued chat envelopes | creation age ≤ 7 days; future skew ≤ 300s | `MESSAGE_MAX_AGE_SECONDS`, `MESSAGE_CLOCK_SKEW_SECONDS` |
+
+A message accepted into durable storage must remain openable for the retention window even if the recipient is offline longer than the auth window. Relay-supplied timestamps are not cryptographic evidence of sender authenticity; the signed envelope `timestamp` is.
+
 ### Receive order
 
-1. Parse JSON; enforce field set and size limits  
-2. Reject bad `v` / `suite`  
+1. Parse JSON with duplicate-key rejection; enforce field set and size limits  
+2. Reject bad `v` / `suite` (exact `int`, not bool-coerced)  
 3. Normalize usernames; check recipient  
 4. Verify ML-DSA signature (fail closed)  
-5. Freshness window (`AUTH_WINDOW_SECONDS`)  
+5. Apply **durable** freshness (`MESSAGE_MAX_AGE_SECONDS` / clock skew) — not the short auth window  
 6. Decapsulate (implicit rejection possible)  
 7. Derive key; AEAD decrypt with AAD  
 8. Release plaintext only after AEAD success  
@@ -86,7 +96,7 @@ sealed-pq-v1|v1|<sender>|<recipient>|<timestamp>|<msg_nonce>|<b64(kem_ct)>|<b64(
 |---|---|
 | Chat / file inner payloads | `chat-message` |
 | Identity bundle | `identity-bundle` |
-| Relay auth (PQ) | `auth/<purpose>` where purpose ∈ {inbox, ice, xftp-create, ws} |
+| Relay auth (PQ) | `auth/<purpose>` where purpose ∈ {inbox, inbox-ack, ice, xftp-create, ws} |
 
 ## PQ identity bundles (`pq_identity.py`, M05)
 

@@ -36,6 +36,7 @@ _nonce_lock = threading.Lock()
 _seen_nonces = {}
 _rate_lock = threading.Lock()
 _rate_hits = {}
+_rate_timestamp_total = 0  # maintained under _rate_lock; avoid full scans on insert
 
 
 def assert_safe_bind():
@@ -56,22 +57,96 @@ def _client_ip(request: Request):
     return "0.0.0.0"
 
 
-def _rate_ok(key, limit, window_s):
-    now = time.time()
+# Injectable monotonic clock for rate-limit tests (production: time.monotonic).
+_rate_time = time.monotonic
+MAX_RATE_KEYS = 10_000
+MAX_RATE_TIMESTAMPS = 200_000  # hard bound on stored hit samples across all keys
+
+
+def reset_rate_limits():
+    """Clear process-local limiter state (tests only)."""
+    global _rate_timestamp_total
     with _rate_lock:
-        hits = _rate_hits.setdefault(key, [])
-        hits[:] = [t for t in hits if now - t < window_s]
-        if len(_rate_hits) > 20000:
-            stale = [k for k, v in _rate_hits.items() if not v]
-            for k in stale[:5000]:
-                _rate_hits.pop(k, None)
+        _rate_hits.clear()
+        _rate_timestamp_total = 0
+
+
+def _rate_bucket_expired(bucket, now):
+    window = float(bucket.get("window") or 0)
+    hits = bucket.get("hits") or []
+    if window <= 0:
+        return True
+    return (not hits) or all(now - t >= window for t in hits)
+
+
+def _rate_prune_locked(now):
+    """Drop only fully expired buckets; never erase active counters for churn."""
+    global _rate_timestamp_total
+    stale = [k for k, b in _rate_hits.items() if _rate_bucket_expired(b, now)]
+    for k in stale[: max(1, len(stale) // 2 or 1)]:
+        bucket = _rate_hits.pop(k, None)
+        if bucket:
+            _rate_timestamp_total -= len(bucket.get("hits") or [])
+    if _rate_timestamp_total < 0:
+        _rate_timestamp_total = 0
+
+
+def _rate_timestamp_count_locked():
+    return int(_rate_timestamp_total)
+
+
+def _rate_ok(key, limit, window_s):
+    """Single-process IP/key rate limiter. Not shared across workers.
+
+    Each bucket stores its own window so mixed endpoint policies do not
+    prematurely expire longer-lived counters during short-window cleanup.
+
+    Global timestamp budget is enforced on every insertion (new and existing
+    buckets). Deployment assumption: one uvicorn worker owns this in-memory
+    state. Multi-worker deployments need an external shared limiter.
+    SEALED_TRUST_PROXY=1 trusts X-Forwarded-For / X-Real-IP — only enable
+    behind a correctly configured reverse proxy.
+    """
+    global _rate_timestamp_total
+    now = float(_rate_time())
+    window_s = float(window_s)
+    with _rate_lock:
+        bucket = _rate_hits.get(key)
+        if bucket is None:
+            if (
+                len(_rate_hits) >= MAX_RATE_KEYS
+                or _rate_timestamp_total >= MAX_RATE_TIMESTAMPS
+            ):
+                _rate_prune_locked(now)
+                if (
+                    len(_rate_hits) >= MAX_RATE_KEYS
+                    or _rate_timestamp_total >= MAX_RATE_TIMESTAMPS
+                ):
+                    return False
+            bucket = {"window": window_s, "hits": []}
+            _rate_hits[key] = bucket
+        # Keep the stricter (longer) window if the same key is reused with different policies.
+        bucket["window"] = max(float(bucket.get("window") or 0), window_s)
+        win = float(bucket["window"])
+        hits = bucket["hits"]
+        before = len(hits)
+        hits[:] = [t for t in hits if now - t < win]
+        _rate_timestamp_total -= before - len(hits)
+        if _rate_timestamp_total < 0:
+            _rate_timestamp_total = 0
         if len(hits) >= limit:
             return False
+        if _rate_timestamp_total >= MAX_RATE_TIMESTAMPS:
+            _rate_prune_locked(now)
+            if _rate_timestamp_total >= MAX_RATE_TIMESTAMPS:
+                return False
         hits.append(now)
+        _rate_timestamp_total += 1
         return True
 
 
 def _fresh_nonce(nonce):
+    """In-memory short-lived auth replay cache (process-local)."""
     if not isinstance(nonce, str) or not (16 <= len(nonce) <= 128):
         return False
     now = int(time.time())
@@ -119,7 +194,9 @@ def _pq_sig_public(keys):
         raise HTTPException(status_code=500, detail="Stored PQ identity is corrupt") from e
 
 
-def _verify_relay_auth(username, timestamp, nonce, signature, keys, purpose):
+def _verify_relay_auth(
+    username, timestamp, nonce, signature, keys, purpose, params=None
+):
     """Authenticate by stored identity type. No cross-suite silent downgrade."""
     if pq_auth.is_pq_public_keys(keys):
         return pq_auth.verify_auth(
@@ -129,12 +206,41 @@ def _verify_relay_auth(username, timestamp, nonce, signature, keys, purpose):
             signature,
             _pq_sig_public(keys),
             purpose=purpose,
+            params=params,
         )
     if not isinstance(keys, dict) or "rsa" not in keys:
         return False
     return protocol.verify_inbox_auth(
-        username, timestamp, nonce, signature, keys["rsa"], purpose=purpose
+        username,
+        timestamp,
+        nonce,
+        signature,
+        keys["rsa"],
+        purpose=purpose,
+        params=params,
     )
+
+
+def _auth_params_for(purpose, req):
+    """Canonical bound parameters for sealed-*-auth-v2 transcripts."""
+    if purpose == "inbox":
+        return {"after_id": int(getattr(req, "after_id", 0) or 0)}
+    if purpose == "inbox-ack":
+        ids = []
+        for raw in getattr(req, "message_ids", None) or []:
+            try:
+                mid = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if mid > 0:
+                ids.append(mid)
+        return {"message_ids": list(dict.fromkeys(ids))[:400]}
+    if purpose == "xftp-create":
+        return {
+            "chunk_size": int(req.chunk_size),
+            "n_chunks": int(req.n_chunks),
+        }
+    return None
 
 
 def _authed_user(req, purpose):
@@ -145,8 +251,15 @@ def _authed_user(req, purpose):
     keys = database.get_public_keys(username)
     if not keys:
         raise HTTPException(status_code=404, detail="User not found")
+    params = _auth_params_for(purpose, req)
     if not _verify_relay_auth(
-        username, req.timestamp, req.nonce, req.signature, keys, purpose
+        username,
+        req.timestamp,
+        req.nonce,
+        req.signature,
+        keys,
+        purpose,
+        params=params,
     ):
         raise HTTPException(status_code=401, detail="Authentication failed")
     return username, keys
@@ -170,6 +283,11 @@ class InboxAuthRequest(BaseModel):
     timestamp: int
     nonce: str = Field(min_length=16, max_length=MAX_AUTH_NONCE_CHARS)
     signature: str = Field(min_length=20, max_length=MAX_AUTH_SIGNATURE_B64)
+    after_id: int = Field(default=0, ge=0)
+
+
+class InboxAckRequest(InboxAuthRequest):
+    message_ids: list = Field(default_factory=list, max_length=400)
 
 
 class XftpCreateRequest(InboxAuthRequest):
@@ -180,8 +298,9 @@ class XftpCreateRequest(InboxAuthRequest):
 class ConnectionManager:
     def __init__(self):
         self.active = {}
+        self.identity_versions = {}
 
-    async def connect(self, username, ws):
+    async def connect(self, username, ws, identity_version=1):
         old = self.active.get(username)
         if old is not None:
             try:
@@ -189,10 +308,21 @@ class ConnectionManager:
             except Exception:
                 pass
         self.active[username] = ws
+        self.identity_versions[username] = int(identity_version or 1)
 
-    def disconnect(self, username, ws):
-        if self.active.get(username) is ws:
+    def disconnect(self, username, ws=None):
+        if ws is None or self.active.get(username) is ws:
             self.active.pop(username, None)
+            self.identity_versions.pop(username, None)
+
+    def invalidate(self, username):
+        """Drop live sessions after identity replacement (migration)."""
+        ws = self.active.pop(username, None)
+        self.identity_versions.pop(username, None)
+        return ws
+
+    def session_valid(self, username, expected_version):
+        return self.identity_versions.get(username) == int(expected_version or 1)
 
     async def push(self, username, message):
         ws = self.active.get(username)
@@ -263,6 +393,80 @@ def register(req: RegisterRequest, request: Request):
     return {"msg": "Registered successfully", "username": username, "fingerprint": fp}
 
 
+class MigratePqRequest(BaseModel):
+    username: str = Field(min_length=3, max_length=32)
+    timestamp: int
+    nonce: str = Field(min_length=16, max_length=MAX_AUTH_NONCE_CHARS)
+    classical_signature: str = Field(min_length=20, max_length=MAX_AUTH_SIGNATURE_B64)
+    public_keys: dict
+    identity_sig: str = Field(min_length=20, max_length=16384)
+
+
+@app.post("/identity/migrate-pq")
+def migrate_to_pq(req: MigratePqRequest, request: Request):
+    """Replace a classical RSA identity with sealed-pq-v1 (COR-06).
+
+    Requires a fresh classical RSA signature over the new PQ fingerprint.
+    Classical continuity does not establish quantum-resistant identity binding;
+    contacts should re-verify the new fingerprint out of band.
+    """
+    if not _rate_ok("mig:" + _client_ip(request), 10, 3600):
+        raise HTTPException(status_code=429, detail="Too many attempts")
+    try:
+        username = protocol.normalize_username(req.username)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    existing = database.get_user_bundle(username)
+    if not existing:
+        raise HTTPException(status_code=404, detail="User not found")
+    old_pubs = existing["public_keys"]
+    if pq_auth.is_pq_public_keys(old_pubs):
+        raise HTTPException(status_code=400, detail="Account is already PQ")
+    if not isinstance(old_pubs, dict) or "rsa" not in old_pubs:
+        raise HTTPException(status_code=400, detail="Classical RSA identity required")
+    if not isinstance(req.public_keys, dict) or not _public_keys_size_ok(req.public_keys):
+        raise HTTPException(status_code=400, detail="Identity bundle too large or invalid")
+    bundle = dict(req.public_keys)
+    if "signature" not in bundle:
+        bundle["signature"] = req.identity_sig
+    bundle["username"] = username
+    if bundle.get("suite") != pq_identity.SUITE_ID:
+        raise HTTPException(status_code=400, detail="Migration target must be sealed-pq-v1")
+    if not pq_identity.verify_identity_bundle(bundle):
+        raise HTTPException(status_code=400, detail="PQ identity signature invalid")
+    pq_fp = pq_identity.public_fingerprint(bundle)
+    if not protocol.verify_migrate_pq_authorization(
+        username,
+        req.timestamp,
+        req.nonce,
+        req.classical_signature,
+        old_pubs["rsa"],
+        pq_fp,
+    ):
+        raise HTTPException(status_code=401, detail="Classical migration authorization failed")
+    if not _fresh_nonce("migrate-pq:" + username + ":" + str(req.nonce)):
+        raise HTTPException(status_code=401, detail="Replayed migration")
+    # Conditional replace against the classical identity_sig observed at auth time.
+    expected_sig = existing.get("identity_sig") or ""
+    if not database.replace_user_keys_if(
+        username, expected_sig, bundle, bundle["signature"]
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Identity changed concurrently; migration aborted",
+        )
+    # Drop classical authenticated WebSocket; client must re-auth under PQ keys.
+    manager.invalidate(username)
+    return {
+        "ok": True,
+        "username": username,
+        "suite": pq_identity.SUITE_ID,
+        "fingerprint": pq_fp,
+        "identity_version": database.get_identity_version(username),
+        "note": "Contacts must re-verify this PQ fingerprint; classical continuity is not PQ-binding.",
+    }
+
+
 @app.get("/keys/{username}")
 def get_keys(username: str, request: Request):
     if not _rate_ok("keys:" + _client_ip(request), 120, 60):
@@ -309,7 +513,17 @@ def _accept_envelope(sender, recipient, payload):
     if len(raw) > MAX_ENVELOPE_BYTES:
         raise HTTPException(status_code=400, detail="Envelope too large")
 
-    if pq_auth.is_pq_public_keys(sender_keys):
+    recipient_keys = database.get_public_keys(recipient)
+    # Enforce sender∩recipient suite policy on the relay (COR-02), not only GUI.
+    sender_pq = pq_auth.is_pq_public_keys(sender_keys)
+    recipient_pq = pq_auth.is_pq_public_keys(recipient_keys)
+
+    if sender_pq:
+        if not recipient_pq:
+            raise HTTPException(
+                status_code=400,
+                detail="PQ sender cannot deliver to classical recipient",
+            )
         if not isinstance(payload, dict) or payload.get("suite") != pq_envelope.SUITE_ID:
             raise HTTPException(status_code=400, detail="PQ identity requires sealed-pq-v1 envelope")
         ok, reason = pq_envelope.verify_send_envelope(
@@ -317,10 +531,14 @@ def _accept_envelope(sender, recipient, payload):
         )
         if not ok:
             raise HTTPException(status_code=400, detail=reason)
-        if not _fresh_nonce("msg:" + str(payload.get("msg_nonce"))):
-            raise HTTPException(status_code=400, detail="Replayed envelope")
-        return sender, recipient, payload
+        # Replay claim is deferred until durable accept in _deliver (COR-04).
+        return sender, recipient, payload, payload.get("msg_nonce")
 
+    if recipient_pq:
+        raise HTTPException(
+            status_code=400,
+            detail="Classical sender cannot deliver to PQ recipient",
+        )
     if isinstance(payload, dict) and payload.get("suite") == pq_envelope.SUITE_ID:
         raise HTTPException(status_code=400, detail="Classical identity cannot send PQ envelope")
     if "rsa" not in sender_keys:
@@ -330,25 +548,52 @@ def _accept_envelope(sender, recipient, payload):
     )
     if not ok:
         raise HTTPException(status_code=400, detail=reason)
-    if not _fresh_nonce("msg:" + str(payload.get("nonce"))):
-        raise HTTPException(status_code=400, detail="Replayed envelope")
-    return sender, recipient, payload
+    return sender, recipient, payload, payload.get("nonce")
 
 
-async def _deliver(sender, recipient, payload):
+async def _deliver(sender, recipient, payload, replay_nonce):
+    """Durably queue first, then attempt live push (at-least-once).
+
+    Identical retries of an already-accepted envelope succeed without
+    consuming additional inbox capacity.
+    """
     if not _rate_ok("in:" + recipient, 120, 60):
         raise HTTPException(status_code=429, detail="Recipient is receiving too fast")
     if not _rate_ok("pair:" + sender + ":" + recipient, 40, 60):
         raise HTTPException(status_code=429, detail="Too many messages to that user")
-    pushed = await manager.push(recipient, {"type": "msg", "from": sender, "payload": payload})
-    if pushed:
-        return sender, recipient, payload
+    try:
+        prior = database.lookup_accepted_replay(sender, recipient, replay_nonce, payload)
+    except database.ReplayConflict:
+        raise HTTPException(status_code=400, detail="Replayed envelope") from None
+    if prior is not None:
+        return sender, recipient, payload, prior
     count, nbytes = database.inbox_usage(recipient)
     extra = json_size(payload)
     if count >= MAX_INBOX_MESSAGES or nbytes + extra > MAX_INBOX_BYTES:
         raise HTTPException(status_code=507, detail="Recipient inbox is full")
-    database.store_message(sender, recipient, payload)
-    return sender, recipient, payload
+    # Replay retention matches durable offline open window (not short auth window).
+    try:
+        mid = database.accept_message(
+            sender,
+            recipient,
+            payload,
+            replay_nonce,
+            ttl_seconds=protocol.MESSAGE_MAX_AGE_SECONDS,
+        )
+        duplicate = False
+    except database.ReplayDuplicate as dup:
+        mid = dup.message_id
+        duplicate = True
+    except database.ReplayConflict:
+        raise HTTPException(status_code=400, detail="Replayed envelope") from None
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    if not duplicate:
+        await manager.push(
+            recipient,
+            {"type": "msg", "from": sender, "payload": payload, "id": mid},
+        )
+    return sender, recipient, payload, mid
 
 
 def json_size(payload):
@@ -356,12 +601,21 @@ def json_size(payload):
 
 
 @app.post("/send")
-async def send_message(req: MessageRequest, request: Request):
+async def send_message(request: Request):
+    # Parse raw body with duplicate-key rejection before pydantic/framework merge (COR-01).
     if not _rate_ok("send:" + _client_ip(request), 90, 60):
         raise HTTPException(status_code=429, detail="Too many attempts")
-    sender, recipient, payload = _accept_envelope(req.sender, req.recipient, req.payload)
-    await _deliver(sender, recipient, payload)
-    return {"msg": "Message queued for delivery"}
+    try:
+        body = protocol.strict_json_loads(await request.body())
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError) as e:
+        raise HTTPException(status_code=400, detail=f"invalid json: {e}") from e
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="invalid json object")
+    sender, recipient, payload, replay_nonce = _accept_envelope(
+        body.get("sender"), body.get("recipient"), body.get("payload")
+    )
+    _, _, _, mid = await _deliver(sender, recipient, payload, replay_nonce)
+    return {"msg": "Message queued for delivery", "id": mid}
 
 
 @app.post("/inbox")
@@ -371,8 +625,25 @@ def get_inbox(req: InboxAuthRequest, request: Request):
     username, _keys = _authed_user(req, purpose="inbox")
     if not _fresh_nonce("inbox:" + username + ":" + str(req.nonce)):
         raise HTTPException(status_code=401, detail="Replayed inbox auth")
-    msgs = database.fetch_messages(username, consume=True)
-    return {"messages": msgs}
+    database.expire_messages(protocol.MESSAGE_MAX_AGE_SECONDS)
+    after_id = getattr(req, "after_id", 0) or 0
+    page = database.fetch_messages_page(username, after_id=after_id)
+    return {
+        "messages": page["messages"],
+        "next_after_id": page["next_after_id"],
+        "has_more": page["has_more"],
+    }
+
+
+@app.post("/inbox/ack")
+def ack_inbox(req: InboxAckRequest, request: Request):
+    if not _rate_ok("inbox-ack:" + _client_ip(request), 60, 60):
+        raise HTTPException(status_code=429, detail="Too many attempts")
+    username, _keys = _authed_user(req, purpose="inbox-ack")
+    if not _fresh_nonce("inbox-ack:" + username + ":" + str(req.nonce)):
+        raise HTTPException(status_code=401, detail="Replayed inbox ack auth")
+    deleted = database.ack_messages(username, req.message_ids)
+    return {"ok": True, "deleted": deleted}
 
 
 @app.post("/ice")
@@ -465,13 +736,29 @@ def xftp_delete(file_id: str, request: Request):
     return {"ok": True}
 
 
+async def _ws_receive_object(ws: WebSocket):
+    """Strict JSON object receive — reject duplicate fields (COR-01)."""
+    message = await ws.receive()
+    if message.get("type") == "websocket.disconnect":
+        raise WebSocketDisconnect(message.get("code") or 1000)
+    text = message.get("text")
+    if text is None and message.get("bytes") is not None:
+        text = message["bytes"].decode("utf-8")
+    if not isinstance(text, str):
+        raise ValueError("expected text frame")
+    data = protocol.strict_json_loads(text)
+    if not isinstance(data, dict):
+        raise ValueError("expected json object")
+    return data
+
+
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket):
     await ws.accept()
     username = None
     try:
-        first = await ws.receive_json()
-        if not isinstance(first, dict) or first.get("type") != "auth":
+        first = await _ws_receive_object(ws)
+        if first.get("type") != "auth":
             await ws.close(code=1008)
             return
         username = protocol.normalize_username(first.get("username"))
@@ -502,19 +789,43 @@ async def websocket_endpoint(ws: WebSocket):
         if not _fresh_nonce("ws:" + username + ":" + str(first.get("nonce"))):
             await ws.close(code=1008)
             return
-        await manager.connect(username, ws)
-        await ws.send_json({"type": "ok", "username": username})
-        queued = database.fetch_messages(username, consume=True)
-        if queued:
-            await ws.send_json({"type": "queued", "messages": queued})
+        ident_ver = database.get_identity_version(username) or 1
+        await manager.connect(username, ws, identity_version=ident_ver)
+        await ws.send_json(
+            {"type": "ok", "username": username, "identity_version": ident_ver}
+        )
+        # First bounded page only; remaining drain via /inbox pagination.
+        page = database.fetch_messages_page(username, limit=50)
+        if page["messages"]:
+            await ws.send_json(
+                {
+                    "type": "queued",
+                    "messages": page["messages"],
+                    "has_more": page["has_more"],
+                    "next_after_id": page["next_after_id"],
+                }
+            )
         sent = 0
         window_start = time.time()
         while True:
-            data = await ws.receive_json()
-            if not isinstance(data, dict):
-                continue
+            data = await _ws_receive_object(ws)
+            # Recheck after each frame: migration may have invalidated mid-await.
+            if not manager.session_valid(username, ident_ver):
+                await ws.close(code=1008)
+                return
+            # Bound session identity_version to the currently stored key bundle.
+            current_ver = database.get_identity_version(username)
+            if current_ver is None or int(current_ver) != int(ident_ver):
+                manager.invalidate(username)
+                await ws.close(code=1008)
+                return
             if data.get("type") == "ping":
                 await ws.send_json({"type": "pong"})
+                continue
+            if data.get("type") == "ack":
+                ids = data.get("message_ids") or []
+                deleted = database.ack_messages(username, ids)
+                await ws.send_json({"type": "acked", "deleted": deleted})
                 continue
             if data.get("type") == "send":
                 now = time.time()
@@ -526,19 +837,27 @@ async def websocket_endpoint(ws: WebSocket):
                     await ws.send_json({"type": "error", "detail": "Too many attempts"})
                     continue
                 try:
-                    sender, recipient, payload = _accept_envelope(
+                    sender, recipient, payload, replay_nonce = _accept_envelope(
                         username, data.get("to"), data.get("payload") or {}
                     )
                 except HTTPException as e:
                     await ws.send_json({"type": "error", "detail": e.detail})
                     continue
+                # Re-check before mutating durable state after auth work.
+                if not manager.session_valid(username, ident_ver):
+                    await ws.close(code=1008)
+                    return
                 try:
-                    await _deliver(sender, recipient, payload)
+                    _, _, _, mid = await _deliver(
+                        sender, recipient, payload, replay_nonce
+                    )
                 except HTTPException as e:
                     await ws.send_json({"type": "error", "detail": e.detail})
                     continue
                 ack_nonce = payload.get("msg_nonce") or payload.get("nonce")
-                await ws.send_json({"type": "sent", "to": recipient, "nonce": ack_nonce})
+                await ws.send_json(
+                    {"type": "sent", "to": recipient, "nonce": ack_nonce, "id": mid}
+                )
     except (WebSocketDisconnect, ValueError):
         pass
     finally:

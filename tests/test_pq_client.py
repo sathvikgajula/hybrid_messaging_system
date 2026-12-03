@@ -19,7 +19,9 @@ class TestPqClient(unittest.TestCase):
         path = tempfile.mktemp(suffix=".json")
         try:
             keyfile.save_keyfile(path, "alice", stored, "passphrase-ok")
-            user, keys, _, _ = keyfile.load_keyfile(path, "passphrase-ok", require_encrypted=True)
+            user, keys, _, _, _session = keyfile.load_keyfile(
+                path, "passphrase-ok", require_encrypted=True
+            )
             restored = pq_client.deserialize_keys_from_keyfile(keys)
             self.assertEqual(user, "alice")
             self.assertTrue(pq_client.is_pq_keys(restored))

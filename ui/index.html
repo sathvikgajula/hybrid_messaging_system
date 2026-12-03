@@ -45,7 +45,7 @@
           <input id="signup-pass2" type="password" autocomplete="new-password" />
         </label>
         <button class="primary" type="submit">Generate keys &amp; sign up</button>
-        <p class="hint">RSA-2048 identity keys stay on this device. Pick a username friends can find.</p>
+        <p class="hint">Post-quantum identity keys (ML-DSA / ML-KEM) stay on this device. Pick a username friends can find.</p>
       </form>
       <p id="auth-error" class="error"></p>
     </div>
@@ -60,6 +60,7 @@
         </div>
         <span id="presence" class="pill">connecting</span>
       </header>
+      <button class="ghost wide hidden" id="btn-migrate-pq" type="button">Upgrade account to post-quantum</button>
       <div class="search-row">
         <input id="find-user" placeholder="Find @username" />
         <button class="ghost" id="btn-dm" type="button">Chat</button>

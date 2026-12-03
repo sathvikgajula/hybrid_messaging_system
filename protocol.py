@@ -18,7 +18,28 @@ DEFAULT_RSA_BITS = 2048
 # 512-bit is the floor that still wraps an AES-256 key.
 DEFAULT_ELGAMAL_BITS = 512
 DEFAULT_RABIN_BITS = 512
+# Short-lived request auth / relay submission freshness (API, WS auth, send-time check).
 AUTH_WINDOW_SECONDS = 300
+# Durable chat envelopes may be opened after offline delay; not for request auth.
+# Bound future skew separately so malicious far-future timestamps fail closed.
+MESSAGE_MAX_AGE_SECONDS = 7 * 24 * 3600
+MESSAGE_CLOCK_SKEW_SECONDS = AUTH_WINDOW_SECONDS
+
+
+def strict_json_loads(raw):
+    """Parse JSON and reject duplicate object keys at every nesting level."""
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8")
+
+    def _no_dupes(pairs):
+        out = {}
+        for key, value in pairs:
+            if key in out:
+                raise ValueError(f"duplicate field: {key}")
+            out[key] = value
+        return out
+
+    return json.loads(raw, object_pairs_hook=_no_dupes)
 SCHEMES = ("rsa", "elgamal", "rabin")
 # Networked/operational messaging allowlist. ElGamal/Rabin remain available for
 # local educational demos and tests only (PQC-M01-03).
@@ -246,25 +267,61 @@ def xftp_nonce(key, index):
     return SHA256.new(key + b"|xftp|" + int(index).to_bytes(8, "big")).digest()[:16]
 
 
-def xftp_seal_chunk(plain, key, index):
+# Chunk AEAD format id carried in offers (COR-11). v2 binds AAD; v1 was pre-AAD.
+XFTP_SUITE_V1 = "sealed-xftp-v1"
+XFTP_SUITE_V2 = "sealed-xftp-v2"
+XFTP_SUITE_DEFAULT = XFTP_SUITE_V2
+XFTP_SUITES_SUPPORTED = frozenset({XFTP_SUITE_V2})
+
+
+def xftp_chunk_aad(file_id, index, plain_len, suite=XFTP_SUITE_DEFAULT):
+    """Bind ciphertext to suite, file id, chunk index, and plaintext length."""
+    if suite not in (XFTP_SUITE_V1, XFTP_SUITE_V2):
+        raise ValueError("Unsupported XFTP suite")
+    if not isinstance(file_id, str) or not XFTP_FILE_ID_RE.fullmatch(file_id):
+        raise ValueError("Bad file id")
+    if type(index) is bool or type(plain_len) is bool:
+        raise ValueError("Bad chunk metadata")
+    index = int(index)
+    plain_len = int(plain_len)
+    if index < 0 or plain_len < 0:
+        raise ValueError("Bad chunk metadata")
+    # v1 label retained only for isolated legacy decrypt if explicitly enabled.
+    label = "sealed-xftp-v1" if suite == XFTP_SUITE_V1 else "sealed-xftp-v2"
+    return f"{label}|{file_id}|{index}|{plain_len}".encode("ascii")
+
+
+def xftp_seal_chunk(plain, key, index, *, file_id, suite=XFTP_SUITE_DEFAULT):
     from Crypto.Cipher import AES
     from aes_utils import AES_KEY_LEN, _GCM_TAG_LEN
+    if suite not in XFTP_SUITES_SUPPORTED:
+        raise ValueError("Unsupported XFTP suite for seal")
     if len(key) != AES_KEY_LEN:
         raise ValueError("Bad file key")
+    if not isinstance(plain, (bytes, bytearray)):
+        raise ValueError("Bad chunk plaintext")
+    aad = xftp_chunk_aad(file_id, index, len(plain), suite=suite)
     cipher = AES.new(key, AES.MODE_GCM, nonce=xftp_nonce(key, index))
+    cipher.update(aad)
     ct, tag = cipher.encrypt_and_digest(plain)
     if len(tag) != _GCM_TAG_LEN:
         raise ValueError("Bad GCM tag")
     return tag + ct
 
 
-def xftp_open_chunk(blob, key, index):
+def xftp_open_chunk(blob, key, index, *, file_id, plain_len=None, suite=XFTP_SUITE_DEFAULT):
     from Crypto.Cipher import AES
     from aes_utils import AES_KEY_LEN, _GCM_TAG_LEN
+    if suite not in XFTP_SUITES_SUPPORTED:
+        raise ValueError("Unsupported XFTP suite")
     if len(key) != AES_KEY_LEN or len(blob) < _GCM_TAG_LEN:
         raise ValueError("Bad chunk")
     tag, ct = blob[:_GCM_TAG_LEN], blob[_GCM_TAG_LEN:]
+    if plain_len is None:
+        plain_len = len(ct)
+    aad = xftp_chunk_aad(file_id, index, plain_len, suite=suite)
     cipher = AES.new(key, AES.MODE_GCM, nonce=xftp_nonce(key, index))
+    cipher.update(aad)
     return cipher.decrypt_and_verify(ct, tag)
 
 
@@ -299,6 +356,9 @@ def _xftp_offer_fields(data):
         return None
     if type(expires) is not int or expires <= 0:
         return None
+    xftp_suite = data.get("xftp_suite") or XFTP_SUITE_V2
+    if xftp_suite not in XFTP_SUITES_SUPPORTED:
+        return None
     return {
         "name": name,
         "mime": mime,
@@ -310,6 +370,7 @@ def _xftp_offer_fields(data):
         "get_secret": get_secret,
         "key": key,
         "expires": expires,
+        "xftp_suite": xftp_suite,
     }
 
 
@@ -325,16 +386,36 @@ def pack_xftp(offer):
     return packed
 
 
-def pack_group(group_id, title, members, text, event="message", file=None, xftp=None):
+def pack_group(
+    group_id,
+    title,
+    members,
+    text,
+    event="message",
+    file=None,
+    xftp=None,
+    membership_epoch=1,
+):
     if event not in GROUP_EVENTS:
         raise ValueError("Invalid group event")
     if not valid_group_id(group_id):
         raise ValueError("Invalid group id")
     members = [normalize_username(m) for m in members]
-    if len(members) < 2 or len(members) > MAX_GROUP_MEMBERS:
+    # Removal updates may leave a singleton roster on the wire so remaining
+    # clients learn who was dropped; chat messages still require 2+ members.
+    if event in ("invite", "update"):
+        if len(members) < 1 or len(members) > MAX_GROUP_MEMBERS:
+            raise ValueError(f"Group roster must have 1–{MAX_GROUP_MEMBERS} members")
+    elif len(members) < 2 or len(members) > MAX_GROUP_MEMBERS:
         raise ValueError(f"Groups must have 2–{MAX_GROUP_MEMBERS} members")
     if len(set(members)) != len(members):
         raise ValueError("Duplicate group members")
+    try:
+        membership_epoch = int(membership_epoch)
+    except (TypeError, ValueError) as e:
+        raise ValueError("Invalid membership epoch") from e
+    if membership_epoch < 1 or membership_epoch > 2**31 - 1:
+        raise ValueError("Invalid membership epoch")
     title = (title or "Group").strip()[:40]
     if not title:
         title = "Group"
@@ -345,6 +426,7 @@ def pack_group(group_id, title, members, text, event="message", file=None, xftp=
         "group_id": group_id,
         "title": title,
         "members": members,
+        "membership_epoch": membership_epoch,
         "text": text or "",
     }
     if file is not None:
@@ -499,12 +581,29 @@ def parse_inner(plaintext):
             return None
         if not isinstance(data.get("text", ""), str):
             return None
+        raw_epoch = data.get("membership_epoch", 1)
+        if type(raw_epoch) is bool:
+            return None
+        try:
+            membership_epoch = int(raw_epoch)
+        except (TypeError, ValueError):
+            return None
+        if membership_epoch < 1:
+            return None
+        if event in ("invite", "update"):
+            if not (1 <= len(members) <= MAX_GROUP_MEMBERS):
+                return None
+        elif not (2 <= len(members) <= MAX_GROUP_MEMBERS):
+            return None
+        if len(set(members)) != len(members):
+            return None
         out = {
             "kind": "group",
             "event": event,
             "group_id": group_id,
             "title": str(data.get("title") or "Group")[:40],
             "members": members,
+            "membership_epoch": membership_epoch,
             "text": data.get("text") or "",
         }
         if event == "file":
@@ -675,42 +774,112 @@ def hybrid_decrypt(payload, recipient_keys, sender_rsa_pub, expected_recipient):
 
 # Domain-separated relay authentication. A signature for one purpose must not
 # authorize a different endpoint (S-08 / PQC-M01-01).
-AUTH_PURPOSES = ("inbox", "ice", "xftp-create", "ws")
-AUTH_TRANSCRIPT_PREFIX = "sealed-auth-v1"
+AUTH_PURPOSES = ("inbox", "inbox-ack", "ice", "xftp-create", "ws")
+# v2 binds canonical operation parameters (after_id, message_ids, xftp sizes, …).
+AUTH_TRANSCRIPT_PREFIX = "sealed-auth-v2"
+# Classical RSA proof authorizing replacement with a PQ identity (COR-06).
+# Continuity under classical assumptions only — contacts must re-verify PQ fp.
+MIGRATE_PQ_PREFIX = "sealed-migrate-pq-v1"
 
 
-def auth_transcript(purpose, username, timestamp, nonce):
-    if purpose not in AUTH_PURPOSES:
-        raise ValueError(f"Unknown auth purpose: {purpose}")
+def migrate_pq_transcript(username, timestamp, nonce, pq_fingerprint):
     username = normalize_username(username)
     return (
-        f"{AUTH_TRANSCRIPT_PREFIX}|{purpose}|{username}|{int(timestamp)}|{nonce}"
+        f"{MIGRATE_PQ_PREFIX}|{username}|{int(timestamp)}|{nonce}|{pq_fingerprint}"
     ).encode()
 
 
-def inbox_auth_payload(username, rsa_priv_pem, purpose="inbox"):
+def migrate_pq_authorization(username, rsa_priv_pem, pq_fingerprint):
+    """Sign migration transcript with the existing classical RSA key."""
     username = normalize_username(username)
-    if purpose not in AUTH_PURPOSES:
-        raise ValueError(f"Unknown auth purpose: {purpose}")
     timestamp = int(time.time())
     nonce = get_random_bytes(16).hex()
     signature = sign_message(
-        auth_transcript(purpose, username, timestamp, nonce),
+        migrate_pq_transcript(username, timestamp, nonce, pq_fingerprint),
         rsa_priv_pem.encode(),
     )
     return {
         "username": username,
         "timestamp": timestamp,
         "nonce": nonce,
-        "signature": signature,
-        "purpose": purpose,
+        "classical_signature": signature,
+        "pq_fingerprint": pq_fingerprint,
     }
 
 
-def verify_inbox_auth(username, timestamp, nonce, signature, rsa_pub_pem, purpose="inbox"):
+def verify_migrate_pq_authorization(
+    username, timestamp, nonce, classical_signature, rsa_pub_pem, pq_fingerprint
+):
     try:
         username = normalize_username(username)
-        transcript = auth_transcript(purpose, username, timestamp, nonce)
+        transcript = migrate_pq_transcript(username, timestamp, nonce, pq_fingerprint)
+    except (ValueError, TypeError):
+        return False
+    now = int(time.time())
+    if abs(now - int(timestamp)) > AUTH_WINDOW_SECONDS:
+        return False
+    if not isinstance(nonce, str) or not (16 <= len(nonce) <= 128):
+        return False
+    if not isinstance(pq_fingerprint, str) or len(pq_fingerprint) != 64:
+        return False
+    return verify_signature(transcript, classical_signature, rsa_pub_pem.encode())
+
+
+def auth_params_digest(params=None):
+    import hashlib
+
+    if not params:
+        return "none"
+    if not isinstance(params, dict):
+        raise ValueError("auth params must be a dict")
+    blob = json.dumps(params, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def auth_transcript(purpose, username, timestamp, nonce, params=None):
+    if purpose not in AUTH_PURPOSES:
+        raise ValueError(f"Unknown auth purpose: {purpose}")
+    username = normalize_username(username)
+    digest = auth_params_digest(params)
+    return (
+        f"{AUTH_TRANSCRIPT_PREFIX}|{purpose}|{username}|{int(timestamp)}|{nonce}|{digest}"
+    ).encode()
+
+
+def inbox_auth_payload(username, rsa_priv_pem, purpose="inbox", params=None):
+    username = normalize_username(username)
+    if purpose not in AUTH_PURPOSES:
+        raise ValueError(f"Unknown auth purpose: {purpose}")
+    if params is None and purpose == "inbox":
+        params = {"after_id": 0}
+    timestamp = int(time.time())
+    nonce = get_random_bytes(16).hex()
+    signature = sign_message(
+        auth_transcript(purpose, username, timestamp, nonce, params=params),
+        rsa_priv_pem.encode(),
+    )
+    out = {
+        "username": username,
+        "timestamp": timestamp,
+        "nonce": nonce,
+        "signature": signature,
+        "purpose": purpose,
+    }
+    if params:
+        out.update(params)
+    return out
+
+
+def verify_inbox_auth(
+    username, timestamp, nonce, signature, rsa_pub_pem, purpose="inbox", params=None
+):
+    try:
+        if params is None and purpose == "inbox":
+            params = {"after_id": 0}
+        username = normalize_username(username)
+        transcript = auth_transcript(
+            purpose, username, timestamp, nonce, params=params
+        )
     except (ValueError, TypeError):
         return False
     now = int(time.time())

@@ -29,7 +29,13 @@ def _meta_path(file_id):
 
 
 def _chunk_path(file_id, index):
-    return os.path.join(_root(), file_id, f"{int(index):08d}")
+    if not isinstance(file_id, str) or not _ID_RE.fullmatch(file_id):
+        raise ValueError("Unknown file")
+    root = os.path.realpath(_root())
+    path = os.path.realpath(os.path.join(root, file_id, f"{int(index):08d}"))
+    if not path.startswith(root + os.sep):
+        raise ValueError("Invalid chunk path")
+    return path
 
 
 def _hash_secret(secret):
@@ -187,10 +193,22 @@ def put_chunk(file_id, index, put_secret, data):
             raise ValueError("Bad chunk index")
         if not isinstance(data, (bytes, bytearray)) or len(data) != meta["wire_size"]:
             raise ValueError("Chunk must be exactly %s bytes" % meta["wire_size"])
+        data = bytes(data)
         path = _chunk_path(file_id, index)
+        # Resume must retransmit identical ciphertext (COR-11); never replace
+        # a stored chunk with different bytes under the same index.
+        if meta["ready"][index] and os.path.isfile(path):
+            with open(path, "rb") as f:
+                existing = f.read()
+            if not hmac.compare_digest(existing, data):
+                raise ValueError("Chunk resume must retransmit identical ciphertext")
+            return {"ok": True, "index": index, "resumed": True}
+        os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = path + ".tmp"
         with open(tmp, "wb") as f:
             f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, path)
         meta["ready"][index] = True
         _save_meta(file_id, meta)
