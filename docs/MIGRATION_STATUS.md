@@ -2,53 +2,40 @@
 
 **Last updated:** 2026-12-03  
 **Baseline commit:** `adfcd9e347729049d2989b9b95193d587b8a9b5d`  
-**Integration tip branch:** `pqc/issue-m02-01-library-eval` (includes M00–M02)  
+**Default branch:** `main`  
 **Remote:** `https://github.com/sathvikgajula/hybrid_messaging_system.git`
 
 ## Current stage
 
-**M02 complete locally → next M03 crypto abstraction**
+**M03 crypto backend abstraction (in progress)**
 
 ## Current issue
 
 | Field | Value |
 |---|---|
-| ID | `PQC-M02-01` |
-| Title | PQ library selection (`cryptography` 51) |
-| Status | completing / pushing |
-| Branch | `pqc/issue-m02-01-library-eval` |
-| PR | **blocked** — `gh` GraphQL Forbidden; open manually |
+| ID | `PQC-M03-01` |
+| GitHub | https://github.com/sathvikgajula/hybrid_messaging_system/issues/9 |
+| Branch | `pqc/issue-9-crypto-backend` |
+| Status | implementing / PR pending |
 
-## Blocker (human action required)
+## Open PRs
 
-```bash
-gh auth login -h github.com
-```
+| PR | Branch | Purpose |
+|---|---|---|
+| [#10](https://github.com/sathvikgajula/hybrid_messaging_system/pull/10) | `pqc/issue-m02-01-library-eval` | M00–M02 integration (closes #1–#8) |
+| (upcoming) | `pqc/issue-9-crypto-backend` | M03 backend → stacks on #10 |
 
-Then open:
+## Completed issues (awaiting #10 merge)
 
-https://github.com/sathvikgajula/hybrid_messaging_system/compare/main...pqc/issue-m02-01-library-eval
-
-`git push` already works. Issue/milestone/PR creation via `gh` does not until re-auth.
-
-Do **not** redeploy friends builds until client+relay upgrade is coordinated (breaking auth + OAEP).
-
-## Completed locally (in tip branch)
-
-- M00 audit docs
-- M01-01 auth domain separation
-- M01-02 atomic keyfile
-- M01-03 fail-closed educational schemes
-- M01-04 OAEP SHA-256
-- M01-05 full fingerprints
-- M01-06 pinned deps + classical baseline
-- M02-01 `cryptography==51.0.0` ADR + `requirements-pqc.txt`
+#1–#8 mapped to PQC-M00-01 … PQC-M02-01.
 
 ## Exact next action
 
-1. Human: re-auth `gh`, create PR from tip branch, review/merge.
-2. Agent: implement `PQC-M03-01` crypto backend abstraction using verified `mlkem`/`mldsa` APIs (encapsulate returns **shared_secret, ciphertext**).
+1. Finish M03 commit/push/PR (closes #9 when merged).
+2. Wait for CI on #10; merge when green + authorized.
+3. Then M04 versioned PQ envelope protocol.
 
-## Library notes
+## Notes
 
-See `docs/adr/0003-pqc-library-cryptography.md`.
+- Production messaging still classical RSA path (hardened).
+- `crypto_backend` must stay inactive for GUI/relay until M04.

@@ -26,3 +26,4 @@ jobs:
       run: |
         python3 tests/test_fuzz.py
         python3 tests/test_protocol.py
+        python3 tests/test_crypto_backend.py

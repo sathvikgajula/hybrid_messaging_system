@@ -26,7 +26,7 @@ Status values: `pending` | `ready` | `in_progress` | `in_review` | `blocked` | `
 | ID | Title | Status | Deps |
 |---|---|---|---|
 | PQC-M02-01 | ADR: select PQ library (`cryptography` ≥48 evaluation) | completed (local) | M01-06 |
-| PQC-M03-01 | Introduce crypto backend abstraction (KEM/SIG/AEAD/KDF/suites) | ready | M02-01 |
+| PQC-M03-01 | Introduce crypto backend abstraction (KEM/SIG/AEAD/KDF/suites) | in_progress (#9) | M02-01 |
 
 ## M04+ 
 
