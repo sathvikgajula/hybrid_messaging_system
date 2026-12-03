@@ -13,10 +13,10 @@
 
 | Field | Value |
 |---|---|
-| ID | `PQC-M01-02` |
-| Title | Atomic keyfile writes + KDF parameter validation |
-| Status | in_progress → completing locally; **GitHub PR blocked** |
-| Branch | `pqc/issue-m01-02-atomic-keyfile` |
+| ID | `PQC-M01-01` |
+| Title | Domain-separate auth transcripts (inbox/ICE/XFTP/WS) |
+| Status | completing locally; **GitHub PR blocked** |
+| Branch | `pqc/issue-m01-01-auth-domain-separation` |
 | PR | none (gh auth invalid) |
 
 ## Blockers
@@ -33,12 +33,12 @@
 - Hypothesis verification for known classical weaknesses (see `docs/SECURITY_AUDIT.md`, details in `private/`).
 - Persistent docs created under `docs/` + `AGENTS.md` (commit `612fb5a` on `pqc/issue-m00-01-audit-docs`).
 - Local backlog with stable IDs (`docs/BACKLOG.md`).
-- `PQC-M01-02` atomic keyfile + KDF iteration bounds (this branch).
+- `PQC-M01-02` atomic keyfile + KDF iteration bounds (`fc5fd0b`).
+- `PQC-M01-01` domain-separated relay auth transcripts (this branch).
 
 ## Open / ready next
 
-1. `PQC-M01-01` — Domain-separate signed auth transcripts (inbox/ICE/XFTP/WS).
-2. `PQC-M01-03` — Fail-closed operational path: reject Rabin/ElGamal for networked GUI/server send; isolate educational schemes.
+1. `PQC-M01-03` — Fail-closed operational path: reject Rabin/ElGamal for networked GUI/server send; isolate educational schemes.
 3. `PQC-M01-04` — RSA-OAEP SHA-256 + document classical compatibility break.
 4. `PQC-M01-05` — Full fingerprint storage; truncated display only.
 5. `PQC-M01-06` — Pin dependencies and extend classical performance baseline.
@@ -64,8 +64,7 @@ All ─► M13 verification; M14 performance; M15 release readiness
 
 ```
 python3 -m pytest tests/test_protocol.py tests/test_fuzz.py -q
-# 50 passed in 26.40s (2026-12-03, CPython 3.12.0, Darwin arm64)
-# includes new keyfile atomicity + iteration-bound tests
+# 51 passed in 82.74s (2026-12-03, CPython 3.12.0, Darwin arm64)
 ```
 
 ## Latest benchmarks
@@ -84,4 +83,4 @@ Not yet re-run under controlled harness. Existing `benchmark.py` uses ElGamal/Ra
 ## Exact next action
 
 1. Human: run `gh auth login -h github.com` so milestones/issues/PRs can sync; merge local branches when CI/review allow.
-2. Agent: after committing `PQC-M01-02`, implement `PQC-M01-01` on `pqc/issue-m01-01-auth-domain-separation`.
+2. Agent: after committing `PQC-M01-01`, implement `PQC-M01-03` (fail-closed educational schemes on operational paths).

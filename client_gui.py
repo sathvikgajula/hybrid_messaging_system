@@ -409,7 +409,7 @@ class Messenger:
             self.ice_servers = []
             return
         try:
-            auth = protocol.inbox_auth_payload(self.username, self.keys["rsa"]["priv"])
+            auth = protocol.inbox_auth_payload(self.username, self.keys["rsa"]["priv"], purpose="ice")
             resp = requests.post(urljoin(SERVER, "/ice"), json=auth, timeout=15)
             if resp.status_code != 200:
                 self.ice_servers = []
@@ -420,7 +420,7 @@ class Messenger:
             self.ice_servers = []
 
     def _connect_ws(self):
-        auth = protocol.inbox_auth_payload(self.username, self.keys["rsa"]["priv"])
+        auth = protocol.inbox_auth_payload(self.username, self.keys["rsa"]["priv"], purpose="ws")
         auth["type"] = "auth"
         opened = threading.Event()
         fail = []
@@ -681,7 +681,9 @@ class Messenger:
         self._xftp_abort()
         chunk_size = protocol.choose_xftp_chunk_size(size)
         n_chunks = protocol.xftp_chunk_count(size, chunk_size)
-        auth = protocol.inbox_auth_payload(self.username, self.keys["rsa"]["priv"])
+        auth = protocol.inbox_auth_payload(
+            self.username, self.keys["rsa"]["priv"], purpose="xftp-create"
+        )
         auth["chunk_size"] = chunk_size
         auth["n_chunks"] = n_chunks
         try:

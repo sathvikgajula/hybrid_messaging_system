@@ -14,7 +14,7 @@ Status values: `pending` | `ready` | `in_progress` | `in_review` | `blocked` | `
 
 | ID | Title | Status | Deps |
 |---|---|---|---|
-| PQC-M01-01 | Domain-separate auth transcripts (inbox/ICE/XFTP/WS) | ready | M00 |
+| PQC-M01-01 | Domain-separate auth transcripts (inbox/ICE/XFTP/WS) | completed (local) | M00 |
 | PQC-M01-02 | Atomic keyfile writes + KDF parameter validation | completed (local) | M00 |
 | PQC-M01-03 | Fail-closed: block ElGamal/Rabin on networked operational paths | ready | M00 |
 | PQC-M01-04 | RSA-OAEP SHA-256 (versioned classical hardening) | ready | M00 |

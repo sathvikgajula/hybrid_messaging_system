@@ -15,7 +15,7 @@ Severity reflects operational impact on the networked GUI/relay path unless note
 | S-05 | RSA PKCS#1 v1.5 signatures | Medium | Confirmed |
 | S-06 | Safety number truncated to 64 bits | Medium | Confirmed |
 | S-07 | TOFU first-contact substitution | High (threat model) | Confirmed limitation |
-| S-08 | Auth transcript reusable across inbox/ICE/XFTP/WS | High | Confirmed; remediating `PQC-M01-01` |
+| S-08 | Auth transcript reusable across inbox/ICE/XFTP/WS | High | Fixed locally in `PQC-M01-01` (purpose-bound `sealed-auth-v1` transcripts) |
 | S-09 | Replay cache memory-only / bounded | Medium | Confirmed |
 | S-10 | CLI may skip unsigned bundle verify | Low–Med | Confirmed CLI-only |
 | S-11 | No forward secrecy | High (design) | Confirmed; M10 |

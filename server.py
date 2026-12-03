@@ -103,7 +103,7 @@ def ice_servers():
     return servers
 
 
-def _authed_user(req):
+def _authed_user(req, purpose):
     try:
         username = protocol.normalize_username(req.username)
     except ValueError as e:
@@ -111,7 +111,9 @@ def _authed_user(req):
     keys = database.get_public_keys(username)
     if not keys:
         raise HTTPException(status_code=404, detail="User not found")
-    if not protocol.verify_inbox_auth(username, req.timestamp, req.nonce, req.signature, keys["rsa"]):
+    if not protocol.verify_inbox_auth(
+        username, req.timestamp, req.nonce, req.signature, keys["rsa"], purpose=purpose
+    ):
         raise HTTPException(status_code=401, detail="Authentication failed")
     return username, keys
 
@@ -270,7 +272,7 @@ async def send_message(req: MessageRequest, request: Request):
 def get_inbox(req: InboxAuthRequest, request: Request):
     if not _rate_ok("inbox:" + _client_ip(request), 60, 60):
         raise HTTPException(status_code=429, detail="Too many attempts")
-    username, _keys = _authed_user(req)
+    username, _keys = _authed_user(req, purpose="inbox")
     if not _fresh_nonce("inbox:" + username + ":" + str(req.nonce)):
         raise HTTPException(status_code=401, detail="Replayed inbox auth")
     msgs = database.fetch_messages(username, consume=True)
@@ -281,7 +283,7 @@ def get_inbox(req: InboxAuthRequest, request: Request):
 def get_ice(req: InboxAuthRequest, request: Request):
     if not _rate_ok("ice:" + _client_ip(request), 30, 60):
         raise HTTPException(status_code=429, detail="Too many attempts")
-    username, _keys = _authed_user(req)
+    username, _keys = _authed_user(req, purpose="ice")
     if not _fresh_nonce("ice:" + username + ":" + str(req.nonce)):
         raise HTTPException(status_code=401, detail="Replayed ice auth")
     return {"iceServers": ice_servers()}
@@ -317,7 +319,7 @@ async def _xftp_limited_body(request):
 def xftp_create(req: XftpCreateRequest, request: Request):
     if not _rate_ok("xftp-c:" + _client_ip(request), 20, 60):
         raise HTTPException(status_code=429, detail="Too many attempts")
-    username, _keys = _authed_user(req)
+    username, _keys = _authed_user(req, purpose="xftp-create")
     if not _fresh_nonce("xftp-c:" + req.username + ":" + str(req.nonce)):
         raise HTTPException(status_code=401, detail="Replayed xftp auth")
     try:
@@ -382,7 +384,12 @@ async def websocket_endpoint(ws: WebSocket):
             await ws.close(code=1008)
             return
         if not protocol.verify_inbox_auth(
-            username, first.get("timestamp"), first.get("nonce"), first.get("signature"), keys["rsa"]
+            username,
+            first.get("timestamp"),
+            first.get("nonce"),
+            first.get("signature"),
+            keys["rsa"],
+            purpose="ws",
         ):
             await ws.close(code=1008)
             return

@@ -17,7 +17,7 @@
 | `protocol.xftp_*` | AES-256-GCM | Nonce = SHA256(key\|xftp\|index)[:16] | Large-file chunks | Symmetric | Keep with stronger binding |
 | `protocol.hybrid_*` | Hybrid encrypt-then-sign | Per-message AES; LT wrap | DM / group fan-out / signaling | No FS | Versioned PQ envelope (M04) + later ratchet (M10) |
 | `protocol.public_fingerprint` | SHA-256 truncated | **64-bit** display | TOFU safety number | Truncation weak | Full digest internal; UI may abbreviate |
-| `protocol.inbox_auth_*` | RSA signature | `user\|ts\|nonce` | Inbox/ICE/XFTP/WS auth | Cross-endpoint reuse | Domain-separated transcripts |
+| `protocol.inbox_auth_*` | RSA signature | `sealed-auth-v1\|purpose\|user\|ts\|nonce` | Inbox/ICE/XFTP/WS auth | Classical RSA still | ML-DSA + same domain separation |
 | `keyfile.*` | PBKDF2-HMAC-SHA256 + AES-GCM | 200k iters; salt/nonce 16 B | Local key+state store | Offline passphrase attack | Harden KDF; atomic write |
 | `server._turn_credentials` | HMAC-SHA1 | Coturn time-limited | TURN REST creds | Protocol-standard | Keep for coturn interop |
 | `xftp` tokens | `os.urandom` + SHA-256 store | 16/32-byte secrets | Capability tokens | N/A | Keep; bind to PQ offers |

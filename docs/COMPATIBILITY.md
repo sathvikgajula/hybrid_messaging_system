@@ -10,7 +10,7 @@
 
 | Change | Impact |
 |---|---|
-| Auth domain separation | Old auth signatures rejected; clients must upgrade together with relay |
+| Auth domain separation (`PQC-M01-01`) | Old `user|ts|nonce` signatures rejected; clients must upgrade together with relay |
 | OAEP SHA-256 | Old RSA-wrapped envelopes undecryptable |
 | Full fingerprint storage | TOFU records need migration/re-verify |
 | PQ suite | Old classical clients cannot open PQ envelopes; fail closed with upgrade message |

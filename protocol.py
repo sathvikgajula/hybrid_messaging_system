@@ -641,29 +641,51 @@ def hybrid_decrypt(payload, recipient_keys, sender_rsa_pub, expected_recipient):
     return plaintext, True, "ok"
 
 
-def inbox_auth_payload(username, rsa_priv_pem):
+# Domain-separated relay authentication. A signature for one purpose must not
+# authorize a different endpoint (S-08 / PQC-M01-01).
+AUTH_PURPOSES = ("inbox", "ice", "xftp-create", "ws")
+AUTH_TRANSCRIPT_PREFIX = "sealed-auth-v1"
+
+
+def auth_transcript(purpose, username, timestamp, nonce):
+    if purpose not in AUTH_PURPOSES:
+        raise ValueError(f"Unknown auth purpose: {purpose}")
     username = normalize_username(username)
+    return (
+        f"{AUTH_TRANSCRIPT_PREFIX}|{purpose}|{username}|{int(timestamp)}|{nonce}"
+    ).encode()
+
+
+def inbox_auth_payload(username, rsa_priv_pem, purpose="inbox"):
+    username = normalize_username(username)
+    if purpose not in AUTH_PURPOSES:
+        raise ValueError(f"Unknown auth purpose: {purpose}")
     timestamp = int(time.time())
     nonce = get_random_bytes(16).hex()
-    signature = sign_message(f"{username}|{timestamp}|{nonce}".encode(), rsa_priv_pem.encode())
+    signature = sign_message(
+        auth_transcript(purpose, username, timestamp, nonce),
+        rsa_priv_pem.encode(),
+    )
     return {
         "username": username,
         "timestamp": timestamp,
         "nonce": nonce,
         "signature": signature,
+        "purpose": purpose,
     }
 
 
-def verify_inbox_auth(username, timestamp, nonce, signature, rsa_pub_pem):
+def verify_inbox_auth(username, timestamp, nonce, signature, rsa_pub_pem, purpose="inbox"):
     try:
         username = normalize_username(username)
-    except ValueError:
+        transcript = auth_transcript(purpose, username, timestamp, nonce)
+    except (ValueError, TypeError):
         return False
     now = int(time.time())
     if abs(now - int(timestamp)) > AUTH_WINDOW_SECONDS:
         return False
     return verify_signature(
-        f"{username}|{timestamp}|{nonce}".encode(),
+        transcript,
         signature,
         rsa_pub_pem.encode() if isinstance(rsa_pub_pem, str) else rsa_pub_pem,
     )

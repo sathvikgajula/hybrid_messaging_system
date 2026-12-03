@@ -371,7 +371,7 @@ class TestServerAuth(unittest.TestCase):
     def test_ice_requires_inbox_auth(self):
         resp = self.client.post("/ice", json={})
         self.assertIn(resp.status_code, (401, 422))
-        auth = protocol.inbox_auth_payload("alice", self.alice["rsa"]["priv"])
+        auth = protocol.inbox_auth_payload("alice", self.alice["rsa"]["priv"], purpose="ice")
         from unittest.mock import patch
         with patch.dict(os.environ, {"SEALED_TURN_HOST": "sealed.example.com", "SEALED_TURN_SECRET": "s" * 24}):
             iced = self.client.post("/ice", json=auth)
@@ -380,10 +380,22 @@ class TestServerAuth(unittest.TestCase):
         self.assertTrue(any(u.startswith("stun:") for u in urls))
         self.assertTrue(any(u.startswith("turn:") for u in urls))
 
+    def test_auth_signature_not_reusable_across_endpoints(self):
+        inbox_auth = protocol.inbox_auth_payload("alice", self.alice["rsa"]["priv"], purpose="inbox")
+        from unittest.mock import patch
+        with patch.dict(os.environ, {"SEALED_TURN_HOST": "sealed.example.com", "SEALED_TURN_SECRET": "s" * 24}):
+            iced = self.client.post("/ice", json=inbox_auth)
+        self.assertEqual(iced.status_code, 401)
+        xftp_auth = dict(inbox_auth)
+        xftp_auth["chunk_size"] = protocol.XFTP_CHUNK_SIZES[0]
+        xftp_auth["n_chunks"] = 1
+        created = self.client.post("/xftp/create", json=xftp_auth)
+        self.assertEqual(created.status_code, 401)
+
     def test_xftp_chunk_put_get_and_rejects_bad_token(self):
         os.environ["SEALED_XFTP_DIR"] = self.xftdir
         chunk_size = protocol.XFTP_CHUNK_SIZES[0]
-        auth = protocol.inbox_auth_payload("alice", self.alice["rsa"]["priv"])
+        auth = protocol.inbox_auth_payload("alice", self.alice["rsa"]["priv"], purpose="xftp-create")
         auth["chunk_size"] = chunk_size
         auth["n_chunks"] = 1
         created = self.client.post("/xftp/create", json=auth)

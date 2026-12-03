@@ -142,7 +142,7 @@ def send_msg_flow():
 
 def check_inbox():
     print(f"\n--- Inbox for {my_identity} ---")
-    auth = protocol.inbox_auth_payload(my_identity, my_keys['rsa']['priv'])
+    auth = protocol.inbox_auth_payload(my_identity, my_keys['rsa']['priv'], purpose="inbox")
     try:
         resp = requests.post(f"{SERVER_URL}/inbox", json=auth)
     except requests.RequestException as e:
