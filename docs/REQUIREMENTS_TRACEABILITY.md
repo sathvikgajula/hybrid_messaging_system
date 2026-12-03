@@ -15,9 +15,10 @@ Maps original / corrective requirements to verified source state at main `78e779
 | Strict parse | COR-01 | `strict_json_loads` | `protocol.py`, `/send`, WS | `test_cor_*` | regression | All endpoints | #34 | Partial (branch) |
 | Durable delivery/ack | COR-04 | non-destructive fetch + ack | `database.py`, `server.py`, GUI ack | `test_cor_durable_ack` | regression | Crash mid-ack paths still expanding | #37 | Partial (PR #54) |
 | Identity confirm pin | COR-05 | pin reviewed bundle | `client_gui.confirm_key` | `test_cor_confirm_key` | regression | Full rotation/revocation UX | #38 | Partial (PR #54) |
-| Classical→PQ migrate | COR-06 | `/identity/migrate-pq` + CLI | `server.py`, `protocol.py`, `client_app.py` | `test_cor_migrate_pq` | regression | GUI migrate UX | #39 | Partial |
+| Classical→PQ migrate | COR-06 | API + CLI + GUI | `server.py`, `client_app.py`, `client_gui.py` | `test_cor_migrate_pq` | regression | Production soak | #39 | Partial |
 | Networked CLI PQ | COR-07 | shared `pq_client` | `client_app.py` | `test_cor_cli_pq` | regression | Interop soak with GUI | #40 | Partial |
 | No classical fallback | COR-08 | env override exists | `SEALED_DEFAULT_SUITE` | — | source | Remove after migrate | #41 | Incomplete |
+| Local persist perf | COR-09 | session-cached KDF | `keyfile.py`, `client_gui._persist` | `test_cor_persist_session` | unit | Dirty-flag / state split | #42 | Partial |
 | Groups security/scale | M08/COR-10 | pairwise fan-out | GUI group paths | limited | — | Membership auth + benches | #43 | Partial |
 | XFTP complete | M09/COR-11 | chunked AES + PQ key | `xftp.py` | offer tests | unit | Capacity/integrity E2E | #44 | Partial |
 | Forward secrecy | M10/COR-12 | none in path | ADR 0005 | — | ADR only | Reviewed session | #45 | Designed |

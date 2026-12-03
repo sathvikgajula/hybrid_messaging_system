@@ -47,7 +47,9 @@ def load_or_generate_keys():
         print(f"Loading keys from {KEY_FILE}...")
         passphrase = keyfile.prompt_passphrase(confirm=False)
         try:
-            my_identity, my_keys, encrypted, _state = keyfile.load_keyfile(KEY_FILE, passphrase)
+            my_identity, my_keys, encrypted, _state, _session = keyfile.load_keyfile(
+                KEY_FILE, passphrase
+            )
         except Exception as e:
             print(f"Could not open keyfile: {e}")
             sys.exit(1)

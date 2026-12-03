@@ -53,10 +53,11 @@ Prior docs marked M00–M15 “complete.” Reality:
 | COR-03 | #36 | in_progress | Separate `MESSAGE_MAX_AGE` from `AUTH_WINDOW` |
 | COR-04 | #37 | in_progress | Non-destructive inbox + `/inbox/ack` + durable msg replay |
 | COR-05 | #38 | in_progress | `confirm_key` pins reviewed bundle (no re-fetch) |
-| COR-06 | #39 | in_progress | `/identity/migrate-pq` + CLI migrate (branch `pqc/issue-40-cli-pq`) |
+| COR-06 | #39 | in_progress | API + CLI + GUI migrate (PR #55) |
 | COR-07 | #40 | in_progress | Networked CLI uses `pq_client` / PQ default |
-| COR-08 | #41 | pending | Env override still exists; wait for GUI migrate + owner cutover |
-| COR-09–11 | #42–#44 | pending | Persistence / groups / XFTP |
+| COR-08 | #41 | pending | Env override still exists; owner cutover after migrate soak |
+| COR-09 | #42 | in_progress | Session-cached PBKDF2 for routine `_persist` |
+| COR-10–11 | #43–#44 | pending | Groups / XFTP |
 | COR-12–13 | #45–#46 | blocked/design | No reviewed session impl integrated |
 | COR-14 | #47 | blocked/design | No PQ media path |
 | COR-15 | #48 | designed | Staging/prod activation pending |

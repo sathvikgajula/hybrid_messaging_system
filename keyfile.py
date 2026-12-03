@@ -77,10 +77,21 @@ def _atomic_write_json(path, blob):
         raise
 
 
-def save_keyfile(path, username, keys, passphrase, state=None):
-    salt = get_random_bytes(16)
+def save_keyfile(path, username, keys, passphrase, state=None, *, session=None):
+    """Encrypt and write keyfile.
+
+    If ``session`` is ``{"key": bytes, "salt": bytes, "iterations": int}`` from a
+    prior unlock, PBKDF2 is skipped (COR-09). Passphrase path still derives.
+    """
+    if session and session.get("key") and session.get("salt"):
+        key = session["key"]
+        salt = session["salt"]
+        iterations = int(session.get("iterations") or KDF_ITERATIONS)
+    else:
+        salt = get_random_bytes(16)
+        iterations = KDF_ITERATIONS
+        key = _derive_key(passphrase, salt, iterations=iterations)
     nonce = get_random_bytes(16)
-    key = _derive_key(passphrase, salt)
     plaintext = json.dumps({
         'username': username,
         'keys': keys,
@@ -91,12 +102,13 @@ def save_keyfile(path, username, keys, passphrase, state=None):
     blob = {
         "version": 1,
         "kdf": "pbkdf2-sha256",
-        "iterations": KDF_ITERATIONS,
+        "iterations": iterations,
         "salt": base64.b64encode(salt).decode(),
         "nonce": base64.b64encode(nonce).decode(),
         "ciphertext": base64.b64encode(ct + tag).decode(),
     }
     _atomic_write_json(path, blob)
+    return {"key": key, "salt": salt, "iterations": iterations}
 
 
 def _decrypt_blob(data, passphrase):
@@ -110,7 +122,8 @@ def _decrypt_blob(data, passphrase):
     key = _derive_key(passphrase, salt, iterations=iterations)
     cipher = AES.new(key, AES.MODE_GCM, nonce=nonce)
     plaintext = cipher.decrypt_and_verify(ct, tag)
-    return json.loads(plaintext.decode())
+    inner = json.loads(plaintext.decode())
+    return inner, {"key": key, "salt": salt, "iterations": iterations}
 
 
 def load_keyfile(path, passphrase, require_encrypted=False):
@@ -118,13 +131,19 @@ def load_keyfile(path, passphrase, require_encrypted=False):
         data = json.load(f)
 
     if data.get("kdf") == "pbkdf2-sha256":
-        inner = _decrypt_blob(data, passphrase)
-        return inner["username"], inner["keys"], True, inner.get("state") or {}
+        inner, session = _decrypt_blob(data, passphrase)
+        return (
+            inner["username"],
+            inner["keys"],
+            True,
+            inner.get("state") or {},
+            session,
+        )
 
     if require_encrypted:
         raise ValueError("Keyfile is not encrypted")
 
     if "username" in data and "keys" in data:
-        return data["username"], data["keys"], False, data.get("state") or {}
+        return data["username"], data["keys"], False, data.get("state") or {}, None
 
     raise ValueError("Unrecognized keyfile format.")

@@ -247,7 +247,9 @@ class TestKeyfile(unittest.TestCase):
                 blob = json.load(f)
             self.assertEqual(blob["kdf"], "pbkdf2-sha256")
             self.assertNotIn("keys", blob)
-            user, loaded, encrypted, state = keyfile.load_keyfile(path, "correct horse")
+            user, loaded, encrypted, state, _session = keyfile.load_keyfile(
+                path, "correct horse"
+            )
             self.assertTrue(encrypted)
             self.assertEqual(user, "alice")
             self.assertEqual(loaded, keys)
@@ -274,7 +276,9 @@ class TestKeyfile(unittest.TestCase):
             keyfile.save_keyfile(path, "alice", keys, "correct horse")
             leftovers = [n for n in os.listdir(td) if n.endswith(".tmp") or n.startswith(".keyfile-")]
             self.assertEqual(leftovers, [])
-            user, loaded, encrypted, _ = keyfile.load_keyfile(path, "correct horse")
+            user, loaded, encrypted, _, _session = keyfile.load_keyfile(
+                path, "correct horse"
+            )
             self.assertEqual(user, "alice")
             self.assertTrue(encrypted)
             self.assertEqual(loaded, keys)

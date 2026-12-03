@@ -172,9 +172,16 @@ class Messenger:
         if not (self.username and self.keys and self.passphrase):
             return
         stored = pq_client.serialize_keys_for_keyfile(self.keys)
-        keyfile.save_keyfile(
-            _key_path(self.username), self.username, stored, self.passphrase, self.state
+        session = keyfile.save_keyfile(
+            _key_path(self.username),
+            self.username,
+            stored,
+            self.passphrase,
+            self.state,
+            session=getattr(self, "_key_session", None),
         )
+        # Cache KDF result so routine messaging does not re-run PBKDF2 (COR-09).
+        self._key_session = session
 
     def _suite_label(self):
         if pq_client.is_pq_keys(self.keys):
@@ -313,6 +320,7 @@ class Messenger:
                 "max_call_participants": protocol.MAX_CALL_PARTICIPANTS,
                 "ice_servers": list(self.ice_servers),
                 "scheme": self._suite_label(),
+                "needs_pq_migration": not pq_client.is_pq_keys(self.keys),
             }
 
     def poll(self):
@@ -368,6 +376,7 @@ class Messenger:
                     self.keys = keys
                     self.passphrase = passphrase
                     self.state = _empty_state()
+                    self._key_session = None
                     self._persist()
                 self._job["message"] = "Connecting…"
                 err = self._connect_ws()
@@ -398,7 +407,9 @@ class Messenger:
         if not os.path.exists(path):
             return {"ok": False, "error": "No keyfile for that username on this device"}
         try:
-            stored_user, keys, _, state = keyfile.load_keyfile(path, passphrase, require_encrypted=True)
+            stored_user, keys, _, state, session = keyfile.load_keyfile(
+                path, passphrase, require_encrypted=True
+            )
             keys = pq_client.deserialize_keys_from_keyfile(keys)
         except Exception:
             return {"ok": False, "error": "Could not unlock keyfile (wrong passphrase or corrupt file)"}
@@ -408,6 +419,7 @@ class Messenger:
             self.username = username
             self.keys = keys
             self.passphrase = passphrase
+            self._key_session = session
             self.state = state or _empty_state()
             self.state.setdefault("tofu", {})
             self.state.setdefault("chats", {})
@@ -419,6 +431,65 @@ class Messenger:
         self._refresh_ice()
         self._emit({"type": "ready"})
         return {"ok": True, "username": username}
+
+    def migrate_to_pq(self, confirm_token=""):
+        """Upgrade classical RSA account to sealed-pq-v1 keeping username (COR-06)."""
+        if not (self.username and self.keys and self.passphrase):
+            return {"ok": False, "error": "Not signed in"}
+        if pq_client.is_pq_keys(self.keys):
+            return {"ok": False, "error": "Already using sealed-pq-v1"}
+        if not isinstance(self.keys, dict) or "rsa" not in self.keys:
+            return {"ok": False, "error": "Classical RSA key required to authorize migration"}
+        if confirm_token != "MIGRATE":
+            return {
+                "ok": False,
+                "error": "Confirm by passing MIGRATE. Contacts must re-verify your new PQ fingerprint.",
+                "code": "confirm",
+            }
+        new_keys = pq_identity.generate_pq_identity()
+        pq_fp = pq_client.own_fingerprint(new_keys)
+        auth = protocol.migrate_pq_authorization(
+            self.username, self.keys["rsa"]["priv"], pq_fp
+        )
+        body = pq_client.register_body(self.username, new_keys)
+        payload = {
+            "username": self.username,
+            "timestamp": auth["timestamp"],
+            "nonce": auth["nonce"],
+            "classical_signature": auth["classical_signature"],
+            "public_keys": body["public_keys"],
+            "identity_sig": body["identity_sig"],
+        }
+        try:
+            resp = requests.post(
+                urljoin(SERVER, "/identity/migrate-pq"), json=payload, timeout=30
+            )
+        except requests.RequestException as e:
+            return {"ok": False, "error": f"Relay offline ({e})"}
+        if resp.status_code != 200:
+            return {"ok": False, "error": _http_error(resp)}
+        path = _key_path(self.username)
+        backup = path + ".classical.bak"
+        if os.path.exists(path) and not os.path.exists(backup):
+            try:
+                import shutil
+
+                shutil.copy2(path, backup)
+            except OSError:
+                pass
+        with self.lock:
+            self.keys = new_keys
+            self._key_session = None
+            self._persist()
+        self._emit({"type": "ready"})
+        return {
+            "ok": True,
+            "username": self.username,
+            "fingerprint": resp.json().get("fingerprint"),
+            "suite": pq_client.SUITE_PQ,
+            "note": resp.json().get("note"),
+            "backup": backup if os.path.exists(backup) else None,
+        }
 
     def _refresh_ice(self):
         if not (self.username and self.keys):
@@ -1888,6 +1959,9 @@ class JsBridge:
 
     def confirm_key(self, username):
         return self.m.confirm_key(username)
+
+    def migrate_to_pq(self, confirm_token=""):
+        return self.m.migrate_to_pq(confirm_token)
 
 
 def run_gui():
