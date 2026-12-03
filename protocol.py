@@ -20,6 +20,10 @@ DEFAULT_ELGAMAL_BITS = 512
 DEFAULT_RABIN_BITS = 512
 AUTH_WINDOW_SECONDS = 300
 SCHEMES = ("rsa", "elgamal", "rabin")
+# Networked/operational messaging allowlist. ElGamal/Rabin remain available for
+# local educational demos and tests only (PQC-M01-03).
+OPERATIONAL_SCHEMES = ("rsa",)
+EDUCATIONAL_SCHEMES = ("elgamal", "rabin")
 USERNAME_RE = re.compile(r"^[a-z][a-z0-9_]{2,31}$")
 MAX_TEXT_BYTES = 16 * 1024
 # Screenshots and ordinary docs; not a file-share for movies.
@@ -691,6 +695,10 @@ def verify_inbox_auth(username, timestamp, nonce, signature, rsa_pub_pem, purpos
     )
 
 
+def is_operational_scheme(scheme):
+    return scheme in OPERATIONAL_SCHEMES
+
+
 def verify_send_payload(sender, recipient, payload, sender_rsa_pub):
     try:
         sender = normalize_username(sender)
@@ -701,6 +709,8 @@ def verify_send_payload(sender, recipient, payload, sender_rsa_pub):
         return False, "bad username"
     if payload_sender != sender or payload_recipient != recipient:
         return False, "sender/recipient mismatch"
+    if not is_operational_scheme(payload.get("scheme")):
+        return False, "scheme not allowed on relay"
     if abs(int(time.time()) - int(payload.get("timestamp", 0))) > AUTH_WINDOW_SECONDS:
         return False, "stale timestamp"
     transcript = canonical_transcript(

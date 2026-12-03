@@ -392,6 +392,24 @@ class TestServerAuth(unittest.TestCase):
         created = self.client.post("/xftp/create", json=xftp_auth)
         self.assertEqual(created.status_code, 401)
 
+    def test_relay_rejects_educational_schemes(self):
+        for scheme in protocol.EDUCATIONAL_SCHEMES:
+            payload = protocol.hybrid_encrypt(
+                "educational only",
+                self.alice,
+                protocol.public_keys_from(self.bob),
+                scheme,
+                "alice",
+                "bob",
+            )
+            resp = self.client.post("/send", json={
+                "sender": "alice",
+                "recipient": "bob",
+                "payload": payload,
+            })
+            self.assertEqual(resp.status_code, 400, scheme)
+            self.assertIn("scheme", resp.json()["detail"])
+
     def test_xftp_chunk_put_get_and_rejects_bad_token(self):
         os.environ["SEALED_XFTP_DIR"] = self.xftdir
         chunk_size = protocol.XFTP_CHUNK_SIZES[0]

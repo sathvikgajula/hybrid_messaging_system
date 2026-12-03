@@ -108,12 +108,13 @@ def send_msg_flow():
         return
     print(f"Recipient fingerprint: {protocol.public_fingerprint(pubs)}")
 
-    print("Select Encryption Scheme:\n1. RSA\n2. ElGamal\n3. Rabin")
-    choice = input("Choice: ").strip()
-    schemes = {'1': 'rsa', '2': 'elgamal', '3': 'rabin'}
-    if choice not in schemes:
-        print("Invalid choice.")
+    print("Networked messaging uses RSA only.")
+    print("ElGamal/Rabin remain available in the local educational CLI (`python3 main.py local`).")
+    choice = input("Press Enter to send with RSA, or type 'abort': ").strip().lower()
+    if choice not in ("", "rsa", "1"):
+        print("Aborted.")
         return
+    scheme = "rsa"
 
     msg_text = input("Message: ")
     if not msg_text:
@@ -121,7 +122,7 @@ def send_msg_flow():
         return
 
     payload = protocol.hybrid_encrypt(
-        msg_text, my_keys, pubs, schemes[choice], my_identity, recipient
+        msg_text, my_keys, pubs, scheme, my_identity, recipient
     )
 
     try:

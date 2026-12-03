@@ -8,8 +8,8 @@ Severity reflects operational impact on the networked GUI/relay path unless note
 
 | ID | Finding | Severity | Status |
 |---|---|---|---|
-| S-01 | Textbook Rabin wrap of short AES key (educational path) | Critical if enabled | Confirmed; GUI does not send Rabin; isolate/fail-closed |
-| S-02 | ElGamal 512-bit modulus + malleable encoding | High if enabled | Confirmed; GUI rsa_only |
+| S-01 | Textbook Rabin wrap of short AES key (educational path) | Critical if enabled | Confirmed; relay/GUI reject educational schemes (`PQC-M01-03`); local demos only |
+| S-02 | ElGamal 512-bit modulus + malleable encoding | High if enabled | Confirmed; same fail-closed allowlist (`PQC-M01-03`) |
 | S-03 | RSA-OAEP uses SHA-1 default | Medium | Confirmed |
 | S-04 | Same RSA key for encrypt + sign | High (design) | Confirmed; address in M05/PQ |
 | S-05 | RSA PKCS#1 v1.5 signatures | Medium | Confirmed |

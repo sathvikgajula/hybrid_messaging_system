@@ -560,6 +560,8 @@ class Messenger:
         return {"ok": True}
 
     def _send_envelope(self, to_user, plaintext, scheme):
+        if not protocol.is_operational_scheme(scheme):
+            return {"ok": False, "error": "Scheme not allowed for networked messaging"}
         looked = self.lookup(to_user)
         if not looked.get("ok"):
             return looked
@@ -1634,6 +1636,9 @@ class Messenger:
                 self._emit({"type": "error", "error": looked.get("error")})
                 return
             if not looked.get("ok"):
+                return
+            if not protocol.is_operational_scheme(payload.get("scheme")):
+                self._mark_seen(nonce)
                 return
             plaintext, ok, reason = protocol.hybrid_decrypt(
                 payload, self.keys, looked["public_keys"]["rsa"].encode(), expected_recipient=self.username
