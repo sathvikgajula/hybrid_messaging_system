@@ -41,6 +41,16 @@ Status values: `pending` | `ready` | `in_progress` | `in_review` | `blocked` | `
 | PQC-M09-01 | XFTP / attachment PQ file-key distribution | completed (#19 closed, PR #22) | M07 |
 | PQC-M10-01 | Forward secrecy / PCS design spike | completed (#20 closed, PR #22) | M07 |
 
+## M11–M15
+
+| ID | Title | Status | Deps |
+|---|---|---|---|
+| PQC-M11-01 | Voice/media: PQ signaling path + SFrame evaluation (no false PQ media claims) | ready (#24) | M07, M10 |
+| PQC-M12-01 | TLS/infra: hybrid TLS options for Caddy/deploy (X25519MLKEM768 where available) | ready (#25) | M06 |
+| PQC-M13-01 | Security verification: PQ envelope/auth adversarial + known-answer tests expansion | ready (#26) | M04, M05, M06 |
+| PQC-M14-01 | Performance: PQ harness results vs budgets; optimize follow-ups (no param weakening) | ready (#27) | M08 |
+| PQC-M15-01 | Compatibility & release: migration runbook + packaging for PQ default accounts | ready (#28) | M05, M07, M14 |
+
 ### Issue template fields (for GitHub sync)
 
 Each issue must include: Objective, Verified current state, Proposed implementation, Affected components, Dependencies, Standards, Threat model, Performance implications, Tasks, Required tests, Acceptance criteria, Migration/rollback, Completion evidence, Status.
