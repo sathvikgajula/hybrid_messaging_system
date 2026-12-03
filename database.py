@@ -1,13 +1,16 @@
 # database.py
-import sqlite3
+import hashlib
 import json
 import os
+import sqlite3
 import time
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_NAME = os.environ.get("SEALED_DB") or os.path.join(BASE_DIR, "messenger.db")
 
 # Bound durable submission-replay rows (COR-04).
+# Scoped as msg:<sender>:<recipient> — retention matches MESSAGE_MAX_AGE.
+# Capacity is an explicit tiny-deployment guard; fail closed when full.
 MAX_REPLAY_ROWS = 100_000
 
 
@@ -20,32 +23,55 @@ def configure(db_path):
 def init_db():
     with sqlite3.connect(DB_NAME) as conn:
         c = conn.cursor()
-        c.execute('''CREATE TABLE IF NOT EXISTS users
-                     (username TEXT PRIMARY KEY,
-                      public_keys TEXT NOT NULL,
-                      identity_sig TEXT NOT NULL DEFAULT '')''')
-        c.execute('''CREATE TABLE IF NOT EXISTS messages
-                     (id INTEGER PRIMARY KEY AUTOINCREMENT,
-                      recipient TEXT NOT NULL,
-                      sender TEXT NOT NULL,
-                      encrypted_data TEXT NOT NULL)''')
         c.execute(
-            '''CREATE TABLE IF NOT EXISTS replay_nonces
+            """CREATE TABLE IF NOT EXISTS users
+               (username TEXT PRIMARY KEY,
+                public_keys TEXT NOT NULL,
+                identity_sig TEXT NOT NULL DEFAULT '',
+                identity_version INTEGER NOT NULL DEFAULT 1)"""
+        )
+        c.execute(
+            """CREATE TABLE IF NOT EXISTS messages
+               (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                recipient TEXT NOT NULL,
+                sender TEXT NOT NULL,
+                encrypted_data TEXT NOT NULL,
+                created_at INTEGER NOT NULL DEFAULT 0,
+                payload_sha256 TEXT NOT NULL DEFAULT '',
+                payload_bytes INTEGER NOT NULL DEFAULT 0)"""
+        )
+        c.execute(
+            """CREATE TABLE IF NOT EXISTS replay_nonces
                (scope TEXT NOT NULL,
                 nonce TEXT NOT NULL,
                 expires_at INTEGER NOT NULL,
-                PRIMARY KEY (scope, nonce))'''
+                payload_sha256 TEXT NOT NULL DEFAULT '',
+                message_id INTEGER,
+                PRIMARY KEY (scope, nonce))"""
         )
+        # Migrate legacy schemas before creating indexes that reference new columns.
+        for stmt in (
+            "ALTER TABLE users ADD COLUMN identity_sig TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE users ADD COLUMN identity_version INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE messages ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE messages ADD COLUMN payload_sha256 TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE messages ADD COLUMN payload_bytes INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE replay_nonces ADD COLUMN payload_sha256 TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE replay_nonces ADD COLUMN message_id INTEGER",
+        ):
+            try:
+                c.execute(stmt)
+            except sqlite3.OperationalError:
+                pass
         c.execute(
             "CREATE INDEX IF NOT EXISTS idx_replay_expires ON replay_nonces(expires_at)"
         )
         c.execute(
-            "CREATE INDEX IF NOT EXISTS idx_messages_recipient ON messages(recipient)"
+            "CREATE INDEX IF NOT EXISTS idx_messages_recipient_id ON messages(recipient, id)"
         )
-        try:
-            c.execute("ALTER TABLE users ADD COLUMN identity_sig TEXT NOT NULL DEFAULT ''")
-        except sqlite3.OperationalError:
-            pass
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at)"
+        )
         conn.commit()
 
 
@@ -53,8 +79,9 @@ def register_user_db(username, pub_keys_dict, identity_sig):
     try:
         with sqlite3.connect(DB_NAME) as conn:
             conn.execute(
-                "INSERT INTO users (username, public_keys, identity_sig) VALUES (?, ?, ?)",
-                (username, json.dumps(pub_keys_dict), identity_sig)
+                """INSERT INTO users (username, public_keys, identity_sig, identity_version)
+                   VALUES (?, ?, ?, 1)""",
+                (username, json.dumps(pub_keys_dict), identity_sig),
             )
         return True
     except sqlite3.IntegrityError:
@@ -65,8 +92,22 @@ def replace_user_keys(username, pub_keys_dict, identity_sig):
     """Atomic identity replacement for authenticated migration (COR-06)."""
     with sqlite3.connect(DB_NAME) as conn:
         cur = conn.execute(
-            "UPDATE users SET public_keys=?, identity_sig=? WHERE username=?",
+            """UPDATE users SET public_keys=?, identity_sig=?,
+               identity_version=identity_version+1 WHERE username=?""",
             (json.dumps(pub_keys_dict), identity_sig, username),
+        )
+        conn.commit()
+        return int(cur.rowcount or 0) == 1
+
+
+def replace_user_keys_if(username, expected_sig, pub_keys_dict, identity_sig):
+    """Conditional identity replacement bound to expected identity_sig."""
+    with sqlite3.connect(DB_NAME) as conn:
+        cur = conn.execute(
+            """UPDATE users SET public_keys=?, identity_sig=?,
+               identity_version=identity_version+1
+               WHERE username=? AND identity_sig=?""",
+            (json.dumps(pub_keys_dict), identity_sig, username, expected_sig),
         )
         conn.commit()
         return int(cur.rowcount or 0) == 1
@@ -76,7 +117,8 @@ def get_user_bundle(username):
     with sqlite3.connect(DB_NAME) as conn:
         c = conn.cursor()
         c.execute(
-            "SELECT public_keys, identity_sig FROM users WHERE username=?",
+            """SELECT public_keys, identity_sig, identity_version
+               FROM users WHERE username=?""",
             (username,),
         )
         result = c.fetchone()
@@ -86,6 +128,7 @@ def get_user_bundle(username):
         "username": username,
         "public_keys": json.loads(result[0]),
         "identity_sig": result[1],
+        "identity_version": int(result[2] or 1),
     }
 
 
@@ -94,65 +137,107 @@ def get_public_keys(username):
     return bundle["public_keys"] if bundle else None
 
 
+def get_identity_version(username):
+    bundle = get_user_bundle(username)
+    return int(bundle["identity_version"]) if bundle else None
+
+
 class ReplayConflict(Exception):
-    """Authenticated message identity was already accepted."""
+    """Authenticated message identity was already accepted with different content."""
+
+
+class ReplayDuplicate(Exception):
+    """Identical previously accepted submission (idempotent)."""
+
+    def __init__(self, message_id):
+        super().__init__("duplicate accepted envelope")
+        self.message_id = int(message_id)
 
 
 def store_message(sender, recipient, encrypted_data):
+    blob = json.dumps(encrypted_data)
+    digest = hashlib.sha256(blob.encode("utf-8")).hexdigest()
+    now = int(time.time())
     with sqlite3.connect(DB_NAME) as conn:
         cur = conn.execute(
-            "INSERT INTO messages (sender, recipient, encrypted_data) VALUES (?, ?, ?)",
-            (sender, recipient, json.dumps(encrypted_data)),
+            """INSERT INTO messages
+               (sender, recipient, encrypted_data, created_at, payload_sha256, payload_bytes)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (sender, recipient, blob, now, digest, len(blob)),
         )
         conn.commit()
         return int(cur.lastrowid)
 
 
-def accept_message(sender, recipient, encrypted_data, replay_nonce, *, ttl_seconds):
-    """Atomically claim submission replay + durably queue. Returns message id.
+def _msg_replay_scope(sender, recipient):
+    return f"msg:{sender}:{recipient}"
 
-    Fail-closed on capacity: never evict unexpired replay rows to admit new ones.
+
+def accept_message(sender, recipient, encrypted_data, replay_nonce, *, ttl_seconds):
+    """Atomically claim submission replay + durably queue.
+
+    Returns message id. Identical retry of an accepted envelope raises ReplayDuplicate
+    with the original message_id (idempotent). Conflicting content raises ReplayConflict.
     """
     if not isinstance(replay_nonce, str) or not (16 <= len(replay_nonce) <= 128):
         raise ValueError("Bad message nonce")
     now = int(time.time())
     expires = now + max(1, int(ttl_seconds))
     blob = json.dumps(encrypted_data)
+    digest = hashlib.sha256(blob.encode("utf-8")).hexdigest()
+    scope = _msg_replay_scope(sender, recipient)
     with sqlite3.connect(DB_NAME) as conn:
         conn.execute("BEGIN IMMEDIATE")
         conn.execute("DELETE FROM replay_nonces WHERE expires_at < ?", (now,))
+        # Expire stale queued messages using the same retention window.
+        conn.execute("DELETE FROM messages WHERE created_at > 0 AND created_at < ?", (now - max(1, int(ttl_seconds)),))
         count = conn.execute("SELECT COUNT(*) FROM replay_nonces").fetchone()[0]
         if int(count or 0) >= MAX_REPLAY_ROWS:
             conn.rollback()
             raise ValueError("Replay capacity exhausted")
         try:
             conn.execute(
-                "INSERT INTO replay_nonces (scope, nonce, expires_at) VALUES (?, ?, ?)",
-                ("msg", replay_nonce, expires),
+                """INSERT INTO replay_nonces
+                   (scope, nonce, expires_at, payload_sha256, message_id)
+                   VALUES (?, ?, ?, ?, NULL)""",
+                (scope, replay_nonce, expires, digest),
             )
         except sqlite3.IntegrityError:
+            row = conn.execute(
+                """SELECT payload_sha256, message_id FROM replay_nonces
+                   WHERE scope=? AND nonce=?""",
+                (scope, replay_nonce),
+            ).fetchone()
             conn.rollback()
+            if row and row[0] == digest and row[1]:
+                raise ReplayDuplicate(row[1]) from None
             raise ReplayConflict("Replayed envelope") from None
         cur = conn.execute(
-            "INSERT INTO messages (sender, recipient, encrypted_data) VALUES (?, ?, ?)",
-            (sender, recipient, blob),
+            """INSERT INTO messages
+               (sender, recipient, encrypted_data, created_at, payload_sha256, payload_bytes)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (sender, recipient, blob, now, digest, len(blob)),
         )
         mid = int(cur.lastrowid)
+        conn.execute(
+            """UPDATE replay_nonces SET message_id=? WHERE scope=? AND nonce=?""",
+            (mid, scope, replay_nonce),
+        )
         conn.commit()
         return mid
 
 
-def fetch_messages(
+def fetch_messages_page(
     recipient,
-    consume=False,
     *,
     after_id=0,
     limit=50,
     max_bytes=2_000_000,
 ):
-    """Bounded non-destructive inbox page (id ASC).
+    """Bounded non-destructive inbox page with accurate has_more.
 
-    A single oversize message is still returned alone so large envelopes are not starved.
+    Iterates the cursor one row at a time so peak memory tracks the page budget,
+    not an oversized prefetch of ciphertext.
     """
     try:
         after_id = int(after_id or 0)
@@ -166,30 +251,68 @@ def fetch_messages(
         max_bytes = max(4096, min(int(max_bytes or 2_000_000), 8_000_000))
     except (TypeError, ValueError):
         max_bytes = 2_000_000
-    with sqlite3.connect(DB_NAME) as conn:
-        c = conn.cursor()
-        c.execute(
-            """SELECT id, sender, encrypted_data FROM messages
-               WHERE recipient=? AND id>? ORDER BY id ASC LIMIT ?""",
-            (recipient, after_id, limit),
-        )
-        rows = c.fetchall()
-        if consume:
-            c.execute("DELETE FROM messages WHERE recipient=?", (recipient,))
-            conn.commit()
+
     out = []
     total = 0
-    for r in rows:
-        payload = json.loads(r[2])
-        size = len(r[2])
-        if out and total + size > max_bytes:
-            break
-        out.append({"id": int(r[0]), "from": r[1], "payload": payload})
-        total += size
-        if not out[1:] and size > max_bytes:
-            # Single message exceeds budget — still deliver it alone.
-            break
-    return out
+    last_id = after_id
+    stopped_early = False
+    with sqlite3.connect(DB_NAME) as conn:
+        conn.row_factory = sqlite3.Row
+        cur = conn.execute(
+            """SELECT id, sender, encrypted_data, payload_bytes FROM messages
+               WHERE recipient=? AND id>? ORDER BY id ASC""",
+            (recipient, after_id),
+        )
+        while True:
+            row = cur.fetchone()
+            if row is None:
+                break
+            size = int(row["payload_bytes"] or 0) or len(row["encrypted_data"] or "")
+            if out and (len(out) >= limit or total + size > max_bytes):
+                stopped_early = True
+                break
+            payload = json.loads(row["encrypted_data"])
+            out.append({"id": int(row["id"]), "from": row["sender"], "payload": payload})
+            total += size
+            last_id = int(row["id"])
+            if len(out) == 1 and size > max_bytes:
+                # Single oversize valid envelope — deliver alone.
+                nxt = cur.fetchone()
+                stopped_early = nxt is not None
+                break
+            if len(out) >= limit:
+                nxt = cur.fetchone()
+                stopped_early = nxt is not None
+                break
+    return {
+        "messages": out,
+        "next_after_id": last_id,
+        "has_more": stopped_early,
+    }
+
+
+def fetch_messages(recipient, consume=False, *, after_id=0, limit=50, max_bytes=2_000_000):
+    """Compatibility wrapper returning only the message list."""
+    page = fetch_messages_page(
+        recipient, after_id=after_id, limit=limit, max_bytes=max_bytes
+    )
+    if consume:
+        with sqlite3.connect(DB_NAME) as conn:
+            conn.execute("DELETE FROM messages WHERE recipient=?", (recipient,))
+            conn.commit()
+    return page["messages"]
+
+
+def expire_messages(max_age_seconds):
+    """Delete queued messages older than retention. Returns deleted count."""
+    cutoff = int(time.time()) - max(1, int(max_age_seconds))
+    with sqlite3.connect(DB_NAME) as conn:
+        cur = conn.execute(
+            "DELETE FROM messages WHERE created_at > 0 AND created_at < ?",
+            (cutoff,),
+        )
+        conn.commit()
+        return int(cur.rowcount or 0)
 
 
 def ack_messages(recipient, message_ids):
@@ -202,7 +325,6 @@ def ack_messages(recipient, message_ids):
             continue
         if mid > 0:
             ids.append(mid)
-    # Deduplicate while preserving order bound.
     ids = list(dict.fromkeys(ids))[:400]
     if not ids:
         return 0
@@ -254,18 +376,6 @@ def claim_replay_nonce(scope, nonce, ttl_seconds):
         except sqlite3.IntegrityError:
             conn.commit()
             return False
-
-
-def replace_user_keys_if(username, expected_sig, pub_keys_dict, identity_sig):
-    """Conditional identity replacement bound to expected identity_sig (or keys blob)."""
-    with sqlite3.connect(DB_NAME) as conn:
-        cur = conn.execute(
-            """UPDATE users SET public_keys=?, identity_sig=?
-               WHERE username=? AND identity_sig=?""",
-            (json.dumps(pub_keys_dict), identity_sig, username, expected_sig),
-        )
-        conn.commit()
-        return int(cur.rowcount or 0) == 1
 
 
 init_db()

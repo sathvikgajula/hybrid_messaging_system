@@ -8,8 +8,8 @@ def _isolate_rate_limits():
     import server
 
     server.reset_rate_limits()
-    # Controlled clock defaults to wall time; individual tests may override.
-    server._rate_time = __import__("time").time
+    # Production uses monotonic time; tests may inject a FakeClock.
+    server._rate_time = __import__("time").monotonic
     yield
     server.reset_rate_limits()
-    server._rate_time = __import__("time").time
+    server._rate_time = __import__("time").monotonic

@@ -105,10 +105,20 @@ def peer_fingerprint(pubs: dict) -> str:
     return protocol.public_fingerprint(pubs)
 
 
-def relay_auth_payload(username: str, keys: dict, *, purpose: str) -> dict[str, Any]:
+def relay_auth_payload(
+    username: str,
+    keys: dict,
+    *,
+    purpose: str,
+    params: dict | None = None,
+) -> dict[str, Any]:
     if is_pq_keys(keys):
-        return pq_auth.auth_payload(username, keys["sig"]["secret_seed"], purpose=purpose)
-    return protocol.inbox_auth_payload(username, keys["rsa"]["priv"], purpose=purpose)
+        return pq_auth.auth_payload(
+            username, keys["sig"]["secret_seed"], purpose=purpose, params=params
+        )
+    return protocol.inbox_auth_payload(
+        username, keys["rsa"]["priv"], purpose=purpose, params=params
+    )
 
 
 def register_body(username: str, keys: dict) -> dict[str, Any]:

@@ -189,19 +189,31 @@ class Messenger:
             return pq_client.SUITE_PQ
         return FRIEND_SCHEME
 
-    def _relay_auth(self, purpose):
-        return pq_client.relay_auth_payload(self.username, self.keys, purpose=purpose)
+    def _relay_auth(self, purpose, params=None):
+        return pq_client.relay_auth_payload(
+            self.username, self.keys, purpose=purpose, params=params
+        )
+
+    def _dedupe_key(self, sender, nonce):
+        if not nonce:
+            return None
+        return f"{sender or ''}:{nonce}"
+
+    def _mark_processed(self, key, *, bucket="seen"):
+        """Record authenticated processing outcome. Rejects do not share `seen`."""
+        if not key:
+            return False
+        items = self.state.setdefault(bucket, [])
+        if key in items:
+            return True
+        items.append(key)
+        if len(items) > MAX_SEEN:
+            self.state[bucket] = items[-MAX_SEEN:]
+        return False
 
     def _mark_seen(self, nonce):
-        if not nonce:
-            return False
-        seen = self.state.setdefault("seen", [])
-        if nonce in seen:
-            return True
-        seen.append(nonce)
-        if len(seen) > MAX_SEEN:
-            self.state["seen"] = seen[-MAX_SEEN:]
-        return False
+        # Legacy helper — prefer _mark_processed with sender-scoped keys.
+        return self._mark_processed(nonce, bucket="seen")
 
     def _blob_dir(self):
         path = os.path.join(DATA_DIR, f"{self.username}.blobs")
@@ -434,16 +446,14 @@ class Messenger:
         return {"ok": True, "username": username}
 
     def migrate_to_pq(self, confirm_token=""):
-        """Upgrade classical RSA account to sealed-pq-v1 keeping username (COR-06).
+        """Upgrade classical RSA account to sealed-pq-v1 keeping username (COR-06)."""
+        import pq_migrate
 
-        Persist pending PQ private keys before irreversible remote replacement so a
-        lost response cannot lock the account out of the migrated identity.
-        """
         if not (self.username and self.keys and self.passphrase):
             return {"ok": False, "error": "Not signed in"}
         if pq_client.is_pq_keys(self.keys):
-            pending = (self.state or {}).get("pending_migration")
-            if pending and pending.get("target_fingerprint"):
+            pending = pq_migrate.pending_from_state(self.state)
+            if pending:
                 return self._finalize_pending_migration()
             return {"ok": False, "error": "Already using sealed-pq-v1"}
         if not isinstance(self.keys, dict) or "rsa" not in self.keys:
@@ -454,63 +464,50 @@ class Messenger:
                 "error": "Confirm by passing MIGRATE. Contacts must re-verify your new PQ fingerprint.",
                 "code": "confirm",
             }
-        pending = (self.state or {}).get("pending_migration")
-        if pending and pending.get("pq_keys"):
-            new_keys = pq_client.deserialize_keys_from_keyfile(pending["pq_keys"])
-            pq_fp = pending.get("target_fingerprint") or pq_client.own_fingerprint(new_keys)
-        else:
-            new_keys = pq_identity.generate_pq_identity()
-            pq_fp = pq_client.own_fingerprint(new_keys)
-            with self.lock:
-                self.state["pending_migration"] = {
-                    "op_id": get_random_bytes(16).hex(),
-                    "username": self.username,
-                    "target_fingerprint": pq_fp,
-                    # JSON-safe serialized seeds; never plaintext on disk outside keyfile AEAD.
-                    "pq_keys": pq_client.serialize_keys_for_keyfile(new_keys),
-                    "phase": "local_persisted",
-                }
-                # Classical keys remain active for auth; pending PQ material is encrypted at rest.
-                self._persist()
-        rsa_priv = self.keys["rsa"]["priv"]
-        auth = protocol.migrate_pq_authorization(self.username, rsa_priv, pq_fp)
-        body = pq_client.register_body(self.username, new_keys)
-        payload = {
-            "username": self.username,
-            "timestamp": auth["timestamp"],
-            "nonce": auth["nonce"],
-            "classical_signature": auth["classical_signature"],
-            "public_keys": body["public_keys"],
-            "identity_sig": body["identity_sig"],
-        }
-        try:
-            resp = requests.post(
-                urljoin(SERVER, "/identity/migrate-pq"), json=payload, timeout=30
+
+        def persist():
+            self._persist()
+
+        with self.lock:
+            new_keys, pq_fp, _pending = pq_migrate.ensure_pending(
+                username=self.username,
+                classical_keys=self.keys,
+                state=self.state,
+                persist=persist,
             )
-        except requests.RequestException as e:
+        status, data, detail = pq_migrate.run_migrate_http(
+            server_url=SERVER,
+            username=self.username,
+            classical_keys=self.keys,
+            pq_keys=new_keys,
+            pq_fp=pq_fp,
+        )
+        if status == "ok":
+            return self._finalize_pending_migration(
+                server_fp=(data or {}).get("fingerprint"),
+                note=(data or {}).get("note"),
+            )
+        if status == "already_pq":
+            # Must independently verify remote fingerprint — do not trust local expected.
+            return self._finalize_pending_migration(server_fp=None, note=detail)
+        if status == "conflict":
+            return {"ok": False, "error": detail, "code": "conflict"}
+        if status == "offline":
             return {
                 "ok": False,
-                "error": f"Relay offline ({e}); pending PQ keys retained for retry",
+                "error": f"Relay offline ({detail}); pending PQ keys retained for retry",
                 "code": "pending",
             }
-        if resp.status_code == 200:
-            return self._finalize_pending_migration(
-                server_fp=resp.json().get("fingerprint"),
-                note=resp.json().get("note"),
-            )
-        if resp.status_code == 400 and "already pq" in (resp.text or "").lower():
-            # Server accepted earlier; response was lost — finalize from pending keys.
-            return self._finalize_pending_migration(server_fp=pq_fp)
-        if resp.status_code == 409:
-            return {"ok": False, "error": _http_error(resp), "code": "conflict"}
-        return {"ok": False, "error": _http_error(resp), "code": "pending"}
+        return {"ok": False, "error": detail, "code": "pending"}
 
     def _finalize_pending_migration(self, server_fp=None, note=None):
-        pending = (self.state or {}).get("pending_migration") or {}
+        import pq_migrate
+
+        pending = pq_migrate.pending_from_state(self.state) or {}
         raw_keys = pending.get("pq_keys")
         if not raw_keys:
             return {"ok": False, "error": "No pending migration"}
-        new_keys = pq_client.deserialize_keys_from_keyfile(raw_keys)
+        new_keys = pq_migrate.load_pending_keys(pending)
         expected = pending.get("target_fingerprint")
         local_fp = pq_client.own_fingerprint(new_keys)
         if expected and local_fp != expected:
@@ -519,34 +516,47 @@ class Messenger:
                 "error": "Pending PQ keys do not match stored target fingerprint",
                 "code": "mismatch",
             }
-        if server_fp and expected and server_fp != expected:
-            return {
-                "ok": False,
-                "error": "Server fingerprint does not match persisted pending identity",
-                "code": "mismatch",
-            }
+        ok, reason = pq_migrate.verify_remote_matches_pending(
+            server_url=SERVER,
+            username=self.username,
+            expected_fp=expected or local_fp,
+            response_fp=server_fp,
+        )
+        if not ok:
+            return {"ok": False, "error": reason, "code": "mismatch"}
         path = _key_path(self.username)
-        backup = path + ".classical.bak"
-        if os.path.exists(path) and not os.path.exists(backup):
-            try:
-                import shutil
-
-                shutil.copy2(path, backup)
-            except OSError:
-                pass
+        # Close classical WS before switching keys.
+        try:
+            if self.ws:
+                self.ws.close()
+        except Exception:
+            pass
+        self.online = False
+        backup = pq_migrate.finalize_keyfile(
+            path=path,
+            username=self.username,
+            pq_keys=new_keys,
+            passphrase=self.passphrase,
+            state=self.state,
+            session=None,
+        )
         with self.lock:
             self.keys = new_keys
             self._key_session = None
             self.state.pop("pending_migration", None)
+            # Reload session cache from finalized keyfile write above.
             self._persist()
+        err = self._connect_ws()
+        if err:
+            self._emit({"type": "error", "error": err})
         self._emit({"type": "ready"})
         return {
             "ok": True,
             "username": self.username,
-            "fingerprint": expected or local_fp or server_fp,
+            "fingerprint": expected or local_fp,
             "suite": pq_client.SUITE_PQ,
             "note": note,
-            "backup": backup if os.path.exists(backup) else None,
+            "backup": backup,
         }
 
     def _refresh_ice(self):
@@ -619,17 +629,63 @@ class Messenger:
             except Exception:
                 pass
         try:
-            auth = self._relay_auth("inbox-ack")
-            auth["message_ids"] = ids
+            params = {"message_ids": ids}
+            auth = self._relay_auth("inbox-ack", params=params)
             requests.post(urljoin(SERVER, "/inbox/ack"), json=auth, timeout=15)
         except requests.RequestException:
             pass
+
+    def drain_inbox(self, *, max_pages=50):
+        """Paginated HTTP inbox drain with continuation (COR-04)."""
+        after_id = 0
+        total = 0
+        for _ in range(max_pages):
+            params = {"after_id": int(after_id)}
+            auth = self._relay_auth("inbox", params=params)
+            try:
+                resp = requests.post(urljoin(SERVER, "/inbox"), json=auth, timeout=30)
+            except requests.RequestException:
+                break
+            if resp.status_code != 200:
+                break
+            body = resp.json()
+            msgs = body.get("messages") or []
+            ack_ids = []
+            deferred = False
+            for item in msgs:
+                mid = item.get("id")
+                status = self._ingest(
+                    item.get("from"), item.get("payload"), persist=False
+                )
+                if status in ("ok", "duplicate", "reject") and mid is not None:
+                    ack_ids.append(mid)
+                elif status in ("retry", "blocked") and mid is not None:
+                    # Skip over blocked records for continuation, keep them queued.
+                    deferred = True
+            try:
+                self._persist()
+            except Exception:
+                # Do not ack if durable persistence failed.
+                return {"ok": False, "error": "persist failed", "drained": total}
+            self._ack_queued(ack_ids)
+            total += len(ack_ids)
+            if not body.get("has_more"):
+                break
+            after_id = int(body.get("next_after_id") or after_id)
+            if deferred and not msgs:
+                break
+        self._emit({"type": "inbox"})
+        return {"ok": True, "drained": total}
 
     def _on_ws(self, data, opened, fail):
         typ = data.get("type")
         if typ == "ok":
             self.online = True
             opened.set()
+            if self.state.get("pending_membership"):
+                self.retry_pending_membership()
+            # Drain remaining pages beyond the initial WS queued frame.
+            threading.Thread(target=self.drain_inbox, daemon=True).start()
             return
         if typ == "queued":
             ack_ids = []
@@ -640,8 +696,14 @@ class Messenger:
                 )
                 if mid is not None and status in ("ok", "duplicate", "reject"):
                     ack_ids.append(mid)
-            self._persist()
+            try:
+                self._persist()
+            except Exception:
+                self._emit({"type": "inbox"})
+                return
             self._ack_queued(ack_ids)
+            if data.get("has_more"):
+                threading.Thread(target=self.drain_inbox, daemon=True).start()
             self._emit({"type": "inbox"})
             return
         if typ == "msg":
@@ -917,9 +979,10 @@ class Messenger:
         self._xftp_abort()
         chunk_size = protocol.choose_xftp_chunk_size(size)
         n_chunks = protocol.xftp_chunk_count(size, chunk_size)
-        auth = self._relay_auth("xftp-create")
-        auth["chunk_size"] = chunk_size
-        auth["n_chunks"] = n_chunks
+        auth = self._relay_auth(
+            "xftp-create",
+            params={"chunk_size": chunk_size, "n_chunks": n_chunks},
+        )
         try:
             resp = requests.post(urljoin(SERVER, "/xftp/create"), json=auth, timeout=30)
         except requests.RequestException as e:
@@ -1036,10 +1099,11 @@ class Messenger:
             tx["buf"].extend(data)
             while len(tx["buf"]) >= tx["chunk_size"]:
                 block = bytes(tx["buf"][: tx["chunk_size"]])
-                del tx["buf"][: tx["chunk_size"]]
+                # Do not drop buffered plaintext until the chunk is accepted.
                 self._xftp_put_plain(block)
+                del tx["buf"][: tx["chunk_size"]]
         except Exception as e:
-            return {"ok": False, "error": str(e)}
+            return {"ok": False, "error": str(e), "code": "retryable"}
         pct = int(100 * tx["received"] / tx["size"]) if tx["size"] else 100
         return {"ok": True, "pct": pct}
 
@@ -1054,8 +1118,8 @@ class Messenger:
             published = False
             if tx["buf"]:
                 pad = tx["chunk_size"] - len(tx["buf"])
-                tx["buf"].extend(b"\x00" * pad)
-                self._xftp_put_plain(bytes(tx["buf"]))
+                last = bytes(tx["buf"]) + (b"\x00" * pad)
+                self._xftp_put_plain(last)
                 tx["buf"].clear()
             if tx["index"] != tx["n_chunks"]:
                 self._xftp_abort()
@@ -1783,22 +1847,22 @@ class Messenger:
 
     def _fanout_membership_op(self, op, packed_invite, packed_update):
         """Send remaining membership notices; returns error string on first failure."""
-        still = []
-        for item in list(op.get("pending") or []):
+        remaining = list(op.get("pending") or [])
+        while remaining:
+            item = remaining[0]
             u = item["user"]
             packed = packed_invite if item.get("event") == "invite" else packed_update
             if packed is None:
-                still.append(item)
-                continue
+                return f"Missing packed membership payload for @{u}"
             result = self._send_envelope(u, packed, self._suite_label())
             if not result.get("ok"):
-                still.append(item)
-                # Preserve remaining unsent recipients after this failure.
-                idx = (op.get("pending") or []).index(item)
-                still.extend((op.get("pending") or [])[idx + 1 :])
-                op["pending"] = still
+                op["pending"] = remaining
+                self._persist()
                 return f"Could not notify @{u}: {result.get('error')}"
             op.setdefault("done", []).append(item)
+            remaining = remaining[1:]
+            op["pending"] = remaining
+            self._persist()
         op["pending"] = []
         return None
 
@@ -2079,26 +2143,25 @@ class Messenger:
     def _ingest(self, sender, payload, persist=True):
         """Process one envelope. Returns status for ack gating:
 
-        ok / duplicate — safe to ack (processed or already durable)
-        reject — terminal invalid; ack clears poison without claiming success
+        ok / duplicate — authenticated durable success (or prior success)
+        reject — terminal invalid under a documented poison policy
         retry / blocked — do not ack; preserve relay queue
         """
         if not payload:
             return "reject"
         nonce = pq_client.envelope_replay_id(payload)
         with self.lock:
-            if nonce and nonce in self.state.get("seen", []):
-                return "duplicate"
             try:
                 sender = protocol.normalize_username(sender or payload.get("sender"))
             except ValueError:
-                self._mark_seen(nonce)
-                if persist:
-                    self._persist()
+                return "reject"
+            dkey = self._dedupe_key(sender, nonce)
+            if dkey and dkey in self.state.get("seen", []):
+                return "duplicate"
+            if dkey and dkey in self.state.get("rejected", []):
                 return "reject"
             looked = self.lookup(sender)
             if looked.get("code") in ("tofu", "suite"):
-                # Unexpected identity change — keep queue for re-verify.
                 self._emit({"type": "error", "error": looked.get("error")})
                 return "blocked"
             if not looked.get("ok"):
@@ -2110,41 +2173,44 @@ class Messenger:
                 expected_recipient=self.username,
             )
             if not ok:
-                # Permanent crypto/format failure under current keys.
-                self._mark_seen(nonce)
+                self._mark_processed(dkey, bucket="rejected")
                 if persist:
                     self._persist()
                 return "reject"
             inner = protocol.parse_inner(plaintext)
             if not inner:
-                self._mark_seen(nonce)
+                self._mark_processed(dkey, bucket="rejected")
                 if persist:
                     self._persist()
                 return "reject"
             scheme = payload.get("suite") or payload.get("scheme")
             if inner["kind"] == "call":
                 self._ingest_call(sender, payload, inner, looked.get("fingerprint"))
-                self._mark_seen(nonce)
-                if persist:
-                    self._persist()
-                return "ok"
-            if inner["kind"] == "file":
+                status = "ok"
+            elif inner["kind"] == "file":
                 cid = self._ensure_dm(sender, looked["fingerprint"])
                 self._handle_file(cid, sender, scheme, inner)
+                status = "ok"
             elif inner["kind"] == "xftp":
                 cid = self._ensure_dm(sender, looked["fingerprint"])
                 self._handle_xftp(cid, sender, scheme, inner)
+                status = "ok"
             elif inner["kind"] == "direct":
                 cid = self._ensure_dm(sender, looked["fingerprint"])
                 self._append_local(cid, sender, inner["text"], scheme)
+                status = "ok"
             else:
-                self._ingest_group(sender, inner, scheme, looked.get("fingerprint"))
-            self._mark_seen(nonce)
-            if persist:
+                status = self._ingest_group(
+                    sender, inner, scheme, looked.get("fingerprint")
+                )
+            if status == "ok":
+                self._mark_processed(dkey, bucket="seen")
+            if persist and status in ("ok", "reject"):
                 self._persist()
-            return "ok"
+            return status
 
     def _ingest_group(self, sender, inner, scheme, fingerprint=None):
+        """Apply group control/content. Returns ingest status (never silent ok)."""
         gid = inner["group_id"]
         cid = f"grp:{gid}"
         chats = self.state.setdefault("chats", {})
@@ -2171,12 +2237,14 @@ class Messenger:
                     "You were removed from this group. Future messages will be ignored.",
                     scheme,
                 )
-            return
+                return "ok"
+            return "duplicate"
         if self.username not in packet_members or sender not in packet_members:
-            return
+            return "reject"
         if cid not in chats:
             if event != "invite":
-                return
+                # Future content before invite — keep queued.
+                return "blocked"
             chats[cid] = {
                 "type": "group",
                 "group_id": gid,
@@ -2191,16 +2259,27 @@ class Messenger:
                 self._append_local(cid, sender, inner["text"], scheme)
             else:
                 self._append_local(
-                    cid, sender,
+                    cid,
+                    sender,
                     f"Added you to “{inner['title']}”. Member list stays on your device.",
                     scheme,
                 )
-            return
+            return "ok"
         chat = chats[cid]
         if chat.get("left"):
-            return
-        if sender not in chat["members"]:
-            return
+            # Controlled reinvitation: only an invite from the creator clears left.
+            if event == "invite" and sender == chat.get("creator"):
+                chat["left"] = False
+                chat["members"] = list(packet_members)
+                chat["membership_epoch"] = packet_epoch
+                chat["title"] = inner["title"]
+                self._append_local(
+                    cid, sender, f"Rejoined “{inner['title']}”.", scheme
+                )
+                return "ok"
+            return "reject"
+        if sender not in chat["members"] and event not in ("invite", "update"):
+            return "reject"
         local_epoch = int(chat.get("membership_epoch") or 1)
         creator = chat.get("creator")
         if event in ("invite", "update"):
@@ -2208,20 +2287,27 @@ class Messenger:
                 chat["members"] = packet_members
                 chat["title"] = inner["title"]
                 chat["membership_epoch"] = packet_epoch
-            return
+                return "ok"
+            if packet_epoch <= local_epoch:
+                return "duplicate"
+            return "blocked"
         # Content events must bind to the current membership epoch.
-        if packet_epoch != local_epoch:
-            return
+        if packet_epoch > local_epoch:
+            return "blocked"
+        if packet_epoch < local_epoch:
+            return "reject"
         if self.username not in chat["members"] or sender not in chat["members"]:
-            return
+            return "reject"
         if event == "file" and inner.get("file"):
             self._handle_file(cid, sender, scheme, inner["file"])
-            return
+            return "ok"
         if event == "xftp" and inner.get("xftp"):
             self._handle_xftp(cid, sender, scheme, inner["xftp"])
-            return
+            return "ok"
         if inner.get("text"):
             self._append_local(cid, sender, inner["text"], scheme)
+            return "ok"
+        return "reject"
 
     def _handle_xftp(self, chat_id, sender, scheme, offer):
         parsed = protocol._xftp_offer_fields(offer)

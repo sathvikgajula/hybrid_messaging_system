@@ -775,7 +775,8 @@ def hybrid_decrypt(payload, recipient_keys, sender_rsa_pub, expected_recipient):
 # Domain-separated relay authentication. A signature for one purpose must not
 # authorize a different endpoint (S-08 / PQC-M01-01).
 AUTH_PURPOSES = ("inbox", "inbox-ack", "ice", "xftp-create", "ws")
-AUTH_TRANSCRIPT_PREFIX = "sealed-auth-v1"
+# v2 binds canonical operation parameters (after_id, message_ids, xftp sizes, …).
+AUTH_TRANSCRIPT_PREFIX = "sealed-auth-v2"
 # Classical RSA proof authorizing replacement with a PQ identity (COR-06).
 # Continuity under classical assumptions only — contacts must re-verify PQ fp.
 MIGRATE_PQ_PREFIX = "sealed-migrate-pq-v1"
@@ -824,38 +825,61 @@ def verify_migrate_pq_authorization(
     return verify_signature(transcript, classical_signature, rsa_pub_pem.encode())
 
 
-def auth_transcript(purpose, username, timestamp, nonce):
+def auth_params_digest(params=None):
+    import hashlib
+
+    if not params:
+        return "none"
+    if not isinstance(params, dict):
+        raise ValueError("auth params must be a dict")
+    blob = json.dumps(params, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def auth_transcript(purpose, username, timestamp, nonce, params=None):
     if purpose not in AUTH_PURPOSES:
         raise ValueError(f"Unknown auth purpose: {purpose}")
     username = normalize_username(username)
+    digest = auth_params_digest(params)
     return (
-        f"{AUTH_TRANSCRIPT_PREFIX}|{purpose}|{username}|{int(timestamp)}|{nonce}"
+        f"{AUTH_TRANSCRIPT_PREFIX}|{purpose}|{username}|{int(timestamp)}|{nonce}|{digest}"
     ).encode()
 
 
-def inbox_auth_payload(username, rsa_priv_pem, purpose="inbox"):
+def inbox_auth_payload(username, rsa_priv_pem, purpose="inbox", params=None):
     username = normalize_username(username)
     if purpose not in AUTH_PURPOSES:
         raise ValueError(f"Unknown auth purpose: {purpose}")
+    if params is None and purpose == "inbox":
+        params = {"after_id": 0}
     timestamp = int(time.time())
     nonce = get_random_bytes(16).hex()
     signature = sign_message(
-        auth_transcript(purpose, username, timestamp, nonce),
+        auth_transcript(purpose, username, timestamp, nonce, params=params),
         rsa_priv_pem.encode(),
     )
-    return {
+    out = {
         "username": username,
         "timestamp": timestamp,
         "nonce": nonce,
         "signature": signature,
         "purpose": purpose,
     }
+    if params:
+        out.update(params)
+    return out
 
 
-def verify_inbox_auth(username, timestamp, nonce, signature, rsa_pub_pem, purpose="inbox"):
+def verify_inbox_auth(
+    username, timestamp, nonce, signature, rsa_pub_pem, purpose="inbox", params=None
+):
     try:
+        if params is None and purpose == "inbox":
+            params = {"after_id": 0}
         username = normalize_username(username)
-        transcript = auth_transcript(purpose, username, timestamp, nonce)
+        transcript = auth_transcript(
+            purpose, username, timestamp, nonce, params=params
+        )
     except (ValueError, TypeError):
         return False
     now = int(time.time())

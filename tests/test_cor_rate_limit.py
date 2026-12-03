@@ -1,4 +1,4 @@
-"""Rate limiter isolation, bounds, and HTTP 429 behavior (no SEALED_TESTING bypass)."""
+"""Rate limiter isolation, mixed-window cleanup, and HTTP 429 behavior."""
 import os
 import sys
 import tempfile
@@ -12,7 +12,7 @@ import server
 
 
 class FakeClock:
-    def __init__(self, t0=1_700_000_000.0):
+    def __init__(self, t0=1_000.0):
         self.t = float(t0)
 
     def __call__(self):
@@ -30,7 +30,7 @@ class TestRateLimiterUnit(unittest.TestCase):
 
     def tearDown(self):
         server.reset_rate_limits()
-        server._rate_time = __import__("time").time
+        server._rate_time = __import__("time").monotonic
 
     def test_under_limit_and_block(self):
         key = "send:1.2.3.4"
@@ -38,30 +38,33 @@ class TestRateLimiterUnit(unittest.TestCase):
             self.assertTrue(server._rate_ok(key, 3, 60))
         self.assertFalse(server._rate_ok(key, 3, 60))
 
-    def test_window_recovery(self):
-        key = "send:5.6.7.8"
-        for _ in range(2):
-            self.assertTrue(server._rate_ok(key, 2, 10))
-        self.assertFalse(server._rate_ok(key, 2, 10))
-        self.clock.advance(11)
-        self.assertTrue(server._rate_ok(key, 2, 10))
-
-    def test_independent_ips(self):
-        self.assertTrue(server._rate_ok("send:10.0.0.1", 1, 60))
-        self.assertTrue(server._rate_ok("send:10.0.0.2", 1, 60))
-        self.assertFalse(server._rate_ok("send:10.0.0.1", 1, 60))
-
-    def test_expired_keys_pruned_not_active(self):
+    def test_mixed_window_cleanup_preserves_long(self):
+        # Long-lived migration bucket.
+        self.assertTrue(server._rate_ok("mig:10.0.0.1", 2, 3600))
+        # Fill capacity with short-window keys, then expire them.
         prev = server.MAX_RATE_KEYS
         server.MAX_RATE_KEYS = 3
         try:
-            for i in range(3):
-                self.assertTrue(server._rate_ok(f"k:{i}", 5, 60))
-            self.assertFalse(server._rate_ok("k:new", 5, 60))
-            self.clock.advance(61)
-            self.assertTrue(server._rate_ok("k:new", 5, 60))
+            self.assertTrue(server._rate_ok("send:a", 5, 10))
+            self.assertTrue(server._rate_ok("send:b", 5, 10))
+            # At capacity (mig + a + b). New key fails closed while all active.
+            self.assertFalse(server._rate_ok("send:c", 5, 10))
+            # Expire only short windows; migration window must remain.
+            self.clock.advance(11)
+            self.assertTrue(server._rate_ok("send:c", 5, 10))
+            # Long-window counter still active — second mig hit within window.
+            self.assertTrue(server._rate_ok("mig:10.0.0.1", 2, 3600))
+            self.assertFalse(server._rate_ok("mig:10.0.0.1", 2, 3600))
         finally:
             server.MAX_RATE_KEYS = prev
+
+    def test_short_expires_independently(self):
+        self.assertTrue(server._rate_ok("short:1", 1, 10))
+        self.assertTrue(server._rate_ok("long:1", 1, 100))
+        self.assertFalse(server._rate_ok("short:1", 1, 10))
+        self.clock.advance(11)
+        self.assertTrue(server._rate_ok("short:1", 1, 10))
+        self.assertFalse(server._rate_ok("long:1", 1, 100))
 
     def test_concurrent_hits(self):
         key = "send:conc"
@@ -96,10 +99,9 @@ class TestRateLimitHttp(unittest.TestCase):
 
     def tearDown(self):
         server.reset_rate_limits()
-        server._rate_time = __import__("time").time
+        server._rate_time = __import__("time").monotonic
 
     def test_keys_endpoint_returns_429(self):
-        # Exhaust the keys:IP bucket (limit 120/min) via real HTTP path.
         saw_429 = False
         for _ in range(130):
             resp = self.client.get("/keys/nouser")

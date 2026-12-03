@@ -79,9 +79,11 @@ class TestCorDurableAck(unittest.TestCase):
         self.assertTrue(any(m["id"] == mid for m in inbox2.json()["messages"]))
 
         ack = pq_auth.auth_payload(
-            "bobbyack", self.bob["sig"]["secret_seed"], purpose="inbox-ack"
+            "bobbyack",
+            self.bob["sig"]["secret_seed"],
+            purpose="inbox-ack",
+            params={"message_ids": [mid]},
         )
-        ack["message_ids"] = [mid]
         acked = self.client.post("/inbox/ack", json=ack)
         self.assertEqual(acked.status_code, 200, acked.text)
         self.assertEqual(acked.json()["deleted"], 1)
@@ -106,9 +108,11 @@ class TestCorDurableAck(unittest.TestCase):
 
         # Alice authenticates as herself but tries bob's message id.
         evil = pq_auth.auth_payload(
-            "aliceack", self.alice["sig"]["secret_seed"], purpose="inbox-ack"
+            "aliceack",
+            self.alice["sig"]["secret_seed"],
+            purpose="inbox-ack",
+            params={"message_ids": [mid]},
         )
-        evil["message_ids"] = [mid]
         resp = self.client.post("/inbox/ack", json=evil)
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.json()["deleted"], 0)
@@ -128,14 +132,15 @@ class TestCorDurableAck(unittest.TestCase):
             json={"sender": "aliceack", "recipient": "bobbyack", "payload": env},
         )
         self.assertEqual(send.status_code, 200, send.text)
-        # Clear process-local auth cache; durable msg nonce must still reject.
+        mid = send.json()["id"]
+        # Clear process-local auth cache; durable msg nonce still idempotent.
         server._seen_nonces.clear()
         replay = self.client.post(
             "/send",
             json={"sender": "aliceack", "recipient": "bobbyack", "payload": env},
         )
-        self.assertEqual(replay.status_code, 400)
-        self.assertIn("replay", replay.json()["detail"].lower())
+        self.assertEqual(replay.status_code, 200, replay.text)
+        self.assertEqual(replay.json()["id"], mid)
 
 
 if __name__ == "__main__":

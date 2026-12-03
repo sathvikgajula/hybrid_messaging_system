@@ -72,8 +72,13 @@ class TestCorCliPq(unittest.TestCase):
         )
         self.assertTrue(ok, reason)
         self.assertEqual(pt, "cli hello")
-        ack = pq_client.relay_auth_payload("clibobby", self.bob, purpose="inbox-ack")
-        ack["message_ids"] = [msgs[-1]["id"]]
+        mid = msgs[-1]["id"]
+        ack = pq_client.relay_auth_payload(
+            "clibobby",
+            self.bob,
+            purpose="inbox-ack",
+            params={"message_ids": [mid]},
+        )
         self.assertEqual(self.client.post("/inbox/ack", json=ack).status_code, 200)
 
     def test_cli_module_no_longer_calls_generate_full_classical_by_default(self):

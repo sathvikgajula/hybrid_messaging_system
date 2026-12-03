@@ -455,9 +455,12 @@ class TestServerAuth(unittest.TestCase):
     def test_xftp_chunk_put_get_and_rejects_bad_token(self):
         os.environ["SEALED_XFTP_DIR"] = self.xftdir
         chunk_size = protocol.XFTP_CHUNK_SIZES[0]
-        auth = protocol.inbox_auth_payload("alice", self.alice["rsa"]["priv"], purpose="xftp-create")
-        auth["chunk_size"] = chunk_size
-        auth["n_chunks"] = 1
+        auth = protocol.inbox_auth_payload(
+            "alice",
+            self.alice["rsa"]["priv"],
+            purpose="xftp-create",
+            params={"chunk_size": chunk_size, "n_chunks": 1},
+        )
         created = self.client.post("/xftp/create", json=auth)
         self.assertEqual(created.status_code, 200, created.text)
         info = created.json()

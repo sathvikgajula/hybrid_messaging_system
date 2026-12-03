@@ -2,12 +2,12 @@
 
 **Last updated:** 2026-12-03  
 **Main:** `78e7797` (unchanged; corrective stack not merged)  
-**Working branch:** `pqc/premerge-harden-54-57` (based on cumulative tip `0c240e9`)  
-**Open PRs (do not merge yet):** [#54](https://github.com/sathvikgajula/hybrid_messaging_system/pull/54)–[#57](https://github.com/sathvikgajula/hybrid_messaging_system/pull/57). Pre-merge harden supersedes the `SEALED_TESTING` CI bypass in #57 tip.  
+**Working branch:** `pqc/premerge-harden-54-57` (descendant of `0c240e9` / `f528967`)  
+**Open PRs (do not merge yet):** [#54](https://github.com/sathvikgajula/hybrid_messaging_system/pull/54)–[#57](https://github.com/sathvikgajula/hybrid_messaging_system/pull/57). Harden branch supersedes `SEALED_TESTING` and post-`f528967` review findings.  
 
 **Remote:** `https://github.com/sathvikgajula/hybrid_messaging_system.git`  
 **Corrective milestone:** [Corrective PQ migration (COR)](https://github.com/sathvikgajula/hybrid_messaging_system/milestone/17) (#33–#53)  
-**GitHub CLI blocker:** `gh auth` keyring token invalid in this environment — local engineering continues; PR/issue sync queued.
+**GitHub CLI:** Prefer `env -u GH_TOKEN` + unsandboxed shell; if keyring invalid, continue local push and queue PR/issue sync.
 
 ## Completion taxonomy (mandatory)
 
@@ -68,35 +68,28 @@ Prior docs marked M00–M15 “complete.” Reality:
 
 ## Pre-merge harden (branch `pqc/premerge-harden-54-57`)
 
-Base tip reviewed: `0c240e9` (PRs #54–#57 cumulative). Local full pytest: **158 passed** with production rate limiting enabled (no `SEALED_TESTING`).
+Base: `0c240e9` → `f528967` → current tip. Full pytest: **161 passed**, production rate limiting on (no `SEALED_TESTING`).
 
-### Findings disposition (this session)
+### Findings disposition
 
 | Finding | Status |
 |---|---|
-| `SEALED_TESTING` rate-limit bypass | **Corrected** — removed; fixture `reset_rate_limits`; real 429 tests |
-| Limiter memory / cleanup | **Corrected** — expire-on-touch; fail-closed at `MAX_RATE_KEYS`; single-worker documented |
-| WS skip durable store | **Corrected** — always `accept_message` then push with `id` |
-| Ack after failed ingest | **Corrected** — `_ingest` statuses; ack only ok/duplicate/reject |
-| Replay before accept / eviction | **Corrected** — atomic accept; fail-closed capacity; TTL=`MESSAGE_MAX_AGE` |
-| Unbounded inbox fetch | **Corrected** — count+byte page + `after_id` |
-| Migrate lockout ordering | **Corrected** — pending PQ keys persisted before `/identity/migrate-pq`; conditional server replace |
-| XFTP nonce reuse on retry | **Corrected** — retain pending ciphertext; abort on plaintext change |
-| XFTP format version | **Corrected** — authenticated `xftp_suite=sealed-xftp-v2` |
-| Group partial fan-out | **Partially corrected** — durable pending op + retry API; multi-client e2e still incomplete |
-| COR-08 classical cutover | **Still incomplete** |
-| COR-12–20 | **Still incomplete / blocked as before** |
-| Trusted-proxy / multi-worker shared limiter | Documented (`SEALED_TRUST_PROXY`; process-local limiter) — not a cluster design |
+| Mixed-window rate cleanup | **Corrected** — per-bucket window; monotonic clock; timestamp cap |
+| Weak source-string ack tests | **Corrected** — behavioral ingest/auth/XFTP/migrate tests |
+| CLI overwrite pending migrate keys | **Corrected** — `pq_migrate.ensure_pending` reuse |
+| GUI already-PQ without remote check | **Corrected** — verify via `/keys` fingerprint |
+| Inbox fetchall then byte trim | **Corrected** — cursor `fetch_messages_page` + accurate `has_more` |
+| Client pagination | **Corrected** — GUI `drain_inbox`; CLI page loop |
+| Seen-before-auth / reject poisons seen | **Corrected** — sender-scoped `seen` vs `rejected` |
+| Unbound auth request params | **Corrected** — `sealed-*-auth-v2` binds after_id/ids/xftp |
+| Global replay scope / non-idempotent retry | **Corrected** — scoped nonce + identical retry returns same id |
+| Queue never expires | **Corrected** — `created_at` + `expire_messages` |
+| Classical WS after migrate | **Corrected** — identity_version + invalidate |
+| Group fan-out / reinvite | **Partial** — per-recipient persist + reinvite; multi-client e2e open |
+| XFTP buffer drop before put ack | **Corrected** — retain buffer; reseal instrumented test |
+| COR-08 / COR-12–20 / COR-16 E2E | **Still incomplete** |
 
-### Local microbench (TestClient, this machine)
-
-- `/send` mean ≈ 3.1 ms (n=25 after warmup)
-- `/inbox` ≈ 3.0 ms for 30 queued msgs
-- 100 replay claims ≈ 62 ms
-
-These are not E2E scalability evidence (COR-16).
-
-**Tests:** `.venv-pqc/bin/python -m pytest tests/ -q --tb=line` → 158 passed.
+**Tests:** `.venv-pqc/bin/python -m pytest tests/ -q --tb=line` → 161 passed.
 
 ## Requirements traceability (summary)
 
@@ -104,11 +97,10 @@ See [`docs/REQUIREMENTS_TRACEABILITY.md`](REQUIREMENTS_TRACEABILITY.md).
 
 ## Exact next action
 
-1. Restore `gh` auth; push `pqc/premerge-harden-54-57`; attach harden commits to the corrective stack (prefer updating cumulative #57 or one integration PR — do not merge #54–#57 as previously green).
-2. Multi-client group + crash-injection coverage; XFTP max-size/rate interaction under real limits.
-3. Owner merge authorization only after harden lands and pre-merge report acceptance.
-4. Then COR-08 / COR-12–20 per roadmap.
+1. Push harden tip; open/update cumulative PR when `gh` works; **do not merge** without owner auth.
+2. Multi-client group e2e + real-process COR-16 harness.
+3. COR-08 / COR-12–20 after authorized integration.
 
 ## Agent note
 
-`gh auth` currently fails (invalid keyring token). Prefer `required_permissions: ["all"]` and `env -u GH_TOKEN` when credentials are restored. Do not merge without owner authorization.
+Do not merge without owner authorization. Use unsandboxed `env -u GH_TOKEN gh …` when keyring credentials are valid.

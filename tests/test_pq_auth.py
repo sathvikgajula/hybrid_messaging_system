@@ -20,8 +20,9 @@ class TestPqAuth(unittest.TestCase):
 
     def test_roundtrip_inbox(self):
         payload = pq_auth.auth_payload("alice", self.seed, purpose="inbox")
-        self.assertEqual(payload["auth"], "sealed-pq-auth-v1")
+        self.assertEqual(payload["auth"], "sealed-pq-auth-v2")
         self.assertEqual(payload["suite"], "sealed-pq-v1")
+        self.assertEqual(payload.get("after_id"), 0)
         self.assertTrue(
             pq_auth.verify_auth(
                 payload["username"],
@@ -30,6 +31,19 @@ class TestPqAuth(unittest.TestCase):
                 payload["signature"],
                 self.public,
                 purpose="inbox",
+                params={"after_id": 0},
+            )
+        )
+        # Mutating a bound parameter must invalidate authorization.
+        self.assertFalse(
+            pq_auth.verify_auth(
+                payload["username"],
+                payload["timestamp"],
+                payload["nonce"],
+                payload["signature"],
+                self.public,
+                purpose="inbox",
+                params={"after_id": 99},
             )
         )
 

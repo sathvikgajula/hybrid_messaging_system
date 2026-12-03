@@ -1,19 +1,25 @@
-# client_app.py — networked operational CLI (shares pq_client with GUI).
+# client_app.py — networked operational CLI (shares pq_client / pq_migrate with GUI).
 import os
 import sys
 
 import requests
 
 import keyfile
+import netconfig
 import pq_client
 import pq_identity
+import pq_migrate
 import protocol
 
-SERVER_URL = "http://127.0.0.1:8000"
+SERVER_URL, _WS = netconfig.load_relay_urls()
+# Explicit local-dev HTTP remains allowed when netconfig resolves loopback.
 
 my_identity = None
 my_keys = {}
+my_state = {}
+my_passphrase = None
 KEY_FILE = "my_private_keys.json"
+TRUST_FILE_CONTACTS = True
 
 
 def _fingerprint_display(keys_or_pubs, *, own=False):
@@ -22,6 +28,21 @@ def _fingerprint_display(keys_or_pubs, *, own=False):
     else:
         fp = pq_client.peer_fingerprint(keys_or_pubs)
     return protocol.format_fingerprint_display(fp)
+
+
+def _persist(state=None):
+    global my_state
+    if state is not None:
+        my_state = state
+    keyfile.save_keyfile(
+        KEY_FILE,
+        my_identity,
+        pq_client.serialize_keys_for_keyfile(my_keys)
+        if pq_client.is_pq_keys(my_keys)
+        else my_keys,
+        my_passphrase,
+        my_state,
+    )
 
 
 def _ensure_registered():
@@ -40,32 +61,76 @@ def _ensure_registered():
         print(f"Warning: server looks offline ({e}). Sending/inbox will fail until it is up.")
 
 
+def _lookup_peer(username):
+    """Fetch and pin peer identity; refuse silent substitution."""
+    try:
+        username = protocol.normalize_username(username)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+    try:
+        resp = requests.get(f"{SERVER_URL}/keys/{username}", timeout=15)
+    except requests.RequestException as e:
+        return {"ok": False, "error": str(e)}
+    if resp.status_code != 200:
+        return {"ok": False, "error": f"lookup failed ({resp.status_code})"}
+    bundle = resp.json()
+    pubs = bundle.get("public_keys", bundle)
+    sig = bundle.get("identity_sig") or pubs.get("signature")
+    if not pq_client.verify_peer_bundle(username, pubs, sig):
+        return {"ok": False, "error": "identity signature failed"}
+    fp = bundle.get("fingerprint") or pq_client.peer_fingerprint(pubs)
+    contacts = my_state.setdefault("contacts", {})
+    pinned = contacts.get(username)
+    if pinned and pinned.get("fingerprint") and pinned["fingerprint"] != fp:
+        return {
+            "ok": False,
+            "error": "contact fingerprint changed — confirm out of band",
+            "code": "tofu",
+            "fingerprint": fp,
+        }
+    if TRUST_FILE_CONTACTS and username not in contacts:
+        contacts[username] = {"fingerprint": fp, "suite": pubs.get("suite")}
+        _persist()
+    elif pinned is None:
+        return {
+            "ok": False,
+            "error": "new contact requires confirmation",
+            "code": "tofu",
+            "fingerprint": fp,
+            "public_keys": pubs,
+        }
+    return {"ok": True, "public_keys": pubs, "fingerprint": fp}
+
+
 def load_or_generate_keys():
-    global my_keys, my_identity
+    global my_keys, my_identity, my_state, my_passphrase
 
     if os.path.exists(KEY_FILE):
         print(f"Loading keys from {KEY_FILE}...")
-        passphrase = keyfile.prompt_passphrase(confirm=False)
+        my_passphrase = keyfile.prompt_passphrase(confirm=False)
         try:
-            my_identity, my_keys, encrypted, _state, _session = keyfile.load_keyfile(
-                KEY_FILE, passphrase
+            my_identity, my_keys, encrypted, state, _session = keyfile.load_keyfile(
+                KEY_FILE, my_passphrase
             )
         except Exception as e:
             print(f"Could not open keyfile: {e}")
             sys.exit(1)
         my_keys = pq_client.deserialize_keys_from_keyfile(my_keys)
+        my_state = state or {}
         print(f"Welcome back, {my_identity}!")
         suite = "sealed-pq-v1" if pq_client.is_pq_keys(my_keys) else "classical-rsa"
         print(f"Identity suite: {suite}")
         if not encrypted:
             print("Keyfile was plaintext. Re-saving it encrypted with your passphrase.")
-            keyfile.save_keyfile(
-                KEY_FILE,
-                my_identity,
-                pq_client.serialize_keys_for_keyfile(my_keys),
-                passphrase,
-            )
+            _persist()
         print(f"Your public-key fingerprint: {_fingerprint_display(my_keys, own=True)}")
+        pending = pq_migrate.pending_from_state(my_state)
+        if pending and not pq_client.is_pq_keys(my_keys):
+            print("Pending PQ migration detected — recovering.")
+            migrate_to_pq_flow(confirm="MIGRATE", resume=True)
+        elif pending and pq_client.is_pq_keys(my_keys):
+            my_state.pop("pending_migration", None)
+            _persist()
         _ensure_registered()
         return
 
@@ -74,7 +139,7 @@ def load_or_generate_keys():
     if not username:
         print("Username cannot be empty.")
         sys.exit(1)
-    passphrase = keyfile.prompt_passphrase(confirm=True)
+    my_passphrase = keyfile.prompt_passphrase(confirm=True)
 
     suite = pq_client.default_suite_id()
     if suite == "rsa":
@@ -87,6 +152,7 @@ def load_or_generate_keys():
         print("Generating ML-DSA-65 + ML-KEM-768 identity (sealed-pq-v1)...")
         my_keys = pq_identity.generate_pq_identity()
     my_identity = protocol.normalize_username(username)
+    my_state = {"contacts": {}, "seen": [], "rejected": []}
     print(f"Your public-key fingerprint: {_fingerprint_display(my_keys, own=True)}")
 
     body = pq_client.register_body(my_identity, my_keys)
@@ -94,12 +160,7 @@ def load_or_generate_keys():
         resp = requests.post(f"{SERVER_URL}/register", json=body, timeout=15)
         if resp.status_code == 200:
             print("Registered on server successfully.")
-            keyfile.save_keyfile(
-                KEY_FILE,
-                my_identity,
-                pq_client.serialize_keys_for_keyfile(my_keys),
-                passphrase,
-            )
+            _persist()
         else:
             print(f"Registration failed: {resp.text}")
             sys.exit(1)
@@ -113,232 +174,221 @@ def send_msg_flow():
     if not recipient:
         print("Recipient cannot be empty.")
         return
-
-    try:
-        resp = requests.get(f"{SERVER_URL}/keys/{recipient}", timeout=15)
-    except requests.RequestException as e:
-        print(f"Could not reach server: {e}")
-        return
-
-    if resp.status_code != 200:
-        print("User not found on server.")
-        return
-
-    bundle = resp.json()
-    pubs = bundle.get("public_keys", bundle)
-    sig = bundle.get("identity_sig")
-    if not pq_client.verify_peer_bundle(recipient, pubs, sig):
-        print("Identity signature failed. Refusing to send.")
-        return
-    print(f"Recipient fingerprint: {_fingerprint_display(pubs)}")
-
-    if pq_client.is_pq_keys(my_keys) != pq_client.is_pq_public_keys(pubs):
-        print(
-            "Suite mismatch with that account (PQ vs classical). "
-            "No silent downgrade — both peers must match."
-        )
-        return
-
-    if pq_client.is_pq_keys(my_keys):
-        print("Sending with sealed-pq-v1 (ML-KEM-768 + ML-DSA-65).")
-    else:
-        print("Sending with classical RSA hybrid (legacy account).")
-
-    msg_text = input("Message: ")
-    if not msg_text:
-        print("Message cannot be empty.")
-        return
-
-    payload, err = pq_client.seal_message(
-        msg_text,
+    looked = _lookup_peer(recipient)
+    if not looked.get("ok"):
+        print(f"Lookup failed: {looked.get('error')}")
+        if looked.get("fingerprint"):
+            print(f"Presented fingerprint: {looked['fingerprint']}")
+            if input("Type CONFIRM to pin this contact: ").strip() == "CONFIRM":
+                my_state.setdefault("contacts", {})[protocol.normalize_username(recipient)] = {
+                    "fingerprint": looked["fingerprint"],
+                    "suite": (looked.get("public_keys") or {}).get("suite"),
+                }
+                _persist()
+                looked = _lookup_peer(recipient)
+                if not looked.get("ok"):
+                    print(f"Still blocked: {looked.get('error')}")
+                    return
+            else:
+                return
+    message = input("Message: ")
+    env, err = pq_client.seal_message(
+        message,
         sender_keys=my_keys,
-        recipient_pubs=pubs,
+        recipient_pubs=looked["public_keys"],
         sender=my_identity,
         recipient=protocol.normalize_username(recipient),
     )
     if err:
         print(f"Seal failed: {err}")
         return
-
     try:
         send_resp = requests.post(
             f"{SERVER_URL}/send",
             json={
                 "sender": my_identity,
                 "recipient": protocol.normalize_username(recipient),
-                "payload": payload,
+                "payload": env,
             },
             timeout=30,
         )
     except requests.RequestException as e:
-        print(f"Could not reach server: {e}")
+        print(f"Send failed: {e}")
         return
-
     if send_resp.status_code == 200:
-        print("Encrypted message sent.")
+        print("Message sent.")
     else:
         print(f"Send failed: {send_resp.text}")
 
 
-def migrate_to_pq_flow():
+def migrate_to_pq_flow(confirm=None, resume=False):
     """Authenticated classical → sealed-pq-v1 upgrade keeping the username (COR-06)."""
     global my_keys
-    if pq_client.is_pq_keys(my_keys):
+    if pq_client.is_pq_keys(my_keys) and not pq_migrate.pending_from_state(my_state):
         print("This account is already sealed-pq-v1.")
         return
     if not isinstance(my_keys, dict) or "rsa" not in my_keys:
-        print("No classical RSA key available to authorize migration.")
-        return
-    print(
-        "This replaces your server identity with ML-DSA-65 + ML-KEM-768 while keeping "
-        f"username @{my_identity}."
-    )
-    print(
-        "Classical RSA proves continuity under current assumptions only — "
-        "contacts must re-verify your new PQ fingerprint out of band."
-    )
-    confirm = input("Type MIGRATE to continue: ").strip()
-    if confirm != "MIGRATE":
-        print("Aborted.")
-        return
-    passphrase = keyfile.prompt_passphrase(confirm=True)
-    # Persist pending PQ keys before irreversible remote replacement (COR-06).
-    new_keys = pq_identity.generate_pq_identity()
-    pq_fp = pq_client.own_fingerprint(new_keys)
-    pending_state = {
-        "pending_migration": {
-            "target_fingerprint": pq_fp,
-            "pq_keys": pq_client.serialize_keys_for_keyfile(new_keys),
-            "phase": "local_persisted",
-        }
-    }
-    keyfile.save_keyfile(
-        KEY_FILE,
-        my_identity,
-        pq_client.serialize_keys_for_keyfile(my_keys)
-        if pq_client.is_pq_keys(my_keys)
-        else my_keys,
-        passphrase,
-        pending_state,
-    )
-    auth = protocol.migrate_pq_authorization(
-        my_identity, my_keys["rsa"]["priv"], pq_fp
-    )
-    body = pq_client.register_body(my_identity, new_keys)
-    payload = {
-        "username": my_identity,
-        "timestamp": auth["timestamp"],
-        "nonce": auth["nonce"],
-        "classical_signature": auth["classical_signature"],
-        "public_keys": body["public_keys"],
-        "identity_sig": body["identity_sig"],
-    }
-    try:
-        resp = requests.post(
-            f"{SERVER_URL}/identity/migrate-pq", json=payload, timeout=30
+        if pq_migrate.pending_from_state(my_state) and pq_client.is_pq_keys(
+            pq_migrate.load_pending_keys(pq_migrate.pending_from_state(my_state))
+        ):
+            pass
+        else:
+            print("No classical RSA key available to authorize migration.")
+            return
+    if not resume:
+        print(
+            "This replaces your server identity with ML-DSA-65 + ML-KEM-768 while keeping "
+            f"username @{my_identity}."
         )
-    except requests.RequestException as e:
-        print(f"Could not reach server: {e}")
-        print("Pending PQ keys were saved in the keyfile; re-run migrate after reconnect.")
+        print(
+            "Classical RSA proves continuity under current assumptions only — "
+            "contacts must re-verify your new PQ fingerprint out of band."
+        )
+        confirm = confirm or input("Type MIGRATE to continue: ").strip()
+        if confirm != "MIGRATE":
+            print("Aborted.")
+            return
+        if my_passphrase is None:
+            globals()["my_passphrase"] = keyfile.prompt_passphrase(confirm=True)
+
+    def persist():
+        _persist()
+
+    new_keys, pq_fp, _pending = pq_migrate.ensure_pending(
+        username=my_identity,
+        classical_keys=my_keys,
+        state=my_state,
+        persist=persist,
+    )
+    # Reuse classical keys for auth while pending.
+    if not (isinstance(my_keys, dict) and "rsa" in my_keys):
+        print("Cannot authorize migration without classical RSA key.")
         return
-    if resp.status_code == 400 and "already pq" in (resp.text or "").lower():
-        print("Server already holds PQ identity; finalizing local keys from pending state.")
-    elif resp.status_code != 200:
-        print(f"Migration failed: {resp.text}")
+    status, data, detail = pq_migrate.run_migrate_http(
+        server_url=SERVER_URL,
+        username=my_identity,
+        classical_keys=my_keys,
+        pq_keys=new_keys,
+        pq_fp=pq_fp,
+    )
+    if status not in ("ok", "already_pq"):
+        print(f"Migration incomplete ({status}): {detail}")
         print("Pending PQ keys remain in the keyfile for retry.")
         return
-    elif resp.status_code == 200:
-        server_fp = resp.json().get("fingerprint")
-        if server_fp and server_fp != pq_fp:
-            print("Server fingerprint mismatch; refusing to finalize.")
-            return
-    my_keys = new_keys
-    backup = KEY_FILE + ".classical.bak"
-    if os.path.exists(KEY_FILE) and not os.path.exists(backup):
-        try:
-            import shutil
-
-            shutil.copy2(KEY_FILE, backup)
-        except OSError as e:
-            print(f"Warning: could not write classical keyfile backup ({e})")
-    keyfile.save_keyfile(
-        KEY_FILE,
-        my_identity,
-        pq_client.serialize_keys_for_keyfile(my_keys),
-        passphrase,
-        {},
+    response_fp = (data or {}).get("fingerprint") if status == "ok" else None
+    ok, reason = pq_migrate.verify_remote_matches_pending(
+        server_url=SERVER_URL,
+        username=my_identity,
+        expected_fp=pq_fp,
+        response_fp=response_fp,
     )
+    if not ok:
+        print(f"Refusing to finalize: {reason}")
+        return
+    backup = pq_migrate.finalize_keyfile(
+        path=KEY_FILE,
+        username=my_identity,
+        pq_keys=new_keys,
+        passphrase=my_passphrase,
+        state=my_state,
+    )
+    my_keys = new_keys
+    my_state.pop("pending_migration", None)
     print(f"Migrated. New fingerprint: {_fingerprint_display(my_keys, own=True)}")
-    print(f"Classical keyfile backup (if created): {backup}")
-    if resp.status_code == 200:
-        print(resp.json().get("note", ""))
+    if backup:
+        print(f"Classical keyfile backup: {backup}")
+    if status == "ok" and data:
+        print(data.get("note", ""))
 
 
 def check_inbox():
+    """Paginated inbox drain. CLI is transient display unless --durable is set later."""
     print(f"\n--- Inbox for {my_identity} ---")
-    auth = pq_client.relay_auth_payload(my_identity, my_keys, purpose="inbox")
-    try:
-        resp = requests.post(f"{SERVER_URL}/inbox", json=auth, timeout=30)
-    except requests.RequestException as e:
-        print(f"Could not reach server: {e}")
-        return
-
-    if resp.status_code != 200:
-        print(f"Error fetching messages: {resp.text}")
-        return
-
-    messages = resp.json().get("messages", [])
-    if not messages:
-        print("No messages.")
-        return
-
-    ack_ids = []
-    for idx, item in enumerate(messages):
-        sender = item["from"]
-        data = item["payload"]
-        mid = item.get("id")
+    after_id = 0
+    pages = 0
+    displayed = 0
+    while pages < 50:
+        pages += 1
+        params = {"after_id": int(after_id)}
+        auth = pq_client.relay_auth_payload(
+            my_identity, my_keys, purpose="inbox", params=params
+        )
         try:
-            key_resp = requests.get(f"{SERVER_URL}/keys/{sender}", timeout=15)
-            if key_resp.status_code != 200:
-                print(f"[{idx}] From {sender}: sender key not found (not acked)")
+            resp = requests.post(f"{SERVER_URL}/inbox", json=auth, timeout=30)
+        except requests.RequestException as e:
+            print(f"Could not reach server: {e}")
+            return
+        if resp.status_code != 200:
+            print(f"Error fetching messages: {resp.text}")
+            return
+        body = resp.json()
+        messages = body.get("messages") or []
+        if not messages and pages == 1:
+            print("No messages.")
+            return
+        ack_ids = []
+        for idx, item in enumerate(messages):
+            sender = item["from"]
+            data = item["payload"]
+            mid = item.get("id")
+            nonce = pq_client.envelope_replay_id(data)
+            dkey = f"{sender}:{nonce}" if nonce else None
+            if dkey and dkey in my_state.get("seen", []):
+                if mid is not None:
+                    ack_ids.append(mid)
                 continue
-            bundle = key_resp.json()
-            pubs = bundle.get("public_keys", bundle)
-            sig = bundle.get("identity_sig")
-            if not pq_client.verify_peer_bundle(sender, pubs, sig):
-                print(f"[{idx}] From {sender}: identity signature failed (not acked)")
+            looked = _lookup_peer(sender)
+            if looked.get("code") == "tofu":
+                print(f"[{idx}] From {sender}: identity change — not acked")
+                continue
+            if not looked.get("ok"):
+                print(f"[{idx}] From {sender}: {looked.get('error')} (not acked)")
                 continue
             plaintext, ok, reason = pq_client.open_message(
                 data,
                 recipient_keys=my_keys,
-                sender_pubs=pubs,
+                sender_pubs=looked["public_keys"],
                 expected_recipient=my_identity,
             )
             if not ok:
-                print(f"[{idx}] From {sender}: failed ({reason}) — terminal reject acked")
+                print(f"[{idx}] From {sender}: failed ({reason}) — terminal reject")
+                if dkey:
+                    my_state.setdefault("rejected", []).append(dkey)
                 if mid is not None:
                     ack_ids.append(mid)
                 continue
             suite = data.get("suite") or data.get("scheme")
             print(f"[{idx}] From {sender}: {plaintext} (Verified, {suite})")
+            displayed += 1
+            if dkey:
+                my_state.setdefault("seen", []).append(dkey)
+                if len(my_state["seen"]) > 400:
+                    my_state["seen"] = my_state["seen"][-400:]
             if mid is not None:
                 ack_ids.append(mid)
-        except Exception as e:
-            print(f"[{idx}] From {sender}: Error ({e}) (not acked)")
-
-    if ack_ids:
-        ack = pq_client.relay_auth_payload(my_identity, my_keys, purpose="inbox-ack")
-        ack["message_ids"] = ack_ids
-        try:
-            requests.post(f"{SERVER_URL}/inbox/ack", json=ack, timeout=15)
-        except requests.RequestException:
-            print("Warning: could not acknowledge inbox messages; they may reappear.")
+        _persist()
+        if ack_ids:
+            ack = pq_client.relay_auth_payload(
+                my_identity,
+                my_keys,
+                purpose="inbox-ack",
+                params={"message_ids": ack_ids},
+            )
+            try:
+                requests.post(f"{SERVER_URL}/inbox/ack", json=ack, timeout=15)
+            except requests.RequestException:
+                print("Warning: could not acknowledge inbox messages; they may reappear.")
+        if not body.get("has_more"):
+            break
+        after_id = int(body.get("next_after_id") or after_id)
+    print(f"Displayed {displayed} message(s) across {pages} page(s).")
 
 
 def run(keyfile_path="my_private_keys.json"):
     global KEY_FILE
     KEY_FILE = keyfile_path
     print(f"=== Secure Client ({KEY_FILE}) ===")
+    print(f"Relay: {SERVER_URL}")
     load_or_generate_keys()
 
     while True:
