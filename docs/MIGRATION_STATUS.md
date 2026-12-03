@@ -2,7 +2,7 @@
 
 **Last updated:** 2026-12-03  
 **Main:** `78e7797` (unchanged; do not merge without owner auth)  
-**Integration candidate:** `3c0e825` on `pqc/premerge-harden-54-57` — draft PR [#58](https://github.com/sathvikgajula/hybrid_messaging_system/pull/58) (cumulative; do **not** merge #54–#57 independently)  
+**Integration candidate:** `4669703` on `pqc/premerge-harden-54-57` — draft PR [#58](https://github.com/sathvikgajula/hybrid_messaging_system/pull/58) (CI green; cumulative; do **not** merge #54–#57 independently)  
 **Prior reviewed tip:** `ad6e472`  
 
 **Remote:** `https://github.com/sathvikgajula/hybrid_messaging_system.git`  
