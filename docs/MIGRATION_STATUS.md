@@ -1,9 +1,9 @@
 # Migration status
 
 **Last updated:** 2026-12-03  
-**Main:** `78e7797` (unchanged; corrective stack not merged)  
-**Working branch:** `pqc/premerge-harden-54-57` (descendant of `0c240e9` / `f528967`)  
-**Open PRs (do not merge yet):** [#54](https://github.com/sathvikgajula/hybrid_messaging_system/pull/54)–[#57](https://github.com/sathvikgajula/hybrid_messaging_system/pull/57). Harden branch supersedes `SEALED_TESTING` and post-`f528967` review findings.  
+**Main:** `78e7797` (unchanged; do not merge without owner auth)  
+**Integration candidate branch:** `pqc/premerge-harden-54-57` (cumulative; do **not** merge #54–#57 independently)  
+**Prior reviewed tip:** `ad6e472` — subsequent checkpoint corrections land on this branch.  
 
 **Remote:** `https://github.com/sathvikgajula/hybrid_messaging_system.git`  
 **Corrective milestone:** [Corrective PQ migration (COR)](https://github.com/sathvikgajula/hybrid_messaging_system/milestone/17) (#33–#53)  
@@ -66,30 +66,31 @@ Prior docs marked M00–M15 “complete.” Reality:
 | COR-15 | #48 | designed | Staging/prod activation pending |
 | COR-16–20 | #49–#53 | pending | E2E benches, hardening, release |
 
-## Pre-merge harden (branch `pqc/premerge-harden-54-57`)
+## Integration checkpoint (branch `pqc/premerge-harden-54-57`)
 
-Base: `0c240e9` → `f528967` → current tip. Full pytest: **161 passed**, production rate limiting on (no `SEALED_TESTING`).
+Base: `ad6e472` + P0/P1 corrections below. Full pytest: **179 passed**. Smoke: [`docs/SMOKE_BENCH_CHECKPOINT.md`](SMOKE_BENCH_CHECKPOINT.md).
 
-### Findings disposition
+### Checkpoint findings disposition
 
 | Finding | Status |
 |---|---|
-| Mixed-window rate cleanup | **Corrected** — per-bucket window; monotonic clock; timestamp cap |
-| Weak source-string ack tests | **Corrected** — behavioral ingest/auth/XFTP/migrate tests |
-| CLI overwrite pending migrate keys | **Corrected** — `pq_migrate.ensure_pending` reuse |
-| GUI already-PQ without remote check | **Corrected** — verify via `/keys` fingerprint |
-| Inbox fetchall then byte trim | **Corrected** — cursor `fetch_messages_page` + accurate `has_more` |
-| Client pagination | **Corrected** — GUI `drain_inbox`; CLI page loop |
-| Seen-before-auth / reject poisons seen | **Corrected** — sender-scoped `seen` vs `rejected` |
-| Unbound auth request params | **Corrected** — `sealed-*-auth-v2` binds after_id/ids/xftp |
-| Global replay scope / non-idempotent retry | **Corrected** — scoped nonce + identical retry returns same id |
-| Queue never expires | **Corrected** — `created_at` + `expire_messages` |
-| Classical WS after migrate | **Corrected** — identity_version + invalidate |
-| Group fan-out / reinvite | **Partial** — per-recipient persist + reinvite; multi-client e2e open |
-| XFTP buffer drop before put ack | **Corrected** — retain buffer; reseal instrumented test |
-| COR-08 / COR-12–20 / COR-16 E2E | **Still incomplete** |
+| Relay-supplied fingerprint trusted (CLI/migrate) | **Corrected** — `validate_relay_identity_response`; local derivation only |
+| Reject-cache poisoning / seen-before-auth | **Corrected** — content-digest rejects; seen only after open |
+| `_send_envelope` treated local WS send as accept | **Corrected** — HTTP `/send` durable accept |
+| Overlapping inbox drains / account switch | **Corrected** — single-flight lock + `_session_gen` |
+| WS auth checked only before `receive` | **Corrected** — recheck after frame + before deliver |
+| Global rate timestamp cap on new buckets only | **Corrected** — running total on every insert |
+| Idempotent retry blocked at replay/inbox saturation | **Corrected** — lookup prior accept first |
+| `fetch_messages(consume=True)` wiped inbox | **Corrected** — deletes returned page ids only |
+| Legacy `created_at=0` silent expiry | **Policy** — never expire; optional `stamp_unknown_created_at` |
+| Stale reinvite cleared `left` | **Corrected** — require newer membership epoch |
+| Group XFTP missing epoch bind | **Corrected** |
+| XFTP push retry after exhausted put | **Corrected** — safe abort; fresh transfer required |
+| COR-08 / COR-12–20 | **Still open** (mandatory for final acceptance) |
+| COR-10 scale / COR-11 restart-resume / COR-16 full benches | **Still open** (nonblocking for this integrate) |
 
-**Tests:** `.venv-pqc/bin/python -m pytest tests/ -q --tb=line` → 161 passed.
+**Tests:** `.venv-pqc/bin/python -m pytest tests/ -q --tb=line` → 179 passed.  
+**Do not close incomplete COR issues. Do not merge without owner authorization.**
 
 ## Requirements traceability (summary)
 
@@ -97,9 +98,9 @@ See [`docs/REQUIREMENTS_TRACEABILITY.md`](REQUIREMENTS_TRACEABILITY.md).
 
 ## Exact next action
 
-1. Push harden tip; open/update cumulative PR when `gh` works; **do not merge** without owner auth.
-2. Multi-client group e2e + real-process COR-16 harness.
-3. COR-08 / COR-12–20 after authorized integration.
+1. Keep cumulative draft PR open; **do not merge** without owner auth.
+2. After authorized integrate: COR-08, then COR-12–20.
+3. Broader group scale + XFTP resume + capacity study remain COR-10/11/16/17.
 
 ## Agent note
 

@@ -73,12 +73,16 @@ def _lookup_peer(username):
         return {"ok": False, "error": str(e)}
     if resp.status_code != 200:
         return {"ok": False, "error": f"lookup failed ({resp.status_code})"}
-    bundle = resp.json()
-    pubs = bundle.get("public_keys", bundle)
-    sig = bundle.get("identity_sig") or pubs.get("signature")
-    if not pq_client.verify_peer_bundle(username, pubs, sig):
-        return {"ok": False, "error": "identity signature failed"}
-    fp = bundle.get("fingerprint") or pq_client.peer_fingerprint(pubs)
+    try:
+        bundle = resp.json()
+    except Exception:
+        return {"ok": False, "error": "invalid identity response"}
+    expect = pq_client.SUITE_PQ if pq_client.is_pq_keys(my_keys) else "rsa"
+    pubs, fp, err = pq_client.validate_relay_identity_response(
+        username, bundle, expect_suite=expect
+    )
+    if err:
+        return {"ok": False, "error": err}
     contacts = my_state.setdefault("contacts", {})
     pinned = contacts.get(username)
     if pinned and pinned.get("fingerprint") and pinned["fingerprint"] != fp:

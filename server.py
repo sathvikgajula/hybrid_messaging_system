@@ -36,6 +36,7 @@ _nonce_lock = threading.Lock()
 _seen_nonces = {}
 _rate_lock = threading.Lock()
 _rate_hits = {}
+_rate_timestamp_total = 0  # maintained under _rate_lock; avoid full scans on insert
 
 
 def assert_safe_bind():
@@ -64,8 +65,10 @@ MAX_RATE_TIMESTAMPS = 200_000  # hard bound on stored hit samples across all key
 
 def reset_rate_limits():
     """Clear process-local limiter state (tests only)."""
+    global _rate_timestamp_total
     with _rate_lock:
         _rate_hits.clear()
+        _rate_timestamp_total = 0
 
 
 def _rate_bucket_expired(bucket, now):
@@ -78,13 +81,18 @@ def _rate_bucket_expired(bucket, now):
 
 def _rate_prune_locked(now):
     """Drop only fully expired buckets; never erase active counters for churn."""
+    global _rate_timestamp_total
     stale = [k for k, b in _rate_hits.items() if _rate_bucket_expired(b, now)]
     for k in stale[: max(1, len(stale) // 2 or 1)]:
-        _rate_hits.pop(k, None)
+        bucket = _rate_hits.pop(k, None)
+        if bucket:
+            _rate_timestamp_total -= len(bucket.get("hits") or [])
+    if _rate_timestamp_total < 0:
+        _rate_timestamp_total = 0
 
 
 def _rate_timestamp_count_locked():
-    return sum(len(b.get("hits") or []) for b in _rate_hits.values())
+    return int(_rate_timestamp_total)
 
 
 def _rate_ok(key, limit, window_s):
@@ -93,9 +101,13 @@ def _rate_ok(key, limit, window_s):
     Each bucket stores its own window so mixed endpoint policies do not
     prematurely expire longer-lived counters during short-window cleanup.
 
-    Deployment assumption: one uvicorn worker owns this in-memory state.
-    Multi-worker deployments need an external shared limiter.
+    Global timestamp budget is enforced on every insertion (new and existing
+    buckets). Deployment assumption: one uvicorn worker owns this in-memory
+    state. Multi-worker deployments need an external shared limiter.
+    SEALED_TRUST_PROXY=1 trusts X-Forwarded-For / X-Real-IP — only enable
+    behind a correctly configured reverse proxy.
     """
+    global _rate_timestamp_total
     now = float(_rate_time())
     window_s = float(window_s)
     with _rate_lock:
@@ -103,12 +115,12 @@ def _rate_ok(key, limit, window_s):
         if bucket is None:
             if (
                 len(_rate_hits) >= MAX_RATE_KEYS
-                or _rate_timestamp_count_locked() >= MAX_RATE_TIMESTAMPS
+                or _rate_timestamp_total >= MAX_RATE_TIMESTAMPS
             ):
                 _rate_prune_locked(now)
                 if (
                     len(_rate_hits) >= MAX_RATE_KEYS
-                    or _rate_timestamp_count_locked() >= MAX_RATE_TIMESTAMPS
+                    or _rate_timestamp_total >= MAX_RATE_TIMESTAMPS
                 ):
                     return False
             bucket = {"window": window_s, "hits": []}
@@ -117,10 +129,19 @@ def _rate_ok(key, limit, window_s):
         bucket["window"] = max(float(bucket.get("window") or 0), window_s)
         win = float(bucket["window"])
         hits = bucket["hits"]
+        before = len(hits)
         hits[:] = [t for t in hits if now - t < win]
+        _rate_timestamp_total -= before - len(hits)
+        if _rate_timestamp_total < 0:
+            _rate_timestamp_total = 0
         if len(hits) >= limit:
             return False
+        if _rate_timestamp_total >= MAX_RATE_TIMESTAMPS:
+            _rate_prune_locked(now)
+            if _rate_timestamp_total >= MAX_RATE_TIMESTAMPS:
+                return False
         hits.append(now)
+        _rate_timestamp_total += 1
         return True
 
 
@@ -531,11 +552,21 @@ def _accept_envelope(sender, recipient, payload):
 
 
 async def _deliver(sender, recipient, payload, replay_nonce):
-    """Durably queue first, then attempt live push (at-least-once)."""
+    """Durably queue first, then attempt live push (at-least-once).
+
+    Identical retries of an already-accepted envelope succeed without
+    consuming additional inbox capacity.
+    """
     if not _rate_ok("in:" + recipient, 120, 60):
         raise HTTPException(status_code=429, detail="Recipient is receiving too fast")
     if not _rate_ok("pair:" + sender + ":" + recipient, 40, 60):
         raise HTTPException(status_code=429, detail="Too many messages to that user")
+    try:
+        prior = database.lookup_accepted_replay(sender, recipient, replay_nonce, payload)
+    except database.ReplayConflict:
+        raise HTTPException(status_code=400, detail="Replayed envelope") from None
+    if prior is not None:
+        return sender, recipient, payload, prior
     count, nbytes = database.inbox_usage(recipient)
     extra = json_size(payload)
     if count >= MAX_INBOX_MESSAGES or nbytes + extra > MAX_INBOX_BYTES:
@@ -777,10 +808,17 @@ async def websocket_endpoint(ws: WebSocket):
         sent = 0
         window_start = time.time()
         while True:
+            data = await _ws_receive_object(ws)
+            # Recheck after each frame: migration may have invalidated mid-await.
             if not manager.session_valid(username, ident_ver):
                 await ws.close(code=1008)
                 return
-            data = await _ws_receive_object(ws)
+            # Bound session identity_version to the currently stored key bundle.
+            current_ver = database.get_identity_version(username)
+            if current_ver is None or int(current_ver) != int(ident_ver):
+                manager.invalidate(username)
+                await ws.close(code=1008)
+                return
             if data.get("type") == "ping":
                 await ws.send_json({"type": "pong"})
                 continue
@@ -805,6 +843,10 @@ async def websocket_endpoint(ws: WebSocket):
                 except HTTPException as e:
                     await ws.send_json({"type": "error", "detail": e.detail})
                     continue
+                # Re-check before mutating durable state after auth work.
+                if not manager.session_valid(username, ident_ver):
+                    await ws.close(code=1008)
+                    return
                 try:
                     _, _, _, mid = await _deliver(
                         sender, recipient, payload, replay_nonce

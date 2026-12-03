@@ -79,24 +79,15 @@ class TestXftpTransferStateMachine(unittest.TestCase):
                 req.put.return_value = FailResp()
                 req.RequestException = Exception
                 m._xftp_url = lambda fid, idx: f"http://example/{fid}/{idx}"
-                # Push path retains plaintext until put succeeds.
-                m._xftp_tx["hasher"].update(plain)
-                m._xftp_tx["received"] += len(plain)
-                m._xftp_tx["buf"].extend(plain)
-                result = m.xftp_push(
-                    m._xftp_tx["file_id"],
-                    __import__("base64").b64encode(b"").decode(),  # no new data
-                )
-                # Empty push with full buffer should attempt put and fail.
-                # Force put via internal path:
+                # In-transfer put retries reuse pending ciphertext (no reseal).
                 with self.assertRaises(RuntimeError):
                     m._xftp_put_plain(plain)
                 self.assertEqual(len(seal_calls), 1)
-                # Retry must reseal zero times (reuse pending ciphertext).
                 with self.assertRaises(RuntimeError):
                     m._xftp_put_plain(plain)
                 self.assertEqual(len(seal_calls), 1)
                 self.assertEqual(m._xftp_tx["index"], 0)
+                self.assertIn(0, m._xftp_tx["pending_cipher"])
 
         # Successful retry of same ciphertext advances index once.
         class OkResp:

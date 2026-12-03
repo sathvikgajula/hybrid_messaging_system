@@ -66,21 +66,28 @@ def ensure_pending(
     return keys, fp, pending
 
 
-def fetch_remote_fingerprint(server_url: str, username: str, timeout: float = 15) -> str | None:
+def fetch_remote_identity(
+    server_url: str, username: str, timeout: float = 15
+) -> tuple[dict | None, str | None, str | None]:
+    """Fetch /keys and return (pubs, local_fp, error) — never trust relay fp alone."""
     try:
         resp = requests.get(f"{server_url.rstrip('/')}/keys/{username}", timeout=timeout)
-    except requests.RequestException:
-        return None
+    except requests.RequestException as e:
+        return None, None, str(e)
     if resp.status_code != 200:
-        return None
-    data = resp.json()
-    fp = data.get("fingerprint")
-    if isinstance(fp, str) and len(fp) == 64:
-        return fp
-    pubs = data.get("public_keys") or data
-    if pq_client.is_pq_public_keys(pubs):
-        return pq_client.peer_fingerprint(pubs)
-    return None
+        return None, None, f"lookup failed ({resp.status_code})"
+    try:
+        data = resp.json()
+    except Exception:
+        return None, None, "invalid identity response"
+    return pq_client.validate_relay_identity_response(
+        username, data, expect_suite=pq_client.SUITE_PQ
+    )
+
+
+def fetch_remote_fingerprint(server_url: str, username: str, timeout: float = 15) -> str | None:
+    _pubs, fp, err = fetch_remote_identity(server_url, username, timeout=timeout)
+    return fp if err is None else None
 
 
 def build_migrate_request(username: str, classical_keys: dict, pq_keys: dict, pq_fp: str) -> dict:
@@ -102,17 +109,28 @@ def verify_remote_matches_pending(
     username: str,
     expected_fp: str,
     response_fp: str | None = None,
+    response_body: dict | None = None,
 ) -> tuple[bool, str]:
-    """Independently confirm registered identity matches pending fingerprint."""
-    if response_fp is not None:
-        if not isinstance(response_fp, str) or len(response_fp) != 64:
-            return False, "migrate response missing fingerprint"
-        if response_fp != expected_fp:
-            return False, "server fingerprint does not match pending identity"
-    remote = fetch_remote_fingerprint(server_url, username)
-    if remote is None:
-        return False, "could not verify registered identity after migration"
-    if remote != expected_fp:
+    """Confirm registered keys match pending fingerprint via local derivation.
+
+    A relay-supplied fingerprint is never sufficient by itself.
+    """
+    pubs, local_fp, err = fetch_remote_identity(server_url, username)
+    if err or not local_fp:
+        return False, err or "could not verify registered identity after migration"
+    if response_body is not None:
+        _p, body_fp, body_err = pq_client.validate_relay_identity_response(
+            username, response_body, expect_suite=pq_client.SUITE_PQ
+        )
+        if body_err or body_fp != expected_fp:
+            return False, body_err or "migrate response keys do not match pending identity"
+    elif response_fp is not None:
+        # Claimed response fp must match both local derivation and pending keys.
+        if not isinstance(response_fp, str) or not protocol.fingerprint_equal(
+            response_fp, local_fp
+        ):
+            return False, "migrate response fingerprint does not match validated keys"
+    if local_fp != expected_fp:
         return False, "registered identity does not match pending PQ keys"
     return True, "ok"
 

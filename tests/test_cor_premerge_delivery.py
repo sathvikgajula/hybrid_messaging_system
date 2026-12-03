@@ -221,8 +221,8 @@ class TestIngestAckBehavior(unittest.TestCase):
             recipient_kem_public=pq_identity.keys_for_envelope(m.keys)["kem_public"],
             sender_sig_secret_seed=pq_identity.keys_for_envelope(alice)["sig_secret_seed"],
         )
-        # Force same msg_nonce as rejected envelope identity collision path:
-        # use a fresh valid envelope — must still process (not blocked by rejected).
+        # Distinct valid envelope must not be blocked by a prior content-digest reject.
+        # Same-msg_nonce corrupt→valid case: tests/test_cor_integration_checkpoint.py
         status = m._ingest("alice", env, persist=False)
         self.assertEqual(status, "ok")
         self.assertTrue(m.state["seen"])

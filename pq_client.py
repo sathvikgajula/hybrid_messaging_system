@@ -105,6 +105,53 @@ def peer_fingerprint(pubs: dict) -> str:
     return protocol.public_fingerprint(pubs)
 
 
+def validate_relay_identity_response(
+    username: str,
+    response: dict,
+    *,
+    expect_suite: str | None = None,
+) -> tuple[dict | None, str | None, str | None]:
+    """Validate an untrusted /keys (or migrate) response.
+
+    Returns (public_keys, locally_derived_fingerprint, error).
+    Never trusts a relay-supplied fingerprint without deriving it from validated keys.
+    """
+    try:
+        username = protocol.normalize_username(username)
+    except ValueError as e:
+        return None, None, str(e)
+    if not isinstance(response, dict):
+        return None, None, "invalid identity response"
+    pubs = response.get("public_keys")
+    if not isinstance(pubs, dict):
+        pubs = response if "sig_public" in response or "rsa" in response else None
+    if not isinstance(pubs, dict):
+        return None, None, "missing public_keys"
+    sig = response.get("identity_sig") or pubs.get("signature")
+    if not verify_peer_bundle(username, pubs, sig):
+        return None, None, "identity signature failed"
+    # Bind username claim inside PQ bundles when present.
+    claimed = pubs.get("username")
+    if claimed is not None:
+        try:
+            if protocol.normalize_username(claimed) != username:
+                return None, None, "bundle username mismatch"
+        except ValueError:
+            return None, None, "bundle username mismatch"
+    if expect_suite == SUITE_PQ and not is_pq_public_keys(pubs):
+        return None, None, "expected sealed-pq-v1 suite"
+    if expect_suite == "rsa" and is_pq_public_keys(pubs):
+        return None, None, "expected classical suite"
+    local_fp = peer_fingerprint(pubs)
+    claimed_fp = response.get("fingerprint")
+    if claimed_fp is not None:
+        if not isinstance(claimed_fp, str) or not protocol.fingerprint_equal(
+            claimed_fp, local_fp
+        ):
+            return None, None, "relay fingerprint does not match validated keys"
+    return pubs, local_fp, None
+
+
 def relay_auth_payload(
     username: str,
     keys: dict,

@@ -173,11 +173,35 @@ def _msg_replay_scope(sender, recipient):
     return f"msg:{sender}:{recipient}"
 
 
+def lookup_accepted_replay(sender, recipient, replay_nonce, encrypted_data):
+    """Return message_id for an identical prior accept, else None.
+
+    Raises ReplayConflict when the nonce was accepted with different content.
+    """
+    if not isinstance(replay_nonce, str) or not (16 <= len(replay_nonce) <= 128):
+        return None
+    blob = json.dumps(encrypted_data)
+    digest = hashlib.sha256(blob.encode("utf-8")).hexdigest()
+    scope = _msg_replay_scope(sender, recipient)
+    with sqlite3.connect(DB_NAME) as conn:
+        row = conn.execute(
+            """SELECT payload_sha256, message_id FROM replay_nonces
+               WHERE scope=? AND nonce=?""",
+            (scope, replay_nonce),
+        ).fetchone()
+    if not row:
+        return None
+    if row[0] == digest and row[1]:
+        return int(row[1])
+    raise ReplayConflict("Replayed envelope")
+
+
 def accept_message(sender, recipient, encrypted_data, replay_nonce, *, ttl_seconds):
     """Atomically claim submission replay + durably queue.
 
     Returns message id. Identical retry of an accepted envelope raises ReplayDuplicate
-    with the original message_id (idempotent). Conflicting content raises ReplayConflict.
+    with the original message_id (idempotent), even when replay capacity is saturated.
+    Conflicting content raises ReplayConflict.
     """
     if not isinstance(replay_nonce, str) or not (16 <= len(replay_nonce) <= 128):
         raise ValueError("Bad message nonce")
@@ -190,28 +214,31 @@ def accept_message(sender, recipient, encrypted_data, replay_nonce, *, ttl_secon
         conn.execute("BEGIN IMMEDIATE")
         conn.execute("DELETE FROM replay_nonces WHERE expires_at < ?", (now,))
         # Expire stale queued messages using the same retention window.
-        conn.execute("DELETE FROM messages WHERE created_at > 0 AND created_at < ?", (now - max(1, int(ttl_seconds)),))
+        # created_at=0 means unknown legacy time — never silently delete those rows.
+        conn.execute(
+            "DELETE FROM messages WHERE created_at > 0 AND created_at < ?",
+            (now - max(1, int(ttl_seconds)),),
+        )
+        existing = conn.execute(
+            """SELECT payload_sha256, message_id FROM replay_nonces
+               WHERE scope=? AND nonce=?""",
+            (scope, replay_nonce),
+        ).fetchone()
+        if existing:
+            conn.rollback()
+            if existing[0] == digest and existing[1]:
+                raise ReplayDuplicate(existing[1]) from None
+            raise ReplayConflict("Replayed envelope") from None
         count = conn.execute("SELECT COUNT(*) FROM replay_nonces").fetchone()[0]
         if int(count or 0) >= MAX_REPLAY_ROWS:
             conn.rollback()
             raise ValueError("Replay capacity exhausted")
-        try:
-            conn.execute(
-                """INSERT INTO replay_nonces
-                   (scope, nonce, expires_at, payload_sha256, message_id)
-                   VALUES (?, ?, ?, ?, NULL)""",
-                (scope, replay_nonce, expires, digest),
-            )
-        except sqlite3.IntegrityError:
-            row = conn.execute(
-                """SELECT payload_sha256, message_id FROM replay_nonces
-                   WHERE scope=? AND nonce=?""",
-                (scope, replay_nonce),
-            ).fetchone()
-            conn.rollback()
-            if row and row[0] == digest and row[1]:
-                raise ReplayDuplicate(row[1]) from None
-            raise ReplayConflict("Replayed envelope") from None
+        conn.execute(
+            """INSERT INTO replay_nonces
+               (scope, nonce, expires_at, payload_sha256, message_id)
+               VALUES (?, ?, ?, ?, NULL)""",
+            (scope, replay_nonce, expires, digest),
+        )
         cur = conn.execute(
             """INSERT INTO messages
                (sender, recipient, encrypted_data, created_at, payload_sha256, payload_bytes)
@@ -292,24 +319,46 @@ def fetch_messages_page(
 
 
 def fetch_messages(recipient, consume=False, *, after_id=0, limit=50, max_bytes=2_000_000):
-    """Compatibility wrapper returning only the message list."""
+    """Compatibility wrapper returning only the message list.
+
+    When consume=True, only the returned page ids are deleted — never the
+    entire recipient inbox (bounded-page safety).
+    """
     page = fetch_messages_page(
         recipient, after_id=after_id, limit=limit, max_bytes=max_bytes
     )
-    if consume:
-        with sqlite3.connect(DB_NAME) as conn:
-            conn.execute("DELETE FROM messages WHERE recipient=?", (recipient,))
-            conn.commit()
+    if consume and page["messages"]:
+        ack_messages(recipient, [m["id"] for m in page["messages"]])
     return page["messages"]
 
 
 def expire_messages(max_age_seconds):
-    """Delete queued messages older than retention. Returns deleted count."""
+    """Delete queued messages older than retention. Returns deleted count.
+
+    Rows with created_at=0 (legacy / unknown creation time) are retained until
+    an explicit operator migration stamps them; silent deletion is forbidden.
+    """
     cutoff = int(time.time()) - max(1, int(max_age_seconds))
     with sqlite3.connect(DB_NAME) as conn:
         cur = conn.execute(
             "DELETE FROM messages WHERE created_at > 0 AND created_at < ?",
             (cutoff,),
+        )
+        conn.commit()
+        return int(cur.rowcount or 0)
+
+
+def stamp_unknown_created_at(now=None):
+    """Operator migration: assign created_at to legacy rows with created_at=0.
+
+    Call explicitly during upgrades; never invoked by expire_messages.
+    Returns number of stamped rows.
+    """
+    ts = int(now if now is not None else time.time())
+    with sqlite3.connect(DB_NAME) as conn:
+        cur = conn.execute(
+            "UPDATE messages SET created_at=? WHERE created_at=0 OR created_at IS NULL",
+            (ts,),
         )
         conn.commit()
         return int(cur.rowcount or 0)

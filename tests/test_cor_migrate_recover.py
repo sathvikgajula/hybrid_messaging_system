@@ -46,7 +46,9 @@ class TestMigrateStateMachine(unittest.TestCase):
     def test_already_pq_wrong_fingerprint_refuses(self):
         expected = "ab" * 32
         with mock.patch.object(
-            pq_migrate, "fetch_remote_fingerprint", return_value="cd" * 32
+            pq_migrate,
+            "fetch_remote_identity",
+            return_value=(None, "cd" * 32, None),
         ):
             ok, reason = pq_migrate.verify_remote_matches_pending(
                 server_url="http://127.0.0.1:9",
@@ -60,7 +62,9 @@ class TestMigrateStateMachine(unittest.TestCase):
     def test_response_omitted_fingerprint_still_checks_remote(self):
         expected = "11" * 32
         with mock.patch.object(
-            pq_migrate, "fetch_remote_fingerprint", return_value=expected
+            pq_migrate,
+            "fetch_remote_identity",
+            return_value=({"suite": "sealed-pq-v1"}, expected, None),
         ):
             ok, reason = pq_migrate.verify_remote_matches_pending(
                 server_url="http://127.0.0.1:9",
