@@ -4,7 +4,9 @@
 
 - `tests/test_protocol.py` — protocol, server, GUI helpers, XFTP, calls, groups
 - `tests/test_fuzz.py` — Hypothesis property tests for classical primitives
-- CI: `.github/workflows/test.yml` — Python 3.12, both modules
+- `tests/test_pq_*.py` / `test_relay_bounds.py` / `test_pq_adversarial.py` — PQ envelope, identity, auth, relay, XFTP offer, adversarial negatives
+- `benchmark_pq.py` — PQ seal/open/fan-out gates vs `PERFORMANCE_BUDGETS.md`
+- CI: `.github/workflows/test.yml` — Python 3.12, listed modules
 - Packaging: `.github/workflows/package.yml` — workflow_dispatch / `v*` tags
 
 ## Required throughout migration

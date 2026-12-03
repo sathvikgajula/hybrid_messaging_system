@@ -54,3 +54,7 @@ Command: `python3 benchmark_pq.py` on migration host (`cryptography==51.0.0`). *
 | Fan-out N=32 | 10 | 17.296 | 19.068 | ≤ 2000 |
 
 Single-host only; not a multi-platform release gate.
+
+## M14 performance follow-ups (no param weakening)
+
+Observed PQ seal/open/fan-out on this arm64 host are **well under** provisional budgets (see gated harness above). No ML-KEM/ML-DSA parameter reduction is authorized. Optional future work (non-blocking): reduce JSON/base64 churn in envelopes; background GUI workers for keygen; multi-host CI bench matrix.

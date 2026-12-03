@@ -27,3 +27,7 @@
 - PQ performance harness `benchmark_pq.py` with fan-out N=32 budget gates (`PQC-M08-01` / #18).
 - Documented and tested XFTP/file-key confidentiality via outer `sealed-pq-v1` envelope (`PQC-M09-01` / #19).
 - ADR 0005: FS/PCS design spike — no novel ratchet; future suite-gated work only (`PQC-M10-01` / #20).
+- ADR 0006: voice signaling PQ via envelopes; media stays DTLS-SRTP; SFrame deferred (`PQC-M11-01` / #24).
+- ADR 0007: hybrid TLS guidance for Caddy; no unauthorized infra change (`PQC-M12-01` / #25).
+- Expanded PQ adversarial tests (`tests/test_pq_adversarial.py`) (`PQC-M13-01` / #26).
+- Migration runbook + packaging smoke checklist for PQ-default accounts (`PQC-M15-01` / #28).
