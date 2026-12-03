@@ -20,7 +20,7 @@ Maps original / corrective requirements to verified source state at main `78e779
 | No classical fallback | COR-08 | env override exists | `SEALED_DEFAULT_SUITE` | — | source | Remove after migrate | #41 | Incomplete |
 | Local persist perf | COR-09 | session-cached KDF | `keyfile.py`, `client_gui._persist` | `test_cor_persist_session` | unit | Dirty-flag / state split | #42 | Partial |
 | Groups security/scale | M08/COR-10 | pairwise fan-out + epoch | `protocol.pack_group`, `client_gui._ingest_group` | `test_cor_group_epoch` | unit | Scale benches | #43 | Partial |
-| XFTP complete | M09/COR-11 | chunked AES + PQ key | `xftp.py` | offer tests | unit | Capacity/integrity E2E | #44 | Partial |
+| XFTP complete | M09/COR-11 | chunked AES + PQ key + AAD | `xftp.py`, `protocol.xftp_*` | `test_cor_xftp` | unit | 4GB capacity bench | #44 | Partial |
 | Forward secrecy | M10/COR-12 | none in path | ADR 0005 | — | ADR only | Reviewed session | #45 | Designed |
 | Post-compromise | COR-13 | none | — | — | — | Depends #45 | #46 | Designed |
 | PQ voice media | M11/COR-14 | signaling only | ADR 0006 | signaling tests | ADR | Media encryption | #47 | Designed |

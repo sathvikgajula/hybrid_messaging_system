@@ -117,8 +117,9 @@ class TestProtocol(unittest.TestCase):
         key = os.urandom(32)
         plain = b"hello-xftp" + os.urandom(200)
         padded = plain + b"\x00" * (protocol.XFTP_CHUNK_SIZES[0] - len(plain))
-        blob = protocol.xftp_seal_chunk(padded, key, 0)
-        out = protocol.xftp_open_chunk(blob, key, 0)
+        file_id = "ab" * 16
+        blob = protocol.xftp_seal_chunk(padded, key, 0, file_id=file_id)
+        out = protocol.xftp_open_chunk(blob, key, 0, file_id=file_id)
         self.assertEqual(out[: len(plain)], plain)
         offer = {
             "name": "movie.bin",
@@ -463,7 +464,7 @@ class TestServerAuth(unittest.TestCase):
         key = os.urandom(32)
         plain = os.urandom(1000)
         padded = plain + b"\x00" * (chunk_size - len(plain))
-        blob = protocol.xftp_seal_chunk(padded, key, 0)
+        blob = protocol.xftp_seal_chunk(padded, key, 0, file_id=info["file_id"])
         put = self.client.put(
             f"/xftp/{info['file_id']}/0",
             headers={"X-Sealed-Put": info["put_secret"]},
@@ -480,7 +481,9 @@ class TestServerAuth(unittest.TestCase):
             headers={"X-Sealed-Get": info["get_secret"]},
         )
         self.assertEqual(got.status_code, 200)
-        opened = protocol.xftp_open_chunk(got.content, key, 0)
+        opened = protocol.xftp_open_chunk(
+            got.content, key, 0, file_id=info["file_id"]
+        )
         self.assertEqual(opened[: len(plain)], plain)
         gone = self.client.delete(
             f"/xftp/{info['file_id']}",

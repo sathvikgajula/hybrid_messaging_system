@@ -267,25 +267,46 @@ def xftp_nonce(key, index):
     return SHA256.new(key + b"|xftp|" + int(index).to_bytes(8, "big")).digest()[:16]
 
 
-def xftp_seal_chunk(plain, key, index):
+def xftp_chunk_aad(file_id, index, plain_len):
+    """Bind ciphertext to file id, chunk index, and plaintext length (COR-11)."""
+    if not isinstance(file_id, str) or not XFTP_FILE_ID_RE.fullmatch(file_id):
+        raise ValueError("Bad file id")
+    if type(index) is bool or type(plain_len) is bool:
+        raise ValueError("Bad chunk metadata")
+    index = int(index)
+    plain_len = int(plain_len)
+    if index < 0 or plain_len < 0:
+        raise ValueError("Bad chunk metadata")
+    return f"sealed-xftp-v1|{file_id}|{index}|{plain_len}".encode("ascii")
+
+
+def xftp_seal_chunk(plain, key, index, *, file_id):
     from Crypto.Cipher import AES
     from aes_utils import AES_KEY_LEN, _GCM_TAG_LEN
     if len(key) != AES_KEY_LEN:
         raise ValueError("Bad file key")
+    if not isinstance(plain, (bytes, bytearray)):
+        raise ValueError("Bad chunk plaintext")
+    aad = xftp_chunk_aad(file_id, index, len(plain))
     cipher = AES.new(key, AES.MODE_GCM, nonce=xftp_nonce(key, index))
+    cipher.update(aad)
     ct, tag = cipher.encrypt_and_digest(plain)
     if len(tag) != _GCM_TAG_LEN:
         raise ValueError("Bad GCM tag")
     return tag + ct
 
 
-def xftp_open_chunk(blob, key, index):
+def xftp_open_chunk(blob, key, index, *, file_id, plain_len=None):
     from Crypto.Cipher import AES
     from aes_utils import AES_KEY_LEN, _GCM_TAG_LEN
     if len(key) != AES_KEY_LEN or len(blob) < _GCM_TAG_LEN:
         raise ValueError("Bad chunk")
     tag, ct = blob[:_GCM_TAG_LEN], blob[_GCM_TAG_LEN:]
+    if plain_len is None:
+        plain_len = len(ct)
+    aad = xftp_chunk_aad(file_id, index, plain_len)
     cipher = AES.new(key, AES.MODE_GCM, nonce=xftp_nonce(key, index))
+    cipher.update(aad)
     return cipher.decrypt_and_verify(ct, tag)
 
 

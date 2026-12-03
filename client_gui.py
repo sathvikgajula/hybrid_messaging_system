@@ -905,7 +905,9 @@ class Messenger:
 
     def _xftp_put_plain(self, plain):
         tx = self._xftp_tx
-        blob = protocol.xftp_seal_chunk(plain, tx["key"], tx["index"])
+        blob = protocol.xftp_seal_chunk(
+            plain, tx["key"], tx["index"], file_id=tx["file_id"]
+        )
         resp = requests.put(
             self._xftp_url(tx["file_id"], tx["index"]),
             headers={"X-Sealed-Put": tx["put_secret"]},
@@ -1025,6 +1027,8 @@ class Messenger:
         parent = os.path.dirname(path)
         if not parent or not os.path.isdir(parent):
             return {"ok": False, "error": "That folder does not exist"}
+        if int(parsed.get("expires") or 0) < int(time.time()):
+            return {"ok": False, "error": "File offer has expired"}
         key = bytes.fromhex(parsed["key"])
         hasher = SHA256.new()
         written = 0
@@ -1039,7 +1043,15 @@ class Messenger:
                     )
                     if resp.status_code != 200:
                         raise RuntimeError(_http_error(resp) if resp.text is not None else "Download failed")
-                    plain = protocol.xftp_open_chunk(resp.content, key, index)
+                    # Full chunks are padded to chunk_size except possibly the last.
+                    expect_len = parsed["chunk_size"]
+                    plain = protocol.xftp_open_chunk(
+                        resp.content,
+                        key,
+                        index,
+                        file_id=parsed["file_id"],
+                        plain_len=expect_len,
+                    )
                     remain = parsed["size"] - written
                     if remain <= 0:
                         raise RuntimeError("File was larger than announced")

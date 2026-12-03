@@ -59,7 +59,7 @@ Prior docs marked M00–M15 “complete.” Reality:
 | COR-08 | #41 | pending | Env override still exists; owner cutover after migrate soak |
 | COR-09 | #42 | in_progress | Session-cached PBKDF2 for routine `_persist` |
 | COR-10 | #43 | in_progress | Membership epoch + removal (this branch) |
-| COR-11 | #44 | pending | XFTP completeness |
+| COR-11 | #44 | in_progress | Chunk AAD + identical resume (branch `pqc/issue-44-xftp-aad-resume`) |
 | COR-12–13 | #45–#46 | blocked/design | No reviewed session impl integrated |
 | COR-14 | #47 | blocked/design | No PQ media path |
 | COR-15 | #48 | designed | Staging/prod activation pending |
