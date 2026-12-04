@@ -114,11 +114,17 @@ class TestXftpDownloadResume(unittest.TestCase):
             if persist_n["n"] >= 2:
                 raise RuntimeError("simulated crash after first chunk commit")
 
-        def get_ok(url, headers=None, timeout=None):
+        def get_ok(url, headers=None, timeout=None, stream=False):
             index = int(url.rstrip("/").split("/")[-1])
             data = xftp.get_chunk(offer["file_id"], index, offer["get_secret"])
-            resp = mock.Mock(status_code=200, headers={}, text="ok")
+            resp = mock.MagicMock()
+            resp.status_code = 200
+            resp.headers = {}
+            resp.text = "ok"
             resp.content = data
+            resp.iter_content = lambda chunk_size=65536: [data]
+            resp.__enter__.return_value = resp
+            resp.__exit__.return_value = False
             return resp
 
         with mock.patch("client_gui.requests.get", side_effect=get_ok):

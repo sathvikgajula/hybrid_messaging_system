@@ -50,12 +50,17 @@ If `gh auth status` fails in the parent sandbox, retry with `required_permission
 
 ## Execution loop
 
-1. Read this file and `docs/MIGRATION_STATUS.md`.
-2. Reconcile GitHub state when authenticated.
-3. Take the next dependency-ready COR / backlog item.
-4. Work on an isolated branch `pqc/cor-*` or `pqc/issue-<id>-slug`.
-5. Implement → test → document → commit → PR when possible → merge when authorized.
-6. Close issues only when acceptance criteria are evidenced; update status and continue.
+1. Read this file and `docs/MIGRATION_STATUS.md` (do not restart audits/roadmaps).
+2. Reconcile GitHub state when authenticated; if `gh` auth fails, continue local work.
+3. Prefer parallel isolated worktrees/branches for independent CORs; one owner for shared surfaces (`client_gui.py` state machines).
+4. Acceptance-first: map states/transitions/failure boundaries before editing stateful paths.
+5. Implement → behavioral + crash/restart tests → full relevant suite (`.venv-pqc`) → commit → PR → merge when authorized.
+6. Close issues only with integrated acceptance evidence. Never use closing keywords on incomplete work (#45/#46).
+7. Continue autonomously through dependency-ready work; genuine blockers (license/AGPL/review/deploy) stay explicit and must not stop unrelated engineering.
+
+## Parallel workstream ownership (adjust to tooling)
+
+- A XFTP/COR-11 · B foundations COR-01–03/05–07 · C durable state COR-04/09/10 · D TLS COR-15 · E session/media COR-12–14 · F perf/security/packaging COR-16–19 · Integration COR-00/20
 
 ## Baseline commit
 

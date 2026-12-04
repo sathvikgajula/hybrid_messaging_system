@@ -369,6 +369,67 @@ class TestRelayOrphanCiphertext(unittest.TestCase):
         self.assertTrue(meta2["ready"][0])
 
 
+class TestPushCommitPendingContract(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self._old = client_gui.DATA_DIR
+        client_gui.DATA_DIR = self.tmp
+
+    def tearDown(self):
+        client_gui.DATA_DIR = self._old
+
+    def test_push_does_not_consume_slice_while_commit_pending(self):
+        m = _messenger(self.tmp)
+        chunk = 256
+        plain = b"Q" * chunk
+        key = os.urandom(32)
+        fid = "e" * 32
+        m._xftp_tx = {
+            "chat_id": "dm:xbob",
+            "name": "f.bin",
+            "mime": "application/octet-stream",
+            "size": chunk * 4,
+            "chunk_size": chunk,
+            "n_chunks": 4,
+            "file_id": fid,
+            "put_secret": "put",
+            "get_secret": "get",
+            "expires": 9999999999,
+            "key": key,
+            "hasher": SHA256.new(plain),
+            "hasher_digest": SHA256.new(plain).hexdigest(),
+            "buf": bytearray(plain),
+            "index": 0,
+            "received": chunk,
+            "accepted_offset": 0,
+            "publication": "relay_accepted_commit_pending",
+            "suite": protocol.XFTP_SUITE_V2,
+            "pending_cipher": {
+                0: protocol.xftp_seal_chunk(
+                    plain, key, 0, file_id=fid, suite=protocol.XFTP_SUITE_V2
+                ),
+                "_plain_hash": {0: SHA256.new(plain).digest()},
+            },
+            "needs_source": False,
+            "record_version": 2,
+        }
+        # New source slice must not be ingested while commit is pending.
+        out = m.xftp_push(fid, base64.b64encode(b"Z" * chunk).decode())
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["code"], "commit_pending")
+        self.assertEqual(out.get("consumed"), 0)
+        self.assertEqual(m._xftp_tx["received"], chunk)
+        self.assertEqual(bytes(m._xftp_tx["buf"]), plain)
+        # Explicit reconcile API exists and does not claim source consumption.
+        with mock.patch("client_gui.requests.put") as put:
+            put.return_value = mock.Mock(status_code=200, headers={}, text="ok")
+            with mock.patch.object(m, "_xftp_persist_state"):
+                rec = m.xftp_reconcile_commit(fid)
+        self.assertTrue(rec.get("ok"), rec)
+        self.assertEqual(rec.get("consumed"), 0)
+        self.assertTrue(rec.get("reconciled"))
+
+
 class TestRebindBoundsAndDigest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()

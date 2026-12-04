@@ -937,17 +937,32 @@ function sizeLabel(n) {
   return (Math.abs(gb - Math.round(gb)) < 0.05 ? Math.round(gb) : gb.toFixed(1)) + " GB";
 }
 
+async function xftpPushWithReconcile(fileId, dataB64) {
+  let push = await api().xftp_push(fileId, dataB64);
+  let guard = 0;
+  while (push && push.code === "commit_pending" && guard < 8) {
+    guard += 1;
+    const rec = await api().xftp_reconcile_commit(fileId);
+    if (!rec.ok) return rec;
+    // Same source slice was not consumed; retry it after reconciliation.
+    push = await api().xftp_push(fileId, dataB64);
+  }
+  return push;
+}
+
 async function continueXftpUpload(file, fileId, startOffset) {
   const slice = (await api().snapshot()).xftp_slice || 262144;
-  let offset = startOffset;
+  let offset = Number(startOffset) || 0;
   while (offset < file.size) {
     const end = Math.min(offset + slice, file.size);
     const data = await readFileB64(file.slice(offset, end));
-    const push = await api().xftp_push(fileId, data);
+    const push = await xftpPushWithReconcile(fileId, data);
     if (!push.ok) {
       return push;
     }
-    offset = end;
+    // Authoritative backend received offset; fall back to local end.
+    const next = Number(push.received);
+    offset = Number.isFinite(next) ? next : end;
     showBusy("Resuming large file… " + (push.pct || 0) + "%");
   }
   return await api().xftp_finish(fileId);
@@ -1271,13 +1286,14 @@ async function sendXftpFile(file, snap) {
     while (offset < file.size) {
       const end = Math.min(offset + slice, file.size);
       const data = await readFileB64(file.slice(offset, end));
-      const res = await api().xftp_push(begin.id, data);
+      const res = await xftpPushWithReconcile(begin.id, data);
       if (!res.ok) {
         hideBusy();
         alert(res.error);
         return;
       }
-      offset = end;
+      const next = Number(res.received);
+      offset = Number.isFinite(next) ? next : end;
       showBusy("Uploading sealed chunks… " + (res.pct || Math.round(100 * offset / file.size)) + "%");
     }
     showBusy("Sending file description…");

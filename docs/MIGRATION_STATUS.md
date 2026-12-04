@@ -49,7 +49,8 @@ An ADR / experimental harness / green CI / closed issue alone is **not** Complet
 | COR-00 | #33 | in_progress | Status/traceability refresh |
 | COR-01–03 | #34–#36 | in_progress | Acceptance evidence still expanding |
 | COR-04 | #37 | in_progress | Outbox finalize lifecycle + GUI retry/cancel; blob-key stability |
-| COR-05–07 | #38–#40 | in_progress | PQ rotation lifecycle / CLI parity incomplete |
+| COR-05 | #38 | Implemented+Tested | Branch `pqc/cor-05-pq-rotation` @ `11b4c61` — `/identity/rotate-pq`, `pq_rotate.py`; not Complete (GUI soak / contact notify) |
+| COR-06–07 | #39–#40 | in_progress | Migration / CLI parity verification |
 | COR-08 | #41 | **Complete** / hardening | PR #59 dual-flag; PR #64 edu roots; lazy DB init + validate-before-mutate (branch) |
 | COR-09 | #42 | in_progress | Warm persist; state-growth benches pending |
 | COR-10 | #43 | in_progress | Persist-before-fan-out + membership revalidation on retry |
