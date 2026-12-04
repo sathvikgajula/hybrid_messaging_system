@@ -196,13 +196,23 @@ def put_chunk(file_id, index, put_secret, data):
         data = bytes(data)
         path = _chunk_path(file_id, index)
         # Resume must retransmit identical ciphertext (COR-11); never replace
-        # a stored chunk with different bytes under the same index.
-        if meta["ready"][index] and os.path.isfile(path):
+        # a stored chunk with different bytes under the same index — including
+        # when a crash left the file on disk while readiness remained false.
+        if os.path.isfile(path):
             with open(path, "rb") as f:
                 existing = f.read()
-            if not hmac.compare_digest(existing, data):
+            if len(existing) != meta["wire_size"] or not hmac.compare_digest(
+                existing, data
+            ):
                 raise ValueError("Chunk resume must retransmit identical ciphertext")
+            if not meta["ready"][index]:
+                # Repair readiness after crash between file write and meta update.
+                meta["ready"][index] = True
+                _save_meta(file_id, meta)
             return {"ok": True, "index": index, "resumed": True}
+        if meta["ready"][index]:
+            # Ready without file: fail closed rather than accepting replacement.
+            raise ValueError("Chunk marked ready but ciphertext is missing")
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = path + ".tmp"
         with open(tmp, "wb") as f:

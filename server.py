@@ -73,18 +73,11 @@ def assert_safe_bind():
             "Educational relay requires SEALED_EDU_ROOT pointing at a dedicated "
             "directory (marker .sealed-educational will be ensured there)."
         )
+    # Resolve/validate configuration before creating markers or databases.
     try:
-        os.makedirs(edu_root, exist_ok=True)
         edu_root_r = _canon_path(edu_root)
     except OSError as e:
         raise SystemExit(f"Educational SEALED_EDU_ROOT unusable: {e}") from e
-    marker = os.path.join(edu_root_r, ".sealed-educational")
-    if not os.path.exists(marker):
-        try:
-            with open(marker, "w") as f:
-                f.write("sealed-educational-relay\n")
-        except OSError as e:
-            raise SystemExit(f"Cannot write educational marker: {e}") from e
 
     db = (os.environ.get("SEALED_DB") or "").strip() or os.path.join(
         edu_root_r, "messenger.edu.db"
@@ -93,12 +86,15 @@ def assert_safe_bind():
         edu_root_r, "xftp"
     )
     try:
-        db_r = _canon_path(db)
-        # Parent may not exist yet; ensure parent and re-resolve.
-        os.makedirs(os.path.dirname(db_r) or ".", exist_ok=True)
-        os.makedirs(xftp_dir, exist_ok=True)
-        xftp_r = _canon_path(xftp_dir)
-        db_r = _canon_path(db)
+        # Canonize without creating storage yet (parent may be absent).
+        db_parent = os.path.dirname(os.path.abspath(db)) or "."
+        db_r = os.path.join(_canon_path(db_parent), os.path.basename(db))
+        xftp_abs = os.path.abspath(xftp_dir)
+        xftp_parent = os.path.dirname(xftp_abs) or "."
+        if os.path.exists(xftp_abs):
+            xftp_r = _canon_path(xftp_abs)
+        else:
+            xftp_r = os.path.join(_canon_path(xftp_parent), os.path.basename(xftp_abs))
     except OSError as e:
         raise SystemExit(f"Educational storage paths unusable: {e}") from e
 
@@ -128,11 +124,6 @@ def assert_safe_bind():
             "refuse to reuse operational storage."
         )
 
-    # Publish resolved paths so database/xftp modules see the same roots.
-    os.environ["SEALED_DB"] = db_r
-    os.environ["SEALED_XFTP_DIR"] = xftp_r
-    database.configure(db_r)
-
     bind = (os.environ.get("SEALED_BIND") or "127.0.0.1").strip()
     if bind not in ("127.0.0.1", "::1", "localhost"):
         raise SystemExit(
@@ -140,6 +131,29 @@ def assert_safe_bind():
             "(SEALED_BIND=127.0.0.1). Reverse proxies can still expose it — "
             "do not publish educational relays."
         )
+
+    # Only after validation: create roots, marker, and approved database.
+    try:
+        os.makedirs(edu_root_r, exist_ok=True)
+        os.makedirs(os.path.dirname(db_r) or ".", exist_ok=True)
+        os.makedirs(xftp_r, exist_ok=True)
+        db_r = _canon_path(db_r)
+        xftp_r = _canon_path(xftp_r)
+    except OSError as e:
+        raise SystemExit(f"Educational storage paths unusable: {e}") from e
+    marker = os.path.join(edu_root_r, ".sealed-educational")
+    if not os.path.exists(marker):
+        try:
+            with open(marker, "w") as f:
+                f.write("sealed-educational-relay\n")
+        except OSError as e:
+            raise SystemExit(f"Cannot write educational marker: {e}") from e
+
+    # Publish resolved paths so database/xftp modules see the same roots.
+    os.environ["SEALED_DB"] = db_r
+    os.environ["SEALED_XFTP_DIR"] = xftp_r
+    database.configure(db_r)
+
     note = (
         "EDUCATIONAL RELAY — not for production accounts or public exposure. "
         f"root={edu_root_r}"

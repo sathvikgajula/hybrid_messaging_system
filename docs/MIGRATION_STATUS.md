@@ -1,9 +1,9 @@
 # Migration status
 
 **Last updated:** 2026-12-04  
-**Main (verified):** `a85e72e` (PR [#64](https://github.com/sathvikgajula/hybrid_messaging_system/pull/64) educational path isolation)  
-**Active branch:** `pqc/cor-11-xftp-atomic-progress`  
-**Prior:** PR [#63](https://github.com/sathvikgajula/hybrid_messaging_system/pull/63) blob/outbox/XFTP; PR [#64](https://github.com/sathvikgajula/hybrid_messaging_system/pull/64) edu roots  
+**Main (verified):** `6b364f5` (PR [#65](https://github.com/sathvikgajula/hybrid_messaging_system/pull/65) atomic XFTP progress / rebind / group-child auth)  
+**Active branch:** `pqc/cor-11-upload-relay-publication`  
+**Prior:** PR [#63](https://github.com/sathvikgajula/hybrid_messaging_system/pull/63) blob/outbox/XFTP; PR [#64](https://github.com/sathvikgajula/hybrid_messaging_system/pull/64) edu roots; PR [#65](https://github.com/sathvikgajula/hybrid_messaging_system/pull/65) atomic commits
 
 **Remote:** `https://github.com/sathvikgajula/hybrid_messaging_system.git`  
 **Corrective milestone:** [Corrective PQ migration (COR)](https://github.com/sathvikgajula/hybrid_messaging_system/milestone/17) (#33–#53)  
@@ -49,10 +49,10 @@ An ADR / experimental harness / green CI / closed issue alone is **not** Complet
 | COR-01–03 | #34–#36 | in_progress | Acceptance evidence still expanding |
 | COR-04 | #37 | in_progress | Outbox finalize lifecycle + GUI retry/cancel; blob-key stability |
 | COR-05–07 | #38–#40 | in_progress | PQ rotation lifecycle / CLI parity incomplete |
-| COR-08 | #41 | **Complete** / hardening | PR #59 dual-flag; PR #63+ `SEALED_EDU_ROOT` resolved-path isolation |
+| COR-08 | #41 | **Complete** / hardening | PR #59 dual-flag; PR #64 edu roots; lazy DB init + validate-before-mutate (branch) |
 | COR-09 | #42 | in_progress | Warm persist; state-growth benches pending |
 | COR-10 | #43 | in_progress | Persist-before-fan-out + membership revalidation on retry |
-| COR-11 | #44 | in_progress | Atomic chunk commit + completed manifest + streaming rebind; download resume still open |
+| COR-11 | #44 | in_progress | Persist-after-accept recovery, restore validation, group pub preserve, relay orphan immutability, rebind bounds (branch); download resume still open |
 | COR-12–13 | #45–#46 | blocked/design | #45 reopened; licensing + review blockers remain |
 | COR-14 | #47 | blocked/design | No PQ media |
 | COR-15 | #48 | designed | TLS probe inventory; negotiation unverified |
@@ -60,7 +60,7 @@ An ADR / experimental harness / green CI / closed issue alone is **not** Complet
 
 ## Exact next action
 
-1. Land atomic XFTP progress / manifest / streaming-rebind / group-child auth branch → CI → merge.
+1. Land `pqc/cor-11-upload-relay-publication` (P0 upload/relay/publication/edu) → CI → merge.
 2. COR-11 download-side persistent resume + transfer-scale benches.
 3. COR-15 isolated PQ-capable Python TLS + actual hybrid handshake evidence.
 4. Owner: license file + AGPL decision (`docs/LICENSING_DECISION_PACKAGE.md`).

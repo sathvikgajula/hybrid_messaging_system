@@ -13,14 +13,27 @@ DB_NAME = os.environ.get("SEALED_DB") or os.path.join(BASE_DIR, "messenger.db")
 # Capacity is an explicit tiny-deployment guard; fail closed when full.
 MAX_REPLAY_ROWS = 100_000
 
+# Lazy initialization: do not create/migrate the DB at import time so
+# educational/operational configuration guards can reject invalid setups
+# before any storage mutation (COR edu startup isolation).
+_initialized = False
+
 
 def configure(db_path):
-    global DB_NAME
+    global DB_NAME, _initialized
     DB_NAME = db_path
+    _initialized = False
     init_db()
 
 
+def ensure_db():
+    """Initialize schema on first use (idempotent CREATE IF NOT EXISTS)."""
+    if not _initialized:
+        init_db()
+
+
 def init_db():
+    global _initialized
     with sqlite3.connect(DB_NAME) as conn:
         c = conn.cursor()
         c.execute(
@@ -73,11 +86,17 @@ def init_db():
             "CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at)"
         )
         conn.commit()
+    _initialized = True
+
+
+def _connect():
+    ensure_db()
+    return sqlite3.connect(DB_NAME)
 
 
 def register_user_db(username, pub_keys_dict, identity_sig):
     try:
-        with sqlite3.connect(DB_NAME) as conn:
+        with _connect() as conn:
             conn.execute(
                 """INSERT INTO users (username, public_keys, identity_sig, identity_version)
                    VALUES (?, ?, ?, 1)""",
@@ -90,7 +109,7 @@ def register_user_db(username, pub_keys_dict, identity_sig):
 
 def replace_user_keys(username, pub_keys_dict, identity_sig):
     """Atomic identity replacement for authenticated migration (COR-06)."""
-    with sqlite3.connect(DB_NAME) as conn:
+    with _connect() as conn:
         cur = conn.execute(
             """UPDATE users SET public_keys=?, identity_sig=?,
                identity_version=identity_version+1 WHERE username=?""",
@@ -102,7 +121,7 @@ def replace_user_keys(username, pub_keys_dict, identity_sig):
 
 def replace_user_keys_if(username, expected_sig, pub_keys_dict, identity_sig):
     """Conditional identity replacement bound to expected identity_sig."""
-    with sqlite3.connect(DB_NAME) as conn:
+    with _connect() as conn:
         cur = conn.execute(
             """UPDATE users SET public_keys=?, identity_sig=?,
                identity_version=identity_version+1
@@ -114,7 +133,7 @@ def replace_user_keys_if(username, expected_sig, pub_keys_dict, identity_sig):
 
 
 def get_user_bundle(username):
-    with sqlite3.connect(DB_NAME) as conn:
+    with _connect() as conn:
         c = conn.cursor()
         c.execute(
             """SELECT public_keys, identity_sig, identity_version
@@ -158,7 +177,7 @@ def store_message(sender, recipient, encrypted_data):
     blob = json.dumps(encrypted_data)
     digest = hashlib.sha256(blob.encode("utf-8")).hexdigest()
     now = int(time.time())
-    with sqlite3.connect(DB_NAME) as conn:
+    with _connect() as conn:
         cur = conn.execute(
             """INSERT INTO messages
                (sender, recipient, encrypted_data, created_at, payload_sha256, payload_bytes)
@@ -183,7 +202,7 @@ def lookup_accepted_replay(sender, recipient, replay_nonce, encrypted_data):
     blob = json.dumps(encrypted_data)
     digest = hashlib.sha256(blob.encode("utf-8")).hexdigest()
     scope = _msg_replay_scope(sender, recipient)
-    with sqlite3.connect(DB_NAME) as conn:
+    with _connect() as conn:
         row = conn.execute(
             """SELECT payload_sha256, message_id FROM replay_nonces
                WHERE scope=? AND nonce=?""",
@@ -210,7 +229,7 @@ def accept_message(sender, recipient, encrypted_data, replay_nonce, *, ttl_secon
     blob = json.dumps(encrypted_data)
     digest = hashlib.sha256(blob.encode("utf-8")).hexdigest()
     scope = _msg_replay_scope(sender, recipient)
-    with sqlite3.connect(DB_NAME) as conn:
+    with _connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         conn.execute("DELETE FROM replay_nonces WHERE expires_at < ?", (now,))
         # Expire stale queued messages using the same retention window.
@@ -283,7 +302,7 @@ def fetch_messages_page(
     total = 0
     last_id = after_id
     stopped_early = False
-    with sqlite3.connect(DB_NAME) as conn:
+    with _connect() as conn:
         conn.row_factory = sqlite3.Row
         cur = conn.execute(
             """SELECT id, sender, encrypted_data, payload_bytes FROM messages
@@ -339,7 +358,7 @@ def expire_messages(max_age_seconds):
     an explicit operator migration stamps them; silent deletion is forbidden.
     """
     cutoff = int(time.time()) - max(1, int(max_age_seconds))
-    with sqlite3.connect(DB_NAME) as conn:
+    with _connect() as conn:
         cur = conn.execute(
             "DELETE FROM messages WHERE created_at > 0 AND created_at < ?",
             (cutoff,),
@@ -355,7 +374,7 @@ def stamp_unknown_created_at(now=None):
     Returns number of stamped rows.
     """
     ts = int(now if now is not None else time.time())
-    with sqlite3.connect(DB_NAME) as conn:
+    with _connect() as conn:
         cur = conn.execute(
             "UPDATE messages SET created_at=? WHERE created_at=0 OR created_at IS NULL",
             (ts,),
@@ -378,7 +397,7 @@ def ack_messages(recipient, message_ids):
     if not ids:
         return 0
     placeholders = ",".join("?" * len(ids))
-    with sqlite3.connect(DB_NAME) as conn:
+    with _connect() as conn:
         cur = conn.execute(
             f"DELETE FROM messages WHERE recipient=? AND id IN ({placeholders})",
             [recipient, *ids],
@@ -388,7 +407,7 @@ def ack_messages(recipient, message_ids):
 
 
 def inbox_usage(recipient):
-    with sqlite3.connect(DB_NAME) as conn:
+    with _connect() as conn:
         c = conn.cursor()
         c.execute(
             "SELECT COUNT(*), COALESCE(SUM(LENGTH(encrypted_data)), 0) FROM messages WHERE recipient=?",
@@ -409,7 +428,7 @@ def claim_replay_nonce(scope, nonce, ttl_seconds):
         return False
     now = int(time.time())
     expires = now + max(1, int(ttl_seconds))
-    with sqlite3.connect(DB_NAME) as conn:
+    with _connect() as conn:
         conn.execute("DELETE FROM replay_nonces WHERE expires_at < ?", (now,))
         count = conn.execute("SELECT COUNT(*) FROM replay_nonces").fetchone()[0]
         if int(count or 0) >= MAX_REPLAY_ROWS:
@@ -425,6 +444,3 @@ def claim_replay_nonce(scope, nonce, ttl_seconds):
         except sqlite3.IntegrityError:
             conn.commit()
             return False
-
-
-init_db()

@@ -74,6 +74,10 @@ def _http_error(resp):
     return text[:300] if text else f"HTTP {resp.status_code}"
 
 
+class _XftpPersistError(RuntimeError):
+    """Relay accepted a chunk but local durable commit failed (recoverable)."""
+
+
 def _sanitize_ice_servers(servers):
     if not isinstance(servers, list):
         return []
@@ -523,20 +527,12 @@ class Messenger:
                     f"@{recipient} is not eligible under current membership",
                 )
             return True, None
-        # No parent record — still enforce live membership for group chats.
-        if not chat or chat.get("type") != "group":
-            return False, "missing group context for pending group envelope"
-        if chat.get("left") or self.username not in (chat.get("members") or []):
-            return False, "sender not authorized for this group"
-        members = set(chat.get("members") or [])
-        if recipient not in members:
-            return False, f"@{recipient} is not a current group member"
-        entry_epoch = entry.get("epoch")
-        if entry_epoch is not None and int(entry_epoch) != int(
-            chat.get("membership_epoch") or 1
-        ):
-            return False, "membership epoch changed; refusing stale group submission"
-        return True, None
+        # Missing parent: current membership alone does not authorize a new
+        # submission of ordinary durable group content (epoch/context unknown).
+        return (
+            False,
+            "missing parent group operation; refusing new group submission",
+        )
 
     def retry_pending_outbox(self, op_key=None):
         """Retransmit sealed ciphertext and finalize local state on accept."""
@@ -1914,17 +1910,27 @@ class Messenger:
                 if not isinstance(v, dict):
                     raise ValueError("corrupt pending plain hashes")
                 for idx, hx in v.items():
-                    plain_hashes[int(idx)] = bytes.fromhex(hx)
+                    digest = bytes.fromhex(hx)
+                    if len(digest) != 32:
+                        raise ValueError("pending plain digest length invalid")
+                    plain_hashes[int(idx)] = digest
                 continue
-            pending[int(k)] = base64.b64decode(v, validate=True)
+            ct = base64.b64decode(v, validate=True)
+            if not ct:
+                raise ValueError("empty pending ciphertext")
+            pending[int(k)] = ct
+        cipher_idxs = [idx for idx in pending if idx != "_plain_hash"]
+        # Any pending ciphertext requires a matching plaintext digest map.
+        if cipher_idxs and not plain_hashes:
+            raise ValueError("pending ciphertext missing plain digest map")
+        for idx in cipher_idxs:
+            if idx not in plain_hashes:
+                raise ValueError("pending ciphertext missing plain digest")
         if plain_hashes:
             pending["_plain_hash"] = plain_hashes
-            # Every pending ciphertext index must have a plain digest.
-            for idx in pending:
-                if idx == "_plain_hash":
-                    continue
-                if idx not in plain_hashes:
-                    raise ValueError("pending ciphertext missing plain digest")
+            for idx in plain_hashes:
+                if idx not in cipher_idxs:
+                    raise ValueError("orphan pending plain digest")
         return pending
 
     def _xftp_record_from_tx(self, tx):
@@ -2026,16 +2032,56 @@ class Messenger:
                 else:
                     raise ValueError("accepted/buffer/received inconsistent")
             pending = self._xftp_deserialize_pending_cipher(rec.get("pending_cipher"))
+            pending_idxs = [k for k in pending if k != "_plain_hash"]
+            if len(pending_idxs) > 1:
+                raise ValueError("unexpected additional pending chunks")
+            if pending_idxs:
+                pidx = pending_idxs[0]
+                if pidx != index:
+                    raise ValueError("pending ciphertext index mismatch")
+                wire = chunk_size + protocol.XFTP_TAG_LEN
+                if len(pending[pidx]) != wire:
+                    raise ValueError("pending ciphertext length invalid")
             manifest = rec.get("completed_manifest")
             if manifest is not None and not isinstance(manifest, dict):
                 raise ValueError("bad completed_manifest")
             if isinstance(manifest, dict):
-                if manifest.get("sha256") in (None, "", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"):
-                    # Empty-input SHA-256 is never a valid completed file digest here.
-                    if size > 0:
-                        raise ValueError("invalid completed manifest digest")
+                digest = manifest.get("sha256")
+                if not isinstance(digest, str) or len(digest) != 64:
+                    raise ValueError("invalid completed manifest digest")
+                try:
+                    bytes.fromhex(digest)
+                except ValueError as exc:
+                    raise ValueError("invalid completed manifest digest") from exc
+                empty_sha = SHA256.new().hexdigest()
+                if digest == empty_sha and size > 0:
+                    raise ValueError("invalid completed manifest digest")
                 if int(manifest.get("size") or -1) != size:
                     raise ValueError("manifest size mismatch")
+                if int(manifest.get("chunk_size") or -1) != chunk_size:
+                    raise ValueError("manifest chunk_size mismatch")
+                if int(manifest.get("n_chunks") or -1) != n_chunks:
+                    raise ValueError("manifest n_chunks mismatch")
+                if manifest.get("file_id") not in (None, rec.get("file_id")):
+                    raise ValueError("manifest file_id mismatch")
+                pub_state = rec.get("publication") or "uploading"
+                if pub_state in (
+                    "upload_complete",
+                    "offer_pending",
+                    "offer_ambiguous",
+                    "offer_partial",
+                    "published",
+                ):
+                    if index != n_chunks or accepted != size:
+                        raise ValueError("completed transfer progress inconsistent")
+            elif (rec.get("publication") or "") in (
+                "upload_complete",
+                "offer_pending",
+                "offer_ambiguous",
+                "offer_partial",
+                "published",
+            ):
+                raise ValueError("publication state missing completed manifest")
         except (KeyError, ValueError, TypeError) as e:
             # Keep durable record for user inspection; do not continue unsafely.
             self._xftp_tx = {
@@ -2208,6 +2254,17 @@ class Messenger:
         rb = tx.get("_rebind")
         if not isinstance(rb, dict) or rb.get("hasher") is None:
             return {"ok": False, "error": "Rebind not started", "code": "needs_rebind_begin"}
+        max_decoded = protocol.XFTP_PUSH_SLICE * 2
+        # Reject oversized Base64 *before* allocating the decoded buffer.
+        max_b64 = ((max_decoded + 2) // 3) * 4 + 8
+        if not isinstance(data_b64, str):
+            return {"ok": False, "error": "Could not read source slice"}
+        if len(data_b64) > max_b64:
+            return {
+                "ok": False,
+                "error": "Source rebind slice too large",
+                "code": "slice_too_large",
+            }
         try:
             data = base64.b64decode(data_b64 or "", validate=True)
         except (ValueError, TypeError):
@@ -2219,7 +2276,7 @@ class Messenger:
                 "error": "Source slice exceeds remaining rebind length",
                 "code": "source_mismatch",
             }
-        if len(data) > protocol.XFTP_PUSH_SLICE * 2:
+        if len(data) > max_decoded:
             return {
                 "ok": False,
                 "error": "Source rebind slice too large",
@@ -2253,7 +2310,33 @@ class Messenger:
             }
         digest = rb["hasher"].digest().hex()
         expected = tx.get("hasher_digest")
-        if expected and not hmac.compare_digest(digest, expected):
+        target = int(rb.get("target") or 0)
+        # Nonempty restored prefixes require a valid expected commitment.
+        if target > 0:
+            if not isinstance(expected, str) or len(expected) != 64:
+                tx.pop("_rebind", None)
+                return {
+                    "ok": False,
+                    "error": "Missing expected source digest for rebind",
+                    "code": "missing_source_digest",
+                }
+            try:
+                bytes.fromhex(expected)
+            except ValueError:
+                tx.pop("_rebind", None)
+                return {
+                    "ok": False,
+                    "error": "Invalid expected source digest for rebind",
+                    "code": "missing_source_digest",
+                }
+            if not hmac.compare_digest(digest, expected):
+                tx.pop("_rebind", None)
+                return {
+                    "ok": False,
+                    "error": "Source content no longer matches the pending transfer",
+                    "code": "source_modified",
+                }
+        elif expected and not hmac.compare_digest(digest, expected):
             tx.pop("_rebind", None)
             return {
                 "ok": False,
@@ -2299,11 +2382,23 @@ class Messenger:
                 "target": begin.get("target"),
                 "slice": begin.get("slice"),
             }
+        max_decoded = protocol.XFTP_PUSH_SLICE
+        max_b64 = ((max_decoded + 2) // 3) * 4 + 8
+        if not isinstance(source_b64_prefix, str):
+            return {"ok": False, "error": "Could not read source prefix"}
+        if len(source_b64_prefix) > max_b64:
+            return {
+                "ok": False,
+                "error": "Source prefix too large for single-shot resume; use streaming rebind",
+                "code": "needs_streaming_rebind",
+                "target": begin.get("target"),
+                "slice": protocol.XFTP_PUSH_SLICE,
+            }
         try:
             prefix = base64.b64decode(source_b64_prefix, validate=True)
         except (ValueError, TypeError):
             return {"ok": False, "error": "Could not read source prefix"}
-        if len(prefix) > protocol.XFTP_PUSH_SLICE:
+        if len(prefix) > max_decoded:
             return {
                 "ok": False,
                 "error": "Source prefix too large for single-shot resume; use streaming rebind",
@@ -2407,6 +2502,70 @@ class Messenger:
         except Exception:
             pass
 
+    def _xftp_retry_commit_pending(self, file_id):
+        """Retransmit pending ciphertext after relay-accept/local-commit failure.
+
+        Does not ingest new source bytes. Uses the buffered plaintext head and
+        exact pending ciphertext (nonce-safe identical retransmission).
+        """
+        tx = self._xftp_tx
+        if not tx or tx.get("file_id") != file_id:
+            return {"ok": False, "error": "No large-file upload in progress"}
+        if tx.get("publication") != "relay_accepted_commit_pending":
+            return {"ok": False, "error": "No commit-pending transfer", "code": "invalid_state"}
+        lock = tx.setdefault("_lock", threading.Lock())
+        if not lock.acquire(blocking=False):
+            return {"ok": False, "error": "Upload already in progress", "code": "busy"}
+        try:
+            chunk_size = int(tx["chunk_size"])
+            buf = tx.get("buf")
+            if not isinstance(buf, (bytes, bytearray)) or len(buf) < chunk_size:
+                return {
+                    "ok": False,
+                    "error": "Commit-pending transfer missing buffered plaintext",
+                    "code": "unrecoverable",
+                }
+            plain = bytes(buf[:chunk_size])
+            try:
+                self._xftp_put_plain(plain, buf_consume=chunk_size)
+            except _XftpPersistError as e:
+                return {
+                    "ok": False,
+                    "error": str(e),
+                    "code": "persist_failed",
+                    "recoverable": True,
+                    "file_id": file_id,
+                    "index": tx.get("index"),
+                    "accepted_offset": tx.get("accepted_offset"),
+                    "received": tx.get("received"),
+                }
+            except Exception as e:
+                return {"ok": False, "error": str(e), "code": "aborted"}
+            if tx.get("publication") == "relay_accepted_commit_pending":
+                tx["publication"] = "uploading"
+            else:
+                tx["publication"] = tx.get("publication") or "uploading"
+            try:
+                self._xftp_persist_state()
+            except Exception as e:
+                return {
+                    "ok": False,
+                    "error": f"Commit succeeded but persist failed: {e}",
+                    "code": "persist_failed",
+                    "recoverable": True,
+                }
+            return {
+                "ok": True,
+                "resumed": True,
+                "file_id": file_id,
+                "index": tx.get("index"),
+                "accepted_offset": tx.get("accepted_offset"),
+                "received": tx.get("received"),
+                "pct": int(100 * tx["received"] / tx["size"]) if tx["size"] else 100,
+            }
+        finally:
+            lock.release()
+
     def _xftp_put_plain(self, plain, *, buf_consume=None):
         """Seal once per index; retries retransmit the same ciphertext (nonce safety).
 
@@ -2480,7 +2639,13 @@ class Messenger:
                 continue
             if resp.status_code != 200:
                 raise RuntimeError(_http_error(resp))
-            # Atomic local commit after relay acceptance.
+            # Snapshot pre-commit state. Relay has accepted this ciphertext;
+            # if local persistence fails, restore the prior consistent view and
+            # keep the exact pending ciphertext for safe retransmission.
+            pre_index = int(tx["index"])
+            pre_offset = int(tx.get("accepted_offset") or 0)
+            pre_buf = bytes(tx["buf"]) if isinstance(tx.get("buf"), (bytes, bytearray)) else b""
+            pre_digest = tx.get("hasher_digest")
             pending.pop(index, None)
             if "_plain_hash" in pending:
                 pending["_plain_hash"].pop(index, None)
@@ -2495,7 +2660,29 @@ class Messenger:
                 tx["accepted_offset"] = int(tx["index"]) * chunk_size
             if tx.get("hasher") is not None:
                 tx["hasher_digest"] = tx["hasher"].digest().hex()
-            self._xftp_persist_state()
+            try:
+                self._xftp_persist_state()
+            except Exception as e:
+                # Roll back in-memory progress; restore pending ciphertext so a
+                # later retry retransmits the same sealed bytes (nonce safety).
+                pending[index] = blob
+                pending.setdefault("_plain_hash", {})[index] = SHA256.new(plain).digest()
+                tx["index"] = pre_index
+                tx["accepted_offset"] = pre_offset
+                tx["buf"] = bytearray(pre_buf)
+                if pre_digest is not None:
+                    tx["hasher_digest"] = pre_digest
+                tx["publication"] = "relay_accepted_commit_pending"
+                try:
+                    # Best-effort: keep pending ciphertext durable under prior index.
+                    self._xftp_persist_state()
+                except Exception:
+                    pass
+                raise _XftpPersistError(
+                    f"Relay accepted chunk {index} but local commit failed: {e}"
+                ) from e
+            if tx.get("publication") == "relay_accepted_commit_pending":
+                tx["publication"] = "uploading"
             return
         raise RuntimeError(f"XFTP upload failed after retries ({last_err})")
 
@@ -2508,7 +2695,8 @@ class Messenger:
         reuse pending ciphertext via `_xftp_put_plain` only.
 
         Each accepted chunk commits index + buffer consumption + accepted
-        offset in one durable record.
+        offset in one durable record. Persistence failure after relay
+        acceptance does **not** abort a recoverable transfer.
         """
         tx = self._xftp_tx
         if not tx or tx["file_id"] != file_id:
@@ -2527,14 +2715,33 @@ class Messenger:
                 "received": tx.get("received"),
                 "accepted_offset": tx.get("accepted_offset"),
             }
+        if tx.get("publication") == "relay_accepted_commit_pending":
+            # Do not accept new source bytes until the prior chunk commit is reconciled.
+            return self._xftp_retry_commit_pending(file_id)
         lock = tx.setdefault("_lock", threading.Lock())
         if not lock.acquire(blocking=False):
             return {"ok": False, "error": "Upload already in progress", "code": "busy"}
         try:
+            max_decoded = protocol.XFTP_PUSH_SLICE * 2
+            max_b64 = ((max_decoded + 2) // 3) * 4 + 8
+            if not isinstance(data_b64, str):
+                return {"ok": False, "error": "Could not read the file"}
+            if len(data_b64) > max_b64:
+                return {
+                    "ok": False,
+                    "error": "Upload slice too large",
+                    "code": "slice_too_large",
+                }
             try:
                 data = base64.b64decode(data_b64 or "", validate=True)
             except (ValueError, TypeError):
                 return {"ok": False, "error": "Could not read the file"}
+            if len(data) > max_decoded:
+                return {
+                    "ok": False,
+                    "error": "Upload slice too large",
+                    "code": "slice_too_large",
+                }
             if tx["received"] + len(data) > tx["size"]:
                 return {"ok": False, "error": "File was larger than announced"}
             tx["hasher"].update(data)
@@ -2545,6 +2752,18 @@ class Messenger:
                 while len(tx["buf"]) >= tx["chunk_size"]:
                     block = bytes(tx["buf"][: tx["chunk_size"]])
                     self._xftp_put_plain(block, buf_consume=tx["chunk_size"])
+            except _XftpPersistError as e:
+                # Relay may already hold the chunk; do not abort/delete remote.
+                return {
+                    "ok": False,
+                    "error": str(e),
+                    "code": "persist_failed",
+                    "recoverable": True,
+                    "file_id": file_id,
+                    "index": tx.get("index"),
+                    "accepted_offset": tx.get("accepted_offset"),
+                    "received": tx.get("received"),
+                }
             except Exception as e:
                 try:
                     self._xftp_persist_state()
@@ -2638,7 +2857,16 @@ class Messenger:
                     raw_len = len(tx["buf"])
                     pad = tx["chunk_size"] - raw_len
                     last = bytes(tx["buf"]) + (b"\x00" * pad)
-                    self._xftp_put_plain(last, buf_consume=raw_len)
+                    try:
+                        self._xftp_put_plain(last, buf_consume=raw_len)
+                    except _XftpPersistError as e:
+                        return {
+                            "ok": False,
+                            "error": str(e),
+                            "code": "persist_failed",
+                            "recoverable": True,
+                            "file_id": file_id,
+                        }
                 if tx["index"] != tx["n_chunks"]:
                     self._xftp_abort(delete_remote=True)
                     return {"ok": False, "error": "Chunk count mismatch"}
@@ -2728,48 +2956,76 @@ class Messenger:
                         "error": "You are no longer a member of this group",
                         "code": "stale_membership",
                     }
-                epoch = int(chat.get("membership_epoch") or 1)
-                packed = protocol.pack_group(
-                    chat["group_id"],
-                    chat["title"],
-                    chat["members"],
-                    offer["name"],
-                    event="xftp",
-                    xftp=offer,
-                    membership_epoch=epoch,
-                )
-                members = [m for m in chat["members"] if m != self.username]
-                pending = list(members)
-                done = []
+                # Create the logical publication operation exactly once.
+                # Re-invoking finish must preserve prior recipient progress.
                 with self.lock:
-                    self.state.setdefault("pending_group_ops", {})[offer_id] = {
-                        "op_id": offer_id,
-                        "chat_id": tx["chat_id"],
-                        "kind": "xftp",
-                        "epoch": epoch,
-                        "packed": packed,
-                        "preview": preview,
-                        "pending": list(pending),
-                        "done": list(done),
-                        "file_id": offer["file_id"],
-                        "xftp": dict(offer),
-                        "status": "fanout",
-                    }
-                    try:
-                        self._persist()
-                    except Exception as e:
-                        self.state.get("pending_group_ops", {}).pop(offer_id, None)
-                        tx["publication"] = "offer_pending"
+                    existing_op = (self.state.get("pending_group_ops") or {}).get(
+                        offer_id
+                    )
+                if isinstance(existing_op, dict) and existing_op.get("kind") == "xftp":
+                    if existing_op.get("file_id") not in (None, offer["file_id"]):
                         return {
                             "ok": False,
-                            "error": f"Failed to persist XFTP offer: {e}",
-                            "code": "persist_failed",
+                            "error": "Existing publication operation conflicts with this transfer",
+                            "code": "publication_conflict",
+                            "op_id": offer_id,
                         }
+                    packed = existing_op.get("packed")
+                    if not isinstance(packed, dict):
+                        return {
+                            "ok": False,
+                            "error": "Publication operation missing sealed payload",
+                            "code": "publication_corrupt",
+                            "op_id": offer_id,
+                        }
+                    pending = list(existing_op.get("pending") or [])
+                    done = list(existing_op.get("done") or [])
+                    epoch = int(existing_op.get("epoch") or 1)
+                    # Do not rebuild from current membership / reset done→pending.
+                else:
+                    epoch = int(chat.get("membership_epoch") or 1)
+                    packed = protocol.pack_group(
+                        chat["group_id"],
+                        chat["title"],
+                        chat["members"],
+                        offer["name"],
+                        event="xftp",
+                        xftp=offer,
+                        membership_epoch=epoch,
+                    )
+                    members = [m for m in chat["members"] if m != self.username]
+                    pending = list(members)
+                    done = []
+                    with self.lock:
+                        self.state.setdefault("pending_group_ops", {})[offer_id] = {
+                            "op_id": offer_id,
+                            "chat_id": tx["chat_id"],
+                            "kind": "xftp",
+                            "epoch": epoch,
+                            "packed": packed,
+                            "preview": preview,
+                            "pending": list(pending),
+                            "done": list(done),
+                            "file_id": offer["file_id"],
+                            "xftp": dict(offer),
+                            "status": "fanout",
+                        }
+                        try:
+                            self._persist()
+                        except Exception as e:
+                            self.state.get("pending_group_ops", {}).pop(offer_id, None)
+                            tx["publication"] = "offer_pending"
+                            return {
+                                "ok": False,
+                                "error": f"Failed to persist XFTP offer: {e}",
+                                "code": "persist_failed",
+                            }
                 while pending:
                     member = pending[0]
                     op_key = f"xftp:{tx['chat_id']}:{offer_id}:{member}"
                     child = dict(xftp_meta)
                     child["group_op_id"] = offer_id
+                    child["epoch"] = epoch
                     result = self._send_envelope(
                         member,
                         packed,
