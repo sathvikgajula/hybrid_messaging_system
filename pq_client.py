@@ -15,15 +15,51 @@ import pq_identity
 import protocol
 
 SUITE_PQ = pq_identity.SUITE_ID
-DEFAULT_SUITE_ENV = "SEALED_DEFAULT_SUITE"
+DEFAULT_SUITE_ENV = "SEALED_DEFAULT_SUITE"  # legacy; does not authorize messaging
+ALLOW_CLASSICAL_SIGNUP_ENV = "SEALED_ALLOW_CLASSICAL_SIGNUP"
+ALLOW_CLASSICAL_MESSAGING_ENV = "SEALED_ALLOW_CLASSICAL_MESSAGING"
+MIGRATE_REQUIRED = "migrate_required"
+
+
+def classical_signup_allowed() -> bool:
+    """Educational account minting only — not operational messaging (COR-08)."""
+    return (os.environ.get(ALLOW_CLASSICAL_SIGNUP_ENV) or "").strip() == "1"
+
+
+def classical_messaging_allowed() -> bool:
+    """Isolated educational relay mode for classical↔classical send (COR-08).
+
+    Distinct from signup/register allows. Production leaves this unset.
+    """
+    return (os.environ.get(ALLOW_CLASSICAL_MESSAGING_ENV) or "").strip() == "1"
 
 
 def default_suite_id() -> str:
-    """New accounts: PQ unless explicitly overridden to classical rsa."""
-    raw = (os.environ.get(DEFAULT_SUITE_ENV) or SUITE_PQ).strip().lower()
-    if raw in ("rsa", "classical", "sealed-classical-rsa"):
-        return "rsa"
+    """New operational accounts always mint sealed-pq-v1 (COR-08).
+
+    Classical RSA signup requires ``SEALED_ALLOW_CLASSICAL_SIGNUP=1``.
+    ``SEALED_DEFAULT_SUITE=rsa`` alone is not sufficient and never enables
+    ordinary classical messaging.
+    """
+    if classical_signup_allowed():
+        raw = (os.environ.get(DEFAULT_SUITE_ENV) or "rsa").strip().lower()
+        if raw in ("rsa", "classical", "sealed-classical-rsa"):
+            return "rsa"
     return SUITE_PQ
+
+
+def require_pq_operational_keys(keys: dict | None, *, context: str = "operation") -> str | None:
+    """Return an error string if keys are not PQ for ordinary operational messaging."""
+    if is_pq_keys(keys):
+        return None
+    if classical_messaging_allowed():
+        return None
+    return (
+        f"{context} requires a sealed-pq-v1 identity. "
+        "Use Migrate to PQ for existing RSA accounts. "
+        f"{ALLOW_CLASSICAL_MESSAGING_ENV}=1 enables classical send only on "
+        "isolated educational relays — not for production."
+    )
 
 
 def is_pq_keys(keys: dict | None) -> bool:
@@ -188,7 +224,12 @@ def seal_message(
     sender: str,
     recipient: str,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Seal for peer suite. Refuse mixed classical↔PQ (no silent downgrade)."""
+    """Seal for peer suite. Refuse mixed classical↔PQ (no silent downgrade).
+
+    Classical-only sealing requires ``SEALED_ALLOW_CLASSICAL_MESSAGING=1``
+    (isolated educational relay). Ordinary clients must migrate to PQ.
+    Opening historical classical ciphertext remains available via open_message.
+    """
     self_pq = is_pq_keys(sender_keys)
     peer_pq = is_pq_public_keys(recipient_pubs)
     if self_pq != peer_pq:
@@ -208,6 +249,10 @@ def seal_message(
             sender_sig_secret_seed=env_keys["sig_secret_seed"],
         )
         return env, None
+    # Classical-only path — fail closed unless educational messaging is enabled.
+    blocked = require_pq_operational_keys(sender_keys, context="Message send")
+    if blocked:
+        return None, blocked
     if not protocol.is_operational_scheme("rsa"):
         return None, "Scheme not allowed for networked messaging"
     payload = protocol.hybrid_encrypt(

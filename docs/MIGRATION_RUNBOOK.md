@@ -7,18 +7,24 @@
 3. Verify unlock + decrypt of sample messages before deleting pre-migration files.
 4. Interrupted migration must be safely re-runnable.
 
-## PQ account default (M07+)
+## PQ-required operational cutover (COR-08)
 
-- New GUI signups mint **`sealed-pq-v1`** identities unless `SEALED_DEFAULT_SUITE=rsa`.
-- Classical keyfiles continue to unlock; they cannot message PQ accounts (fail closed).
-- Relays at/after PR #17 accept dual registration; suite is selected by **stored identity**.
+- New GUI/CLI signups mint **`sealed-pq-v1` only**.
+- `SEALED_DEFAULT_SUITE=rsa` alone does **not** enable classical signup or messaging.
+- Educational overrides (never set on production relays):
+  - `SEALED_ALLOW_CLASSICAL_SIGNUP=1` — local classical key minting
+  - `SEALED_ALLOW_CLASSICAL_REGISTER=1` — HTTP `/register` of classical RSA
+  - `SEALED_ALLOW_CLASSICAL_MESSAGING=1` — classical↔classical send (isolated educational relay only)
+- Classical keyfiles unlock for **migrate-to-PQ** and **historical open**; ordinary send is rejected with migrate-required (client + relay).
+- Inbox auth / migrate endpoints remain available for classical accounts under PQ-required policy.
 
-### Operator checklist before enabling PQ defaults for friends builds
+### Operator checklist (friends / staging)
 
-1. Relay deployed from a commit ≥ PR #17 merge (`ae71e2b` lineage or later).
+1. Relay deployed from a commit that includes COR-08 messaging cutover (PR #59 lineage).
 2. Clients rebuilt/packaged with `cryptography≥48` wheels (pinned `51.0.0` in `requirements.txt`).
-3. Users warned that classical↔PQ DMs will error until both upgrade.
-4. Confirm CI `build-and-test` green on the release tag.
+3. Confirm none of the three `SEALED_ALLOW_CLASSICAL_*` variables are set in production `deploy/.env`.
+4. Existing RSA users must migrate before they can send; warn contacts to re-verify PQ fingerprints.
+5. Confirm CI `build-and-test` green on the release tag.
 
 ## Packaging (M15)
 

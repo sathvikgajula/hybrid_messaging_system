@@ -150,13 +150,9 @@ class TestCorRelaySuitePolicy(unittest.TestCase):
             },
         )
         assert r.status_code == 200, r.text
-        classical = protocol.generate_user_keys(1024, rsa_only=True)
-        pubs, sig = protocol.sign_identity_bundle("rsauserx", classical)
-        r2 = cls.client.post(
-            "/register",
-            json={"username": "rsauserx", "public_keys": pubs, "identity_sig": sig},
-        )
-        assert r2.status_code == 200, r2.text
+        from tests.conftest import seed_classical_account
+
+        classical, pubs, sig = seed_classical_account("rsauserx")
         cls.classical = classical
 
     @classmethod

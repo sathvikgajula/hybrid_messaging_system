@@ -87,13 +87,9 @@ class TestMigrateHttpIntegration(unittest.TestCase):
         import server
 
         cls.client = TestClient(server.app)
-        cls.classical = protocol.generate_user_keys(1024, rsa_only=True)
-        pubs, sig = protocol.sign_identity_bundle("migrecov", cls.classical)
-        r = cls.client.post(
-            "/register",
-            json={"username": "migrecov", "public_keys": pubs, "identity_sig": sig},
-        )
-        assert r.status_code == 200, r.text
+        from tests.conftest import seed_classical_account
+
+        cls.classical, pubs, sig = seed_classical_account("migrecov")
 
     def test_lost_response_retry_reuses_pending(self):
         state = {}

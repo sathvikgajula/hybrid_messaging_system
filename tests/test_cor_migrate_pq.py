@@ -24,13 +24,9 @@ class TestCorMigratePq(unittest.TestCase):
         import server
 
         cls.client = TestClient(server.app)
-        cls.classical = protocol.generate_user_keys(1024, rsa_only=True)
-        pubs, sig = protocol.sign_identity_bundle("miguserx", cls.classical)
-        r = cls.client.post(
-            "/register",
-            json={"username": "miguserx", "public_keys": pubs, "identity_sig": sig},
-        )
-        assert r.status_code == 200, r.text
+        from tests.conftest import seed_classical_account
+
+        cls.classical, pubs, sig = seed_classical_account("miguserx")
 
     @classmethod
     def tearDownClass(cls):
@@ -84,14 +80,9 @@ class TestCorMigratePq(unittest.TestCase):
         self.assertIn("already", resp.json()["detail"].lower())
 
     def test_unauthorized_replacement_rejected(self):
-        # Fresh classical victim.
-        victim = protocol.generate_user_keys(1024, rsa_only=True)
-        pubs, sig = protocol.sign_identity_bundle("migvictm", victim)
-        reg = self.client.post(
-            "/register",
-            json={"username": "migvictm", "public_keys": pubs, "identity_sig": sig},
-        )
-        self.assertEqual(reg.status_code, 200, reg.text)
+        from tests.conftest import seed_classical_account
+
+        victim, pubs, sig = seed_classical_account("migvictm")
         attacker = protocol.generate_user_keys(1024, rsa_only=True)
         new_id = pq_identity.generate_pq_identity()
         body = pq_client.register_body("migvictm", new_id)

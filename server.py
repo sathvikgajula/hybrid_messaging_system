@@ -384,13 +384,29 @@ def register(req: RegisterRequest, request: Request):
             "suite": pq_identity.SUITE_ID,
         }
 
+    # COR-08: classical RSA registration is educational / recovery only.
+    if os.environ.get("SEALED_ALLOW_CLASSICAL_REGISTER", "").strip() != "1":
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Classical RSA registration disabled for operational cutover. "
+                "Register sealed-pq-v1, or set SEALED_ALLOW_CLASSICAL_REGISTER=1 "
+                "only for isolated educational relays."
+            ),
+        )
     if not protocol.verify_identity_bundle(username, pubs, req.identity_sig):
         raise HTTPException(status_code=400, detail="Identity signature invalid")
     success = database.register_user_db(username, pubs, req.identity_sig)
     if not success:
         raise HTTPException(status_code=400, detail="Username taken")
     fp = protocol.public_fingerprint(pubs)
-    return {"msg": "Registered successfully", "username": username, "fingerprint": fp}
+    return {
+        "msg": "Registered successfully",
+        "username": username,
+        "fingerprint": fp,
+        "suite": "classical-rsa",
+        "note": "Classical registration is non-default (SEALED_ALLOW_CLASSICAL_REGISTER=1).",
+    }
 
 
 class MigratePqRequest(BaseModel):
@@ -541,6 +557,16 @@ def _accept_envelope(sender, recipient, payload):
         )
     if isinstance(payload, dict) and payload.get("suite") == pq_envelope.SUITE_ID:
         raise HTTPException(status_code=400, detail="Classical identity cannot send PQ envelope")
+    # COR-08: classical↔classical send is educational-relay only.
+    if os.environ.get("SEALED_ALLOW_CLASSICAL_MESSAGING", "").strip() != "1":
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Classical messaging disabled: migrate to sealed-pq-v1. "
+                "Inbox retrieval and /identity/migrate-pq remain available. "
+                "SEALED_ALLOW_CLASSICAL_MESSAGING=1 is for isolated educational relays only."
+            ),
+        )
     if "rsa" not in sender_keys:
         raise HTTPException(status_code=400, detail="Sender identity incomplete")
     ok, reason = protocol.verify_send_payload(

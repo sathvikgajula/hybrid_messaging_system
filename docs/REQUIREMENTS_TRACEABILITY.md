@@ -17,7 +17,7 @@ Maps original / corrective requirements to verified source state at main `78e779
 | Identity confirm pin | COR-05 | pin reviewed bundle | `client_gui.confirm_key` | `test_cor_confirm_key` | regression | Full rotation/revocation UX | #38 | Partial (PR #54) |
 | Classical→PQ migrate | COR-06 | API + CLI + GUI | `server.py`, `client_app.py`, `client_gui.py` | `test_cor_migrate_pq` | regression | Production soak | #39 | Partial |
 | Networked CLI PQ | COR-07 | shared `pq_client` | `client_app.py` | `test_cor_cli_pq` | regression | Interop soak with GUI | #40 | Partial |
-| No classical fallback | COR-08 | env override exists | `SEALED_DEFAULT_SUITE` | — | source | Remove after migrate | #41 | Incomplete |
+| No classical fallback | COR-08 | PQ-required signup/register/messaging | `pq_client.py`, `server._accept_envelope`, GUI/CLI | `test_cor_08_pq_cutover` | pytest | Educational allows isolated | #41 | Tested (PR #59) |
 | Local persist perf | COR-09 | session-cached KDF | `keyfile.py`, `client_gui._persist` | `test_cor_persist_session` | unit | Dirty-flag / state split | #42 | Partial |
 | Groups security/scale | M08/COR-10 | pairwise fan-out + epoch | `protocol.pack_group`, `client_gui._ingest_group` | `test_cor_group_epoch` | unit | Scale benches | #43 | Partial |
 | XFTP complete | M09/COR-11 | chunked AES + PQ key + AAD | `xftp.py`, `protocol.xftp_*` | `test_cor_xftp` | unit | 4GB capacity bench | #44 | Partial |
