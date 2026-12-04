@@ -393,19 +393,9 @@ class TestWsIdentityInvalidation(unittest.TestCase):
         cls.client = TestClient(server.app)
 
     def test_operation_rejected_after_identity_migrate(self):
-        classical = protocol.generate_user_keys(1024, rsa_only=True)
-        pubs, sig = protocol.sign_identity_bundle("wsmiguser", classical)
-        self.assertEqual(
-            self.client.post(
-                "/register",
-                json={
-                    "username": "wsmiguser",
-                    "public_keys": pubs,
-                    "identity_sig": sig,
-                },
-            ).status_code,
-            200,
-        )
+        from tests.conftest import seed_classical_account
+
+        classical, pubs, sig = seed_classical_account("wsmiguser")
         bob, _ = _register(self.client, "wsmigbob")
         auth = protocol.inbox_auth_payload(
             "wsmiguser", classical["rsa"]["priv"], purpose="ws"

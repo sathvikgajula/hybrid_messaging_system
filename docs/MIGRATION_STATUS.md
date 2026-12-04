@@ -2,7 +2,7 @@
 
 **Last updated:** 2026-12-03  
 **Main:** `90ee85b` (PR [#58](https://github.com/sathvikgajula/hybrid_messaging_system/pull/58) merged; CI green on main)  
-**Active branch:** `pqc/cor-08-pq-only-cutover`  
+**Active branch:** `pqc/cor-08-pq-only-cutover` (COR-08 messaging cutover follow-up on PR [#59](https://github.com/sathvikgajula/hybrid_messaging_system/pull/59))  
 **Prior integrate tip:** `8ee8f0e` / merge `90ee85b`  
 
 **Remote:** `https://github.com/sathvikgajula/hybrid_messaging_system.git`  
@@ -33,7 +33,7 @@ Prior docs marked M00–M15 “complete.” Reality:
 |---|---|---|
 | M00–M02 | **Complete** (audit, classical remediations, library ADR) | PR #10 |
 | M03–M05 | **Complete** (crypto backend, envelope, identities, PQ auth) | PR #11/#13/#16/#17 |
-| M06–M07 | **Mostly complete** (bounds, GUI PQ default) | CLI still classical (`client_app.py`) → COR-07 |
+| M06–M07 | **Mostly complete** (bounds, GUI/CLI PQ) | COR-07 CLI PQ path integrated; COR-08 cutover on PR #59 |
 | M08 groups | **Partial** | Pairwise fan-out exists; security/scalability incomplete → COR-10 |
 | M09 XFTP | **Partial** | PQ file-key in envelope tested; full transfer/security incomplete → COR-11 |
 | M10 FS/PCS | **Designed only** | ADR/spike; not in message path → COR-12/#13 |
@@ -57,7 +57,7 @@ Prior docs marked M00–M15 “complete.” Reality:
 | COR-05 | #38 | in_progress | `confirm_key` pins reviewed bundle (no re-fetch) |
 | COR-06 | #39 | in_progress | Persist-pending PQ keys before remote migrate (GUI/CLI harden) |
 | COR-07 | #40 | in_progress | Networked CLI uses `pq_client`; ack gating aligned |
-| COR-08 | #41 | in_progress | PQ-only signup default; classical register requires explicit allow |
+| COR-08 | #41 | tested | PQ-required signup/register/**messaging**; educational allows isolated; `test_cor_08_pq_cutover` |
 | COR-09 | #42 | in_progress | Session-cached PBKDF2 for routine `_persist` |
 | COR-10 | #43 | in_progress | Epoch + durable pending membership fan-out / retry |
 | COR-11 | #44 | in_progress | AAD + client ciphertext retain + `xftp_suite` v2 + 429 retry |
@@ -93,7 +93,27 @@ Base: `ad6e472` + P0/P1 corrections below. Full pytest: **179 passed**. Smoke: [
 | COR-08 / COR-12–20 | **Still open** (mandatory for final acceptance) |
 | COR-10 scale / COR-11 restart-resume / COR-16 full benches | **Still open** (nonblocking for this integrate) |
 
-**Tests:** `.venv-pqc/bin/python -m pytest tests/ -q --tb=line` → 184 passed.
+**Tests (COR-08 follow-up, local):** `.venv-pqc/bin/python -m pytest tests/ -q --tb=line` → **200 passed**.
+
+### COR-08 cutover (PR #59 follow-up)
+
+| Control | Production default | Educational override |
+|---|---|---|
+| New account suite | `sealed-pq-v1` | `SEALED_ALLOW_CLASSICAL_SIGNUP=1` (+ optional `SEALED_DEFAULT_SUITE=rsa`) |
+| HTTP `/register` classical | rejected | `SEALED_ALLOW_CLASSICAL_REGISTER=1` |
+| Classical↔classical send (HTTP/WS) | **403 migrate-required** | `SEALED_ALLOW_CLASSICAL_MESSAGING=1` (isolated educational relay only) |
+| Mixed-suite send | rejected (COR-02) | n/a |
+| Classical migrate / inbox / historical open | allowed | n/a |
+
+Signup/register allows do **not** authorize ordinary messaging. Deploy scripts (`deploy/run-relay.sh`, compose) do not set classical allows.
+
+### Pending outbox limitations (track under COR-04 / COR-10 / COR-16/17)
+
+- Persist-fail before network submit still needs durable-before-transmit audit.
+- FIFO eviction of unresolved ops is unacceptable; prefer bounded admission + explicit cancel/recover.
+- Manual retry must reuse the original accepted/ambiguous operation id.
+- Group fan-out partial failure + pending envelopes across migrate/key rotation.
+- Whole-state snapshot / encrypted persistence cost under growth (bench with COR-16).
 
 ## Requirements traceability (summary)
 
@@ -101,8 +121,8 @@ See [`docs/REQUIREMENTS_TRACEABILITY.md`](REQUIREMENTS_TRACEABILITY.md).
 
 ## Exact next action
 
-1. Finish COR-08 cutover PR (classical signup/register fail closed by default).
-2. Evaluate COR-12/13 reviewed session libraries (do not invent a ratchet).
+1. Merge COR-08 PR #59 after CI green; close #41 only with messaging-cutover evidence.
+2. Evaluate COR-12/13 reviewed session libraries + isolated feasibility (do not invent a ratchet).
 3. Continue COR-10/11/14–20 with scoped PRs.
 
 ## Agent note

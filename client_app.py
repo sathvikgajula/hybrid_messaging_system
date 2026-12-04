@@ -176,7 +176,7 @@ def load_or_generate_keys():
 
 def send_msg_flow():
     err = pq_client.require_pq_operational_keys(my_keys, context="CLI send")
-    if err and not pq_client.classical_signup_allowed():
+    if err:
         print(err)
         print("Existing classical accounts: use Migrate to PQ, then send.")
         return

@@ -931,10 +931,20 @@ class Messenger:
         Result codes:
         - ok: relay accepted (or identical prior accept)
         - rejected: definitive refusal for this envelope (do not keep retrying it)
+        - migrate_required: classical identity blocked under PQ-required policy
         - retryable: transient (429/507/503) — same sealed envelope may be retried
         - ambiguous: transport failure after submission may or may not have landed
         - offline: could not reach relay before/during submit (treat as retryable sealed)
         """
+        blocked = pq_client.require_pq_operational_keys(
+            self.keys, context="Message send"
+        )
+        if blocked:
+            return {
+                "ok": False,
+                "error": blocked,
+                "code": pq_client.MIGRATE_REQUIRED,
+            }
         looked = self.lookup(to_user)
         if not looked.get("ok"):
             return looked

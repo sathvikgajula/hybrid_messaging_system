@@ -83,13 +83,9 @@ class TestPqRelay(unittest.TestCase):
         self.assertEqual(resp.status_code, 401)
 
     def test_pq_auth_rejected_for_classical_user(self):
-        classical = protocol.generate_user_keys(1024, rsa_only=True)
-        pubs, sig = protocol.sign_identity_bundle("carolrsa", classical)
-        reg = self.client.post(
-            "/register",
-            json={"username": "carolrsa", "public_keys": pubs, "identity_sig": sig},
-        )
-        self.assertEqual(reg.status_code, 200, reg.text)
+        from tests.conftest import seed_classical_account
+
+        classical, pubs, sig = seed_classical_account("carolrsa")
         pq_try = pq_auth.auth_payload(
             "carolrsa", self.alice_id["sig"]["secret_seed"], purpose="inbox"
         )

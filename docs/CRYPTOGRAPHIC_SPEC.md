@@ -1,7 +1,7 @@
 # Cryptographic protocol specification
 
 **Status:** `sealed-pq-v1` envelope + PQ identity + PQ relay auth implemented (M04–M05-02).  
-**Operational default:** New GUI accounts generate `sealed-pq-v1` identities (override with `SEALED_DEFAULT_SUITE=rsa`). Mixed classical↔PQ peers fail closed. Relay accepts dual identities without cross-suite downgrade.  
+**Operational default:** New GUI/CLI accounts mint `sealed-pq-v1` only. Classical signup/register/messaging require separate educational allows (`SEALED_ALLOW_CLASSICAL_SIGNUP` / `_REGISTER` / `_MESSAGING`); `SEALED_DEFAULT_SUITE=rsa` alone does not authorize RSA. Mixed classical↔PQ peers fail closed. Classical↔classical send is rejected unless educational messaging is explicitly enabled.  
 **Access date for standards:** 2026-12-03
 
 ## Suite allowlist
@@ -154,10 +154,11 @@ ML-DSA context: `auth/<purpose>`.
 
 ### GUI activation (M07 / `pq_client.py`)
 
-- New signups default to PQ (`SEALED_DEFAULT_SUITE`, default `sealed-pq-v1`).
-- Keyfiles store PQ seeds as base64; classical keyfiles unchanged.
+- New signups always mint PQ unless `SEALED_ALLOW_CLASSICAL_SIGNUP=1` (educational).
+- Ordinary send requires PQ keys; classical messaging needs `SEALED_ALLOW_CLASSICAL_MESSAGING=1` on an isolated educational relay.
+- Keyfiles store PQ seeds as base64; classical keyfiles unlock for migrate / historical open.
 - Send/receive/auth select suite from local + peer identity — no UI algorithm picker.
-- Cross-suite DM attempts return an explicit suite-mismatch error.
+- Cross-suite DM attempts return an explicit suite-mismatch error; classical↔classical send returns migrate-required under production policy.
 
 ### Attachments / XFTP file-key distribution (M09)
 

@@ -557,6 +557,16 @@ def _accept_envelope(sender, recipient, payload):
         )
     if isinstance(payload, dict) and payload.get("suite") == pq_envelope.SUITE_ID:
         raise HTTPException(status_code=400, detail="Classical identity cannot send PQ envelope")
+    # COR-08: classical↔classical send is educational-relay only.
+    if os.environ.get("SEALED_ALLOW_CLASSICAL_MESSAGING", "").strip() != "1":
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Classical messaging disabled: migrate to sealed-pq-v1. "
+                "Inbox retrieval and /identity/migrate-pq remain available. "
+                "SEALED_ALLOW_CLASSICAL_MESSAGING=1 is for isolated educational relays only."
+            ),
+        )
     if "rsa" not in sender_keys:
         raise HTTPException(status_code=400, detail="Sender identity incomplete")
     ok, reason = protocol.verify_send_payload(

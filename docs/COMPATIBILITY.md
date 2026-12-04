@@ -15,7 +15,7 @@
 | Full fingerprint storage | TOFU records need migration/re-verify |
 | PQ suite | Old classical clients cannot open PQ envelopes; fail closed with upgrade message |
 | PQ relay auth (`PQC-M05-02`) | PQ accounts must use ML-DSA auth; RSA auth cannot authorize PQ identities (and vice versa) |
-| GUI PQ default (`PQC-M07-01`) | New accounts mint `sealed-pq-v1` unless `SEALED_DEFAULT_SUITE=rsa`; mixed PQ↔classical DMs fail closed |
+| GUI/CLI PQ cutover (`COR-08` / #41) | New accounts always mint `sealed-pq-v1`; classical signup/register/messaging require separate educational allows (`SEALED_ALLOW_CLASSICAL_SIGNUP` / `_REGISTER` / `_MESSAGING`); mixed PQ↔classical DMs fail closed; classical↔classical send rejected by default |
 | Voice media (M11) | Signaling follows chat suite; DTLS-SRTP media is not claimed PQ |
 | Packaging (M15) | Friends builds need `cryptography` native wheels with ML-KEM/ML-DSA |
 
