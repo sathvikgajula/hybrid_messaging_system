@@ -1,10 +1,10 @@
 # Migration status
 
 **Last updated:** 2026-12-03  
-**Main (verified):** `8bc42d9` (PR [#62](https://github.com/sathvikgajula/hybrid_messaging_system/pull/62) merged; branch tip tested `8aaa285`)  
-**Main CI:** `build-and-test` success on push `47240964424` for merge #62  
-**Active branch:** `pqc/cor-11-blob-outbox-xftp`  
-**Prior:** PR [#62](https://github.com/sathvikgajula/hybrid_messaging_system/pull/62) outbox/edu; PR [#61](https://github.com/sathvikgajula/hybrid_messaging_system/pull/61); PR [#60](https://github.com/sathvikgajula/hybrid_messaging_system/pull/60) session eval  
+**Main (verified):** `046d516` (PR [#63](https://github.com/sathvikgajula/hybrid_messaging_system/pull/63) merged; candidate `a6d08fb`)  
+**Main CI:** branch CI `47252024980` / PR CI `47252031198` green for #63 tip `a6d08fb`  
+**Active branch:** `pqc/cor-08-edu-path-isolation`  
+**Prior:** PR [#63](https://github.com/sathvikgajula/hybrid_messaging_system/pull/63) blob/outbox/XFTP resume; PR [#62](https://github.com/sathvikgajula/hybrid_messaging_system/pull/62)  
 
 **Remote:** `https://github.com/sathvikgajula/hybrid_messaging_system.git`  
 **Corrective milestone:** [Corrective PQ migration (COR)](https://github.com/sathvikgajula/hybrid_messaging_system/milestone/17) (#33–#53)  
@@ -50,7 +50,7 @@ An ADR / experimental harness / green CI / closed issue alone is **not** Complet
 | COR-01–03 | #34–#36 | in_progress | Acceptance evidence still expanding |
 | COR-04 | #37 | in_progress | Outbox finalize lifecycle + GUI retry/cancel; blob-key stability |
 | COR-05–07 | #38–#40 | in_progress | PQ rotation lifecycle / CLI parity incomplete |
-| COR-08 | #41 | **Complete** | PR #59; educational dual-flag + startup isolation hardening |
+| COR-08 | #41 | **Complete** / hardening | PR #59 dual-flag; PR #63+ `SEALED_EDU_ROOT` resolved-path isolation |
 | COR-09 | #42 | in_progress | Warm persist; state-growth benches pending |
 | COR-10 | #43 | in_progress | Persist-before-fan-out + membership revalidation on retry |
 | COR-11 | #44 | in_progress | Offer lifetime + encrypted upload-state persist/resume; download resume + max-size benches still open |
