@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted (Implemented / Tested — not Complete; GUI soak and contact re-verify UX remain).
+Accepted (Implemented / Tested / Integrated — not Complete; contact notify soak and broader GUI acceptance remain for #38).
 
 ## Context
 
@@ -28,5 +28,7 @@ Unauthenticated replacement of a registered PQ bundle would enable relay-assiste
 ## Consequences
 
 - New relay endpoint `POST /identity/rotate-pq` and client module `pq_rotate.py`.
+- Relay enforces rotation scope on public components; strict JSON ingress rejects duplicate fields.
+- Outbox/group/XFTP unresolved ops are blocked (not deleted) across finalize; prior KEM secrets may be retained briefly for offline open (not FS).
+- Minimal GUI/CLI rotate + retry UX exists; push notifications to contacts and full soak remain open for #38.
 - COR-06 migrate path remains classical→PQ only.
-- Full product UX (in-app rotate wizard, push notifications to contacts) can follow; protocol + durability are the COR-05 operational bar for this ADR.

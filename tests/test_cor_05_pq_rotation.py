@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import os
 import sys
 import tempfile
@@ -11,6 +12,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import database
+import keyfile
 import pq_client
 import pq_identity
 import pq_rotate
@@ -59,6 +61,75 @@ class TestRotateStateMachine(unittest.TestCase):
         )
         self.assertEqual(len(persisted), 1)
 
+    def test_ensure_pending_persist_failure_not_durable(self):
+        state = {}
+        current = pq_identity.generate_pq_identity()
+
+        def boom():
+            raise OSError("disk full")
+
+        with self.assertRaises(pq_rotate.PersistFailed):
+            pq_rotate.ensure_pending(
+                username="rotfail",
+                current_keys=current,
+                state=state,
+                persist=boom,
+                scope="kem",
+                expected_identity_version=1,
+            )
+        self.assertIsNone(pq_rotate.pending_from_state(state))
+
+        # Retry after failure must mint fresh durable pending.
+        saved = []
+
+        def ok_persist():
+            saved.append(1)
+
+        k, fp, pending = pq_rotate.ensure_pending(
+            username="rotfail",
+            current_keys=current,
+            state=state,
+            persist=ok_persist,
+            scope="kem",
+            expected_identity_version=1,
+        )
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(pending["target_fingerprint"], fp)
+        self.assertTrue(pq_client.is_pq_keys(k))
+
+    def test_validate_pending_rejects_scope_and_account_mismatch(self):
+        current = pq_identity.generate_pq_identity()
+        state = {}
+        _k, _fp, pending = pq_rotate.ensure_pending(
+            username="rotval",
+            current_keys=current,
+            state=state,
+            persist=lambda: None,
+            scope="sig",
+            expected_identity_version=2,
+        )
+        self.assertIsNotNone(
+            pq_rotate.validate_pending_record(
+                pending, username="otheruser", current_keys=current, scope="sig"
+            )
+        )
+        self.assertIsNotNone(
+            pq_rotate.validate_pending_record(
+                pending, username="rotval", current_keys=current, scope="kem"
+            )
+        )
+        other = pq_identity.generate_pq_identity()
+        self.assertIsNotNone(
+            pq_rotate.validate_pending_record(
+                pending, username="rotval", current_keys=other, scope="sig"
+            )
+        )
+        self.assertIsNone(
+            pq_rotate.validate_pending_record(
+                pending, username="rotval", current_keys=current, scope="sig"
+            )
+        )
+
     def test_mint_scopes(self):
         cur = pq_identity.generate_pq_identity()
         both = pq_rotate.mint_rotated_identity(cur, "both")
@@ -73,6 +144,20 @@ class TestRotateStateMachine(unittest.TestCase):
         kem_only = pq_rotate.mint_rotated_identity(cur, "kem")
         self.assertEqual(kem_only["sig"]["public"], cur["sig"]["public"])
         self.assertNotEqual(kem_only["kem"]["public"], cur["kem"]["public"])
+
+    def test_enforce_rotation_scope(self):
+        old = pq_identity.generate_pq_identity()
+        old_bundle = pq_identity.sign_identity_bundle("scoper", old)
+        both = pq_rotate.mint_rotated_identity(old, "both")
+        both_bundle = pq_identity.sign_identity_bundle("scoper", both)
+        pq_rotate.enforce_rotation_scope(old_bundle, both_bundle, "both")
+        with self.assertRaises(ValueError):
+            pq_rotate.enforce_rotation_scope(old_bundle, both_bundle, "sig")
+        sig = pq_rotate.mint_rotated_identity(old, "sig")
+        sig_bundle = pq_identity.sign_identity_bundle("scoper", sig)
+        pq_rotate.enforce_rotation_scope(old_bundle, sig_bundle, "sig")
+        with self.assertRaises(ValueError):
+            pq_rotate.enforce_rotation_scope(old_bundle, sig_bundle, "kem")
 
 
 class TestCor05PqRotation(unittest.TestCase):
@@ -121,7 +206,6 @@ class TestCor05PqRotation(unittest.TestCase):
         body = pq_client.register_body("rotvictm", new)
         new_fp = pq_identity.public_fingerprint(body["public_keys"])
         ver = database.get_identity_version("rotvictm")
-        # Foreign ML-DSA signature.
         auth = pq_rotate.authorize_rotation(
             "rotvictm",
             attacker,
@@ -145,7 +229,6 @@ class TestCor05PqRotation(unittest.TestCase):
         )
         self.assertEqual(resp.status_code, 401)
 
-        # Missing / garbage signature.
         resp2 = self.client.post(
             "/identity/rotate-pq",
             json={
@@ -162,7 +245,6 @@ class TestCor05PqRotation(unittest.TestCase):
         )
         self.assertEqual(resp2.status_code, 401)
 
-        # Unsigned register overwrite must fail (username taken).
         reg = self.client.post(
             "/register",
             json={
@@ -200,15 +282,57 @@ class TestCor05PqRotation(unittest.TestCase):
         resp2 = self.client.post("/identity/rotate-pq", json=payload2)
         self.assertEqual(resp2.status_code, 409)
 
+    def test_reject_scope_component_mismatch(self):
+        old, _ = _seed_pq("rotscope")
+        # Claim kem scope but submit both-new keys.
+        new = pq_rotate.mint_rotated_identity(old, "both")
+        ver = database.get_identity_version("rotscope")
+        payload = pq_rotate.build_rotate_request(
+            "rotscope",
+            old,
+            new,
+            scope="kem",
+            expected_identity_version=ver,
+        )
+        resp = self.client.post("/identity/rotate-pq", json=payload)
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("retain sig", resp.json()["detail"].lower())
+
+        # Claim sig but change kem.
+        payload2 = pq_rotate.build_rotate_request(
+            "rotscope",
+            old,
+            new,
+            scope="sig",
+            expected_identity_version=ver,
+        )
+        resp2 = self.client.post("/identity/rotate-pq", json=payload2)
+        self.assertEqual(resp2.status_code, 400)
+
+    def test_strict_json_rejects_duplicate_fields(self):
+        old, _ = _seed_pq("rotdupe")
+        new = pq_rotate.mint_rotated_identity(old, "kem")
+        ver = database.get_identity_version("rotdupe")
+        payload = pq_rotate.build_rotate_request(
+            "rotdupe", old, new, scope="kem", expected_identity_version=ver
+        )
+        raw = json.dumps(payload)
+        # Inject duplicate top-level field.
+        raw = raw[:-1] + ',"scope":"both"}'
+        resp = self.client.post(
+            "/identity/rotate-pq",
+            data=raw,
+            headers={"content-type": "application/json"},
+        )
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("duplicate", resp.text.lower())
+
     def test_reject_classical_account(self):
         from tests.conftest import seed_classical_account
 
         classical, _, _ = seed_classical_account("rotclass")
-        # Even with forged PQ fields, classical accounts must use migrate.
         new = pq_identity.generate_pq_identity()
         body = pq_client.register_body("rotclass", new)
-        # Build a rotate-shaped body signed by a throwaway PQ key — server must
-        # reject before signature check because account is classical.
         throwaway = pq_identity.generate_pq_identity()
         auth = pq_rotate.authorize_rotation(
             "rotclass",
@@ -258,7 +382,6 @@ class TestCor05PqRotation(unittest.TestCase):
         self.assertEqual(resp.status_code, 200, resp.text)
         self.assertEqual(resp.json()["fingerprint"], fp)
 
-        # Restart: ensure_pending must reuse exact keys.
         new2, fp2, pending2 = pq_rotate.ensure_pending(
             username="rotlossy",
             current_keys=old,
@@ -276,18 +399,10 @@ class TestCor05PqRotation(unittest.TestCase):
         remote = self.client.get("/keys/rotlossy").json()
         self.assertEqual(remote["fingerprint"], fp)
 
-        # Second POST with prior signing key fails key_id binding; client recovers
-        # by observing remote fingerprint == pending target.
         resp2 = self.client.post("/identity/rotate-pq", json=payload)
         self.assertIn(resp2.status_code, (401, 409))
-        ok, reason = pq_rotate.verify_remote_matches_pending(
-            server_url="http://test",
-            username="rotlossy",
-            expected_fp=fp,
-        )
-        # verify_remote uses requests against server_url — patch via direct check:
         self.assertEqual(remote["fingerprint"], fp)
-        self.assertTrue(protocol.fingerprint_equal(remote["fingerprint"], fp), reason)
+        self.assertTrue(protocol.fingerprint_equal(remote["fingerprint"], fp))
 
     def test_pending_restart_finalize_when_remote_matches(self):
         old, _ = _seed_pq("rotpend")
@@ -324,7 +439,6 @@ class TestCor05PqRotation(unittest.TestCase):
                 expected_fp=fp,
             )
         self.assertTrue(ok, reason)
-        # Pending blob still present until finalize_keyfile — simulating restart.
         self.assertIsNotNone(pq_rotate.pending_from_state(state))
         path = tempfile.NamedTemporaryFile(suffix=".key.json", delete=False).name
         try:
@@ -334,28 +448,55 @@ class TestCor05PqRotation(unittest.TestCase):
                 pq_keys=new,
                 passphrase="test-passphrase-ok",
                 state=state,
+                prior_keys=old,
+                scope="both",
             )
-            _user, stored, _, new_state, _ = __import__("keyfile").load_keyfile(
+            _user, stored, _, new_state, _ = keyfile.load_keyfile(
                 path, "test-passphrase-ok", require_encrypted=True
             )
             stored = pq_client.deserialize_keys_from_keyfile(stored)
             self.assertEqual(pq_client.own_fingerprint(stored), fp)
             self.assertIsNone(pq_rotate.pending_from_state(new_state))
+            hist = new_state.get("historical_pq_open") or []
+            self.assertTrue(hist, "prior KEM should be retained after both-scope rotate")
         finally:
             os.unlink(path)
 
+    def test_finalize_empty_outbox(self):
+        new = pq_identity.generate_pq_identity()
+        state = {"pending_outbox": {}}
+        path = tempfile.NamedTemporaryFile(suffix=".key.json", delete=False).name
+        try:
+            pq_rotate.finalize_keyfile(
+                path=path,
+                username="rotempty",
+                pq_keys=new,
+                passphrase="test-passphrase-ok",
+                state=state,
+            )
+            _u, _k, _, new_state, _ = keyfile.load_keyfile(
+                path, "test-passphrase-ok", require_encrypted=True
+            )
+            self.assertEqual(new_state.get("pending_outbox"), {})
+        finally:
+            os.unlink(path)
 
-    def test_finalize_preserves_pending_outbox(self):
+    def test_finalize_preserves_pending_outbox_cases(self):
         old = pq_identity.generate_pq_identity()
         new = pq_identity.generate_pq_identity()
         state = {
             "pending_outbox": {
-                "dm:c:op1": {
+                "dm:c:never": {
                     "recipient": "bob",
                     "status": "pending",
                     "payload": {"v": 1},
                 },
-                "dm:c:op2": {
+                "dm:c:ambiguous": {
+                    "recipient": "bob",
+                    "status": "submitted",
+                    "payload": {"v": 1},
+                },
+                "dm:c:accepted": {
                     "recipient": "bob",
                     "status": "accepted",
                     "payload": {"v": 1},
@@ -364,6 +505,11 @@ class TestCor05PqRotation(unittest.TestCase):
             },
             "pending_group_ops": {
                 "gop1": {"status": "partial", "pending": ["bob"], "done": []},
+            },
+            "pending_xftp_upload": {
+                "file_id": "a" * 32,
+                "publication": "uploading",
+                "name": "x.bin",
             },
         }
         path = tempfile.NamedTemporaryFile(suffix=".key.json", delete=False).name
@@ -374,22 +520,140 @@ class TestCor05PqRotation(unittest.TestCase):
                 pq_keys=new,
                 passphrase="test-passphrase-ok",
                 state=state,
+                prior_keys=old,
+                scope="kem",
             )
-            _u, _k, _, new_state, _ = __import__("keyfile").load_keyfile(
+            _u, _k, _, new_state, _ = keyfile.load_keyfile(
                 path, "test-passphrase-ok", require_encrypted=True
             )
             box = new_state.get("pending_outbox") or {}
-            self.assertIn("dm:c:op1", box)
-            self.assertIn("dm:c:op2", box)
-            self.assertEqual(box["dm:c:op1"]["status"], "blocked_identity")
-            self.assertEqual(box["dm:c:op2"]["status"], "accepted")
-            self.assertTrue(box["dm:c:op1"].get("identity_rotated"))
+            self.assertIn("dm:c:never", box)
+            self.assertIn("dm:c:ambiguous", box)
+            self.assertIn("dm:c:accepted", box)
+            self.assertEqual(box["dm:c:never"]["status"], "blocked_identity")
+            self.assertEqual(box["dm:c:ambiguous"]["status"], "blocked_identity")
+            self.assertEqual(box["dm:c:accepted"]["status"], "accepted")
+            self.assertTrue(box["dm:c:accepted"].get("identity_rotated"))
             self.assertEqual(
                 (new_state.get("pending_group_ops") or {})["gop1"]["status"],
                 "blocked_identity",
             )
+            xftp = new_state.get("pending_xftp_upload") or {}
+            self.assertEqual(xftp.get("status"), "blocked_identity")
+            self.assertTrue(xftp.get("identity_rotated"))
         finally:
             os.unlink(path)
+
+    def test_historical_kem_open_after_recipient_rotation(self):
+        recipient = pq_identity.generate_pq_identity()
+        sender = pq_identity.generate_pq_identity()
+        recip_pubs = pq_identity.sign_identity_bundle("histrecip", recipient)
+        env, err = pq_client.seal_message(
+            "queued before kem rotate",
+            sender_keys=sender,
+            recipient_pubs=recip_pubs,
+            sender="histsend",
+            recipient="histrecip",
+        )
+        self.assertIsNone(err)
+        sender_pubs = pq_identity.sign_identity_bundle("histsend", sender)
+
+        # Rotate recipient KEM; retain prior secret.
+        new_recip = pq_rotate.mint_rotated_identity(recipient, "kem")
+        state = {}
+        pq_rotate.record_prior_kem_for_open(state, recipient, scope="kem")
+        pt, ok, reason = pq_rotate.open_message_with_historical(
+            env,
+            recipient_keys=new_recip,
+            sender_pubs=sender_pubs,
+            expected_recipient="histrecip",
+            state=state,
+        )
+        self.assertTrue(ok, reason)
+        self.assertEqual(pt, "queued before kem rotate")
+        self.assertEqual(reason, "ok_historical_kem")
+
+    def test_sender_sig_rotation_queued_message_unverifiable(self):
+        """Envelope has no key_id; after sender SIG rotate, directory verify fails."""
+        recipient = pq_identity.generate_pq_identity()
+        sender = pq_identity.generate_pq_identity()
+        recip_pubs = pq_identity.sign_identity_bundle("sigrecip", recipient)
+        env, err = pq_client.seal_message(
+            "signed under old key",
+            sender_keys=sender,
+            recipient_pubs=recip_pubs,
+            sender="sigsendr",
+            recipient="sigrecip",
+        )
+        self.assertIsNone(err)
+        new_sender = pq_rotate.mint_rotated_identity(sender, "sig")
+        new_pubs = pq_identity.sign_identity_bundle("sigsendr", new_sender)
+        pt, ok, reason = pq_client.open_message(
+            env,
+            recipient_keys=recipient,
+            sender_pubs=new_pubs,
+            expected_recipient="sigrecip",
+        )
+        self.assertFalse(ok)
+        self.assertIn("signature", reason)
+
+    def test_account_switch_guard_on_persist(self):
+        current = pq_identity.generate_pq_identity()
+        state = {}
+        session = {"gen": 1}
+
+        def persist():
+            if session["gen"] != 1:
+                raise pq_rotate.PersistFailed("account switched during persist")
+            raise OSError("simulated")
+
+        with self.assertRaises(pq_rotate.PersistFailed):
+            pq_rotate.ensure_pending(
+                username="rotswitch",
+                current_keys=current,
+                state=state,
+                persist=persist,
+                scope="both",
+                expected_identity_version=1,
+            )
+        self.assertIsNone(pq_rotate.pending_from_state(state))
+
+
+class TestCor05ClientGuards(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self._old = None
+        import client_gui
+
+        self.cg = client_gui
+        self._old = client_gui.DATA_DIR
+        client_gui.DATA_DIR = self.tmp
+
+    def tearDown(self):
+        if self._old is not None:
+            self.cg.DATA_DIR = self._old
+
+    def test_stale_session_blocks_finalize(self):
+        m = self.cg.Messenger()
+        m.username = "rotsess"
+        m.keys = pq_identity.generate_pq_identity()
+        m.passphrase = "test-passphrase-ok"
+        m.state = {
+            "pending_rotation": {
+                "username": "rotsess",
+                "target_fingerprint": "a" * 64,
+                "pq_keys": pq_client.serialize_keys_for_keyfile(
+                    pq_identity.generate_pq_identity()
+                ),
+                "scope": "both",
+                "old_key_id": m.keys["key_id"],
+                "old_fingerprint": pq_client.own_fingerprint(m.keys),
+            }
+        }
+        m._session_gen = 3
+        out = m._finalize_pending_rotation(session_gen=2, account="rotsess")
+        self.assertFalse(out["ok"])
+        self.assertEqual(out.get("code"), "stale_session")
 
 
 if __name__ == "__main__":

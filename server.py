@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 import database
 import protocol
@@ -20,6 +20,24 @@ import pq_envelope
 import pq_identity
 import pq_rotate
 import xftp
+
+
+async def _strict_json_object(request: Request) -> dict:
+    """Parse request JSON with duplicate-key rejection (COR-01 / COR-05)."""
+    try:
+        body = protocol.strict_json_loads(await request.body())
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError) as e:
+        raise HTTPException(status_code=400, detail=f"invalid json: {e}") from e
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="invalid json object")
+    return body
+
+
+def _model_from_strict(model_cls, body: dict):
+    try:
+        return model_cls.model_validate(body)
+    except ValidationError as e:
+        raise HTTPException(status_code=422, detail=e.errors()) from e
 
 
 def _canon_path(path):
@@ -644,15 +662,22 @@ class RotatePqRequest(BaseModel):
 
 
 @app.post("/identity/rotate-pq")
-def rotate_pq_identity(req: RotatePqRequest, request: Request):
+async def rotate_pq_identity(request: Request):
     """Authenticated PQ→PQ identity rotation (COR-05).
 
     The currently registered ML-DSA-65 key must authorize the new sealed-pq-v1
     bundle. Classical RSA auth cannot rotate a PQ account. Contacts must
     re-verify the new fingerprint (TOFU mismatch — no silent overwrite).
+
+    Idempotent ``already`` responses (same registered key_id/fingerprint) are a
+    public no-op: they do not mutate state and do not prove a fresh authenticated
+    transition. Clients recovering from response loss must still match the
+    pending target fingerprint locally.
     """
     if not _rate_ok("rot:" + _client_ip(request), 10, 3600):
         raise HTTPException(status_code=429, detail="Too many attempts")
+    body = await _strict_json_object(request)
+    req = _model_from_strict(RotatePqRequest, body)
     try:
         username = protocol.normalize_username(req.username)
         scope = pq_rotate.normalize_scope(req.scope)
@@ -668,6 +693,8 @@ def rotate_pq_identity(req: RotatePqRequest, request: Request):
             detail="PQ identity required; use /identity/migrate-pq for classical accounts",
         )
     current_ver = int(existing.get("identity_version") or 1)
+    if type(req.expected_identity_version) is not int:
+        raise HTTPException(status_code=422, detail="expected_identity_version must be int")
     if int(req.expected_identity_version) != current_ver:
         raise HTTPException(
             status_code=409,
@@ -691,9 +718,8 @@ def rotate_pq_identity(req: RotatePqRequest, request: Request):
         raise HTTPException(status_code=400, detail="PQ identity signature invalid")
     new_fp = pq_identity.public_fingerprint(bundle)
     old_fp = pq_identity.public_fingerprint(old_pubs)
-    # Idempotent when the registered bundle already is the request target
-    # (same key_id/fingerprint). Response-loss retries that still hold the
-    # *prior* signing key recover via client remote-fingerprint check instead.
+    # Idempotent public no-op when the registered bundle already is the request
+    # target (same key_id/fingerprint). Does not mutate or prove a new transition.
     if protocol.fingerprint_equal(old_fp, new_fp) and old_pubs.get("key_id") == bundle.get(
         "key_id"
     ):
@@ -707,6 +733,10 @@ def rotate_pq_identity(req: RotatePqRequest, request: Request):
             "already": True,
             "note": "Identity already matches rotation target; contacts should re-verify if newly rotated.",
         }
+    try:
+        pq_rotate.enforce_rotation_scope(old_pubs, bundle, scope)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     if not pq_rotate.verify_rotation_authorization(
         username,
         req.timestamp,
@@ -898,12 +928,7 @@ async def send_message(request: Request):
     # Parse raw body with duplicate-key rejection before pydantic/framework merge (COR-01).
     if not _rate_ok("send:" + _client_ip(request), 90, 60):
         raise HTTPException(status_code=429, detail="Too many attempts")
-    try:
-        body = protocol.strict_json_loads(await request.body())
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError) as e:
-        raise HTTPException(status_code=400, detail=f"invalid json: {e}") from e
-    if not isinstance(body, dict):
-        raise HTTPException(status_code=400, detail="invalid json object")
+    body = await _strict_json_object(request)
     sender, recipient, payload, replay_nonce = _accept_envelope(
         body.get("sender"), body.get("recipient"), body.get("payload")
     )

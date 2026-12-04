@@ -48,7 +48,7 @@ An ADR / experimental harness / green CI / closed issue alone is **not** Complet
 | COR-00 | #33 | in_progress | Status/traceability refresh |
 | COR-01–03 | #34–#36 | in_progress | Acceptance evidence still expanding |
 | COR-04 | #37 | in_progress | Outbox finalize lifecycle + GUI retry/cancel; blob-key stability |
-| COR-05 | #38 | **Implemented + Tested** | ADR 0008 + `pq_rotate.py` + `/identity/rotate-pq`; unit/regression in `test_cor_05_pq_rotation`; confirm_key pin already present; not Complete (GUI soak / contact notify UX) |
+| COR-05 | #38 | **Implemented + Tested + Integrated** | Branch `pqc/cor-05-pq-rotation`: scope enforcement + strict JSON ingress; historical KEM retention / SIG undelivered limit documented; pending persist-fail closed; outbox/XFTP blocked_identity; GUI/CLI rotate+retry; `test_cor_05_pq_rotation` 19 passed. Not Complete (contact notify soak / #38 acceptance) |
 | COR-06–07 | #39–#40 | in_progress | Classical→PQ migrate exists; CLI parity incomplete |
 | COR-08 | #41 | **Complete** / hardening | PR #59 dual-flag; PR #64 edu roots; lazy DB init + validate-before-mutate (branch) |
 | COR-09 | #42 | in_progress | Warm persist; state-growth benches pending |
@@ -61,7 +61,7 @@ An ADR / experimental harness / green CI / closed issue alone is **not** Complet
 
 ## Exact next action
 
-1. Review/merge `pqc/cor-05-pq-rotation` (COR-05); keep #38 open until GUI soak / contact notify evidenced.
+1. Review/merge `pqc/cor-05-pq-rotation` (COR-05); keep #38 open until contact-notify soak / full acceptance evidenced.
 2. COR-11 transfer-scale benches + relay crash-injection matrix; frontend download resume UX.
 3. COR-15: isolated OpenSSL≥3.5 / Caddy staging with verified X25519MLKEM768 application paths.
 4. Owner: license file + AGPL decision (`docs/LICENSING_DECISION_PACKAGE.md`); refresh `gh` token.

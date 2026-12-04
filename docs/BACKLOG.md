@@ -15,7 +15,7 @@ Historical M00–M15 rows below remain for audit trail. **Active work is COR-00�
 | COR-02 | #35 | Relay suite + identity policy | in_review (PR #54) | COR-01 |
 | COR-03 | #36 | Offline delivery / freshness separation | in_review (PR #54) | COR-01 |
 | COR-04 | #37 | Durable replay + delivery acks | in_review (PR #54) | COR-03 |
-| COR-05 | #38 | Identity verification + authenticated PQ rotation | in_progress (`pqc/cor-05-pq-rotation`; Implemented+Tested) | COR-02 |
+| COR-05 | #38 | Identity verification + authenticated PQ rotation | in_progress (`pqc/cor-05-pq-rotation`; Implemented+Tested+Integrated; not Complete) | COR-02 |
 | COR-06 | #39 | Classical→PQ account migration | in_progress (`pqc/issue-40-cli-pq`) | COR-05 |
 | COR-07 | #40 | Networked CLI PQ | in_progress (`pqc/issue-40-cli-pq`) | COR-02, COR-06 |
 | COR-08 | #41 | Eliminate operational classical fallback | **complete** (PR #59) | COR-06, COR-07 |
