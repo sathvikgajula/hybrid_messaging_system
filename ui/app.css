@@ -110,6 +110,40 @@ input:focus, select:focus { outline: 2px solid #2a6d5c; }
 .search-row { display: flex; gap: 8px; margin-top: 16px; }
 .search-row input { flex: 1; min-width: 0; }
 .search-row .primary { padding: 10px 12px; }
+.pending-outbox {
+  margin: 8px 0;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #121a22;
+  max-height: 180px;
+  display: flex;
+  flex-direction: column;
+}
+.pending-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--muted);
+}
+.pending-list { overflow: auto; padding: 6px; }
+.pending-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 8px;
+  background: #18222c;
+  margin-bottom: 6px;
+  font-size: 12px;
+}
+.pending-item .meta { color: var(--muted); }
+.pending-item .actions { display: flex; gap: 6px; }
+.pending-item .actions .ghost,
+.pending-item .actions .danger { padding: 4px 8px; font-size: 11px; }
 .chat-list { margin-top: 8px; overflow: auto; flex: 1; }
 .chat-item {
   width: 100%;

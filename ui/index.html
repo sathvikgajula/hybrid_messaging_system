@@ -67,6 +67,13 @@
         <button class="primary" id="btn-find-call" type="button">Call</button>
       </div>
       <button class="ghost wide" id="btn-group" type="button">New encrypted group</button>
+      <div id="pending-outbox" class="pending-outbox hidden">
+        <div class="pending-head">
+          <span id="pending-title">Pending sends</span>
+          <button class="ghost" id="btn-retry-all-outbox" type="button">Retry all</button>
+        </div>
+        <div id="pending-list" class="pending-list"></div>
+      </div>
       <div id="chat-list" class="chat-list"></div>
     </aside>
     <section class="thread">

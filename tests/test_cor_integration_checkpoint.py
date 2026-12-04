@@ -596,7 +596,9 @@ class TestMultiClientGroupFanout(unittest.TestCase):
 
             m.lookup = lookup
 
-            def send_envelope(to_user, plaintext, scheme=None, *, op_key=None, sealed=None):
+            def send_envelope(
+                to_user, plaintext, scheme=None, *, op_key=None, sealed=None, outbox_meta=None
+            ):
                 looked = m.lookup(to_user)
                 payload = sealed
                 if payload is None:
