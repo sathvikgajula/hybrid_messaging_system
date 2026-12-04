@@ -1,14 +1,16 @@
 # Migration status
 
 **Last updated:** 2026-12-04  
-**Main (verified):** `6b364f5` (PR [#65](https://github.com/sathvikgajula/hybrid_messaging_system/pull/65) atomic XFTP progress / rebind / group-child auth)  
-**Active branch:** `pqc/cor-11-upload-relay-publication` @ `8f7fe4f` (+ local download-resume WIP)  
-**Prior:** PR [#63](https://github.com/sathvikgajula/hybrid_messaging_system/pull/63) blob/outbox/XFTP; PR [#64](https://github.com/sathvikgajula/hybrid_messaging_system/pull/64) edu roots; PR [#65](https://github.com/sathvikgajula/hybrid_messaging_system/pull/65) atomic commits  
+**Main (verified):** `6b364f5` (PR [#65](https://github.com/sathvikgajula/hybrid_messaging_system/pull/65))  
+**Integration candidate (A):** `pqc/cor-11-upload-relay-publication` @ `e08cbaf` — https://github.com/sathvikgajula/hybrid_messaging_system/pull/new/pqc/cor-11-upload-relay-publication  
+**Parallel candidates (not yet merged to main):**  
+- B foundations: `pqc/cor-foundations-acceptance` @ `097e836`  
+- D TLS: `pqc/cor-15-hybrid-tls` @ `a7a9db9`  
+- COR-05 rotation: `pqc/cor-05-pq-rotation` @ `11b4c61`  
 
 **Remote:** `https://github.com/sathvikgajula/hybrid_messaging_system.git`  
 **Corrective milestone:** [Corrective PQ migration (COR)](https://github.com/sathvikgajula/hybrid_messaging_system/milestone/17) (#33–#53)  
-**GitHub CLI:** Prefer `env -u GH_TOKEN` + unsandboxed shell.  
-**Blocker:** `gh` keyring token invalid (cannot open PR via API). Branch pushed; open PR manually: https://github.com/sathvikgajula/hybrid_messaging_system/pull/new/pqc/cor-11-upload-relay-publication
+**Blocker:** `gh` keyring token invalid — cannot open/merge PRs or close issues via API until `gh auth login -h github.com`.
 
 ## Completion taxonomy (mandatory)
 
@@ -37,7 +39,7 @@ An ADR / experimental harness / green CI / closed issue alone is **not** Complet
 | M09 XFTP | **Partial** | v2 AAD; persistent restart-resume incomplete → COR-11 |
 | M10 FS/PCS | **Designed + feasibility** | Not operational → COR-12/#13 (AGPL + review blockers) |
 | M11 voice media | **Partial** | PQ signaling; DTLS-SRTP media → COR-14 |
-| M12 hybrid TLS | **Inventory only** | App negotiation unverified → COR-15 |
+| M12 hybrid TLS | **Staging harness** | Caddy↔OpenSSL 3.6 hybrid verified; app Python ssl still 3.0.11 → COR-15 |
 | M13–M15 | **Partial** | COR-18–20 |
 
 **Do not claim migration complete or production-ready PQ while COR-12–15 and COR-16–20 remain unmet.**
@@ -46,26 +48,29 @@ An ADR / experimental harness / green CI / closed issue alone is **not** Complet
 
 | COR | Issue | Status | Notes |
 |---|---|---|---|
-| COR-00 | #33 | in_progress | Status/traceability refresh |
-| COR-01–03 | #34–#36 | in_progress | Acceptance evidence still expanding |
-| COR-04 | #37 | in_progress | Outbox finalize lifecycle + GUI retry/cancel; blob-key stability |
-| COR-05 | #38 | Implemented+Tested | Branch `pqc/cor-05-pq-rotation` @ `11b4c61` — `/identity/rotate-pq`, `pq_rotate.py`; not Complete (GUI soak / contact notify) |
-| COR-06–07 | #39–#40 | in_progress | Migration / CLI parity verification |
-| COR-08 | #41 | **Complete** / hardening | PR #59 dual-flag; PR #64 edu roots; lazy DB init + validate-before-mutate (branch) |
-| COR-09 | #42 | in_progress | Warm persist; state-growth benches pending |
-| COR-10 | #43 | in_progress | Persist-before-fan-out + membership revalidation on retry |
-| COR-11 | #44 | in_progress | Persist-after-accept recovery, restore validation, group pub preserve, relay orphan immutability, rebind bounds; durable download resume + exclusive partials (branch); scale benches still open |
-| COR-12–13 | #45–#46 | blocked/design | #45 reopened; licensing + review blockers remain |
+| COR-00 | #33 | Verified (closure-ready) | Foundations branch evidence; GitHub sync pending auth |
+| COR-01 | #34 | Verified | Foundations: strict JSON on more ingress; `/xftp/create` still pydantic |
+| COR-02 | #35 | **Complete** (closure-ready) | Foundations branch — close when merged + auth |
+| COR-03 | #36 | **Complete** (closure-ready) | Foundations branch — close when merged + auth |
+| COR-04 | #37 | in_progress | Outbox finalize / ambiguous cancel semantics on COR-11 branch |
+| COR-05 | #38 | Implemented+Tested | `pqc/cor-05-pq-rotation` @ `11b4c61`; GUI soak / contact notify remain |
+| COR-06 | #39 | Verified | Foundations; production soak residual |
+| COR-07 | #40 | Verified | Foundations; live CLI/GUI soak residual |
+| COR-08 | #41 | **Complete** | Preserve; edu init ordering on COR-11 candidate |
+| COR-09 | #42 | Verified | Foundations; state-growth benches → COR-17 |
+| COR-10 | #43 | in_progress | Group durability / scale |
+| COR-11 | #44 | in_progress | Candidate `e08cbaf`; benches + max-size still open |
+| COR-12–13 | #45–#46 | blocked/design | Licensing + independent review |
 | COR-14 | #47 | blocked/design | No PQ media |
-| COR-15 | #48 | designed | Reprobe 2026-12-04: py ssl OpenSSL 3.0.11; cryptography OpenSSL 4.1.1; CLI LibreSSL 3.3.6; no X25519MLKEM768 in CLI listing; app negotiation still unverified |
+| COR-15 | #48 | Implemented+Tested (partial) | `pqc/cor-15-hybrid-tls` @ `a7a9db9`: Caddy↔OpenSSL 3.6 `X25519MLKEM768` verified; **app Python ssl hybrid unverified** |
 | COR-16–20 | #49–#53 | pending | E2E benches, capacity, release |
 
 ## Exact next action
 
-1. Open/merge PR for `pqc/cor-11-upload-relay-publication` (gh auth currently invalid — manual PR URL above).
-2. COR-11 transfer-scale benches + relay crash-injection matrix; frontend download resume UX.
-3. COR-15: isolated OpenSSL≥3.5 / Caddy staging with verified X25519MLKEM768 application paths.
-4. Owner: license file + AGPL decision (`docs/LICENSING_DECISION_PACKAGE.md`); refresh `gh` token.
+1. Owner: `gh auth login -h github.com`, then open PRs (COR-11 → foundations → COR-05 → COR-15) and close #35/#36 when foundations lands.
+2. Merge COR-11 candidate `e08cbaf` after CI; keep #44 open for benches/max-size.
+3. COR-15: PQ-capable Python/`ssl` runtime so Sealed HTTPS/WSS negotiate hybrid (staging harness already exists).
+4. Owner: license/AGPL decision for COR-12/13.
 
 ## Agent note
 
