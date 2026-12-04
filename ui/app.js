@@ -937,19 +937,61 @@ function sizeLabel(n) {
   return (Math.abs(gb - Math.round(gb)) < 0.05 ? Math.round(gb) : gb.toFixed(1)) + " GB";
 }
 
+async function continueXftpUpload(file, fileId, startOffset) {
+  const slice = (await api().snapshot()).xftp_slice || 262144;
+  let offset = startOffset;
+  while (offset < file.size) {
+    const end = Math.min(offset + slice, file.size);
+    const data = await readFileB64(file.slice(offset, end));
+    const push = await api().xftp_push(fileId, data);
+    if (!push.ok) {
+      return push;
+    }
+    offset = end;
+    showBusy("Resuming large file… " + (push.pct || 0) + "%");
+  }
+  return await api().xftp_finish(fileId);
+}
+
+async function streamingRebindAndResume(file, item) {
+  const begin = await api().xftp_rebind_begin(item.file_id, file.size);
+  if (!begin.ok) return begin;
+  if (begin.done) {
+    if (begin.resume === "publish") return await api().xftp_finish(item.file_id);
+    return await continueXftpUpload(file, item.file_id, Number(item.received || 0));
+  }
+  const slice = begin.slice || 262144;
+  const target = Number(begin.target || item.received || 0);
+  let offset = 0;
+  while (offset < target) {
+    const end = Math.min(offset + slice, target);
+    const data = await readFileB64(file.slice(offset, end));
+    const step = await api().xftp_rebind_push(item.file_id, data);
+    if (!step.ok) return step;
+    offset = end;
+    showBusy("Verifying source… " + (step.pct || 0) + "%");
+  }
+  const fin = await api().xftp_rebind_finish(item.file_id);
+  if (!fin.ok) return fin;
+  return await continueXftpUpload(file, item.file_id, Number(item.received || 0));
+}
+
 async function resumePendingXftp(item) {
   if (!item || !item.file_id) return;
-  const need = Number(item.received || 0);
-  if (!need) {
-    const res = await api().xftp_resume(item.file_id, null, item.size);
-    if (!res.ok) {
-      alert(res.error || "Could not resume transfer");
-      return;
-    }
-    alert("Transfer rebound. Drop or attach the same file to continue uploading from offset 0.");
+  const mode = item.resume || (item.needs_source ? "rebind" : "upload_from_zero");
+  if (mode === "unrecoverable") {
+    alert("This transfer cannot be recovered safely. Cancel it and start a new upload.");
+    return;
+  }
+  if (mode === "publish") {
+    showBusy("Retrying file-offer publication…");
+    const fin = await api().xftp_finish(item.file_id);
+    hideBusy();
+    if (!fin.ok) alert(fin.error || "Publication retry failed");
     await refresh();
     return;
   }
+  // Resume existing transfer — never call xftp_begin (that would abandon it).
   const input = document.createElement("input");
   input.type = "file";
   input.style.display = "none";
@@ -962,35 +1004,22 @@ async function resumePendingXftp(item) {
       alert("Selected file size does not match the pending transfer.");
       return;
     }
-    showBusy("Verifying source for resume…");
+    showBusy(mode === "rebind" ? "Verifying source for resume…" : "Resuming large file…");
     try {
-      const prefix = await readFileB64(file.slice(0, need));
-      const res = await api().xftp_resume(item.file_id, prefix, file.size);
-      hideBusy();
-      if (!res.ok) {
-        alert(res.error || "Resume failed");
-        return;
-      }
-      // Continue upload from saved offset using the same transfer id.
-      showBusy("Resuming large file…");
-      const slice = (await api().snapshot()).xftp_slice || 262144;
-      let offset = need;
-      while (offset < file.size) {
-        const end = Math.min(offset + slice, file.size);
-        const data = await readFileB64(file.slice(offset, end));
-        const push = await api().xftp_push(item.file_id, data);
-        if (!push.ok) {
+      let res;
+      if (mode === "rebind") {
+        res = await streamingRebindAndResume(file, item);
+      } else {
+        const begin = await api().xftp_rebind_begin(item.file_id, file.size);
+        if (!begin.ok) {
           hideBusy();
-          alert(push.error || "Resume upload failed");
-          await refresh();
+          alert(begin.error || "Resume failed");
           return;
         }
-        offset = end;
-        showBusy("Resuming large file… " + (push.pct || 0) + "%");
+        res = await continueXftpUpload(file, item.file_id, 0);
       }
-      const fin = await api().xftp_finish(item.file_id);
       hideBusy();
-      if (!fin.ok) alert(fin.error || "Finish failed");
+      if (!res.ok) alert(res.error || "Resume failed");
       await refresh();
     } catch (err) {
       hideBusy();
