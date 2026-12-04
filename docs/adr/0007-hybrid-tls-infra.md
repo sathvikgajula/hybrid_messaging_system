@@ -21,3 +21,4 @@ Hybrid KEMs such as **X25519MLKEM768** (where supported by client TLS stacks and
 
 - Operators must check Caddy release notes and client support matrices before claiming hybrid TLS.
 - Clients pinning old TLS stacks may still negotiate classical ECDHE only — application E2EE remains mandatory.
+- COR-15 staging evidence lives in `docs/COR15_TLS_STATUS.md` and `scripts/run_tls_staging_harness.sh` — do not equate staging OpenSSL clients with Sealed application `ssl` negotiation.

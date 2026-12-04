@@ -17,3 +17,4 @@ my_private_keys.json
 venv/
 private/
 messenger.db
+deploy/tls-staging/.generated/

@@ -1,0 +1,18 @@
+# COR-15 local hybrid TLS staging (not production).
+# Paths are relative to this file's directory when Caddy is started from
+# deploy/tls-staging/.generated/ with this Caddyfile copied/adapted.
+#
+# Prefer the harness: scripts/run_tls_staging_harness.sh
+{
+	auto_https off
+	admin off
+}
+
+https://localhost:18443 {
+	tls server.crt server.key {
+		# Prefer standardized hybrid; keep classical X25519 for clients
+		# that cannot negotiate ML-KEM hybrids (e.g. stock macOS Python ssl).
+		curves x25519mlkem768 x25519
+	}
+	respond "cor15-tls-staging-ok" 200
+}
