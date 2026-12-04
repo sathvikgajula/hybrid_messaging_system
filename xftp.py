@@ -51,11 +51,30 @@ def _load_meta(file_id):
 
 
 def _save_meta(file_id, meta):
+    """Atomically persist readiness metadata with process-crash durability.
+
+    ``os.replace`` plus ``fsync`` of the temp file (and best-effort directory
+    fsync) makes the metadata durable across process crashes. Power-loss
+    durability additionally depends on the underlying filesystem's barrier
+    semantics and is not claimed solely from atomic rename.
+    """
     path = _meta_path(file_id)
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(meta, f, separators=(",", ":"))
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, path)
+    try:
+        dir_fd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
 
 
 def _purge_file(file_id):

@@ -3522,9 +3522,15 @@ class Messenger:
                             "already_complete": True,
                         }
                     return {"ok": True, "path": path, "already_complete": True}
-                # Same-size unrelated/corrupt file — preserve it; pick another path.
+                # Same-size unrelated/corrupt file — preserve it; pick another path
+                # and force a full authenticated re-download (do not trust a
+                # next_index==n_chunks record tied to a failed destination digest).
                 path = self._unique_path(parent, os.path.basename(path))
                 rec["destination"] = path
+                rec["next_index"] = 0
+                rec["written"] = 0
+                rec["prefix_sha256"] = SHA256.new().hexdigest()
+                rec["status"] = "downloading"
                 try:
                     self._xftp_dl_persist()
                 except Exception:

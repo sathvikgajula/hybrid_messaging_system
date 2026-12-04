@@ -278,6 +278,99 @@ class TestXftpDownloadResume(unittest.TestCase):
         self.assertEqual(out.get("path"), dest)
         self.assertNotIn(dl_id, self.m.state.get("pending_xftp_downloads") or {})
 
+    def test_already_complete_record_rejects_modified_same_size_bytes(self):
+        """next_index==n_chunks is insufficient without SHA-256 match."""
+        payload = os.urandom(180)
+        offer, _ = self._seed_offer(payload)
+        dest = os.path.join(self.dest_dir, "tampered.bin")
+        with open(dest, "wb") as f:
+            f.write(b"\xaa" * offer["size"])
+        dl_id = "badf00d1"
+        partial = os.path.join(self.m._xftp_dl_dir(), f"{dl_id}.partial")
+        open(partial, "wb").close()
+        self.m.state["pending_xftp_downloads"][dl_id] = {
+            "download_id": dl_id,
+            "account": "dlalice",
+            "file_id": offer["file_id"],
+            "name": "resume.bin",
+            "size": offer["size"],
+            "chunk_size": offer["chunk_size"],
+            "n_chunks": offer["n_chunks"],
+            "sha256": offer["sha256"],
+            "key_hex": offer["key"],
+            "get_secret": offer["get_secret"],
+            "expires": offer["expires"],
+            "suite": protocol.XFTP_SUITE_V2,
+            "destination": dest,
+            "partial_path": partial,
+            "next_index": offer["n_chunks"],
+            "written": offer["size"],
+            "prefix_sha256": offer["sha256"],
+            "status": "downloading",
+            "record_version": 1,
+        }
+
+        def get_ok(url, headers=None, timeout=None, stream=False):
+            index = int(url.rstrip("/").split("/")[-1])
+            data = xftp.get_chunk(offer["file_id"], index, offer["get_secret"])
+            resp = mock.MagicMock()
+            resp.status_code = 200
+            resp.headers = {}
+            resp.text = "ok"
+            resp.content = data
+            resp.iter_content = lambda chunk_size=65536: [data]
+            resp.__enter__.return_value = resp
+            resp.__exit__.return_value = False
+            return resp
+
+        with mock.patch("client_gui.requests.get", side_effect=get_ok):
+            with mock.patch.object(self.m, "_reveal_path"):
+                out = self.m.resume_xftp_download(dl_id)
+        self.assertTrue(out.get("ok"), out)
+        self.assertFalse(out.get("already_complete"))
+        self.assertNotEqual(out.get("path"), dest)
+        with open(dest, "rb") as f:
+            self.assertEqual(f.read(), b"\xaa" * offer["size"])
+        with open(out["path"], "rb") as f:
+            self.assertEqual(f.read(), payload)
+
+    def test_completion_persist_failure_keeps_pending_after_verified_dest(self):
+        payload = os.urandom(120)
+        offer, _ = self._seed_offer(payload)
+        dest = os.path.join(self.dest_dir, "keep.bin")
+        with open(dest, "wb") as f:
+            f.write(payload)
+        dl_id = "persist01"
+        self.m.state["pending_xftp_downloads"][dl_id] = {
+            "download_id": dl_id,
+            "account": "dlalice",
+            "file_id": offer["file_id"],
+            "name": "resume.bin",
+            "size": offer["size"],
+            "chunk_size": offer["chunk_size"],
+            "n_chunks": offer["n_chunks"],
+            "sha256": offer["sha256"],
+            "key_hex": offer["key"],
+            "get_secret": offer["get_secret"],
+            "expires": offer["expires"],
+            "suite": protocol.XFTP_SUITE_V2,
+            "destination": dest,
+            "partial_path": os.path.join(self.m._xftp_dl_dir(), f"{dl_id}.partial"),
+            "next_index": offer["n_chunks"],
+            "written": offer["size"],
+            "prefix_sha256": offer["sha256"],
+            "status": "downloading",
+            "record_version": 1,
+        }
+        with mock.patch.object(
+            self.m, "_xftp_dl_persist", side_effect=RuntimeError("disk full")
+        ):
+            out = self.m.resume_xftp_download(dl_id)
+        self.assertFalse(out["ok"])
+        self.assertEqual(out.get("code"), "persist_failed")
+        self.assertTrue(out.get("already_complete"))
+        self.assertIn(dl_id, self.m.state["pending_xftp_downloads"])
+
 
 if __name__ == "__main__":
     unittest.main()

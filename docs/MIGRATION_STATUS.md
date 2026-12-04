@@ -2,7 +2,7 @@
 
 **Last updated:** 2026-12-04  
 **Main (verified):** `6b364f5` (PR [#65](https://github.com/sathvikgajula/hybrid_messaging_system/pull/65))  
-**Integration candidate (A):** `pqc/cor-11-upload-relay-publication` @ `2cc5329` — https://github.com/sathvikgajula/hybrid_messaging_system/pull/new/pqc/cor-11-upload-relay-publication  
+**Integration candidate (A):** `pqc/cor-11-upload-relay-publication` @ `07ddf7b`+ (process-crash + padded final + 10MiB local) — https://github.com/sathvikgajula/hybrid_messaging_system/pull/new/pqc/cor-11-upload-relay-publication  
 **Parallel candidates (not yet merged to main):**  
 - B foundations: `pqc/cor-foundations-acceptance` @ `097e836`  
 - D TLS: `pqc/cor-15-hybrid-tls` @ `a7c2a52` (staging + `.venv-cor15-app` hybrid HTTPS; stock GUI TLS still OpenSSL 3.0.11)  
@@ -59,7 +59,7 @@ An ADR / experimental harness / green CI / closed issue alone is **not** Complet
 | COR-08 | #41 | **Complete** | Preserve; edu init ordering on COR-11 candidate |
 | COR-09 | #42 | Verified | Foundations; state-growth benches → COR-17 |
 | COR-10 | #43 | in_progress | Group durability / scale |
-| COR-11 | #44 | in_progress | Candidate `e08cbaf`; benches + max-size still open |
+| COR-11 | #44 | Implemented+Tested (partial) | Process-crash recovery + padded final commit + 10MiB local (~1.1s up / ~0.2s down); max-size/1GiB + PR/CI still open |
 | COR-12–13 | #45–#46 | blocked/design | Licensing + independent review |
 | COR-14 | #47 | blocked/design | No PQ media |
 | COR-15 | #48 | Implemented+Tested (partial) | `a7c2a52`: staging harness + isolated app interpreter hybrid HTTPS; stock packaged client TLS + prod Caddy still open |
@@ -68,7 +68,7 @@ An ADR / experimental harness / green CI / closed issue alone is **not** Complet
 ## Exact next action
 
 1. Owner: `gh auth login -h github.com`, then open PRs (COR-11 → foundations → COR-05 → COR-15) and close #35/#36 when foundations lands.
-2. Merge COR-11 candidate `e08cbaf` after CI; keep #44 open for benches/max-size.
+2. Merge COR-11 candidate after CI; keep #44 open for max-size/1GiB + full app-path benches.
 3. COR-15: adopt `.venv-cor15-app` (or equivalent) as supported client TLS runtime; WSS + prod ingress still open (`./scripts/run_tls_staging_harness.sh`).
 4. Owner: license/AGPL decision for COR-12/13.
 
