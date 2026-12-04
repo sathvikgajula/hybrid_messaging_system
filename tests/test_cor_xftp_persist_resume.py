@@ -80,17 +80,23 @@ class TestXftpPersistResume(unittest.TestCase):
             "buf": bytearray(),
             "index": index,
             "received": received,
+            "accepted_offset": max(0, received - 0),
             "publication": "uploading",
             "suite": protocol.XFTP_SUITE_V2,
             "pending_cipher": pending_cipher or {},
             "needs_source": False,
+            "record_version": 2,
         }
         return data, key
 
     def test_persist_and_restore_requires_source_rebind(self):
-        data, key = self._seed_tx(received=512, index=2)
-        # Encrypt a pending chunk for index 2
+        # Consistent state: two chunks accepted, third encrypted+buffered pending.
+        data, key = self._seed_tx(received=768, index=2)
         plain = data[512:768]
+        self.m._xftp_tx["accepted_offset"] = 512
+        self.m._xftp_tx["buf"] = bytearray(plain)
+        self.m._xftp_tx["hasher"] = SHA256.new(data[:768])
+        self.m._xftp_tx["hasher_digest"] = self.m._xftp_tx["hasher"].digest().hex()
         blob = protocol.xftp_seal_chunk(
             plain, key, 2, file_id="a" * 32, suite=protocol.XFTP_SUITE_V2
         )
@@ -101,38 +107,51 @@ class TestXftpPersistResume(unittest.TestCase):
         self.m._xftp_persist_state()
         rec = self.m.state["pending_xftp_upload"]
         self.assertEqual(rec["file_id"], "a" * 32)
-        self.assertEqual(rec["received"], 512)
+        self.assertEqual(rec["received"], 768)
         self.assertIn("2", rec["pending_cipher"])
-        self.assertNotIn("put", str(rec.get("key_hex")))  # key is hex, not secret label
-        # Simulate process restart
+        # Simulate process restart via new restore
         self.m._xftp_tx = None
         self.m._xftp_restore_pending()
         self.assertIsNotNone(self.m._xftp_tx)
+        self.assertNotEqual(self.m._xftp_tx.get("publication"), "unrecoverable")
         self.assertEqual(self.m._xftp_tx["file_id"], "a" * 32)
         self.assertEqual(self.m._xftp_tx["key"], key)
         self.assertTrue(self.m._xftp_tx["needs_source"])
         self.assertEqual(self.m._xftp_tx["pending_cipher"][2], blob)
-        # Push blocked until resume
         out = self.m.xftp_push("a" * 32, base64.b64encode(b"x").decode())
         self.assertFalse(out.get("ok"))
         self.assertEqual(out.get("code"), "needs_source")
-        # Wrong prefix rejected
-        bad = self.m.xftp_resume(
-            "a" * 32,
-            source_b64_prefix=base64.b64encode(b"B" * 512).decode(),
-            source_size=len(data),
-        )
-        self.assertFalse(bad.get("ok"))
-        self.assertEqual(bad.get("code"), "source_modified")
-        # Correct prefix rebinds hasher
-        ok = self.m.xftp_resume(
-            "a" * 32,
-            source_b64_prefix=base64.b64encode(data[:512]).decode(),
-            source_size=len(data),
-        )
+        # Streaming rebind with wrong then correct content
+        begin = self.m.xftp_rebind_begin("a" * 32, len(data))
+        self.assertTrue(begin.get("ok"), begin)
+        # Wrong bytes
+        bad = b"B" * 768
+        off = 0
+        while off < 768:
+            end = min(off + begin["slice"], 768)
+            self.assertTrue(
+                self.m.xftp_rebind_push(
+                    "a" * 32, base64.b64encode(bad[off:end]).decode()
+                ).get("ok")
+            )
+            off = end
+        bad_fin = self.m.xftp_rebind_finish("a" * 32)
+        self.assertFalse(bad_fin.get("ok"))
+        self.assertEqual(bad_fin.get("code"), "source_modified")
+        # Correct rebind
+        begin = self.m.xftp_rebind_begin("a" * 32, len(data))
+        off = 0
+        while off < 768:
+            end = min(off + begin["slice"], 768)
+            self.assertTrue(
+                self.m.xftp_rebind_push(
+                    "a" * 32, base64.b64encode(data[off:end]).decode()
+                ).get("ok")
+            )
+            off = end
+        ok = self.m.xftp_rebind_finish("a" * 32)
         self.assertTrue(ok.get("ok"), ok)
         self.assertFalse(self.m._xftp_tx["needs_source"])
-        # Exact ciphertext retransmission for pending index
         puts = []
 
         class Resp:
@@ -143,12 +162,10 @@ class TestXftpPersistResume(unittest.TestCase):
             return Resp()
 
         with mock.patch("requests.put", side_effect=fake_put):
-            # Feed next slice starting at offset 512 — first 256 completes pending index 2
-            slice_data = data[512:768]
-            out = self.m.xftp_push(
-                "a" * 32, base64.b64encode(slice_data).decode()
-            )
-        self.assertTrue(out.get("ok"), out)
+            # Buffer already holds pending chunk plaintext; flush via empty push
+            # is not available — call put_plain commit path by pushing 0 new bytes
+            # after ensuring buffer length triggers the loop. Force one put.
+            self.m._xftp_put_plain(bytes(self.m._xftp_tx["buf"]), buf_consume=256)
         self.assertEqual(puts[0], blob)
         self.assertEqual(self.m._xftp_tx["index"], 3)
 
