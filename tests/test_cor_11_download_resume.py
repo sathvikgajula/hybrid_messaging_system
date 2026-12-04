@@ -190,6 +190,94 @@ class TestXftpDownloadResume(unittest.TestCase):
         self.assertFalse(out["ok"])
         self.assertIn("no longer matches", out["error"])
 
+    def test_same_size_corrupt_destination_not_accepted(self):
+        payload = os.urandom(protocol.XFTP_CHUNK_SIZES[0] + 50)
+        offer, _ = self._seed_offer(payload)
+        dest = os.path.join(self.dest_dir, "corrupt.bin")
+        with open(dest, "wb") as f:
+            f.write(b"\xff" * offer["size"])
+        dl_id = "cafebabe"
+        partial = os.path.join(self.m._xftp_dl_dir(), f"{dl_id}.partial")
+        open(partial, "wb").close()
+        self.m.state["pending_xftp_downloads"][dl_id] = {
+            "download_id": dl_id,
+            "account": "dlalice",
+            "file_id": offer["file_id"],
+            "name": "resume.bin",
+            "size": offer["size"],
+            "chunk_size": offer["chunk_size"],
+            "n_chunks": offer["n_chunks"],
+            "sha256": offer["sha256"],
+            "key_hex": offer["key"],
+            "get_secret": offer["get_secret"],
+            "expires": offer["expires"],
+            "suite": protocol.XFTP_SUITE_V2,
+            "destination": dest,
+            "partial_path": partial,
+            "next_index": 0,
+            "written": 0,
+            "prefix_sha256": SHA256.new().hexdigest(),
+            "status": "downloading",
+            "record_version": 1,
+        }
+
+        def get_ok(url, headers=None, timeout=None, stream=False):
+            index = int(url.rstrip("/").split("/")[-1])
+            data = xftp.get_chunk(offer["file_id"], index, offer["get_secret"])
+            resp = mock.MagicMock()
+            resp.status_code = 200
+            resp.headers = {}
+            resp.text = "ok"
+            resp.content = data
+            resp.iter_content = lambda chunk_size=65536: [data]
+            resp.__enter__.return_value = resp
+            resp.__exit__.return_value = False
+            return resp
+
+        with mock.patch("client_gui.requests.get", side_effect=get_ok):
+            with mock.patch.object(self.m, "_reveal_path"):
+                out = self.m.resume_xftp_download(dl_id)
+        self.assertTrue(out.get("ok"), out)
+        self.assertNotEqual(out.get("path"), dest)
+        with open(out["path"], "rb") as f:
+            self.assertEqual(f.read(), payload)
+        with open(dest, "rb") as f:
+            self.assertEqual(f.read(), b"\xff" * offer["size"])
+
+    def test_verified_complete_destination_accepted(self):
+        payload = os.urandom(200)
+        offer, _ = self._seed_offer(payload)
+        dest = os.path.join(self.dest_dir, "good.bin")
+        with open(dest, "wb") as f:
+            f.write(payload)
+        dl_id = "goodcafe"
+        self.m.state["pending_xftp_downloads"][dl_id] = {
+            "download_id": dl_id,
+            "account": "dlalice",
+            "file_id": offer["file_id"],
+            "name": "resume.bin",
+            "size": offer["size"],
+            "chunk_size": offer["chunk_size"],
+            "n_chunks": offer["n_chunks"],
+            "sha256": offer["sha256"],
+            "key_hex": offer["key"],
+            "get_secret": offer["get_secret"],
+            "expires": offer["expires"],
+            "suite": protocol.XFTP_SUITE_V2,
+            "destination": dest,
+            "partial_path": os.path.join(self.m._xftp_dl_dir(), f"{dl_id}.partial"),
+            "next_index": offer["n_chunks"],
+            "written": offer["size"],
+            "prefix_sha256": offer["sha256"],
+            "status": "downloading",
+            "record_version": 1,
+        }
+        out = self.m.resume_xftp_download(dl_id)
+        self.assertTrue(out.get("ok"), out)
+        self.assertTrue(out.get("already_complete"))
+        self.assertEqual(out.get("path"), dest)
+        self.assertNotIn(dl_id, self.m.state.get("pending_xftp_downloads") or {})
+
 
 if __name__ == "__main__":
     unittest.main()

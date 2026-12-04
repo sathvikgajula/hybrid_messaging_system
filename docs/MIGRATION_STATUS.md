@@ -2,11 +2,11 @@
 
 **Last updated:** 2026-12-04  
 **Main (verified):** `6b364f5` (PR [#65](https://github.com/sathvikgajula/hybrid_messaging_system/pull/65))  
-**Integration candidate (A):** `pqc/cor-11-upload-relay-publication` @ `e08cbaf` — https://github.com/sathvikgajula/hybrid_messaging_system/pull/new/pqc/cor-11-upload-relay-publication  
+**Integration candidate (A):** `pqc/cor-11-upload-relay-publication` (push pending: destination digest + padded commit) — https://github.com/sathvikgajula/hybrid_messaging_system/pull/new/pqc/cor-11-upload-relay-publication  
 **Parallel candidates (not yet merged to main):**  
 - B foundations: `pqc/cor-foundations-acceptance` @ `097e836`  
-- D TLS: `pqc/cor-15-hybrid-tls` @ `a7a9db9`  
-- COR-05 rotation: `pqc/cor-05-pq-rotation` @ `11b4c61`  
+- D TLS: `pqc/cor-15-hybrid-tls` @ `a7a9db9` (+ harness hardening WIP)  
+- COR-05 rotation: `pqc/cor-05-pq-rotation` (outbox preserve WIP vs `11b4c61`)  
 
 **Remote:** `https://github.com/sathvikgajula/hybrid_messaging_system.git`  
 **Corrective milestone:** [Corrective PQ migration (COR)](https://github.com/sathvikgajula/hybrid_messaging_system/milestone/17) (#33–#53)  

@@ -10,6 +10,7 @@ import shutil
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -472,10 +473,12 @@ class Messenger:
             if status == "accepted":
                 # Already accepted by relay — cancel only stops local retry /
                 # finalization bookkeeping. Does not recall a delivered message.
+                snapshot = dict(entry)
                 self._clear_outbox(op_key)
                 try:
                     self._persist()
                 except Exception as e:
+                    box[op_key] = snapshot
                     return {
                         "ok": False,
                         "error": f"Cancel persist failed: {e}",
@@ -2529,6 +2532,9 @@ class Messenger:
 
         Does not ingest new source bytes. Uses the buffered plaintext head and
         exact pending ciphertext (nonce-safe identical retransmission).
+        Final padded chunks may have ``len(buf) < chunk_size``; padding is
+        reconstructed only for AEAD plaintext verification and is not counted
+        as source progress (``buf_consume`` remains the unpadded length).
         """
         tx = self._xftp_tx
         if not tx or tx.get("file_id") != file_id:
@@ -2541,15 +2547,28 @@ class Messenger:
         try:
             chunk_size = int(tx["chunk_size"])
             buf = tx.get("buf")
-            if not isinstance(buf, (bytes, bytearray)) or len(buf) < chunk_size:
+            pending = tx.get("pending_cipher") or {}
+            index = int(tx.get("index") or 0)
+            if index not in pending or not isinstance(buf, (bytes, bytearray)) or not buf:
                 return {
                     "ok": False,
-                    "error": "Commit-pending transfer missing buffered plaintext",
+                    "error": "Commit-pending transfer missing buffered plaintext or ciphertext",
                     "code": "unrecoverable",
                 }
-            plain = bytes(buf[:chunk_size])
+            if len(buf) > chunk_size:
+                return {
+                    "ok": False,
+                    "error": "Commit-pending buffer longer than chunk size",
+                    "code": "unrecoverable",
+                }
+            # Full chunks: buf == chunk_size. Final padded: buf < chunk_size.
+            source_len = len(buf)
+            if source_len < chunk_size:
+                plain = bytes(buf) + (b"\x00" * (chunk_size - source_len))
+            else:
+                plain = bytes(buf[:chunk_size])
             try:
-                self._xftp_put_plain(plain, buf_consume=chunk_size)
+                self._xftp_put_plain(plain, buf_consume=source_len)
             except _XftpPersistError as e:
                 return {
                     "ok": False,
@@ -3188,17 +3207,49 @@ class Messenger:
             fd = os.open(partial_path, flags, 0o600)
         return fd
 
-    def _xftp_dl_verify_partial(self, partial_path, expected_written, expected_sha_prefix=None):
-        """Stream-verify retained partial output; return (written, hasher)."""
+    def _xftp_dl_stream_sha256(self, path):
+        """Bounded-memory SHA-256 of a file; returns (size, hex digest)."""
         written = 0
         hasher = SHA256.new()
-        with open(partial_path, "rb") as f:
+        with open(path, "rb") as f:
             while True:
                 block = f.read(1024 * 1024)
                 if not block:
                     break
                 hasher.update(block)
                 written += len(block)
+        return written, hasher.hexdigest()
+
+    def _xftp_dl_verify_partial(self, partial_path, expected_written, expected_sha_prefix=None):
+        """Stream-verify retained partial output; return (written, hasher)."""
+        if int(expected_written) > 0:
+            if not isinstance(expected_sha_prefix, str) or len(expected_sha_prefix) != 64:
+                raise RuntimeError("Missing saved partial integrity digest")
+            try:
+                bytes.fromhex(expected_sha_prefix)
+            except ValueError as exc:
+                raise RuntimeError("Invalid saved partial integrity digest") from exc
+        written = 0
+        hasher = SHA256.new()
+        flags = os.O_RDONLY
+        # Prefer no-follow where available so verification opens the same inode.
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(partial_path, flags | nofollow)
+        try:
+            with os.fdopen(fd, "rb") as f:
+                fd = -1
+                while True:
+                    block = f.read(1024 * 1024)
+                    if not block:
+                        break
+                    hasher.update(block)
+                    written += len(block)
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         if written != int(expected_written):
             raise RuntimeError(
                 f"Partial download size mismatch ({written} != {expected_written})"
@@ -3208,6 +3259,63 @@ class Messenger:
         ):
             raise RuntimeError("Partial download content no longer matches saved digest")
         return written, hasher
+
+    def _xftp_dl_publish_destination(self, partial, path, expected_size, expected_sha256):
+        """Publish verified partial to destination without unsafe overwrite."""
+        parent = os.path.dirname(path) or "."
+        if os.path.lexists(path):
+            if os.path.islink(path):
+                raise RuntimeError("Destination path is a symlink")
+            # Do not clobber an unexpected existing file — choose a unique path.
+            path = self._unique_path(parent, os.path.basename(path))
+        try:
+            os.replace(partial, path)
+        except OSError as e:
+            if getattr(e, "errno", None) != errno.EXDEV:
+                raise
+            # Cross-filesystem: exclusive temp on the destination volume.
+            fd, tmp_dest = tempfile.mkstemp(
+                prefix=".sealed-final-", suffix=".tmp", dir=parent
+            )
+            try:
+                os.close(fd)
+                with open(partial, "rb") as src, open(tmp_dest, "wb") as dst:
+                    while True:
+                        block = src.read(1024 * 1024)
+                        if not block:
+                            break
+                        dst.write(block)
+                    dst.flush()
+                    os.fsync(dst.fileno())
+                size, digest = self._xftp_dl_stream_sha256(tmp_dest)
+                if size != int(expected_size) or not hmac.compare_digest(
+                    digest, expected_sha256
+                ):
+                    raise RuntimeError("Cross-filesystem finalization digest mismatch")
+                try:
+                    os.chmod(tmp_dest, 0o600)
+                except OSError:
+                    pass
+                # No-clobber publish: exclusive create then replace into place.
+                if os.path.lexists(path):
+                    path = self._unique_path(parent, os.path.basename(path))
+                os.replace(tmp_dest, path)
+                tmp_dest = None
+                try:
+                    os.unlink(partial)
+                except OSError:
+                    pass
+            finally:
+                if tmp_dest is not None:
+                    try:
+                        os.unlink(tmp_dest)
+                    except OSError:
+                        pass
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        return path
 
     def list_pending_downloads(self):
         """Operational download metadata only — never keys or access tokens."""
@@ -3386,15 +3494,42 @@ class Messenger:
                     "code": "unsafe_destination",
                 }
             if resume and rec.get("destination") == path and os.path.isfile(path):
-                # Completed destination already present — do not clobber.
-                if os.path.getsize(path) == int(parsed["size"]):
+                # Recovered completion requires size AND authenticated digest.
+                try:
+                    size, digest = self._xftp_dl_stream_sha256(path)
+                except OSError as e:
+                    return {
+                        "ok": False,
+                        "error": f"Cannot verify existing destination: {e}",
+                        "code": "destination_unreadable",
+                        "download_id": download_id,
+                        "recoverable": True,
+                    }
+                if size == int(parsed["size"]) and hmac.compare_digest(
+                    digest, parsed["sha256"]
+                ):
                     box.pop(download_id, None)
                     try:
                         self._xftp_dl_persist()
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        # Keep record until cleanup is durable.
+                        box[download_id] = rec
+                        return {
+                            "ok": False,
+                            "error": f"Verified complete but cleanup persist failed: {e}",
+                            "code": "persist_failed",
+                            "path": path,
+                            "already_complete": True,
+                        }
                     return {"ok": True, "path": path, "already_complete": True}
-            if not resume or rec.get("destination") != path:
+                # Same-size unrelated/corrupt file — preserve it; pick another path.
+                path = self._unique_path(parent, os.path.basename(path))
+                rec["destination"] = path
+                try:
+                    self._xftp_dl_persist()
+                except Exception:
+                    pass
+            elif not resume or rec.get("destination") != path:
                 path = self._unique_path(parent, os.path.basename(path))
                 rec["destination"] = path
         if int(parsed.get("expires") or 0) < int(time.time()):
@@ -3515,42 +3650,10 @@ class Messenger:
                 hasher.hexdigest(), parsed["sha256"]
             ):
                 raise RuntimeError("File failed integrity check")
-            # Final destination: refuse unexpected collision; support cross-device.
-            if os.path.lexists(path) and os.path.abspath(path) != os.path.abspath(partial):
-                path = self._unique_path(parent, os.path.basename(path))
-                rec["destination"] = path
-            try:
-                os.replace(partial, path)
-            except OSError as e:
-                if e.errno != errno.EXDEV:
-                    raise
-                # Cross-filesystem: copy then verify, then remove partial.
-                tmp_dest = path + ".sealed-final"
-                try:
-                    shutil.copyfile(partial, tmp_dest)
-                    with open(tmp_dest, "rb") as f:
-                        digest = SHA256.new()
-                        while True:
-                            block = f.read(1024 * 1024)
-                            if not block:
-                                break
-                            digest.update(block)
-                    if not hmac.compare_digest(digest.hexdigest(), parsed["sha256"]):
-                        raise RuntimeError("Cross-filesystem finalization digest mismatch")
-                    os.replace(tmp_dest, path)
-                    try:
-                        os.unlink(partial)
-                    except OSError:
-                        pass
-                finally:
-                    try:
-                        os.unlink(tmp_dest)
-                    except OSError:
-                        pass
-            try:
-                os.chmod(path, 0o600)
-            except OSError:
-                pass
+            path = self._xftp_dl_publish_destination(
+                partial, path, parsed["size"], parsed["sha256"]
+            )
+            rec["destination"] = path
             box.pop(download_id, None)
             try:
                 self._xftp_dl_persist()
