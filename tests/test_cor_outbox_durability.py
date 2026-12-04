@@ -1,4 +1,5 @@
 """Outgoing pending_outbox: durable-before-transmit and bounded admission."""
+import json
 import os
 import sys
 import tempfile
@@ -106,6 +107,30 @@ class TestOutboxDurability(unittest.TestCase):
         self.assertEqual(sealed_calls["n"], 1)
         self.assertNotIn("dm:chat:abc", self.m.state.get("pending_outbox") or {})
         self.assertEqual(post_calls["n"], 0)
+
+    def test_list_pending_hides_ciphertext(self):
+        payload = {"suite": "sealed-pq-v1", "ciphertext": "SECRET"}
+        self.assertTrue(self.m._remember_outbox("dm:x:1", "bobout", payload))
+        listed = self.m.list_pending_outbox()
+        self.assertEqual(listed["count"], 1)
+        self.assertNotIn("SECRET", json.dumps(listed))
+        self.assertNotIn("payload", listed["items"][0])
+
+    def test_retry_reuses_same_op_key_sealed(self):
+        sealed = {"suite": "sealed-pq-v1", "msg_nonce": "n1", "v": 1}
+        self.assertTrue(self.m._remember_outbox("dm:chat:op1", "bobout", sealed))
+        seen = {}
+
+        def fake_send(to_user, plaintext, scheme=None, *, op_key=None, sealed=None):
+            seen["op_key"] = op_key
+            seen["sealed"] = sealed
+            return {"ok": True, "nonce": "n1"}
+
+        with mock.patch.object(self.m, "_send_envelope", side_effect=fake_send):
+            out = self.m.retry_pending_outbox("dm:chat:op1")
+        self.assertTrue(out.get("ok"))
+        self.assertEqual(seen["op_key"], "dm:chat:op1")
+        self.assertEqual(seen["sealed"], sealed)
 
 
 if __name__ == "__main__":

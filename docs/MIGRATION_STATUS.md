@@ -1,13 +1,14 @@
 # Migration status
 
 **Last updated:** 2026-12-03  
-**Main:** `aea34f2` (PR [#60](https://github.com/sathvikgajula/hybrid_messaging_system/pull/60) session eval merged; COR-08 at `e5e9d78`)  
-**Active branch:** `pqc/cor-next-harness-outbox-tls`  
-**Prior integrate tip:** PR [#58](https://github.com/sathvikgajula/hybrid_messaging_system/pull/58) / `90ee85b`  
+**Main (verified):** `0af9bf1` (PR [#61](https://github.com/sathvikgajula/hybrid_messaging_system/pull/61) merged)  
+**Main CI:** `build-and-test` success on push `47238028322` for merge #61  
+**Active branch:** `pqc/cor-04-10-outbox-edu`  
+**Prior:** PR [#60](https://github.com/sathvikgajula/hybrid_messaging_system/pull/60) session eval; PR [#59](https://github.com/sathvikgajula/hybrid_messaging_system/pull/59) COR-08; PR [#58](https://github.com/sathvikgajula/hybrid_messaging_system/pull/58) integrate  
 
 **Remote:** `https://github.com/sathvikgajula/hybrid_messaging_system.git`  
 **Corrective milestone:** [Corrective PQ migration (COR)](https://github.com/sathvikgajula/hybrid_messaging_system/milestone/17) (#33–#53)  
-**GitHub CLI:** Prefer `env -u GH_TOKEN` + unsandboxed shell; if keyring invalid, continue local push and queue PR/issue sync.
+**GitHub CLI:** Prefer `env -u GH_TOKEN` + unsandboxed shell.
 
 ## Completion taxonomy (mandatory)
 
@@ -23,108 +24,47 @@
 | Deferred | Owner explicitly approved postponement |
 | **Complete** | All applicable acceptance criteria satisfied |
 
-An ADR is not an implementation. A merged PR / closed issue is not proof that milestone objectives are met.
+An ADR / experimental harness / green CI / closed issue alone is **not** Complete.
 
 ## Honest reassessment of M00–M15
 
-Prior docs marked M00–M15 “complete.” Reality:
-
 | Milestone | Honest status | Evidence / gap |
 |---|---|---|
-| M00–M02 | **Complete** (audit, classical remediations, library ADR) | PR #10 |
-| M03–M05 | **Complete** (crypto backend, envelope, identities, PQ auth) | PR #11/#13/#16/#17 |
-| M06–M07 | **Mostly complete** (bounds, GUI/CLI PQ) | COR-07 CLI PQ path integrated; COR-08 cutover on PR #59 |
-| M08 groups | **Partial** | Pairwise fan-out exists; security/scalability incomplete → COR-10 |
-| M09 XFTP | **Partial** | PQ file-key in envelope tested; full transfer/security incomplete → COR-11 |
-| M10 FS/PCS | **Designed only** | ADR/spike; not in message path → COR-12/#13 |
-| M11 voice media | **Partial** | PQ signaling; **no** PQ media → COR-14 |
-| M12 hybrid TLS | **Designed only** | ADR 0007; not verified deployed → COR-15 |
-| M13 security verify | **Partial** | Adversarial unit tests; fuzz/review incomplete → COR-18 |
-| M14 performance | **Partial** | Microbenchmarks only; no E2E app harness → COR-16/#17 |
-| M15 release | **Partial** | Docs/runbook; account migration + packaging incomplete → COR-06/#19/#20 |
+| M00–M02 | **Complete** | PR #10 |
+| M03–M05 | **Complete** | PR #11/#13/#16/#17 |
+| M06–M07 | **Mostly complete** | COR-07/08 on main; CLI soak / parity still open |
+| M08 groups | **Partial** | Epochs + membership pending; content fan-out durability expanding → COR-10 |
+| M09 XFTP | **Partial** | v2 AAD; persistent restart-resume incomplete → COR-11 |
+| M10 FS/PCS | **Designed + feasibility** | Not operational → COR-12/#13 (AGPL + review blockers) |
+| M11 voice media | **Partial** | PQ signaling; DTLS-SRTP media → COR-14 |
+| M12 hybrid TLS | **Inventory only** | App negotiation unverified → COR-15 |
+| M13–M15 | **Partial** | COR-18–20 |
 
-**Do not claim “migration complete” or production-ready PQ while COR-12–15 and COR-16–20 remain unmet (COR-08 complete on main).**
+**Do not claim migration complete or production-ready PQ while COR-12–15 and COR-16–20 remain unmet.**
 
 ## Corrective work (COR → GitHub)
 
 | COR | Issue | Status | Notes |
 |---|---|---|---|
-| COR-00 | #33 | in_progress | This status + traceability (PR #54) |
-| COR-01 | #34 | in_progress | Strict JSON + type checks; HTTP/WS ingress |
-| COR-02 | #35 | in_progress | Relay rejects PQ↔classical send mismatch |
-| COR-03 | #36 | in_progress | Separate `MESSAGE_MAX_AGE` from `AUTH_WINDOW` |
-| COR-04 | #37 | in_progress | Store-before-WS + atomic accept + status-gated ack + inbox page (harden) |
-| COR-05 | #38 | in_progress | `confirm_key` pins reviewed bundle (no re-fetch) |
-| COR-06 | #39 | in_progress | Persist-pending PQ keys before remote migrate (GUI/CLI harden) |
-| COR-07 | #40 | in_progress | Networked CLI uses `pq_client`; ack gating aligned |
-| COR-08 | #41 | **Complete** | Merged PR #59 (`e5e9d78`); messaging cutover + tests + CI |
-| COR-09 | #42 | in_progress | Session-cached PBKDF2 for routine `_persist` |
-| COR-10 | #43 | in_progress | Epoch + durable pending membership fan-out / retry |
-| COR-11 | #44 | in_progress | AAD + client ciphertext retain + `xftp_suite` v2 + 429 retry |
-| COR-12–13 | #45–#46 | designed + feasibility | Eval in `docs/SESSION_LIBRARY_EVAL.md`; isolated harness; **not** operational |
-| COR-14 | #47 | blocked/design | No PQ media path |
-| COR-15 | #48 | designed | Staging/prod activation pending |
-| COR-16–20 | #49–#53 | pending | E2E benches, hardening, release |
-
-## Integration checkpoint (branch `pqc/premerge-harden-54-57`)
-
-Base: `ad6e472` + P0/P1 corrections below. Full pytest: **179 passed**. Smoke: [`docs/SMOKE_BENCH_CHECKPOINT.md`](SMOKE_BENCH_CHECKPOINT.md).
-
-### Checkpoint findings disposition
-
-| Finding | Status |
-|---|---|
-| Relay-supplied fingerprint trusted (CLI/migrate) | **Corrected** — `validate_relay_identity_response`; local derivation only |
-| Reject-cache poisoning / seen-before-auth | **Corrected** — content-digest rejects; seen only after open |
-| `_send_envelope` treated local WS send as accept | **Corrected** — HTTP `/send` durable accept |
-| Overlapping inbox drains / account switch | **Corrected** — single-flight lock + `_session_gen` |
-| WS auth checked only before `receive` | **Corrected** — recheck after frame + before deliver |
-| Global rate timestamp cap on new buckets only | **Corrected** — running total on every insert |
-| Idempotent retry blocked at replay/inbox saturation | **Corrected** — lookup prior accept first |
-| `fetch_messages(consume=True)` wiped inbox | **Corrected** — deletes returned page ids only |
-| Legacy `created_at=0` silent expiry | **Policy** — never expire; optional `stamp_unknown_created_at` |
-| Stale reinvite cleared `left` | **Corrected** — require newer membership epoch |
-| Group XFTP missing epoch bind | **Corrected** |
-| XFTP push retry after exhausted put | **Corrected** — safe abort; fresh transfer required |
-| Persist fail left chat mutated / duplicate on redelivery | **Corrected** — snapshot rollback before ack |
-| HTTP send regenerated envelope after lost response | **Corrected** — sealed `pending_outbox` / op_key retry |
-| Group restart without real keyfile | **Corrected** — encrypted reload + retry test |
-| Smoke metric overclaim | **Corrected** — honest labels + warm persist sample |
-| COR-08 / COR-12–20 | **Still open** (mandatory for final acceptance) |
-| COR-10 scale / COR-11 restart-resume / COR-16 full benches | **Still open** (nonblocking for this integrate) |
-
-**Tests (COR-08 follow-up, local):** `.venv-pqc/bin/python -m pytest tests/ -q --tb=line` → **200 passed**.
-
-### COR-08 cutover (PR #59 follow-up)
-
-| Control | Production default | Educational override |
-|---|---|---|
-| New account suite | `sealed-pq-v1` | `SEALED_ALLOW_CLASSICAL_SIGNUP=1` (+ optional `SEALED_DEFAULT_SUITE=rsa`) |
-| HTTP `/register` classical | rejected | `SEALED_ALLOW_CLASSICAL_REGISTER=1` |
-| Classical↔classical send (HTTP/WS) | **403 migrate-required** | Both `SEALED_EDUCATIONAL_RELAY=1` and `SEALED_ALLOW_CLASSICAL_MESSAGING=1` |
-| Mixed-suite send | rejected (COR-02) | n/a |
-| Classical migrate / inbox / historical open | allowed | n/a |
-
-Signup/register allows do **not** authorize ordinary messaging. Deploy scripts (`deploy/run-relay.sh`, compose) do not set classical allows.
-
-### Pending outbox limitations (track under COR-04 / COR-10 / COR-16/17)
-
-- Persist-fail before network submit still needs durable-before-transmit audit.
-- FIFO eviction of unresolved ops is unacceptable; prefer bounded admission + explicit cancel/recover.
-- Manual retry must reuse the original accepted/ambiguous operation id.
-- Group fan-out partial failure + pending envelopes across migrate/key rotation.
-- Whole-state snapshot / encrypted persistence cost under growth (bench with COR-16).
-
-## Requirements traceability (summary)
-
-See [`docs/REQUIREMENTS_TRACEABILITY.md`](REQUIREMENTS_TRACEABILITY.md).
+| COR-00 | #33 | in_progress | Status/traceability refresh |
+| COR-01–03 | #34–#36 | in_progress | Acceptance evidence still expanding |
+| COR-04 | #37 | in_progress | Outbox persist-before-send + admission; recovery APIs landing |
+| COR-05–07 | #38–#40 | in_progress | PQ rotation lifecycle / CLI parity incomplete |
+| COR-08 | #41 | **Complete** | PR #59; educational dual-flag + startup isolation hardening |
+| COR-09 | #42 | in_progress | Warm persist; state-growth benches pending |
+| COR-10 | #43 | in_progress | Group content partial fan-out tracking |
+| COR-11 | #44 | in_progress | Persistent XFTP resume incomplete |
+| COR-12–13 | #45–#46 | blocked/design | Licensing package; no operational FS/PCS |
+| COR-14 | #47 | blocked/design | No PQ media |
+| COR-15 | #48 | designed | TLS probe inventory; negotiation unverified |
+| COR-16–20 | #49–#53 | pending | E2E benches, capacity, release |
 
 ## Exact next action
 
-1. Land harness corrections + outbox admission + educational dual-flag + TLS probe (this branch).
-2. Owner: AGPL decision (`docs/LICENSING_DECISION_PACKAGE.md`); COR-12/13 stay open.
-3. Independently: COR-15 staging handshake, COR-10 groups, COR-11 XFTP resume, COR-16 benches.
+1. Finish durable outbox/group recovery + educational isolation (this branch) → CI → merge when green.
+2. COR-11 persistent XFTP resume; COR-15 isolated PQ-capable Python + staging handshake.
+3. Owner: license file + AGPL decision (`docs/LICENSING_DECISION_PACKAGE.md`).
 
 ## Agent note
 
-Use unsandboxed `env -u GH_TOKEN gh …` when keyring credentials are valid.
+Use unsandboxed `env -u GH_TOKEN gh …` when keyring credentials are valid. Avoid auto-closing keywords on research PRs for #45/#46.

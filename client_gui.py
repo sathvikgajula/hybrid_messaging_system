@@ -120,6 +120,7 @@ def _empty_state():
 
 
 MAX_PENDING_OUTBOX = 64
+MAX_PENDING_OUTBOX_BYTES = 16 * 1024 * 1024  # sealed JSON payload budget
 
 
 def _size_label(n):
@@ -237,23 +238,47 @@ class Messenger:
             self.state[bucket] = items[-MAX_SEEN:]
         return False
 
+    def _outbox_payload_bytes(self, payload):
+        try:
+            return len(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode())
+        except (TypeError, ValueError):
+            return 0
+
+    def _outbox_total_bytes(self, box=None):
+        box = box if box is not None else (self.state.get("pending_outbox") or {})
+        total = 0
+        for entry in box.values():
+            if isinstance(entry, dict):
+                total += int(entry.get("nbytes") or 0)
+        return total
+
     def _remember_outbox(self, op_key, recipient, payload):
         """Record a sealed outgoing envelope for durable retry.
 
         Returns True on success. Never silently evicts unresolved ops to make
         room — at capacity, refuse admission of a *new* key (updates to an
         existing op_key are always allowed so retries keep the same ciphertext).
+        Bounded by entry count and sealed payload bytes.
         """
         if not op_key or not isinstance(payload, dict):
             return False
         box = self.state.setdefault("pending_outbox", {})
+        nbytes = self._outbox_payload_bytes(payload)
+        prior = box.get(op_key) if isinstance(box.get(op_key), dict) else None
+        prior_n = int(prior.get("nbytes") or 0) if prior else 0
         if op_key not in box and len(box) >= MAX_PENDING_OUTBOX:
+            return False
+        projected = self._outbox_total_bytes(box) - prior_n + nbytes
+        if projected > MAX_PENDING_OUTBOX_BYTES and op_key not in box:
+            return False
+        if projected > MAX_PENDING_OUTBOX_BYTES and op_key in box and nbytes > prior_n:
             return False
         box[op_key] = {
             "recipient": recipient,
             "payload": payload,
             "ts": int(time.time()),
             "status": "pending",
+            "nbytes": nbytes,
         }
         return True
 
@@ -261,6 +286,80 @@ class Messenger:
         if not op_key:
             return
         (self.state.get("pending_outbox") or {}).pop(op_key, None)
+
+    def list_pending_outbox(self):
+        """Summaries only — never return sealed ciphertext to the WebView."""
+        box = self.state.get("pending_outbox") or {}
+        items = []
+        for op_key, entry in box.items():
+            if not isinstance(entry, dict):
+                continue
+            items.append(
+                {
+                    "op_key": op_key,
+                    "recipient": entry.get("recipient"),
+                    "status": entry.get("status") or "pending",
+                    "ts": entry.get("ts"),
+                    "nbytes": int(entry.get("nbytes") or 0),
+                }
+            )
+        return {
+            "ok": True,
+            "count": len(items),
+            "bytes": self._outbox_total_bytes(box),
+            "limit_count": MAX_PENDING_OUTBOX,
+            "limit_bytes": MAX_PENDING_OUTBOX_BYTES,
+            "items": items,
+        }
+
+    def cancel_pending_outbox(self, op_key):
+        if not op_key:
+            return {"ok": False, "error": "Missing op_key"}
+        with self.lock:
+            if op_key not in (self.state.get("pending_outbox") or {}):
+                return {"ok": False, "error": "Unknown pending operation"}
+            self._clear_outbox(op_key)
+            try:
+                self._persist()
+            except Exception as e:
+                return {"ok": False, "error": f"Cancel persist failed: {e}"}
+        return {"ok": True, "cancelled": op_key}
+
+    def retry_pending_outbox(self, op_key=None):
+        """Retransmit sealed ciphertext for one or all pending ops (same op_key)."""
+        box = dict(self.state.get("pending_outbox") or {})
+        if op_key:
+            keys = [op_key] if op_key in box else []
+        else:
+            keys = list(box.keys())
+        if not keys:
+            return {"ok": True, "retried": 0}
+        retried = 0
+        errors = []
+        for key in keys:
+            entry = (self.state.get("pending_outbox") or {}).get(key)
+            if not isinstance(entry, dict):
+                continue
+            recipient = entry.get("recipient")
+            sealed = entry.get("payload")
+            if not recipient or not isinstance(sealed, dict):
+                errors.append(f"{key}: corrupt pending entry")
+                continue
+            result = self._send_envelope(
+                recipient,
+                "",  # unused when sealed provided
+                self._suite_label(),
+                op_key=key,
+                sealed=sealed,
+            )
+            retried += 1
+            if not result.get("ok"):
+                errors.append(f"{key}: {result.get('error')}")
+        out = {"ok": not errors, "retried": retried}
+        if errors:
+            out["error"] = "; ".join(errors[:5])
+            out["code"] = "partial"
+        return out
 
     def _mark_seen(self, nonce):
         # Legacy helper — prefer _mark_processed with sender-scoped keys.
@@ -985,7 +1084,8 @@ class Messenger:
                             "error": (
                                 "Outgoing pending capacity reached; "
                                 "resolve or cancel existing operations "
-                                f"(limit {MAX_PENDING_OUTBOX})."
+                                f"(limit {MAX_PENDING_OUTBOX} entries / "
+                                f"{MAX_PENDING_OUTBOX_BYTES} sealed bytes)."
                             ),
                             "code": "outbox_full",
                         }
@@ -1094,15 +1194,40 @@ class Messenger:
             membership_epoch=epoch,
         )
         send_id = get_random_bytes(8).hex()
-        for member in members:
+        done = []
+        pending = list(members)
+        while pending:
+            member = pending[0]
             op_key = f"gmsg:{chat_id}:{send_id}:{member}"
             result = self._send_envelope(member, packed, scheme, op_key=op_key)
             if not result.get("ok"):
-                return {"ok": False, "error": f"Could not reach @{member}: {result.get('error')}", "code": result.get("code")}
+                # Preserve accepted recipients; remaining stay retryable under send_id.
+                self.state.setdefault("pending_group_ops", {})[send_id] = {
+                    "op_id": send_id,
+                    "chat_id": chat_id,
+                    "kind": "message",
+                    "epoch": epoch,
+                    "packed": packed,
+                    "preview": text,
+                    "pending": list(pending),
+                    "done": list(done),
+                }
+                self._persist()
+                return {
+                    "ok": False,
+                    "error": f"Could not reach @{member}: {result.get('error')}",
+                    "code": result.get("code") or "partial",
+                    "op_id": send_id,
+                    "pending": list(pending),
+                    "done": list(done),
+                }
+            done.append(member)
+            pending = pending[1:]
+        self.state.get("pending_group_ops", {}).pop(send_id, None)
         self._append_local(chat_id, self.username, text, scheme)
         self._persist()
         self._emit({"type": "ready"})
-        return {"ok": True}
+        return {"ok": True, "op_id": send_id}
 
     def send_file(self, name, data_b64, mime="", scheme="rsa"):
         if not self.username:
@@ -1122,10 +1247,12 @@ class Messenger:
         chat = self.state["chats"][chat_id]
         extra = {"file": {k: fields[k] for k in ("name", "mime", "size", "sha256")}}
         preview = f"📎 {fields['name']} ({_size_label(fields['size'])})"
+        send_id = get_random_bytes(8).hex()
         if chat["type"] == "dm":
             other = [m for m in chat["members"] if m != self.username][0]
             packed = protocol.pack_file(name, data, mime)
-            result = self._send_envelope(other, packed, scheme)
+            op_key = f"file:{chat_id}:{send_id}:{other}"
+            result = self._send_envelope(other, packed, scheme, op_key=op_key)
             if not result.get("ok"):
                 return result
         else:
@@ -1141,10 +1268,33 @@ class Messenger:
                 file={"name": name, "data": data, "mime": mime},
                 membership_epoch=int(chat.get("membership_epoch") or 1),
             )
-            for member in members:
-                result = self._send_envelope(member, packed, scheme)
+            done = []
+            pending = list(members)
+            while pending:
+                member = pending[0]
+                op_key = f"file:{chat_id}:{send_id}:{member}"
+                result = self._send_envelope(member, packed, scheme, op_key=op_key)
                 if not result.get("ok"):
-                    return {"ok": False, "error": f"Could not reach @{member}: {result.get('error')}"}
+                    self.state.setdefault("pending_group_ops", {})[send_id] = {
+                        "op_id": send_id,
+                        "chat_id": chat_id,
+                        "kind": "file",
+                        "epoch": int(chat.get("membership_epoch") or 1),
+                        "packed": packed,
+                        "pending": list(pending),
+                        "done": list(done),
+                        "sha256": fields["sha256"],
+                    }
+                    self._persist()
+                    return {
+                        "ok": False,
+                        "error": f"Could not reach @{member}: {result.get('error')}",
+                        "code": result.get("code") or "partial",
+                        "op_id": send_id,
+                    }
+                done.append(member)
+                pending = pending[1:]
+            self.state.get("pending_group_ops", {}).pop(send_id, None)
         self._store_blob(fields["sha256"], data)
         self._append_local(chat_id, self.username, preview, scheme, extra)
         self._persist()
@@ -1348,10 +1498,14 @@ class Messenger:
             chat = self.state["chats"][tx["chat_id"]]
             extra = {"xftp": dict(offer)}
             preview = f"📦 {offer['name']} ({_size_label(offer['size'])}) · large file"
+            offer_id = get_random_bytes(8).hex()
             if chat["type"] == "dm":
                 other = [m for m in chat["members"] if m != self.username][0]
                 packed = protocol.pack_xftp(offer)
-                result = self._send_envelope(other, packed, self._suite_label())
+                op_key = f"xftp:{tx['chat_id']}:{offer_id}:{other}"
+                result = self._send_envelope(
+                    other, packed, self._suite_label(), op_key=op_key
+                )
                 if not result.get("ok"):
                     return result
             else:
@@ -1364,10 +1518,36 @@ class Messenger:
                     xftp=offer,
                     membership_epoch=int(chat.get("membership_epoch") or 1),
                 )
-                for member in [m for m in chat["members"] if m != self.username]:
-                    result = self._send_envelope(member, packed, self._suite_label())
+                members = [m for m in chat["members"] if m != self.username]
+                pending = list(members)
+                done = []
+                while pending:
+                    member = pending[0]
+                    op_key = f"xftp:{tx['chat_id']}:{offer_id}:{member}"
+                    result = self._send_envelope(
+                        member, packed, self._suite_label(), op_key=op_key
+                    )
                     if not result.get("ok"):
-                        return {"ok": False, "error": f"Could not reach @{member}: {result.get('error')}"}
+                        self.state.setdefault("pending_group_ops", {})[offer_id] = {
+                            "op_id": offer_id,
+                            "chat_id": tx["chat_id"],
+                            "kind": "xftp",
+                            "epoch": int(chat.get("membership_epoch") or 1),
+                            "packed": packed,
+                            "pending": list(pending),
+                            "done": list(done),
+                            "file_id": offer["file_id"],
+                        }
+                        self._persist()
+                        return {
+                            "ok": False,
+                            "error": f"Could not reach @{member}: {result.get('error')}",
+                            "code": result.get("code") or "partial",
+                            "op_id": offer_id,
+                        }
+                    done.append(member)
+                    pending = pending[1:]
+                self.state.get("pending_group_ops", {}).pop(offer_id, None)
             published = True
             self._append_local(tx["chat_id"], self.username, preview, self._suite_label(), extra)
             self._persist()
@@ -2096,6 +2276,64 @@ class Messenger:
         op["pending"] = []
         return None
 
+    def retry_pending_group_ops(self, op_id=None):
+        """Retry remaining recipients for a partial group content fan-out."""
+        ops_map = self.state.get("pending_group_ops") or {}
+        if op_id:
+            ops = [ops_map[op_id]] if op_id in ops_map else []
+        else:
+            ops = list(ops_map.values())
+        if not ops:
+            return {"ok": True, "retried": 0}
+        retried = 0
+        errors = []
+        for op in ops:
+            chat_id = op.get("chat_id")
+            chat = (self.state.get("chats") or {}).get(chat_id)
+            if not chat:
+                errors.append(f"{op.get('op_id')}: missing chat")
+                continue
+            packed = op.get("packed")
+            if not isinstance(packed, str) or not packed:
+                errors.append(f"{op.get('op_id')}: missing packed payload")
+                continue
+            kind = op.get("kind") or "message"
+            prefix = {"message": "gmsg", "file": "file", "xftp": "xftp"}.get(kind, "gmsg")
+            pending = list(op.get("pending") or [])
+            done = list(op.get("done") or [])
+            send_id = op.get("op_id")
+            while pending:
+                member = pending[0]
+                op_key = f"{prefix}:{chat_id}:{send_id}:{member}"
+                result = self._send_envelope(
+                    member, packed, self._suite_label(), op_key=op_key
+                )
+                retried += 1
+                if not result.get("ok"):
+                    op["pending"] = list(pending)
+                    op["done"] = list(done)
+                    self._persist()
+                    errors.append(f"@{member}: {result.get('error')}")
+                    break
+                done.append(member)
+                pending = pending[1:]
+            else:
+                self.state.get("pending_group_ops", {}).pop(send_id, None)
+                if kind == "message" and op.get("preview"):
+                    self._append_local(
+                        chat_id, self.username, op["preview"], self._suite_label()
+                    )
+                self._persist()
+                self._emit({"type": "ready"})
+                continue
+            op["pending"] = list(pending)
+            op["done"] = list(done)
+        out = {"ok": not errors, "retried": retried}
+        if errors:
+            out["error"] = "; ".join(errors[:5])
+            out["code"] = "partial"
+        return out
+
     def retry_pending_membership(self, op_id=None):
         """Retry durable membership fan-out after partial failure (COR-10)."""
         pending_map = self.state.get("pending_membership") or {}
@@ -2681,6 +2919,21 @@ class JsBridge:
 
     def migrate_to_pq(self, confirm_token=""):
         return self.m.migrate_to_pq(confirm_token)
+
+    def list_pending_outbox(self):
+        return self.m.list_pending_outbox()
+
+    def retry_pending_outbox(self, op_key=None):
+        return self.m.retry_pending_outbox(op_key)
+
+    def cancel_pending_outbox(self, op_key):
+        return self.m.cancel_pending_outbox(op_key)
+
+    def retry_pending_group_ops(self, op_id=None):
+        return self.m.retry_pending_group_ops(op_id)
+
+    def retry_pending_membership(self, op_id=None):
+        return self.m.retry_pending_membership(op_id)
 
 
 def run_gui():

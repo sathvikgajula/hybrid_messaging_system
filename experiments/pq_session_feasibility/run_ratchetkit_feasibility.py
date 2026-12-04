@@ -18,7 +18,8 @@ import time
 from importlib.metadata import PackageNotFoundError, version
 
 
-PAYLOAD_32 = b"payload-32-bytes-padding!!!!!!"  # exactly 32 bytes
+PAYLOAD_32 = b"x" * 32
+assert len(PAYLOAD_32) == 32
 
 
 def _fail(msg: str) -> int:
@@ -105,24 +106,30 @@ def main() -> int:
         )
         init_wire.append(len(initial.to_bytes()) + len(first.to_bytes()))
 
-        # OPK reuse must fail closed for a second accept with the same OPK
-        # material when the library enforces one-time use at accept time.
-        # (Relay atomic OPK consumption is NOT tested here.)
+        # OPK one-time reuse: only count as demonstrated if a *documented*
+        # ratchet error is raised. Unrelated exceptions must not pass the claim.
+        # Relay-atomic OPK consumption is NOT tested here (Sealed responsibility).
+        from ratchetkit.errors import InvalidKey, InvalidMessage, RatchetError
+
         alice2, initial2 = suite.initiate(IdentityKeyPair.generate(suite), bundle)
         first2 = alice2.encrypt(b"second-attempt")
         try:
             suite.accept(bob_id, spk, initial2, first2, our_one_time_prekey=opk)
-            # Some Double-Ratchet KEM designs may still accept last-resort SPK
-            # without OPK; if OPK is accepted twice, that is a harness failure
-            # for the "OPK one-time" functional claim — record as not established.
-            opk_reuse_ok = False
-        except Exception:
-            opk_reuse_ok = True
-        if opk_reuse_ok:
-            adversarial.append("one_time_prekey_local_reuse_rejected")
+        except (InvalidKey, InvalidMessage, DuplicateMessage) as e:
+            adversarial.append(
+                f"one_time_prekey_local_reuse_rejected:{type(e).__name__}"
+            )
+        except RatchetError as e:
+            # Broader library error — record type, still not a Sealed relay claim.
+            adversarial.append(
+                f"one_time_prekey_local_reuse_rejected:{type(e).__name__}"
+            )
+        except Exception as e:
+            return _fail(
+                "OPK reuse raised unexpected non-ratchet exception "
+                f"{type(e).__name__}: {e}"
+            )
         else:
-            # Do not claim OPK one-time; leave in not_established (already listed
-            # for relay; add local if missing).
             if "one_time_prekey_local_reuse_rejected" not in not_established:
                 not_established.append("one_time_prekey_local_reuse_rejected")
 
