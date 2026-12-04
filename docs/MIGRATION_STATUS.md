@@ -2,7 +2,7 @@
 
 **Last updated:** 2026-12-04  
 **Main (verified):** `6b364f5` (PR [#65](https://github.com/sathvikgajula/hybrid_messaging_system/pull/65) atomic XFTP progress / rebind / group-child auth)  
-**Foundations branch:** `pqc/cor-foundations-acceptance` (from main `6b364f5`) — COR-00/01/02/03/06/07/09 verification + full strict-JSON ingress + live CLI process evidence  
+**Foundations branch:** `pqc/cor-foundations-acceptance` @ `24ec0aa` (from main `6b364f5`) — COR-00/01/02/03/06/07/09 verification + full strict-JSON ingress + live CLI process evidence  
 **Other active:** `pqc/cor-11-upload-relay-publication` (XFTP; separate workstream)  
 
 **Remote:** `https://github.com/sathvikgajula/hybrid_messaging_system.git`  

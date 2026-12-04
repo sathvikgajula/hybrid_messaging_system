@@ -1,10 +1,10 @@
 # Requirements traceability (corrective)
 
 Maps original / corrective requirements to verified source state on
-`pqc/cor-foundations-acceptance` (branched from main `6b364f5`).
+`pqc/cor-foundations-acceptance` @ `24ec0aa` (branched from main `6b364f5`).
 Status uses the taxonomy in `MIGRATION_STATUS.md`.
 
-Foundations verification run (this checkout):  
+Foundations verification run (`24ec0aa`):  
 `.venv-pqc/bin/python -m pytest tests/test_cor_offline_and_suite.py tests/test_cor_migrate_pq.py tests/test_cor_migrate_recover.py tests/test_cor_cli_pq.py tests/test_cor_cli_live_relay.py tests/test_cor_persist_session.py tests/test_cor_08_pq_cutover.py` → **49 passed** (6 subtests).
 
 | Requirement | Milestone | Implementation | Sources | Tests | Evidence | Gap | Issue | Status |
