@@ -1049,6 +1049,171 @@ class Messenger:
             "backup": backup,
         }
 
+    def rotate_pq_identity(self, confirm_token="", scope="both"):
+        """Authenticated PQ→PQ rotation of signing and/or KEM keys (COR-05)."""
+        import pq_rotate
+
+        if not (self.username and self.keys and self.passphrase):
+            return {"ok": False, "error": "Not signed in"}
+        if not pq_client.is_pq_keys(self.keys):
+            return {
+                "ok": False,
+                "error": "PQ identity required; migrate classical accounts first",
+                "code": "migrate_required",
+            }
+        pending = pq_rotate.pending_from_state(self.state)
+        if pending and confirm_token != "ROTATE" and confirm_token != "RETRY":
+            # Allow finalize/retry of durable pending without re-confirming mint.
+            confirm_token = "RETRY"
+        if confirm_token not in ("ROTATE", "RETRY"):
+            return {
+                "ok": False,
+                "error": (
+                    "Confirm by passing ROTATE. Contacts must re-verify your new "
+                    "PQ fingerprint. Lost ML-DSA keys cannot be rotated."
+                ),
+                "code": "confirm",
+            }
+
+        def persist():
+            self._persist()
+
+        # Resolve current relay identity_version for stale rejection binding.
+        _pubs, remote_fp, remote_ver, fetch_err = pq_rotate.fetch_remote_identity(
+            SERVER, self.username
+        )
+        if pending:
+            target = pending.get("target_fingerprint")
+            if remote_fp and target and protocol.fingerprint_equal(remote_fp, target):
+                return self._finalize_pending_rotation(
+                    server_fp=remote_fp,
+                    note="Rotation already applied on relay; finalized pending keys",
+                )
+
+        with self.lock:
+            new_keys, pq_fp, pending = pq_rotate.ensure_pending(
+                username=self.username,
+                current_keys=self.keys,
+                state=self.state,
+                persist=persist,
+                scope=scope,
+                expected_identity_version=remote_ver,
+            )
+        expected_ver = pending.get("expected_identity_version")
+        if expected_ver is None:
+            if remote_ver is None:
+                return {
+                    "ok": False,
+                    "error": fetch_err or "Could not read identity_version for rotation",
+                    "code": "pending",
+                }
+            pending["expected_identity_version"] = int(remote_ver)
+            expected_ver = int(remote_ver)
+            self._persist()
+
+        # Response-loss: remote already shows pending target.
+        if remote_fp and protocol.fingerprint_equal(remote_fp, pq_fp):
+            return self._finalize_pending_rotation(
+                server_fp=remote_fp,
+                note="Rotation already applied on relay; finalized pending keys",
+            )
+
+        status, data, detail = pq_rotate.run_rotate_http(
+            server_url=SERVER,
+            username=self.username,
+            old_keys=self.keys,
+            new_keys=new_keys,
+            scope=pending.get("scope") or scope,
+            expected_identity_version=int(expected_ver),
+        )
+        if status == "ok":
+            return self._finalize_pending_rotation(
+                server_fp=(data or {}).get("fingerprint"),
+                note=(data or {}).get("note"),
+            )
+        if status in ("stale", "conflict", "error", "already"):
+            ok, reason = pq_rotate.verify_remote_matches_pending(
+                server_url=SERVER,
+                username=self.username,
+                expected_fp=pq_fp,
+            )
+            if ok:
+                return self._finalize_pending_rotation(
+                    server_fp=None,
+                    note=detail or "Rotation recovered after relay response loss",
+                )
+            if status == "stale":
+                return {"ok": False, "error": detail, "code": "stale"}
+            if status == "conflict":
+                return {"ok": False, "error": detail, "code": "conflict"}
+            return {"ok": False, "error": detail or reason, "code": "pending"}
+        if status == "offline":
+            return {
+                "ok": False,
+                "error": f"Relay offline ({detail}); pending rotation keys retained for retry",
+                "code": "pending",
+            }
+        return {"ok": False, "error": detail, "code": "pending"}
+
+    def _finalize_pending_rotation(self, server_fp=None, note=None):
+        import pq_rotate
+
+        pending = pq_rotate.pending_from_state(self.state) or {}
+        raw_keys = pending.get("pq_keys")
+        if not raw_keys:
+            return {"ok": False, "error": "No pending rotation"}
+        new_keys = pq_rotate.load_pending_keys(pending)
+        expected = pending.get("target_fingerprint")
+        local_fp = pq_client.own_fingerprint(new_keys)
+        if expected and local_fp != expected:
+            return {
+                "ok": False,
+                "error": "Pending PQ keys do not match stored target fingerprint",
+                "code": "mismatch",
+            }
+        ok, reason = pq_rotate.verify_remote_matches_pending(
+            server_url=SERVER,
+            username=self.username,
+            expected_fp=expected or local_fp,
+            response_fp=server_fp,
+        )
+        if not ok:
+            return {"ok": False, "error": reason, "code": "mismatch"}
+        path = _key_path(self.username)
+        try:
+            if self.ws:
+                self.ws.close()
+        except Exception:
+            pass
+        self.online = False
+        pq_rotate.finalize_keyfile(
+            path=path,
+            username=self.username,
+            pq_keys=new_keys,
+            passphrase=self.passphrase,
+            state=self.state,
+            session=None,
+        )
+        with self.lock:
+            self.keys = new_keys
+            self._key_session = None
+            self.state.pop("pending_rotation", None)
+            self.state.pop("pending_outbox", None)
+            self._persist()
+        err = self._connect_ws()
+        if err:
+            self._emit({"type": "error", "error": err})
+        self._emit({"type": "ready"})
+        return {
+            "ok": True,
+            "username": self.username,
+            "fingerprint": expected or local_fp,
+            "suite": pq_client.SUITE_PQ,
+            "scope": pending.get("scope") or "both",
+            "note": note,
+            "reverify": True,
+        }
+
     def _refresh_ice(self):
         if not (self.username and self.keys):
             self.ice_servers = []
@@ -4843,6 +5008,9 @@ class JsBridge:
 
     def migrate_to_pq(self, confirm_token=""):
         return self.m.migrate_to_pq(confirm_token)
+
+    def rotate_pq_identity(self, confirm_token="", scope="both"):
+        return self.m.rotate_pq_identity(confirm_token, scope=scope)
 
     def list_pending_outbox(self):
         return self.m.list_pending_outbox()

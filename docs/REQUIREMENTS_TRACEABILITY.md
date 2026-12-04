@@ -6,7 +6,7 @@ Maps original / corrective requirements to verified source state at main `78e779
 |---|---|---|---|---|---|---|---|---|
 | ML-KEM-768 / ML-DSA-65 backend | M03 | pyca cryptography backend | `crypto_backend/` | `test_crypto_backend*` | CI + unit | — | — | Complete |
 | sealed-pq-v1 envelope | M04 | seal/open/verify | `pq_envelope.py` | `test_pq_envelope` | unit | Strict ingress residual | #34 | Partial→fixing |
-| PQ identities | M05 | dual SIG/KEM bundles | `pq_identity.py` | `test_pq_identity` | unit | Rotation/migration | #38/#39 | Partial |
+| PQ identities | M05 | dual SIG/KEM bundles | `pq_identity.py` | `test_pq_identity` | unit | Contact notify UX | #38/#39 | Partial (rotation Implemented+Tested) |
 | PQ relay auth | M05-02 | ML-DSA auth | `pq_auth.py`, `server.py` | `test_pq_auth`, `test_pq_relay` | unit | Durable replay | #37 | Partial |
 | GUI PQ messaging | M07 | GUI uses `pq_client` | `client_gui.py`, `pq_client.py` | `test_pq_client` | unit/integ | Persistence cost | #42 | Partial |
 | Networked CLI PQ | M07 | — | `client_app.py` still RSA | — | source review | Full CLI PQ | #40 | Incomplete |
@@ -14,7 +14,7 @@ Maps original / corrective requirements to verified source state at main `78e779
 | Offline open | COR-03 | `MESSAGE_MAX_AGE` | `pq_envelope.open_envelope` | `test_cor_*` | regression | Ack/retention DB | #36/#37 | Implemented (branch) |
 | Strict parse | COR-01 | `strict_json_loads` | `protocol.py`, `/send`, WS | `test_cor_*` | regression | All endpoints | #34 | Partial (branch) |
 | Durable delivery/ack | COR-04 | non-destructive fetch + ack | `database.py`, `server.py`, GUI ack | `test_cor_durable_ack` | regression | Crash mid-ack paths still expanding | #37 | Partial (PR #54) |
-| Identity confirm pin | COR-05 | pin reviewed bundle | `client_gui.confirm_key` | `test_cor_confirm_key` | regression | Full rotation/revocation UX | #38 | Partial (PR #54) |
+| Identity confirm pin + PQ rotation | COR-05 | pin reviewed bundle; authenticated PQ→PQ rotate | `client_gui.confirm_key`, `pq_rotate.py`, `server./identity/rotate-pq` | `test_cor_confirm_key`, `test_cor_05_pq_rotation` | regression | GUI soak / contact notify UX | #38 | Implemented + Tested |
 | Classical→PQ migrate | COR-06 | API + CLI + GUI | `server.py`, `client_app.py`, `client_gui.py` | `test_cor_migrate_pq` | regression | Production soak | #39 | Partial |
 | Networked CLI PQ | COR-07 | shared `pq_client` | `client_app.py` | `test_cor_cli_pq` | regression | Interop soak with GUI | #40 | Partial |
 | No classical fallback | COR-08 | PQ-required signup/register/messaging | `pq_client.py`, `server._accept_envelope`, GUI/CLI | `test_cor_08_pq_cutover` | PR #59 + CI | — | #41 | **Complete** |

@@ -120,6 +120,25 @@ Fingerprint: full SHA-256 hex over `{v,suite,key_id,sig_public,kem_public}`.
 
 Self-signature proves key possession only — TOFU / out-of-band verification still required for first contact.
 
+### Authenticated PQ→PQ rotation (`pq_rotate.py`, COR-05 / ADR 0008)
+
+Classical→PQ migration (`/identity/migrate-pq`) does **not** cover later PQ rotations.
+
+| Field | Description |
+|---|---|
+| Endpoint | `POST /identity/rotate-pq` |
+| Authorizer | Currently registered ML-DSA-65 secret |
+| ML-DSA context | `identity-rotate` |
+| Transcript prefix | `sealed-rotate-pq-v1` |
+| Bound values | username, timestamp, nonce, old `key_id`, `expected_identity_version`, scope (`both`\|`sig`\|`kem`), new fingerprint |
+| New bundle | Self-signed `identity-bundle`; new `key_id` always |
+| Relay version | `identity_version` increments on conditional replace |
+| Fail closed | Reject unsigned / foreign / stale / replayed replacements; no classical auth for PQ accounts |
+| Contacts | Fingerprint changes ⇒ TOFU mismatch; explicit re-confirm required |
+| Lost ML-DSA | No authenticated rotation or username reclaim; out-of-band disable only |
+
+Client durable state: `pending_rotation` in the keyfile (persist new secrets before POST; exact retry; finalize only when remote fingerprint matches pending target).
+
 ## PQ relay authentication (`pq_auth.py`, M05-02 / #15)
 
 Distinct from classical `sealed-auth-v1` (RSA). Suite is selected by the **stored identity** on the relay — never by client assertion alone.

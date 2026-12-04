@@ -2,13 +2,12 @@
 
 **Last updated:** 2026-12-04  
 **Main (verified):** `6b364f5` (PR [#65](https://github.com/sathvikgajula/hybrid_messaging_system/pull/65) atomic XFTP progress / rebind / group-child auth)  
-**Active branch:** `pqc/cor-11-upload-relay-publication` @ `8f7fe4f` (+ local download-resume WIP)  
+**Active branch:** `pqc/cor-05-pq-rotation` (COR-05 authenticated PQ→PQ rotation)  
 **Prior:** PR [#63](https://github.com/sathvikgajula/hybrid_messaging_system/pull/63) blob/outbox/XFTP; PR [#64](https://github.com/sathvikgajula/hybrid_messaging_system/pull/64) edu roots; PR [#65](https://github.com/sathvikgajula/hybrid_messaging_system/pull/65) atomic commits  
 
 **Remote:** `https://github.com/sathvikgajula/hybrid_messaging_system.git`  
 **Corrective milestone:** [Corrective PQ migration (COR)](https://github.com/sathvikgajula/hybrid_messaging_system/milestone/17) (#33–#53)  
-**GitHub CLI:** Prefer `env -u GH_TOKEN` + unsandboxed shell.  
-**Blocker:** `gh` keyring token invalid (cannot open PR via API). Branch pushed; open PR manually: https://github.com/sathvikgajula/hybrid_messaging_system/pull/new/pqc/cor-11-upload-relay-publication
+**GitHub CLI:** Prefer `env -u GH_TOKEN` + unsandboxed shell.
 
 ## Completion taxonomy (mandatory)
 
@@ -49,7 +48,8 @@ An ADR / experimental harness / green CI / closed issue alone is **not** Complet
 | COR-00 | #33 | in_progress | Status/traceability refresh |
 | COR-01–03 | #34–#36 | in_progress | Acceptance evidence still expanding |
 | COR-04 | #37 | in_progress | Outbox finalize lifecycle + GUI retry/cancel; blob-key stability |
-| COR-05–07 | #38–#40 | in_progress | PQ rotation lifecycle / CLI parity incomplete |
+| COR-05 | #38 | **Implemented + Tested** | ADR 0008 + `pq_rotate.py` + `/identity/rotate-pq`; unit/regression in `test_cor_05_pq_rotation`; confirm_key pin already present; not Complete (GUI soak / contact notify UX) |
+| COR-06–07 | #39–#40 | in_progress | Classical→PQ migrate exists; CLI parity incomplete |
 | COR-08 | #41 | **Complete** / hardening | PR #59 dual-flag; PR #64 edu roots; lazy DB init + validate-before-mutate (branch) |
 | COR-09 | #42 | in_progress | Warm persist; state-growth benches pending |
 | COR-10 | #43 | in_progress | Persist-before-fan-out + membership revalidation on retry |
@@ -61,7 +61,7 @@ An ADR / experimental harness / green CI / closed issue alone is **not** Complet
 
 ## Exact next action
 
-1. Open/merge PR for `pqc/cor-11-upload-relay-publication` (gh auth currently invalid — manual PR URL above).
+1. Review/merge `pqc/cor-05-pq-rotation` (COR-05); keep #38 open until GUI soak / contact notify evidenced.
 2. COR-11 transfer-scale benches + relay crash-injection matrix; frontend download resume UX.
 3. COR-15: isolated OpenSSL≥3.5 / Caddy staging with verified X25519MLKEM768 application paths.
 4. Owner: license file + AGPL decision (`docs/LICENSING_DECISION_PACKAGE.md`); refresh `gh` token.
