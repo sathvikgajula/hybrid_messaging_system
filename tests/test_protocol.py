@@ -315,6 +315,7 @@ class TestServerAuth(unittest.TestCase):
         os.environ["SEALED_XFTP_DIR"] = cls.xftdir
         # Educational classical relay mode for this legacy suite only (COR-08).
         os.environ["SEALED_ALLOW_CLASSICAL_REGISTER"] = "1"
+        os.environ["SEALED_EDUCATIONAL_RELAY"] = "1"
         os.environ["SEALED_ALLOW_CLASSICAL_MESSAGING"] = "1"
         database.configure(cls.tmp.name)
         from fastapi.testclient import TestClient
@@ -341,6 +342,7 @@ class TestServerAuth(unittest.TestCase):
     def tearDownClass(cls):
         os.environ.pop("SEALED_ALLOW_CLASSICAL_REGISTER", None)
         os.environ.pop("SEALED_ALLOW_CLASSICAL_MESSAGING", None)
+        os.environ.pop("SEALED_EDUCATIONAL_RELAY", None)
         os.unlink(cls.tmp.name)
         for root, dirs, files in os.walk(cls.xftdir, topdown=False):
             for name in files:

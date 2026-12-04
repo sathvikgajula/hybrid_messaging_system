@@ -18,6 +18,7 @@ SUITE_PQ = pq_identity.SUITE_ID
 DEFAULT_SUITE_ENV = "SEALED_DEFAULT_SUITE"  # legacy; does not authorize messaging
 ALLOW_CLASSICAL_SIGNUP_ENV = "SEALED_ALLOW_CLASSICAL_SIGNUP"
 ALLOW_CLASSICAL_MESSAGING_ENV = "SEALED_ALLOW_CLASSICAL_MESSAGING"
+EDUCATIONAL_RELAY_ENV = "SEALED_EDUCATIONAL_RELAY"
 MIGRATE_REQUIRED = "migrate_required"
 
 
@@ -27,11 +28,16 @@ def classical_signup_allowed() -> bool:
 
 
 def classical_messaging_allowed() -> bool:
-    """Isolated educational relay mode for classical↔classical send (COR-08).
+    """Isolated educational classical↔classical send (COR-08).
 
-    Distinct from signup/register allows. Production leaves this unset.
+    Requires both ``SEALED_ALLOW_CLASSICAL_MESSAGING=1`` and
+    ``SEALED_EDUCATIONAL_RELAY=1``. Signup/register allows alone never enable
+    messaging. Production leaves both unset.
     """
-    return (os.environ.get(ALLOW_CLASSICAL_MESSAGING_ENV) or "").strip() == "1"
+    return (
+        (os.environ.get(ALLOW_CLASSICAL_MESSAGING_ENV) or "").strip() == "1"
+        and (os.environ.get(EDUCATIONAL_RELAY_ENV) or "").strip() == "1"
+    )
 
 
 def default_suite_id() -> str:
@@ -57,8 +63,8 @@ def require_pq_operational_keys(keys: dict | None, *, context: str = "operation"
     return (
         f"{context} requires a sealed-pq-v1 identity. "
         "Use Migrate to PQ for existing RSA accounts. "
-        f"{ALLOW_CLASSICAL_MESSAGING_ENV}=1 enables classical send only on "
-        "isolated educational relays — not for production."
+        f"Educational relays need {EDUCATIONAL_RELAY_ENV}=1 and "
+        f"{ALLOW_CLASSICAL_MESSAGING_ENV}=1 (separate data directory)."
     )
 
 
@@ -226,7 +232,7 @@ def seal_message(
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Seal for peer suite. Refuse mixed classical↔PQ (no silent downgrade).
 
-    Classical-only sealing requires ``SEALED_ALLOW_CLASSICAL_MESSAGING=1``
+    Classical-only sealing requires educational dual-flags (see ``classical_messaging_allowed``)
     (isolated educational relay). Ordinary clients must migrate to PQ.
     Opening historical classical ciphertext remains available via open_message.
     """

@@ -14,7 +14,7 @@
 - Educational overrides (never set on production relays):
   - `SEALED_ALLOW_CLASSICAL_SIGNUP=1` — local classical key minting
   - `SEALED_ALLOW_CLASSICAL_REGISTER=1` — HTTP `/register` of classical RSA
-  - `SEALED_ALLOW_CLASSICAL_MESSAGING=1` — classical↔classical send (isolated educational relay only)
+  - `SEALED_EDUCATIONAL_RELAY=1` **and** `SEALED_ALLOW_CLASSICAL_MESSAGING=1` — classical↔classical send (isolated educational relay with separate `SEALED_DB` / data dir)
 - Classical keyfiles unlock for **migrate-to-PQ** and **historical open**; ordinary send is rejected with migrate-required (client + relay).
 - Inbox auth / migrate endpoints remain available for classical accounts under PQ-required policy.
 

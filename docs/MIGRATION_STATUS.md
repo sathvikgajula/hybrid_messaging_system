@@ -1,8 +1,8 @@
 # Migration status
 
 **Last updated:** 2026-12-03  
-**Main:** `e5e9d78` (PR [#59](https://github.com/sathvikgajula/hybrid_messaging_system/pull/59) COR-08 merged; issue [#41](https://github.com/sathvikgajula/hybrid_messaging_system/issues/41) closed)  
-**Active branch:** `pqc/cor-12-session-eval`  
+**Main:** `aea34f2` (PR [#60](https://github.com/sathvikgajula/hybrid_messaging_system/pull/60) session eval merged; COR-08 at `e5e9d78`)  
+**Active branch:** `pqc/cor-next-harness-outbox-tls`  
 **Prior integrate tip:** PR [#58](https://github.com/sathvikgajula/hybrid_messaging_system/pull/58) / `90ee85b`  
 
 **Remote:** `https://github.com/sathvikgajula/hybrid_messaging_system.git`  
@@ -101,7 +101,7 @@ Base: `ad6e472` + P0/P1 corrections below. Full pytest: **179 passed**. Smoke: [
 |---|---|---|
 | New account suite | `sealed-pq-v1` | `SEALED_ALLOW_CLASSICAL_SIGNUP=1` (+ optional `SEALED_DEFAULT_SUITE=rsa`) |
 | HTTP `/register` classical | rejected | `SEALED_ALLOW_CLASSICAL_REGISTER=1` |
-| Classical↔classical send (HTTP/WS) | **403 migrate-required** | `SEALED_ALLOW_CLASSICAL_MESSAGING=1` (isolated educational relay only) |
+| Classical↔classical send (HTTP/WS) | **403 migrate-required** | Both `SEALED_EDUCATIONAL_RELAY=1` and `SEALED_ALLOW_CLASSICAL_MESSAGING=1` |
 | Mixed-suite send | rejected (COR-02) | n/a |
 | Classical migrate / inbox / historical open | allowed | n/a |
 
@@ -121,9 +121,9 @@ See [`docs/REQUIREMENTS_TRACEABILITY.md`](REQUIREMENTS_TRACEABILITY.md).
 
 ## Exact next action
 
-1. Verify main CI green after COR-08 merge `e5e9d78`.
-2. Owner decision: AGPL acceptability + expert review path for SPQR/Triple Ratchet composition (COR-12/13 remain open).
-3. Continue COR-10/11/14–20 with scoped PRs (do not block on session library).
+1. Land harness corrections + outbox admission + educational dual-flag + TLS probe (this branch).
+2. Owner: AGPL decision (`docs/LICENSING_DECISION_PACKAGE.md`); COR-12/13 stay open.
+3. Independently: COR-15 staging handshake, COR-10 groups, COR-11 XFTP resume, COR-16 benches.
 
 ## Agent note
 

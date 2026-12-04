@@ -31,6 +31,7 @@ def allow_classical_register(monkeypatch):
 @pytest.fixture
 def allow_classical_messaging(monkeypatch):
     """Opt-in classical↔classical send for a single test (isolated educational)."""
+    monkeypatch.setenv("SEALED_EDUCATIONAL_RELAY", "1")
     monkeypatch.setenv("SEALED_ALLOW_CLASSICAL_MESSAGING", "1")
     yield
 

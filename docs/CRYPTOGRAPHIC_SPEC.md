@@ -155,7 +155,7 @@ ML-DSA context: `auth/<purpose>`.
 ### GUI activation (M07 / `pq_client.py`)
 
 - New signups always mint PQ unless `SEALED_ALLOW_CLASSICAL_SIGNUP=1` (educational).
-- Ordinary send requires PQ keys; classical messaging needs `SEALED_ALLOW_CLASSICAL_MESSAGING=1` on an isolated educational relay.
+- Ordinary send requires PQ keys; classical messaging needs `SEALED_EDUCATIONAL_RELAY=1` and `SEALED_ALLOW_CLASSICAL_MESSAGING=1` on an isolated educational relay.
 - Keyfiles store PQ seeds as base64; classical keyfiles unlock for migrate / historical open.
 - Send/receive/auth select suite from local + peer identity — no UI algorithm picker.
 - Cross-suite DM attempts return an explicit suite-mismatch error; classical↔classical send returns migrate-required under production policy.

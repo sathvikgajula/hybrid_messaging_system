@@ -17,5 +17,10 @@ python3 -m venv .venv-session
 .venv-session/bin/python experiments/pq_session_feasibility/run_ratchetkit_feasibility.py
 ```
 
-Do not add `ratchetkit` to production `requirements.txt` without an explicit
-licensing and security-review decision (AGPL-3.0-only).
+Harness fails closed if duplicate delivery does not raise `DuplicateMessage`.
+Output categorizes functional / adversarial / persistence / not-established.
+`CipherAlg.AES256` is AES-CTR + HMAC-SIV — **not** AES-256-GCM.
+Private session blobs are never printed.
+
+Do not add `ratchetkit` to production `requirements.txt` (AGPL-3.0-only;
+see `docs/LICENSING_DECISION_PACKAGE.md`).
