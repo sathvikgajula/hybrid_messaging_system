@@ -21,10 +21,41 @@ import pq_identity
 import xftp
 
 
+# JSON POSTs are capped at envelope budget + small wrapper overhead. This is an
+# application-layer stream cap after ASGI has accepted the connection — not a
+# reverse-proxy / uvicorn pre-buffer limit (see docs/ARCHITECTURE.md).
+MAX_JSON_REQUEST_BYTES = protocol.MAX_ENVELOPE_BYTES + 64 * 1024
+
+
+async def _read_body_capped(request: Request, max_bytes: int) -> bytes:
+    """Stream request body; reject when wire bytes exceed max_bytes (413)."""
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            declared = int(content_length)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail="invalid content-length") from e
+        if declared < 0:
+            raise HTTPException(status_code=400, detail="invalid content-length")
+        if declared > max_bytes:
+            raise HTTPException(status_code=413, detail="Request body too large")
+    pieces = []
+    total = 0
+    async for piece in request.stream():
+        total += len(piece)
+        if total > max_bytes:
+            raise HTTPException(status_code=413, detail="Request body too large")
+        pieces.append(piece)
+    return b"".join(pieces)
+
+
 async def _strict_json_object(request: Request) -> dict:
     """Parse request JSON with duplicate-key rejection (COR-01)."""
     try:
-        body = protocol.strict_json_loads(await request.body())
+        raw = await _read_body_capped(request, MAX_JSON_REQUEST_BYTES)
+        body = protocol.strict_json_loads(raw)
+    except HTTPException:
+        raise
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError) as e:
         raise HTTPException(status_code=400, detail=f"invalid json: {e}") from e
     if not isinstance(body, dict):
@@ -833,9 +864,11 @@ async def ack_inbox(request: Request):
 
 
 @app.post("/ice")
-def get_ice(req: InboxAuthRequest, request: Request):
+async def get_ice(request: Request):
     if not _rate_ok("ice:" + _client_ip(request), 30, 60):
         raise HTTPException(status_code=429, detail="Too many attempts")
+    body = await _strict_json_object(request)
+    req = _model_from_strict(InboxAuthRequest, body)
     username, _keys = _authed_user(req, purpose="ice")
     if not _fresh_nonce("ice:" + username + ":" + str(req.nonce)):
         raise HTTPException(status_code=401, detail="Replayed ice auth")
@@ -869,9 +902,11 @@ async def _xftp_limited_body(request):
 
 
 @app.post("/xftp/create")
-def xftp_create(req: XftpCreateRequest, request: Request):
+async def xftp_create(request: Request):
     if not _rate_ok("xftp-c:" + _client_ip(request), 20, 60):
         raise HTTPException(status_code=429, detail="Too many attempts")
+    body = await _strict_json_object(request)
+    req = _model_from_strict(XftpCreateRequest, body)
     username, _keys = _authed_user(req, purpose="xftp-create")
     if not _fresh_nonce("xftp-c:" + req.username + ":" + str(req.nonce)):
         raise HTTPException(status_code=401, detail="Replayed xftp auth")

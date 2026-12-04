@@ -249,6 +249,88 @@ class TestCorRelaySuitePolicy(unittest.TestCase):
         self.assertEqual(resp.status_code, 400)
         self.assertIn("duplicate", resp.json()["detail"].lower())
 
+    def test_inbox_ack_rejects_duplicate_fields(self):
+        auth = pq_client.relay_auth_payload(
+            "pquserxx",
+            self.pq,
+            purpose="inbox-ack",
+            params={"message_ids": [1]},
+        )
+        raw = (
+            b'{"username":"pquserxx","username":"eviluser","timestamp":'
+            + str(auth["timestamp"]).encode()
+            + b',"nonce":"'
+            + auth["nonce"].encode()
+            + b'","signature":"'
+            + auth["signature"].encode()
+            + b'","message_ids":[1]}'
+        )
+        resp = self.client.post(
+            "/inbox/ack",
+            content=raw,
+            headers={"content-type": "application/json"},
+        )
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("duplicate", resp.json()["detail"].lower())
+
+    def test_ice_rejects_duplicate_fields(self):
+        auth = pq_client.relay_auth_payload(
+            "pquserxx", self.pq, purpose="ice"
+        )
+        raw = (
+            b'{"username":"pquserxx","username":"eviluser","timestamp":'
+            + str(auth["timestamp"]).encode()
+            + b',"nonce":"'
+            + auth["nonce"].encode()
+            + b'","signature":"'
+            + auth["signature"].encode()
+            + b'"}'
+        )
+        resp = self.client.post(
+            "/ice",
+            content=raw,
+            headers={"content-type": "application/json"},
+        )
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("duplicate", resp.json()["detail"].lower())
+
+    def test_xftp_create_rejects_duplicate_fields(self):
+        auth = pq_client.relay_auth_payload(
+            "pquserxx", self.pq, purpose="xftp-create"
+        )
+        raw = (
+            b'{"username":"pquserxx","username":"eviluser","timestamp":'
+            + str(auth["timestamp"]).encode()
+            + b',"nonce":"'
+            + auth["nonce"].encode()
+            + b'","signature":"'
+            + auth["signature"].encode()
+            + b'","chunk_size":'
+            + str(protocol.XFTP_CHUNK_SIZES[0]).encode()
+            + b',"n_chunks":1}'
+        )
+        resp = self.client.post(
+            "/xftp/create",
+            content=raw,
+            headers={"content-type": "application/json"},
+        )
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("duplicate", resp.json()["detail"].lower())
+
+    def test_json_content_length_over_cap_rejected(self):
+        import server as server_mod
+
+        huge = server_mod.MAX_JSON_REQUEST_BYTES + 1
+        resp = self.client.post(
+            "/send",
+            content=b"{}",
+            headers={
+                "content-type": "application/json",
+                "content-length": str(huge),
+            },
+        )
+        self.assertEqual(resp.status_code, 413)
+
     def test_ws_rejects_duplicate_auth_fields(self):
         auth = pq_client.relay_auth_payload(
             "pquserxx", self.pq, purpose="ws"

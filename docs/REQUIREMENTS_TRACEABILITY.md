@@ -1,11 +1,11 @@
 # Requirements traceability (corrective)
 
 Maps original / corrective requirements to verified source state on
-`pqc/cor-foundations-acceptance` @ `db32c3e` (branched from main `6b364f5`).
+`pqc/cor-foundations-acceptance` (branched from main `6b364f5`).
 Status uses the taxonomy in `MIGRATION_STATUS.md`.
 
-Foundations verification run (`db32c3e`):  
-`.venv-pqc/bin/python -m pytest tests/test_cor_offline_and_suite.py tests/test_cor_migrate_pq.py tests/test_cor_migrate_recover.py tests/test_cor_cli_pq.py tests/test_cor_persist_session.py tests/test_cor_08_pq_cutover.py` → **43 passed** (6 subtests).
+Foundations verification run (this checkout):  
+`.venv-pqc/bin/python -m pytest tests/test_cor_offline_and_suite.py tests/test_cor_migrate_pq.py tests/test_cor_migrate_recover.py tests/test_cor_cli_pq.py tests/test_cor_cli_live_relay.py tests/test_cor_persist_session.py tests/test_cor_08_pq_cutover.py` → **49 passed** (6 subtests).
 
 | Requirement | Milestone | Implementation | Sources | Tests | Evidence | Gap | Issue | Status |
 |---|---|---|---|---|---|---|---|---|
@@ -14,13 +14,13 @@ Foundations verification run (`db32c3e`):
 | PQ identities | M05 | dual SIG/KEM bundles | `pq_identity.py` | `test_pq_identity` | unit | Rotation/revocation UX | #38 | Partial |
 | PQ relay auth | M05-02 | ML-DSA auth | `pq_auth.py`, `server.py` | `test_pq_auth`, `test_pq_relay` | unit | Durable replay edge paths | #37 | Partial |
 | GUI PQ messaging | M07 | GUI uses `pq_client` | `client_gui.py`, `pq_client.py` | `test_pq_client` | unit/integ | — | — | Verified |
-| Networked CLI PQ | M07 / COR-07 | shared `pq_client` + migrate | `client_app.py`, `pq_client.py` | `test_cor_cli_pq` | regression (TestClient) | Live uvicorn CLI soak / GUI interop | #40 | Verified |
+| Networked CLI PQ | M07 / COR-07 | shared `pq_client` + live CLI process | `client_app.py`, `pq_client.py` | `test_cor_cli_pq`, `test_cor_cli_live_relay` | live uvicorn subprocess | Long production soak / GUI interop | #40 | Verified |
 | Suite policy relay | COR-02 | sender∩recipient + PQ envelope check | `server._accept_envelope` | `test_cor_offline_and_suite`, `test_cor_08_pq_cutover` | regression | — | #35 | **Complete** |
-| Offline open / TTL | COR-03 | `MESSAGE_MAX_AGE` open + inbox expire | `pq_envelope.open_envelope`, `database.expire_messages`, `/inbox` | `test_cor_offline_and_suite` | regression | Operator stamp of `created_at=0` rows (documented) | #36 | **Complete** |
-| Strict parse | COR-01 | `strict_json_loads` on `/send`, `/register`, `/identity/migrate-pq`, `/inbox`, `/inbox/ack`, WS | `protocol.py`, `server.py` | `test_cor_offline_and_suite`, `test_cor_migrate_pq` | regression | XFTP JSON create still pydantic-decoded | #34 | Verified |
+| Offline open / TTL | COR-03 | `MESSAGE_MAX_AGE` open + inbox expire | `pq_envelope.open_envelope`, `database.expire_messages`, `/inbox` | `test_cor_offline_and_suite` | regression | Operator stamp of `created_at=0` rows (documented, not waived) | #36 | **Complete** |
+| Strict parse | COR-01 | `strict_json_loads` on `/send`, `/register`, `/identity/migrate-pq`, `/inbox`, `/inbox/ack`, `/ice`, `/xftp/create`, WS; app JSON body stream cap | `protocol.py`, `server.py` | `test_cor_offline_and_suite`, `test_cor_migrate_pq` | regression | Proxy/ASGI early body reject is deploy-time (documented) | #34 | **Complete** |
 | Durable delivery/ack | COR-04 | non-destructive fetch + ack | `database.py`, `server.py`, GUI ack | `test_cor_durable_ack` | regression | Crash mid-ack paths still expanding | #37 | Partial |
 | Identity confirm pin | COR-05 | pin reviewed bundle | `client_gui.confirm_key` | `test_cor_confirm_key` | regression | Full rotation/revocation UX | #38 | Partial |
-| Classical→PQ migrate | COR-06 | API + shared `pq_migrate` + CLI/GUI | `server.py`, `pq_migrate.py`, `client_app.py`, `client_gui.py` | `test_cor_migrate_pq`, `test_cor_migrate_recover` | regression | Production soak / multi-device | #39 | Verified |
+| Classical→PQ migrate | COR-06 | API + shared `pq_migrate` + CLI/GUI + live CLI process | `server.py`, `pq_migrate.py`, `client_app.py`, `client_gui.py` | `test_cor_migrate_pq`, `test_cor_migrate_recover`, `test_cor_cli_live_relay` | live uvicorn subprocess | Production soak / multi-device | #39 | Verified |
 | Acceptance taxonomy | COR-00 | status + traceability honesty | `docs/MIGRATION_STATUS.md`, this file, `docs/BACKLOG.md` | n/a (docs) | this branch refresh | GitHub milestone sync when `gh` auth healthy | #33 | Verified |
 | No classical fallback | COR-08 | PQ-required signup/register/messaging | `pq_client.py`, `server._accept_envelope`, GUI/CLI | `test_cor_08_pq_cutover` | PR #59/#64 + CI | — | #41 | **Complete** |
 | Local persist perf | COR-09 | session-cached KDF | `keyfile.py`, `client_gui._persist` | `test_cor_persist_session` | unit + `docs/SMOKE_BENCH_CHECKPOINT.md` | State-growth / dirty-flag benches | #42 | Verified |
