@@ -7,6 +7,7 @@ import re
 import threading
 import time
 import base64
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import Response
@@ -19,7 +20,143 @@ import pq_envelope
 import pq_identity
 import xftp
 
-app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+def _canon_path(path):
+    return os.path.realpath(os.path.abspath(os.path.expanduser(path)))
+
+
+def _paths_conflict(a, b):
+    """True if paths are equal or one nests inside the other."""
+    try:
+        ra, rb = _canon_path(a), _canon_path(b)
+    except OSError:
+        return False
+    if ra == rb:
+        return True
+    prefix = ra + os.sep
+    return rb.startswith(prefix) or ra.startswith(rb + os.sep)
+
+
+def _default_prod_db():
+    return _canon_path(os.path.join(os.path.dirname(os.path.abspath(__file__)), "messenger.db"))
+
+
+def _default_prod_xftp():
+    return _canon_path(os.path.join(os.path.expanduser("~"), ".sealed_relay", "xftp"))
+
+
+def assert_safe_bind():
+    """Educational / classical-allow startup isolation (COR-08 / COR-18).
+
+    Production must not start with classical messaging enabled. Educational
+    relays must use an explicit ``SEALED_EDU_ROOT`` with resolved DB/XFTP paths
+    that do not collide with production storage. Substring matching alone is
+    not accepted. Does not delete or relocate existing data.
+
+    Limitation: an administrator-configured reverse proxy can still expose a
+    loopback listener; this guard prevents accidental production activation,
+    not a malicious host admin.
+    """
+    edu = os.environ.get("SEALED_EDUCATIONAL_RELAY", "").strip() == "1"
+    messaging = os.environ.get("SEALED_ALLOW_CLASSICAL_MESSAGING", "").strip() == "1"
+    register = os.environ.get("SEALED_ALLOW_CLASSICAL_REGISTER", "").strip() == "1"
+    if messaging and not edu:
+        raise SystemExit(
+            "Refusing start: SEALED_ALLOW_CLASSICAL_MESSAGING=1 requires "
+            "SEALED_EDUCATIONAL_RELAY=1 and SEALED_EDU_ROOT with dedicated storage."
+        )
+    if not edu:
+        return
+    edu_root = (os.environ.get("SEALED_EDU_ROOT") or "").strip()
+    if not edu_root:
+        raise SystemExit(
+            "Educational relay requires SEALED_EDU_ROOT pointing at a dedicated "
+            "directory (marker .sealed-educational will be ensured there)."
+        )
+    try:
+        os.makedirs(edu_root, exist_ok=True)
+        edu_root_r = _canon_path(edu_root)
+    except OSError as e:
+        raise SystemExit(f"Educational SEALED_EDU_ROOT unusable: {e}") from e
+    marker = os.path.join(edu_root_r, ".sealed-educational")
+    if not os.path.exists(marker):
+        try:
+            with open(marker, "w") as f:
+                f.write("sealed-educational-relay\n")
+        except OSError as e:
+            raise SystemExit(f"Cannot write educational marker: {e}") from e
+
+    db = (os.environ.get("SEALED_DB") or "").strip() or os.path.join(
+        edu_root_r, "messenger.edu.db"
+    )
+    xftp_dir = (os.environ.get("SEALED_XFTP_DIR") or "").strip() or os.path.join(
+        edu_root_r, "xftp"
+    )
+    try:
+        db_r = _canon_path(db)
+        # Parent may not exist yet; ensure parent and re-resolve.
+        os.makedirs(os.path.dirname(db_r) or ".", exist_ok=True)
+        os.makedirs(xftp_dir, exist_ok=True)
+        xftp_r = _canon_path(xftp_dir)
+        db_r = _canon_path(db)
+    except OSError as e:
+        raise SystemExit(f"Educational storage paths unusable: {e}") from e
+
+    if not db_r.startswith(edu_root_r + os.sep):
+        raise SystemExit(
+            "Educational SEALED_DB must resolve under SEALED_EDU_ROOT "
+            f"({edu_root_r})."
+        )
+    if not xftp_r.startswith(edu_root_r + os.sep) and xftp_r != edu_root_r:
+        raise SystemExit(
+            "Educational SEALED_XFTP_DIR must resolve under SEALED_EDU_ROOT "
+            f"({edu_root_r})."
+        )
+
+    prod_db = _default_prod_db()
+    prod_xftp = _default_prod_xftp()
+    # Also refuse overlap with currently configured production-looking env if set
+    # outside edu root (e.g. operator mistake leaving SEALED_DB=messenger.db).
+    if _paths_conflict(db_r, prod_db) or db_r == prod_db:
+        raise SystemExit(
+            "Educational SEALED_DB collides with production database path; "
+            "refuse to reuse operational storage."
+        )
+    if _paths_conflict(xftp_r, prod_xftp):
+        raise SystemExit(
+            "Educational SEALED_XFTP_DIR collides with production XFTP storage; "
+            "refuse to reuse operational storage."
+        )
+
+    # Publish resolved paths so database/xftp modules see the same roots.
+    os.environ["SEALED_DB"] = db_r
+    os.environ["SEALED_XFTP_DIR"] = xftp_r
+    database.configure(db_r)
+
+    bind = (os.environ.get("SEALED_BIND") or "127.0.0.1").strip()
+    if bind not in ("127.0.0.1", "::1", "localhost"):
+        raise SystemExit(
+            "Educational relay must bind loopback only "
+            "(SEALED_BIND=127.0.0.1). Reverse proxies can still expose it — "
+            "do not publish educational relays."
+        )
+    note = (
+        "EDUCATIONAL RELAY — not for production accounts or public exposure. "
+        f"root={edu_root_r}"
+    )
+    if messaging or register:
+        note += " Classical register/messaging allows are active."
+    print(note, flush=True)
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    # Direct ASGI servers (uvicorn app:app) also enforce the guard.
+    assert_safe_bind()
+    yield
+
+
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=_lifespan)
 MAX_ENVELOPE_BYTES = protocol.MAX_ENVELOPE_BYTES
 MAX_INBOX_MESSAGES = 400
 MAX_INBOX_BYTES = 8 * protocol.MAX_ENVELOPE_BYTES
@@ -37,54 +174,6 @@ _seen_nonces = {}
 _rate_lock = threading.Lock()
 _rate_hits = {}
 _rate_timestamp_total = 0  # maintained under _rate_lock; avoid full scans on insert
-
-
-def assert_safe_bind():
-    """Educational / classical-allow startup isolation (COR-08 / COR-18).
-
-    Production must not start with classical messaging enabled. Educational
-    relays must use dedicated DB/XFTP paths and loopback bind. Does not delete
-    or relocate existing data.
-    """
-    edu = os.environ.get("SEALED_EDUCATIONAL_RELAY", "").strip() == "1"
-    messaging = os.environ.get("SEALED_ALLOW_CLASSICAL_MESSAGING", "").strip() == "1"
-    register = os.environ.get("SEALED_ALLOW_CLASSICAL_REGISTER", "").strip() == "1"
-    if messaging and not edu:
-        raise SystemExit(
-            "Refusing start: SEALED_ALLOW_CLASSICAL_MESSAGING=1 requires "
-            "SEALED_EDUCATIONAL_RELAY=1 and a dedicated SEALED_DB / XFTP dir."
-        )
-    if not edu:
-        return
-    db = (os.environ.get("SEALED_DB") or "").strip()
-    xftp = (os.environ.get("SEALED_XFTP_DIR") or "").strip()
-    db_l = db.lower()
-    xftp_l = xftp.lower()
-    if not db or (
-        "edu" not in db_l
-        and "educational" not in db_l
-        and not db_l.endswith(".edu.db")
-    ):
-        raise SystemExit(
-            "Educational relay requires SEALED_DB path containing 'edu'/"
-            "'educational' (separate from production messenger.db)."
-        )
-    if not xftp or ("edu" not in xftp_l and "educational" not in xftp_l):
-        raise SystemExit(
-            "Educational relay requires SEALED_XFTP_DIR path containing "
-            "'edu'/'educational' (separate from production XFTP storage)."
-        )
-    bind = (os.environ.get("SEALED_BIND") or "127.0.0.1").strip()
-    if bind not in ("127.0.0.1", "::1", "localhost"):
-        raise SystemExit(
-            "Educational relay must bind loopback only "
-            "(SEALED_BIND=127.0.0.1). Reverse proxies can still expose it — "
-            "do not publish educational relays."
-        )
-    note = "EDUCATIONAL RELAY — not for production accounts or public exposure."
-    if messaging or register:
-        note += " Classical register/messaging allows are active."
-    print(note, flush=True)
 
 
 def _client_ip(request: Request):
