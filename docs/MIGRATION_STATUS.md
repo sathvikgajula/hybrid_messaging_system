@@ -38,7 +38,7 @@ An ADR / experimental harness / green CI / closed issue alone is **not** Complet
 | M09 XFTP | **Partial** | v2 AAD; persistent restart-resume incomplete → COR-11 |
 | M10 FS/PCS | **Designed + feasibility** | Not operational → COR-12/#13 (AGPL + review blockers) |
 | M11 voice media | **Partial** | PQ signaling; DTLS-SRTP media → COR-14 |
-| M12 hybrid TLS | **Staging harness + inventory** | Caddy↔OpenSSL≥3.5 `X25519MLKEM768` verified locally; **app** Python `ssl` still classical → COR-15 |
+| M12 hybrid TLS | **Staging + dedicated app interpreter** | Caddy↔OpenSSL≥3.5 + `.venv-cor15-app` (Homebrew py3.14/OpenSSL 3.6) hybrid verified; stock py3.12 still classical → COR-15 |
 | M13–M15 | **Partial** | COR-18–20 |
 
 **Do not claim migration complete or production-ready PQ while COR-12–15 and COR-16–20 remain unmet.**
@@ -57,14 +57,14 @@ An ADR / experimental harness / green CI / closed issue alone is **not** Complet
 | COR-11 | #44 | in_progress | Persist-after-accept recovery, restore validation, group pub preserve, relay orphan immutability, rebind bounds; durable download resume + exclusive partials (branch); scale benches still open |
 | COR-12–13 | #45–#46 | blocked/design | #45 reopened; licensing + review blockers remain |
 | COR-14 | #47 | blocked/design | No PQ media |
-| COR-15 | #48 | implemented/tested (staging); **not Complete** | Harness `scripts/run_tls_staging_harness.sh` + `docs/COR15_TLS_STATUS.md`. Verified: Caddy v2.11.4 ↔ Homebrew OpenSSL 3.6.2 negotiate `X25519MLKEM768` with local CA verify=0. Blockers: app Python `ssl` OpenSSL 3.0.11 (no hybrid); Docker absent (optional); production Caddyfile unchanged. Issue remains open. |
+| COR-15 | #48 | implemented/tested (staging + app interpreter); **not Complete** | Harness binds loopback; OpenSSL probes use `-verify_hostname`/`-verify_return_error` (exit 0); PID-scoped Caddy stop; reverse-proxied edu relay + HTTPS register/send. Verified hybrid for OpenSSL CLI **and** `.venv-cor15-app` (Homebrew python@3.14 / OpenSSL 3.6.2) via `OPENSSL_CONF Groups=X25519MLKEM768`. Blockers: stock GUI/CLI Python still OpenSSL 3.0.11; Docker optional absent; production Caddyfile unchanged. See `docs/COR15_TLS_STATUS.md`. |
 | COR-16–20 | #49–#53 | pending | E2E benches, capacity, release |
 
 ## Exact next action
 
 1. Open/merge PR for `pqc/cor-11-upload-relay-publication` (gh auth currently invalid).
 2. COR-11 transfer-scale benches + relay crash-injection matrix; frontend download resume UX.
-3. COR-15 follow-up: app/client TLS stack that can negotiate `X25519MLKEM768` (or owner scope decision); optional Docker packaging of the staging harness. See `docs/COR15_TLS_STATUS.md`.
+3. COR-15 follow-up: decide whether default GUI/CLI must switch to the COR-15 app interpreter (or equivalent OpenSSL ≥3.5 runtime); optional Docker packaging; production Caddy promotion only with owner auth. See `docs/COR15_TLS_STATUS.md`.
 4. Owner: license file + AGPL decision (`docs/LICENSING_DECISION_PACKAGE.md`); refresh `gh` token.
 
 ## Agent note

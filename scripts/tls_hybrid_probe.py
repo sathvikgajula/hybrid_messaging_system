@@ -181,13 +181,16 @@ def main() -> int:
         "docker_present": bool(shutil.which("docker")),
         "notes": [
             "Standalone openssl, Python ssl, and cryptography may differ.",
-            "A venv does not change the interpreter's compiled TLS backend.",
+            "A venv does not change the interpreter's compiled TLS backend "
+            "unless the venv's base interpreter was built against OpenSSL ≥3.5 "
+            "(see scripts/ensure_cor15_app_python.sh → .venv-cor15-app).",
             "Caddy/Go TLS must be probed with scripts/run_tls_staging_harness.sh.",
             "Hybrid PQ key establishment ≠ PQ certificate authentication.",
             "No production configuration was changed by this script.",
         ],
         "intended_hybrid_group": "X25519MLKEM768",
         "application_negotiation_verified": False,
+        "app_python_helper": "scripts/ensure_cor15_app_python.sh",
         "staging_harness": "scripts/run_tls_staging_harness.sh",
     }
     print(json.dumps(report, indent=2))

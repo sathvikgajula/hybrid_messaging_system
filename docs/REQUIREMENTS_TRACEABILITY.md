@@ -24,7 +24,7 @@ Maps original / corrective requirements to verified source state at main `78e779
 | Forward secrecy | M10/COR-12 | feasibility only (not in path) | ADR 0005, `docs/SESSION_LIBRARY_EVAL.md`, `experiments/pq_session_feasibility/` | optional harness | SPQR cargo + ratchetkit | Reviewed Python stack + AGPL/owner decision | #45 | Designed + feasibility |
 | Post-compromise | COR-13 | depends COR-12 | same | same | same | Operational integration | #46 | Designed + feasibility |
 | PQ voice media | M11/COR-14 | signaling only | ADR 0006 | signaling tests | ADR | Media encryption | #47 | Designed |
-| Hybrid PQ TLS | M12/COR-15 | staging harness | ADR 0007, `deploy/tls-staging/`, `scripts/run_tls_staging_harness.sh`, `docs/COR15_TLS_STATUS.md` | harness report (gitignored) | Caddy↔OpenSSL≥3.5 `X25519MLKEM768` | App Python `ssl` hybrid | #48 | Implemented/tested (staging); not Complete |
+| Hybrid PQ TLS | M12/COR-15 | staging + app interpreter | ADR 0007, `deploy/tls-staging/`, `scripts/run_tls_staging_harness.sh`, `ensure_cor15_app_python.sh`, `docs/COR15_TLS_STATUS.md` | harness report (gitignored) | Caddy↔OpenSSL≥3.5 + `.venv-cor15-app` hybrid HTTPS register/send | Stock GUI Python; prod Caddy | #48 | Implemented/tested (staging+app venv); not Complete |
 | E2E benchmarks | M14/COR-16 | micro only | `benchmark_pq.py` | gates micro | micro | App harness | #49 | Incomplete |
 | Capacity/profile | COR-17 | — | — | — | — | After #49 | #50 | Incomplete |
 | Security verification | M13/COR-18 | adversarial unit | `test_pq_adversarial` | unit | unit | Fuzz + review | #51 | Partial |
