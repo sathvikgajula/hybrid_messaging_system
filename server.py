@@ -40,7 +40,51 @@ _rate_timestamp_total = 0  # maintained under _rate_lock; avoid full scans on in
 
 
 def assert_safe_bind():
-    return
+    """Educational / classical-allow startup isolation (COR-08 / COR-18).
+
+    Production must not start with classical messaging enabled. Educational
+    relays must use dedicated DB/XFTP paths and loopback bind. Does not delete
+    or relocate existing data.
+    """
+    edu = os.environ.get("SEALED_EDUCATIONAL_RELAY", "").strip() == "1"
+    messaging = os.environ.get("SEALED_ALLOW_CLASSICAL_MESSAGING", "").strip() == "1"
+    register = os.environ.get("SEALED_ALLOW_CLASSICAL_REGISTER", "").strip() == "1"
+    if messaging and not edu:
+        raise SystemExit(
+            "Refusing start: SEALED_ALLOW_CLASSICAL_MESSAGING=1 requires "
+            "SEALED_EDUCATIONAL_RELAY=1 and a dedicated SEALED_DB / XFTP dir."
+        )
+    if not edu:
+        return
+    db = (os.environ.get("SEALED_DB") or "").strip()
+    xftp = (os.environ.get("SEALED_XFTP_DIR") or "").strip()
+    db_l = db.lower()
+    xftp_l = xftp.lower()
+    if not db or (
+        "edu" not in db_l
+        and "educational" not in db_l
+        and not db_l.endswith(".edu.db")
+    ):
+        raise SystemExit(
+            "Educational relay requires SEALED_DB path containing 'edu'/"
+            "'educational' (separate from production messenger.db)."
+        )
+    if not xftp or ("edu" not in xftp_l and "educational" not in xftp_l):
+        raise SystemExit(
+            "Educational relay requires SEALED_XFTP_DIR path containing "
+            "'edu'/'educational' (separate from production XFTP storage)."
+        )
+    bind = (os.environ.get("SEALED_BIND") or "127.0.0.1").strip()
+    if bind not in ("127.0.0.1", "::1", "localhost"):
+        raise SystemExit(
+            "Educational relay must bind loopback only "
+            "(SEALED_BIND=127.0.0.1). Reverse proxies can still expose it — "
+            "do not publish educational relays."
+        )
+    note = "EDUCATIONAL RELAY — not for production accounts or public exposure."
+    if messaging or register:
+        note += " Classical register/messaging allows are active."
+    print(note, flush=True)
 
 
 def _client_ip(request: Request):
