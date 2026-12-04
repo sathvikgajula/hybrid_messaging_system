@@ -18,12 +18,12 @@ Historical M00–M15 rows below remain for audit trail. **Active work is COR-00�
 | COR-05 | #38 | Identity verification + pinned key confirm | in_review (PR #54) | COR-02 |
 | COR-06 | #39 | Classical→PQ account migration | in_progress (`pqc/issue-40-cli-pq`) | COR-05 |
 | COR-07 | #40 | Networked CLI PQ | in_progress (`pqc/issue-40-cli-pq`) | COR-02, COR-06 |
-| COR-08 | #41 | Eliminate operational classical fallback | tested (PR #59 follow-up) | COR-06, COR-07 |
+| COR-08 | #41 | Eliminate operational classical fallback | **complete** (PR #59) | COR-06, COR-07 |
 | COR-09 | #42 | Encrypted local persistence performance | pending | — |
 | COR-10 | #43 | Group messaging security + scale | pending | COR-02, COR-04 |
 | COR-11 | #44 | Attachments / XFTP completeness | pending | COR-04 |
-| COR-12 | #45 | PQ session / forward secrecy | blocked/design | COR-04 |
-| COR-13 | #46 | Post-compromise security / ratchet | blocked/design | COR-12 |
+| COR-12 | #45 | PQ session / forward secrecy | designed + feasibility (`SESSION_LIBRARY_EVAL`) | COR-04 |
+| COR-13 | #46 | Post-compromise security / ratchet | designed + feasibility (blocked on reviewed stack) | COR-12 |
 | COR-14 | #47 | PQ voice media | blocked/design | COR-12 |
 | COR-15 | #48 | Hybrid PQ TLS verification | designed | — |
 | COR-16 | #49 | End-to-end application benchmarks | pending | COR-01+ |

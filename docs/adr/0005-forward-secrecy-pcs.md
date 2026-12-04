@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed (design spike only — **not** implemented for operational messaging)
+Accepted as design direction; **feasibility spike recorded** in `docs/SESSION_LIBRARY_EVAL.md` (2026-12-03). Still **not** implemented for operational messaging.
 
 ## Context
 
@@ -13,12 +13,14 @@ Signal’s PQXDH / SPQR / Triple Ratchet and MLS provide reviewed blueprints. NI
 ## Decision (spike conclusions)
 
 1. **Do not** ship a custom lattice ratchet or ad-hoc “epoch key” scheme in Sealed without an external design review.
-2. Prefer evaluating **reviewed building blocks** in this order for a future M10 implementation issue:
-   - Short-lived **signed prekey / one-time KEM prekeys** (PQXDH-style) for session start, stored encrypted at rest.
-   - A **symmetric ratchet** over AEAD keys derived from successive KEMs (SPQR/Triple Ratchet literature) for PCS after compromise of old chain keys — only with a written threat-model mapping to Sealed’s untrusted relay.
+2. Prefer evaluating **reviewed building blocks** in this order for a future M10 / COR-12–13 implementation issue:
+   - Short-lived **signed prekey / one-time KEM prekeys** (PQXDH-style) for session start, stored encrypted at rest — noting PQXDH’s published mutual-auth remains classical ECDLP.
+   - Signal **SPQR** (ML-KEM braid) / Triple Ratchet literature for PQ FS/PCS — component, not a full stack; AGPL; no official Python API.
    - Group FS/PCS via **pairwise sessions first** (current fan-out) before MLS.
 3. Keep `sealed-pq-v1` as the outer envelope suite; any ratchet lives **inside** or as a successor suite ID (e.g. `sealed-pq-v2`) with fail-closed negotiation — never silent downgrade.
 4. Educational classical schemes remain out of scope for FS/PCS.
+5. **libsignal** is unsuitable as a third-party dependency (unsupported outside Signal apps).
+6. **ratchetkit** is usable only as an isolated feasibility vehicle (AGPL; no independent audit); not for operational enablement without owner licensing + expert review.
 
 ## Non-goals (this ADR)
 

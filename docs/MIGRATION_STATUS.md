@@ -1,9 +1,9 @@
 # Migration status
 
 **Last updated:** 2026-12-03  
-**Main:** `90ee85b` (PR [#58](https://github.com/sathvikgajula/hybrid_messaging_system/pull/58) merged; CI green on main)  
-**Active branch:** `pqc/cor-08-pq-only-cutover` (COR-08 messaging cutover follow-up on PR [#59](https://github.com/sathvikgajula/hybrid_messaging_system/pull/59))  
-**Prior integrate tip:** `8ee8f0e` / merge `90ee85b`  
+**Main:** `e5e9d78` (PR [#59](https://github.com/sathvikgajula/hybrid_messaging_system/pull/59) COR-08 merged; issue [#41](https://github.com/sathvikgajula/hybrid_messaging_system/issues/41) closed)  
+**Active branch:** `pqc/cor-12-session-eval`  
+**Prior integrate tip:** PR [#58](https://github.com/sathvikgajula/hybrid_messaging_system/pull/58) / `90ee85b`  
 
 **Remote:** `https://github.com/sathvikgajula/hybrid_messaging_system.git`  
 **Corrective milestone:** [Corrective PQ migration (COR)](https://github.com/sathvikgajula/hybrid_messaging_system/milestone/17) (#33–#53)  
@@ -57,11 +57,11 @@ Prior docs marked M00–M15 “complete.” Reality:
 | COR-05 | #38 | in_progress | `confirm_key` pins reviewed bundle (no re-fetch) |
 | COR-06 | #39 | in_progress | Persist-pending PQ keys before remote migrate (GUI/CLI harden) |
 | COR-07 | #40 | in_progress | Networked CLI uses `pq_client`; ack gating aligned |
-| COR-08 | #41 | tested | PQ-required signup/register/**messaging**; educational allows isolated; `test_cor_08_pq_cutover` |
+| COR-08 | #41 | **Complete** | Merged PR #59 (`e5e9d78`); messaging cutover + tests + CI |
 | COR-09 | #42 | in_progress | Session-cached PBKDF2 for routine `_persist` |
 | COR-10 | #43 | in_progress | Epoch + durable pending membership fan-out / retry |
 | COR-11 | #44 | in_progress | AAD + client ciphertext retain + `xftp_suite` v2 + 429 retry |
-| COR-12–13 | #45–#46 | blocked/design | No reviewed session impl integrated |
+| COR-12–13 | #45–#46 | designed + feasibility | Eval in `docs/SESSION_LIBRARY_EVAL.md`; isolated harness; **not** operational |
 | COR-14 | #47 | blocked/design | No PQ media path |
 | COR-15 | #48 | designed | Staging/prod activation pending |
 | COR-16–20 | #49–#53 | pending | E2E benches, hardening, release |
@@ -121,9 +121,9 @@ See [`docs/REQUIREMENTS_TRACEABILITY.md`](REQUIREMENTS_TRACEABILITY.md).
 
 ## Exact next action
 
-1. Merge COR-08 PR #59 after CI green; close #41 only with messaging-cutover evidence.
-2. Evaluate COR-12/13 reviewed session libraries + isolated feasibility (do not invent a ratchet).
-3. Continue COR-10/11/14–20 with scoped PRs.
+1. Verify main CI green after COR-08 merge `e5e9d78`.
+2. Owner decision: AGPL acceptability + expert review path for SPQR/Triple Ratchet composition (COR-12/13 remain open).
+3. Continue COR-10/11/14–20 with scoped PRs (do not block on session library).
 
 ## Agent note
 
