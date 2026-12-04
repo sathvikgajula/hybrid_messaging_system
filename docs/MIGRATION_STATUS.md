@@ -43,7 +43,7 @@ Prior docs marked M00–M15 “complete.” Reality:
 | M14 performance | **Partial** | Microbenchmarks only; no E2E app harness → COR-16/#17 |
 | M15 release | **Partial** | Docs/runbook; account migration + packaging incomplete → COR-06/#19/#20 |
 
-**Do not claim “migration complete” or production-ready PQ while COR-12–15, COR-06–08, and COR-16–20 remain unmet.**
+**Do not claim “migration complete” or production-ready PQ while COR-12–15 and COR-16–20 remain unmet (COR-08 complete on main).**
 
 ## Corrective work (COR → GitHub)
 
