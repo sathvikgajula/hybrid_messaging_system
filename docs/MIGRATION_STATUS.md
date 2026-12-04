@@ -56,7 +56,9 @@ An ADR / experimental harness / green CI / closed issue alone is **not** Complet
 | COR-12–13 | #45–#46 | blocked/design | #45 reopened; licensing + review blockers remain |
 | COR-14 | #47 | blocked/design | No PQ media |
 | COR-15 | #48 | designed | TLS probe inventory; negotiation unverified |
-| COR-16–20 | #49–#53 | pending | E2E benches, capacity, release |
+| COR-16 | #49 | Implemented+Benchmarked (partial) | `pqc/cor-16-17-app-benchmarks`: `scripts/app_bench_cor16.py` + `docs/evidence/app_bench_cor16_latest.json` (online/offline/fan-out/WS/XFTP≤10MiB); 100MiB–4GiB still open |
+| COR-17 | #50 | in_progress | Outbox persist growth samples in same harness; capacity/replay scale pending |
+| COR-18–20 | #51–#53 | pending | Adversarial, packaging, final gate |
 
 ## Exact next action
 
