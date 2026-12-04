@@ -1,4 +1,5 @@
 """COR-06: authenticated classical → PQ identity migration."""
+import json
 import os
 import sys
 import tempfile
@@ -103,6 +104,37 @@ class TestCorMigratePq(unittest.TestCase):
             },
         )
         self.assertEqual(resp.status_code, 401)
+
+    def test_migrate_rejects_duplicate_json_fields(self):
+        from tests.conftest import seed_classical_account
+
+        classical, _pubs, _sig = seed_classical_account("migdupxx")
+        new_id = pq_identity.generate_pq_identity()
+        body = pq_client.register_body("migdupxx", new_id)
+        pq_fp = pq_identity.public_fingerprint(body["public_keys"])
+        auth = protocol.migrate_pq_authorization(
+            "migdupxx", classical["rsa"]["priv"], pq_fp
+        )
+        raw = (
+            b'{"username":"migdupxx","username":"eviluser","timestamp":'
+            + str(auth["timestamp"]).encode()
+            + b',"nonce":"'
+            + auth["nonce"].encode()
+            + b'","classical_signature":"'
+            + auth["classical_signature"].encode()
+            + b'","public_keys":'
+            + json.dumps(body["public_keys"]).encode()
+            + b',"identity_sig":"'
+            + body["identity_sig"].encode()
+            + b'"}'
+        )
+        resp = self.client.post(
+            "/identity/migrate-pq",
+            content=raw,
+            headers={"content-type": "application/json"},
+        )
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("duplicate", resp.json()["detail"].lower())
 
 
 if __name__ == "__main__":

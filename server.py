@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 import database
 import protocol
@@ -19,6 +19,24 @@ import pq_auth
 import pq_envelope
 import pq_identity
 import xftp
+
+
+async def _strict_json_object(request: Request) -> dict:
+    """Parse request JSON with duplicate-key rejection (COR-01)."""
+    try:
+        body = protocol.strict_json_loads(await request.body())
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError) as e:
+        raise HTTPException(status_code=400, detail=f"invalid json: {e}") from e
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="invalid json object")
+    return body
+
+
+def _model_from_strict(model_cls, body: dict):
+    try:
+        return model_cls.model_validate(body)
+    except ValidationError as e:
+        raise HTTPException(status_code=422, detail=e.errors()) from e
 
 
 def _canon_path(path):
@@ -488,9 +506,11 @@ def _public_keys_size_ok(pubs) -> bool:
 
 
 @app.post("/register")
-def register(req: RegisterRequest, request: Request):
+async def register(request: Request):
     if not _rate_ok("reg:" + _client_ip(request), 8, 3600):
         raise HTTPException(status_code=429, detail="Too many attempts")
+    body = await _strict_json_object(request)
+    req = _model_from_strict(RegisterRequest, body)
     try:
         username = protocol.normalize_username(req.username)
     except ValueError as e:
@@ -552,7 +572,7 @@ class MigratePqRequest(BaseModel):
 
 
 @app.post("/identity/migrate-pq")
-def migrate_to_pq(req: MigratePqRequest, request: Request):
+async def migrate_to_pq(request: Request):
     """Replace a classical RSA identity with sealed-pq-v1 (COR-06).
 
     Requires a fresh classical RSA signature over the new PQ fingerprint.
@@ -561,6 +581,8 @@ def migrate_to_pq(req: MigratePqRequest, request: Request):
     """
     if not _rate_ok("mig:" + _client_ip(request), 10, 3600):
         raise HTTPException(status_code=429, detail="Too many attempts")
+    body = await _strict_json_object(request)
+    req = _model_from_strict(MigratePqRequest, body)
     try:
         username = protocol.normalize_username(req.username)
     except ValueError as e:
@@ -770,12 +792,7 @@ async def send_message(request: Request):
     # Parse raw body with duplicate-key rejection before pydantic/framework merge (COR-01).
     if not _rate_ok("send:" + _client_ip(request), 90, 60):
         raise HTTPException(status_code=429, detail="Too many attempts")
-    try:
-        body = protocol.strict_json_loads(await request.body())
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError) as e:
-        raise HTTPException(status_code=400, detail=f"invalid json: {e}") from e
-    if not isinstance(body, dict):
-        raise HTTPException(status_code=400, detail="invalid json object")
+    body = await _strict_json_object(request)
     sender, recipient, payload, replay_nonce = _accept_envelope(
         body.get("sender"), body.get("recipient"), body.get("payload")
     )
@@ -784,9 +801,11 @@ async def send_message(request: Request):
 
 
 @app.post("/inbox")
-def get_inbox(req: InboxAuthRequest, request: Request):
+async def get_inbox(request: Request):
     if not _rate_ok("inbox:" + _client_ip(request), 60, 60):
         raise HTTPException(status_code=429, detail="Too many attempts")
+    body = await _strict_json_object(request)
+    req = _model_from_strict(InboxAuthRequest, body)
     username, _keys = _authed_user(req, purpose="inbox")
     if not _fresh_nonce("inbox:" + username + ":" + str(req.nonce)):
         raise HTTPException(status_code=401, detail="Replayed inbox auth")
@@ -801,9 +820,11 @@ def get_inbox(req: InboxAuthRequest, request: Request):
 
 
 @app.post("/inbox/ack")
-def ack_inbox(req: InboxAckRequest, request: Request):
+async def ack_inbox(request: Request):
     if not _rate_ok("inbox-ack:" + _client_ip(request), 60, 60):
         raise HTTPException(status_code=429, detail="Too many attempts")
+    body = await _strict_json_object(request)
+    req = _model_from_strict(InboxAckRequest, body)
     username, _keys = _authed_user(req, purpose="inbox-ack")
     if not _fresh_nonce("inbox-ack:" + username + ":" + str(req.nonce)):
         raise HTTPException(status_code=401, detail="Replayed inbox ack auth")
@@ -1023,8 +1044,14 @@ async def websocket_endpoint(ws: WebSocket):
                 await ws.send_json(
                     {"type": "sent", "to": recipient, "nonce": ack_nonce, "id": mid}
                 )
-    except (WebSocketDisconnect, ValueError):
+    except WebSocketDisconnect:
         pass
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError, TypeError):
+        # COR-01: malformed / duplicate-key frames must fail closed with an explicit close.
+        try:
+            await ws.close(code=1008)
+        except Exception:
+            pass
     finally:
         if username:
             manager.disconnect(username, ws)

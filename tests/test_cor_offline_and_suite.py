@@ -1,13 +1,18 @@
-"""Regression tests for COR-02 suite policy and COR-03 offline open (Priority A)."""
+"""Regression tests for COR-01/02/03: strict ingress, suite policy, offline TTL."""
+import json
 import os
+import sqlite3
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import database
+import pq_client
 import pq_envelope
 import pq_identity
 import protocol
@@ -205,6 +210,94 @@ class TestCorRelaySuitePolicy(unittest.TestCase):
         )
         self.assertEqual(send.status_code, 400)
         self.assertIn("duplicate", send.json()["detail"].lower())
+
+    def test_register_rejects_duplicate_fields(self):
+        body = pq_client.register_body("dupregzz", self.pq)
+        raw = (
+            b'{"username":"dupregzz","username":"otherzzz","public_keys":'
+            + json.dumps(body["public_keys"]).encode()
+            + b',"identity_sig":"'
+            + body["identity_sig"].encode()
+            + b'"}'
+        )
+        resp = self.client.post(
+            "/register",
+            content=raw,
+            headers={"content-type": "application/json"},
+        )
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("duplicate", resp.json()["detail"].lower())
+
+    def test_inbox_rejects_duplicate_fields(self):
+        auth = pq_client.relay_auth_payload(
+            "pquserxx", self.pq, purpose="inbox"
+        )
+        raw = (
+            b'{"username":"pquserxx","username":"eviluser","timestamp":'
+            + str(auth["timestamp"]).encode()
+            + b',"nonce":"'
+            + auth["nonce"].encode()
+            + b'","signature":"'
+            + auth["signature"].encode()
+            + b'"}'
+        )
+        resp = self.client.post(
+            "/inbox",
+            content=raw,
+            headers={"content-type": "application/json"},
+        )
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("duplicate", resp.json()["detail"].lower())
+
+    def test_ws_rejects_duplicate_auth_fields(self):
+        auth = pq_client.relay_auth_payload(
+            "pquserxx", self.pq, purpose="ws"
+        )
+        text = (
+            '{"type":"auth","type":"evil","username":"pquserxx",'
+            '"timestamp":%d,"nonce":"%s","signature":"%s"}'
+            % (auth["timestamp"], auth["nonce"], auth["signature"])
+        )
+        outcome = {"done": False, "error": None}
+
+        def _run():
+            try:
+                with self.client.websocket_connect("/ws") as ws:
+                    ws.send_text(text)
+                    try:
+                        ws.receive_json()
+                        outcome["error"] = "unexpected frame"
+                    except Exception as exc:
+                        outcome["error"] = type(exc).__name__
+            except Exception as exc:
+                outcome["error"] = type(exc).__name__
+            finally:
+                outcome["done"] = True
+
+        thr = threading.Thread(target=_run)
+        thr.start()
+        thr.join(timeout=3)
+        self.assertTrue(outcome["done"], "websocket hung after duplicate-key auth")
+        self.assertNotEqual(outcome["error"], "unexpected frame")
+
+    def test_inbox_purges_messages_past_ttl(self):
+        mid = database.store_message(
+            "pquserxx", "pquserxx", {"suite": "sealed-pq-v1", "pad": "stale"}
+        )
+        stale_ts = int(time.time()) - protocol.MESSAGE_MAX_AGE_SECONDS - 5
+        with sqlite3.connect(database.DB_NAME) as conn:
+            conn.execute(
+                "UPDATE messages SET created_at=? WHERE id=?",
+                (stale_ts, mid),
+            )
+            conn.commit()
+        auth = pq_client.relay_auth_payload(
+            "pquserxx", self.pq, purpose="inbox"
+        )
+        inbox = self.client.post("/inbox", json=auth)
+        self.assertEqual(inbox.status_code, 200, inbox.text)
+        ids = [m["id"] for m in inbox.json()["messages"]]
+        self.assertNotIn(mid, ids)
 
 
 if __name__ == "__main__":
