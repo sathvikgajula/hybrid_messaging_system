@@ -48,7 +48,7 @@ An ADR / experimental harness / green CI / closed issue alone is **not** Complet
 | COR-00 | #33 | in_progress | Status/traceability refresh |
 | COR-01–03 | #34–#36 | in_progress | Acceptance evidence still expanding |
 | COR-04 | #37 | in_progress | Outbox finalize lifecycle + GUI retry/cancel; blob-key stability |
-| COR-05 | #38 | **Implemented + Tested + Integrated** | Branch `pqc/cor-05-pq-rotation`: scope enforcement + strict JSON ingress; historical KEM retention / SIG undelivered limit documented; pending persist-fail closed; outbox/XFTP blocked_identity; GUI/CLI rotate+retry; `test_cor_05_pq_rotation` 19 passed. Not Complete (contact notify soak / #38 acceptance) |
+| COR-05 | #38 | **Implemented + Tested + Integrated** | `65816d5` on `pqc/cor-05-pq-rotation` (+ `84ddd23` outbox preserve): scope enforcement + strict JSON ingress; historical KEM retention / SIG undelivered limit documented; pending persist-fail closed; outbox/XFTP blocked_identity; GUI/CLI rotate+retry; `test_cor_05_pq_rotation` 19 passed. Not Complete (contact notify soak / #38 acceptance) |
 | COR-06–07 | #39–#40 | in_progress | Classical→PQ migrate exists; CLI parity incomplete |
 | COR-08 | #41 | **Complete** / hardening | PR #59 dual-flag; PR #64 edu roots; lazy DB init + validate-before-mutate (branch) |
 | COR-09 | #42 | in_progress | Warm persist; state-growth benches pending |
