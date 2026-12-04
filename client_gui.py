@@ -121,11 +121,13 @@ def _empty_state():
         "pending_membership": {},
         "pending_outbox": {},
         "pending_xftp_upload": None,
+        "pending_xftp_downloads": {},
     }
 
 
 MAX_PENDING_OUTBOX = 64
 MAX_PENDING_OUTBOX_BYTES = 16 * 1024 * 1024  # sealed JSON payload budget
+MAX_PENDING_XFTP_DOWNLOADS = 8
 # Measured sealed-pq-v1 JSON for an 8 MiB attachment approaches the 16 MiB
 # outbox budget (~14.9 MiB). Cap durable inline attachments so a single file
 # cannot exhaust the budget and still leave headroom for other pending ops.
@@ -3093,45 +3095,267 @@ class Messenger:
                 self._xftp_abort(delete_remote=False, clear_local=False)
             return {"ok": False, "error": str(e)}
 
-    def download_xftp(self, file_id):
-        if not self.username:
-            return {"ok": False, "error": "Not signed in"}
-        offer = None
+    def _xftp_dl_dir(self):
+        path = os.path.join(DATA_DIR, f"{self.username}.xftp_dl")
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        return path
+
+    def _xftp_find_offer(self, file_id):
         for chat in self.state.get("chats", {}).values():
             for msg in chat.get("messages", []):
                 info = msg.get("xftp") or {}
                 if info.get("file_id") == file_id:
-                    offer = info
+                    return info
+        return None
+
+    def _xftp_dl_records(self):
+        box = self.state.setdefault("pending_xftp_downloads", {})
+        if not isinstance(box, dict):
+            self.state["pending_xftp_downloads"] = {}
+            return self.state["pending_xftp_downloads"]
+        return box
+
+    def _xftp_dl_persist(self):
+        if not (getattr(self, "username", None) and getattr(self, "passphrase", None)):
+            return
+        with self.lock:
+            self._persist()
+
+    def _xftp_dl_open_partial(self, partial_path, *, resume):
+        """Open partial plaintext with exclusive create or validated resume."""
+        flags = os.O_RDWR
+        if resume:
+            if not os.path.isfile(partial_path):
+                raise RuntimeError("Partial download missing")
+            fd = os.open(partial_path, flags)
+        else:
+            flags |= os.O_CREAT | os.O_EXCL
+            fd = os.open(partial_path, flags, 0o600)
+        return fd
+
+    def _xftp_dl_verify_partial(self, partial_path, expected_written, expected_sha_prefix=None):
+        """Stream-verify retained partial output; return (written, hasher)."""
+        written = 0
+        hasher = SHA256.new()
+        with open(partial_path, "rb") as f:
+            while True:
+                block = f.read(1024 * 1024)
+                if not block:
                     break
-            if offer:
-                break
-        parsed = protocol._xftp_offer_fields(offer or {})
-        if not parsed:
-            return {"ok": False, "error": "Unknown large file"}
-        path, cancelled = self._pick_save_path(parsed["name"])
-        if cancelled or not path:
-            return {"ok": False, "cancelled": True, "error": "Save cancelled"}
-        path = os.path.abspath(os.path.expanduser(str(path)))
+                hasher.update(block)
+                written += len(block)
+        if written != int(expected_written):
+            raise RuntimeError(
+                f"Partial download size mismatch ({written} != {expected_written})"
+            )
+        if expected_sha_prefix and not hmac.compare_digest(
+            hasher.hexdigest(), expected_sha_prefix
+        ):
+            raise RuntimeError("Partial download content no longer matches saved digest")
+        return written, hasher
+
+    def list_pending_downloads(self):
+        """Operational download metadata only — never keys or access tokens."""
+        if not self.username:
+            return {"ok": False, "error": "Not signed in"}
+        items = []
+        for dl_id, rec in list(self._xftp_dl_records().items()):
+            if not isinstance(rec, dict):
+                continue
+            items.append(
+                {
+                    "download_id": dl_id,
+                    "file_id": rec.get("file_id"),
+                    "name": rec.get("name"),
+                    "size": rec.get("size"),
+                    "written": rec.get("written"),
+                    "next_index": rec.get("next_index"),
+                    "n_chunks": rec.get("n_chunks"),
+                    "destination": rec.get("destination"),
+                    "status": rec.get("status"),
+                    "expires": rec.get("expires"),
+                }
+            )
+        return {"ok": True, "items": items}
+
+    def cancel_xftp_download(self, download_id, *, delete_partial=True):
+        if not self.username:
+            return {"ok": False, "error": "Not signed in"}
+        box = self._xftp_dl_records()
+        rec = box.pop(download_id, None)
+        if not isinstance(rec, dict):
+            return {"ok": False, "error": "Unknown download"}
+        if delete_partial:
+            partial = rec.get("partial_path")
+            if isinstance(partial, str):
+                try:
+                    os.unlink(partial)
+                except OSError:
+                    pass
+        try:
+            self._xftp_dl_persist()
+        except Exception as e:
+            return {"ok": False, "error": str(e), "code": "persist_failed"}
+        return {"ok": True, "cancelled": download_id}
+
+    def download_xftp(self, file_id, *, destination=None, download_id=None, resume=False):
+        """Download an XFTP offer with durable restart-resume support.
+
+        Partial plaintext is kept under the account download directory with
+        exclusive creation and 0600 permissions. Progress advances only after
+        authenticated decryption and durable local write. Secrets stay in the
+        encrypted keyfile and are never returned to the frontend.
+        """
+        if not self.username:
+            return {"ok": False, "error": "Not signed in"}
+        box = self._xftp_dl_records()
+        rec = None
+        if download_id and download_id in box:
+            rec = box[download_id]
+            resume = True
+        elif resume:
+            for did, candidate in box.items():
+                if isinstance(candidate, dict) and candidate.get("file_id") == file_id:
+                    rec = candidate
+                    download_id = did
+                    break
+        if resume and isinstance(rec, dict):
+            parsed = {
+                "file_id": rec["file_id"],
+                "name": rec["name"],
+                "size": int(rec["size"]),
+                "chunk_size": int(rec["chunk_size"]),
+                "n_chunks": int(rec["n_chunks"]),
+                "sha256": rec["sha256"],
+                "key": rec["key_hex"],
+                "get_secret": rec["get_secret"],
+                "expires": rec.get("expires"),
+                "xftp_suite": rec.get("suite") or protocol.XFTP_SUITE_V2,
+            }
+            path = rec.get("destination")
+            if destination:
+                path = os.path.abspath(os.path.expanduser(str(destination)))
+            if not path:
+                return {"ok": False, "error": "Missing download destination"}
+        else:
+            offer = self._xftp_find_offer(file_id)
+            parsed = protocol._xftp_offer_fields(offer or {})
+            if not parsed:
+                return {"ok": False, "error": "Unknown large file"}
+            if destination:
+                path = os.path.abspath(os.path.expanduser(str(destination)))
+                cancelled = False
+            else:
+                path, cancelled = self._pick_save_path(parsed["name"])
+            if cancelled or not path:
+                return {"ok": False, "cancelled": True, "error": "Save cancelled"}
+            path = os.path.abspath(os.path.expanduser(str(path)))
+            if len(box) >= MAX_PENDING_XFTP_DOWNLOADS and not any(
+                isinstance(r, dict) and r.get("file_id") == file_id for r in box.values()
+            ):
+                return {
+                    "ok": False,
+                    "error": "Too many pending downloads",
+                    "code": "download_limit",
+                }
+            download_id = get_random_bytes(8).hex()
+            rec = {
+                "download_id": download_id,
+                "account": self.username,
+                "file_id": parsed["file_id"],
+                "name": parsed["name"],
+                "size": parsed["size"],
+                "chunk_size": parsed["chunk_size"],
+                "n_chunks": parsed["n_chunks"],
+                "sha256": parsed["sha256"],
+                "key_hex": parsed["key"],
+                "get_secret": parsed["get_secret"],
+                "expires": parsed.get("expires"),
+                "suite": parsed.get("xftp_suite") or protocol.XFTP_SUITE_V2,
+                "destination": path,
+                "partial_path": os.path.join(self._xftp_dl_dir(), f"{download_id}.partial"),
+                "next_index": 0,
+                "written": 0,
+                "prefix_sha256": SHA256.new().hexdigest(),
+                "status": "downloading",
+                "record_version": 1,
+            }
+            box[download_id] = rec
+            try:
+                self._xftp_dl_persist()
+            except Exception as e:
+                box.pop(download_id, None)
+                return {"ok": False, "error": str(e), "code": "persist_failed"}
+
         parent = os.path.dirname(path)
         if not parent or not os.path.isdir(parent):
             return {"ok": False, "error": "That folder does not exist"}
+        if os.path.exists(path) and not resume:
+            # Do not overwrite without an explicit unique destination.
+            path = self._unique_path(parent, os.path.basename(path))
+            rec["destination"] = path
         if int(parsed.get("expires") or 0) < int(time.time()):
-            return {"ok": False, "error": "File offer has expired"}
+            rec["status"] = "expired"
+            try:
+                self._xftp_dl_persist()
+            except Exception:
+                pass
+            return {"ok": False, "error": "File offer has expired", "code": "expired"}
+
         key = bytes.fromhex(parsed["key"])
-        hasher = SHA256.new()
-        written = 0
-        tmp = path + ".part"
+        partial = rec["partial_path"]
+        next_index = int(rec.get("next_index") or 0)
+        written = int(rec.get("written") or 0)
         try:
-            with open(tmp, "wb") as out:
-                for index in range(parsed["n_chunks"]):
-                    resp = requests.get(
-                        self._xftp_url(parsed["file_id"], index),
-                        headers={"X-Sealed-Get": parsed["get_secret"]},
-                        timeout=180,
-                    )
-                    if resp.status_code != 200:
-                        raise RuntimeError(_http_error(resp) if resp.text is not None else "Download failed")
-                    # Full chunks are padded to chunk_size except possibly the last.
+            if resume and next_index > 0:
+                written, hasher = self._xftp_dl_verify_partial(
+                    partial, written, rec.get("prefix_sha256")
+                )
+                fd = self._xftp_dl_open_partial(partial, resume=True)
+                os.lseek(fd, 0, os.SEEK_END)
+            else:
+                # Fresh or restart-from-zero: exclusive create (replace corrupt partial).
+                try:
+                    os.unlink(partial)
+                except OSError:
+                    pass
+                fd = self._xftp_dl_open_partial(partial, resume=False)
+                hasher = SHA256.new()
+                written = 0
+                next_index = 0
+                rec["next_index"] = 0
+                rec["written"] = 0
+                rec["prefix_sha256"] = hasher.hexdigest()
+            with os.fdopen(fd, "r+b", closefd=True) as out:
+                for index in range(next_index, parsed["n_chunks"]):
+                    last_err = None
+                    resp = None
+                    for attempt in range(5):
+                        try:
+                            resp = requests.get(
+                                self._xftp_url(parsed["file_id"], index),
+                                headers={"X-Sealed-Get": parsed["get_secret"]},
+                                timeout=180,
+                            )
+                        except requests.RequestException as e:
+                            last_err = e
+                            time.sleep(min(2 ** attempt, 8))
+                            continue
+                        if resp.status_code == 429:
+                            retry_after = resp.headers.get("Retry-After")
+                            try:
+                                delay = float(retry_after) if retry_after else 2 ** attempt
+                            except ValueError:
+                                delay = 2 ** attempt
+                            time.sleep(min(max(delay, 0.5), 30))
+                            continue
+                        break
+                    if resp is None or resp.status_code != 200:
+                        raise RuntimeError(
+                            _http_error(resp)
+                            if resp is not None and resp.text is not None
+                            else f"Download failed ({last_err})"
+                        )
                     expect_len = parsed["chunk_size"]
                     plain = protocol.xftp_open_chunk(
                         resp.content,
@@ -3148,19 +3372,66 @@ class Messenger:
                         plain = plain[:remain]
                     hasher.update(plain)
                     out.write(plain)
+                    out.flush()
+                    os.fsync(out.fileno())
                     written += len(plain)
-            if written != parsed["size"] or hasher.hexdigest() != parsed["sha256"]:
+                    rec["next_index"] = index + 1
+                    rec["written"] = written
+                    rec["prefix_sha256"] = hasher.hexdigest()
+                    rec["status"] = "downloading"
+                    self._xftp_dl_persist()
+            if written != parsed["size"] or not hmac.compare_digest(
+                hasher.hexdigest(), parsed["sha256"]
+            ):
                 raise RuntimeError("File failed integrity check")
-            os.replace(tmp, path)
-        except Exception as e:
+            os.replace(partial, path)
+            box.pop(download_id, None)
             try:
-                os.unlink(tmp)
-            except OSError:
+                self._xftp_dl_persist()
+            except Exception as e:
+                return {
+                    "ok": False,
+                    "error": f"Download complete but cleanup persist failed: {e}",
+                    "code": "persist_failed",
+                    "path": path,
+                }
+        except Exception as e:
+            rec["status"] = "recoverable_failure"
+            rec["last_error"] = str(e)[:300]
+            try:
+                self._xftp_dl_persist()
+            except Exception:
                 pass
-            return {"ok": False, "error": str(e)}
+            return {
+                "ok": False,
+                "error": str(e),
+                "code": "download_failed",
+                "recoverable": True,
+                "download_id": download_id,
+                "written": rec.get("written"),
+                "next_index": rec.get("next_index"),
+            }
         self._save_dir = parent
         self._reveal_path(path)
-        return {"ok": True, "path": path}
+        return {
+            "ok": True,
+            "path": path,
+            "download_id": download_id,
+            "written": written,
+        }
+
+    def resume_xftp_download(self, download_id):
+        """Resume a previously interrupted XFTP download by durable id."""
+        if not self.username:
+            return {"ok": False, "error": "Not signed in"}
+        rec = self._xftp_dl_records().get(download_id)
+        if not isinstance(rec, dict):
+            return {"ok": False, "error": "Unknown download"}
+        return self.download_xftp(
+            rec.get("file_id"),
+            download_id=download_id,
+            resume=True,
+        )
 
     def export_file(self, digest):
         if not self.username:
@@ -4525,6 +4796,17 @@ class JsBridge:
 
     def download_xftp(self, file_id):
         return self.m.download_xftp(file_id)
+
+    def list_pending_downloads(self):
+        return self.m.list_pending_downloads()
+
+    def resume_xftp_download(self, download_id):
+        return self.m.resume_xftp_download(download_id)
+
+    def cancel_xftp_download(self, download_id, delete_partial=True):
+        return self.m.cancel_xftp_download(
+            download_id, delete_partial=bool(delete_partial)
+        )
 
     def export_file(self, digest):
         return self.m.export_file(digest)

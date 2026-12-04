@@ -2,12 +2,13 @@
 
 **Last updated:** 2026-12-04  
 **Main (verified):** `6b364f5` (PR [#65](https://github.com/sathvikgajula/hybrid_messaging_system/pull/65) atomic XFTP progress / rebind / group-child auth)  
-**Active branch:** `pqc/cor-11-upload-relay-publication`  
-**Prior:** PR [#63](https://github.com/sathvikgajula/hybrid_messaging_system/pull/63) blob/outbox/XFTP; PR [#64](https://github.com/sathvikgajula/hybrid_messaging_system/pull/64) edu roots; PR [#65](https://github.com/sathvikgajula/hybrid_messaging_system/pull/65) atomic commits
+**Active branch:** `pqc/cor-11-upload-relay-publication` @ `8f7fe4f` (+ local download-resume WIP)  
+**Prior:** PR [#63](https://github.com/sathvikgajula/hybrid_messaging_system/pull/63) blob/outbox/XFTP; PR [#64](https://github.com/sathvikgajula/hybrid_messaging_system/pull/64) edu roots; PR [#65](https://github.com/sathvikgajula/hybrid_messaging_system/pull/65) atomic commits  
 
 **Remote:** `https://github.com/sathvikgajula/hybrid_messaging_system.git`  
 **Corrective milestone:** [Corrective PQ migration (COR)](https://github.com/sathvikgajula/hybrid_messaging_system/milestone/17) (#33–#53)  
-**GitHub CLI:** Prefer `env -u GH_TOKEN` + unsandboxed shell.
+**GitHub CLI:** Prefer `env -u GH_TOKEN` + unsandboxed shell.  
+**Blocker:** `gh` keyring token invalid (cannot open PR via API). Branch pushed; open PR manually: https://github.com/sathvikgajula/hybrid_messaging_system/pull/new/pqc/cor-11-upload-relay-publication
 
 ## Completion taxonomy (mandatory)
 
@@ -52,18 +53,18 @@ An ADR / experimental harness / green CI / closed issue alone is **not** Complet
 | COR-08 | #41 | **Complete** / hardening | PR #59 dual-flag; PR #64 edu roots; lazy DB init + validate-before-mutate (branch) |
 | COR-09 | #42 | in_progress | Warm persist; state-growth benches pending |
 | COR-10 | #43 | in_progress | Persist-before-fan-out + membership revalidation on retry |
-| COR-11 | #44 | in_progress | Persist-after-accept recovery, restore validation, group pub preserve, relay orphan immutability, rebind bounds (branch); download resume still open |
+| COR-11 | #44 | in_progress | Persist-after-accept recovery, restore validation, group pub preserve, relay orphan immutability, rebind bounds; durable download resume + exclusive partials (branch); scale benches still open |
 | COR-12–13 | #45–#46 | blocked/design | #45 reopened; licensing + review blockers remain |
 | COR-14 | #47 | blocked/design | No PQ media |
-| COR-15 | #48 | designed | TLS probe inventory; negotiation unverified |
+| COR-15 | #48 | designed | Reprobe 2026-12-04: py ssl OpenSSL 3.0.11; cryptography OpenSSL 4.1.1; CLI LibreSSL 3.3.6; no X25519MLKEM768 in CLI listing; app negotiation still unverified |
 | COR-16–20 | #49–#53 | pending | E2E benches, capacity, release |
 
 ## Exact next action
 
-1. Land `pqc/cor-11-upload-relay-publication` (P0 upload/relay/publication/edu) → CI → merge.
-2. COR-11 download-side persistent resume + transfer-scale benches.
-3. COR-15 isolated PQ-capable Python TLS + actual hybrid handshake evidence.
-4. Owner: license file + AGPL decision (`docs/LICENSING_DECISION_PACKAGE.md`).
+1. Open/merge PR for `pqc/cor-11-upload-relay-publication` (gh auth currently invalid — manual PR URL above).
+2. COR-11 transfer-scale benches + relay crash-injection matrix; frontend download resume UX.
+3. COR-15: isolated OpenSSL≥3.5 / Caddy staging with verified X25519MLKEM768 application paths.
+4. Owner: license file + AGPL decision (`docs/LICENSING_DECISION_PACKAGE.md`); refresh `gh` token.
 
 ## Agent note
 
