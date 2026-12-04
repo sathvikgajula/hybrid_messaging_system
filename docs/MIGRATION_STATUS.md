@@ -53,7 +53,7 @@ An ADR / experimental harness / green CI / closed issue alone is **not** Complet
 | COR-08 | #41 | **Complete** | PR #59; educational dual-flag + startup isolation hardening |
 | COR-09 | #42 | in_progress | Warm persist; state-growth benches pending |
 | COR-10 | #43 | in_progress | Persist-before-fan-out + membership revalidation on retry |
-| COR-11 | #44 | in_progress | Offer lifetime fixed; persistent chunk resume still incomplete |
+| COR-11 | #44 | in_progress | Offer lifetime + encrypted upload-state persist/resume; download resume + max-size benches still open |
 | COR-12–13 | #45–#46 | blocked/design | Licensing package; no operational FS/PCS |
 | COR-14 | #47 | blocked/design | No PQ media |
 | COR-15 | #48 | designed | TLS probe inventory; negotiation unverified |

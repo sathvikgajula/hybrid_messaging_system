@@ -116,6 +116,7 @@ def _empty_state():
         "rejected": [],
         "pending_membership": {},
         "pending_outbox": {},
+        "pending_xftp_upload": None,
     }
 
 
@@ -842,13 +843,28 @@ class Messenger:
             self.state.setdefault("chats", {})
             self.state.setdefault("seen", [])
             self.state.setdefault("rejected", [])
+            self.state.setdefault("pending_outbox", {})
+            self.state.setdefault("pending_membership", {})
             self.call = None
+            self._xftp_tx = None
+            self._xftp_restore_pending()
         err = self._connect_ws()
         if err:
             return {"ok": False, "error": err}
         self._refresh_ice()
         self._emit({"type": "ready"})
-        return {"ok": True, "username": username}
+        pending_xftp = None
+        if self._xftp_tx:
+            pending_xftp = {
+                "file_id": self._xftp_tx.get("file_id"),
+                "name": self._xftp_tx.get("name"),
+                "size": self._xftp_tx.get("size"),
+                "received": self._xftp_tx.get("received"),
+                "index": self._xftp_tx.get("index"),
+                "publication": self._xftp_tx.get("publication"),
+                "needs_source": True,
+            }
+        return {"ok": True, "username": username, "pending_xftp": pending_xftp}
 
     def migrate_to_pq(self, confirm_token=""):
         """Upgrade classical RSA account to sealed-pq-v1 keeping username (COR-06)."""
@@ -1775,13 +1791,330 @@ class Messenger:
             "buf": bytearray(),
             "index": 0,
             "received": 0,
+            "publication": "uploading",
+            "suite": protocol.XFTP_SUITE_V2,
+            "needs_source": False,
         }
+        try:
+            self._xftp_persist_state()
+        except Exception as e:
+            self._xftp_abort(delete_remote=True, clear_local=True)
+            return {
+                "ok": False,
+                "error": f"Failed to persist transfer state: {e}",
+                "code": "persist_failed",
+            }
         return {
             "ok": True,
             "id": info["file_id"],
             "slice": protocol.XFTP_PUSH_SLICE,
             "n_chunks": n_chunks,
             "chunk_size": chunk_size,
+        }
+
+    def _xftp_serialize_pending_cipher(self, pending):
+        out = {}
+        plain_hashes = {}
+        for k, v in (pending or {}).items():
+            if k == "_plain_hash":
+                for idx, digest in (v or {}).items():
+                    if isinstance(digest, (bytes, bytearray)):
+                        plain_hashes[str(idx)] = bytes(digest).hex()
+                continue
+            if isinstance(v, (bytes, bytearray)):
+                out[str(k)] = base64.b64encode(bytes(v)).decode("ascii")
+        if plain_hashes:
+            out["_plain_hash"] = plain_hashes
+        return out
+
+    def _xftp_deserialize_pending_cipher(self, stored):
+        pending = {}
+        plain_hashes = {}
+        for k, v in (stored or {}).items():
+            if k == "_plain_hash":
+                for idx, hx in (v or {}).items():
+                    try:
+                        plain_hashes[int(idx)] = bytes.fromhex(hx)
+                    except (ValueError, TypeError):
+                        continue
+                continue
+            try:
+                pending[int(k)] = base64.b64decode(v, validate=True)
+            except (ValueError, TypeError):
+                continue
+        if plain_hashes:
+            pending["_plain_hash"] = plain_hashes
+        return pending
+
+    def _xftp_record_from_tx(self, tx):
+        """Serializable transfer record for encrypted keyfile state."""
+        return {
+            "chat_id": tx.get("chat_id"),
+            "name": tx.get("name"),
+            "mime": tx.get("mime"),
+            "size": int(tx.get("size") or 0),
+            "chunk_size": int(tx.get("chunk_size") or 0),
+            "n_chunks": int(tx.get("n_chunks") or 0),
+            "file_id": tx.get("file_id"),
+            "put_secret": tx.get("put_secret"),
+            "get_secret": tx.get("get_secret"),
+            "expires": tx.get("expires"),
+            "key_hex": bytes(tx["key"]).hex() if tx.get("key") is not None else None,
+            "hasher_digest": tx["hasher"].digest().hex() if tx.get("hasher") is not None else None,
+            "buf_b64": base64.b64encode(bytes(tx.get("buf") or b"")).decode("ascii"),
+            "index": int(tx.get("index") or 0),
+            "received": int(tx.get("received") or 0),
+            "publication": tx.get("publication") or "uploading",
+            "offer_id": tx.get("offer_id"),
+            "suite": tx.get("suite") or protocol.XFTP_SUITE_V2,
+            "pending_cipher": self._xftp_serialize_pending_cipher(
+                tx.get("pending_cipher")
+            ),
+            "needs_source": bool(tx.get("needs_source")),
+        }
+
+    def _xftp_persist_state(self):
+        """Durably record in-flight XFTP upload metadata (encrypted via keyfile)."""
+        state = getattr(self, "state", None)
+        if not isinstance(state, dict):
+            return
+        # Skip when unlocked account context is missing (narrow unit fixtures).
+        if not (getattr(self, "username", None) and getattr(self, "passphrase", None)):
+            return
+        lock = getattr(self, "lock", None)
+
+        def _write():
+            if not self._xftp_tx:
+                if self.state.get("pending_xftp_upload") is not None:
+                    self.state["pending_xftp_upload"] = None
+                    self._persist()
+                return
+            self.state["pending_xftp_upload"] = self._xftp_record_from_tx(self._xftp_tx)
+            self._persist()
+
+        if lock is not None:
+            with lock:
+                _write()
+        else:
+            _write()
+
+    def _xftp_restore_pending(self):
+        """Rebuild in-memory transfer from encrypted state after restart.
+
+        The running SHA-256 hasher cannot be safely reconstructed from a digest
+        alone. After restore the transfer requires a verified source rebind
+        (``xftp_resume``) before further plaintext is accepted.
+        """
+        rec = self.state.get("pending_xftp_upload")
+        if not isinstance(rec, dict) or not rec.get("file_id"):
+            self._xftp_tx = None
+            return
+        try:
+            key = bytes.fromhex(rec["key_hex"])
+            if len(key) != 32:
+                raise ValueError("bad key")
+        except (KeyError, ValueError, TypeError):
+            self.state["pending_xftp_upload"] = None
+            self._xftp_tx = None
+            return
+        pub = rec.get("publication") or "uploading"
+        self._xftp_tx = {
+            "chat_id": rec.get("chat_id"),
+            "name": rec.get("name"),
+            "mime": rec.get("mime"),
+            "size": int(rec.get("size") or 0),
+            "chunk_size": int(rec.get("chunk_size") or 0),
+            "n_chunks": int(rec.get("n_chunks") or 0),
+            "file_id": rec.get("file_id"),
+            "put_secret": rec.get("put_secret"),
+            "get_secret": rec.get("get_secret"),
+            "expires": rec.get("expires"),
+            "key": key,
+            "hasher": SHA256.new(),  # rebound on xftp_resume
+            "hasher_digest": rec.get("hasher_digest"),
+            "buf": bytearray(base64.b64decode(rec.get("buf_b64") or "")),
+            "index": int(rec.get("index") or 0),
+            "received": int(rec.get("received") or 0),
+            "publication": pub,
+            "offer_id": rec.get("offer_id"),
+            "suite": rec.get("suite") or protocol.XFTP_SUITE_V2,
+            "pending_cipher": self._xftp_deserialize_pending_cipher(
+                rec.get("pending_cipher")
+            ),
+            "needs_source": pub
+            not in ("offer_pending", "offer_ambiguous", "offer_partial", "published"),
+        }
+
+    def list_pending_xftp(self):
+        """Operational metadata only — never return file keys or tokens."""
+        tx = self._xftp_tx
+        rec = self.state.get("pending_xftp_upload") if isinstance(
+            self.state.get("pending_xftp_upload"), dict
+        ) else None
+        src = tx or rec
+        if not src:
+            return {"ok": True, "items": []}
+        return {
+            "ok": True,
+            "items": [
+                {
+                    "file_id": src.get("file_id"),
+                    "name": src.get("name"),
+                    "size": src.get("size"),
+                    "received": src.get("received"),
+                    "index": src.get("index"),
+                    "n_chunks": src.get("n_chunks"),
+                    "publication": src.get("publication"),
+                    "chat_id": src.get("chat_id"),
+                    "needs_source": bool(
+                        (tx or {}).get("needs_source")
+                        if tx
+                        else True
+                    ),
+                    "expires": src.get("expires"),
+                }
+            ],
+        }
+
+    def xftp_resume(self, file_id, source_b64_prefix=None, source_size=None):
+        """Rebind a restored transfer to a verified source prefix.
+
+        ``source_b64_prefix`` must be the first ``received`` bytes of the
+        original file (base64). Size must match. On success, further
+        ``xftp_push`` calls may continue from the saved offset using the
+        same file key / pending ciphertext.
+        """
+        tx = self._xftp_tx
+        if not tx or tx.get("file_id") != file_id:
+            return {"ok": False, "error": "No matching pending transfer"}
+        if tx.get("publication") in (
+            "offer_pending",
+            "offer_ambiguous",
+            "offer_partial",
+            "published",
+            "upload_complete",
+        ):
+            # Upload already finished — resume means retry finish/publish.
+            tx["needs_source"] = False
+            return {
+                "ok": True,
+                "file_id": file_id,
+                "received": tx.get("received"),
+                "index": tx.get("index"),
+                "publication": tx.get("publication"),
+                "resume": "publish",
+            }
+        try:
+            expect = int(tx.get("received") or 0)
+            announced = int(source_size) if source_size is not None else int(tx["size"])
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "Invalid source size"}
+        if announced != int(tx["size"]):
+            return {
+                "ok": False,
+                "error": "Source size does not match the pending transfer",
+                "code": "source_mismatch",
+            }
+        if expect == 0:
+            tx["hasher"] = SHA256.new()
+            tx["hasher_digest"] = tx["hasher"].digest().hex()
+            tx["needs_source"] = False
+            try:
+                self._xftp_persist_state()
+            except Exception as e:
+                return {"ok": False, "error": str(e), "code": "persist_failed"}
+            return {
+                "ok": True,
+                "file_id": file_id,
+                "received": 0,
+                "index": 0,
+                "resume": "upload",
+            }
+        if not source_b64_prefix:
+            return {
+                "ok": False,
+                "error": "Reselect the original file to verify the uploaded prefix",
+                "code": "needs_source",
+                "received": expect,
+            }
+        try:
+            prefix = base64.b64decode(source_b64_prefix, validate=True)
+        except (ValueError, TypeError):
+            return {"ok": False, "error": "Could not read source prefix"}
+        if len(prefix) != expect:
+            return {
+                "ok": False,
+                "error": f"Source prefix length {len(prefix)} != expected {expect}",
+                "code": "source_mismatch",
+            }
+        hasher = SHA256.new(prefix)
+        digest = hasher.digest().hex()
+        expected = tx.get("hasher_digest")
+        if expected and not hmac.compare_digest(digest, expected):
+            return {
+                "ok": False,
+                "error": "Source content no longer matches the pending transfer",
+                "code": "source_modified",
+            }
+        tx["hasher"] = hasher
+        tx["hasher_digest"] = digest
+        tx["needs_source"] = False
+        try:
+            self._xftp_persist_state()
+        except Exception as e:
+            return {"ok": False, "error": str(e), "code": "persist_failed"}
+        return {
+            "ok": True,
+            "file_id": file_id,
+            "received": expect,
+            "index": tx.get("index"),
+            "resume": "upload",
+            "slice": protocol.XFTP_PUSH_SLICE,
+        }
+
+    def cancel_pending_xftp(self, file_id, *, revoke_remote=False):
+        """Cancel local pending transfer bookkeeping.
+
+        ``revoke_remote`` deletes relay content only when no offer may already
+        reference it. Local cancellation never recalls distributed credentials.
+        """
+        tx = self._xftp_tx
+        if not tx or tx.get("file_id") != file_id:
+            rec = self.state.get("pending_xftp_upload")
+            if isinstance(rec, dict) and rec.get("file_id") == file_id:
+                self.state["pending_xftp_upload"] = None
+                try:
+                    self._persist()
+                except Exception as e:
+                    return {"ok": False, "error": str(e), "code": "persist_failed"}
+                return {"ok": True, "cancelled": file_id, "remote": "unknown"}
+            return {"ok": False, "error": "Unknown pending transfer"}
+        pub = tx.get("publication")
+        protect = pub in (
+            "upload_complete",
+            "offer_pending",
+            "offer_ambiguous",
+            "offer_partial",
+            "published",
+        )
+        self._xftp_abort(
+            delete_remote=bool(revoke_remote) and not protect,
+            clear_local=True,
+        )
+        self.state["pending_xftp_upload"] = None
+        try:
+            self._persist()
+        except Exception as e:
+            return {"ok": False, "error": str(e), "code": "persist_failed"}
+        return {
+            "ok": True,
+            "cancelled": file_id,
+            "remote": "retained" if protect else ("deleted" if revoke_remote else "local_only"),
+            "note": (
+                "Uploaded content retained because an offer may already reference it."
+                if protect
+                else None
+            ),
         }
 
     def _xftp_abort(self, *, delete_remote=True, clear_local=True):
@@ -1805,6 +2138,12 @@ class Messenger:
             delete_remote = False
         if clear_local:
             self._xftp_tx = None
+            if self.state.get("pending_xftp_upload") is not None and not protect:
+                self.state["pending_xftp_upload"] = None
+                try:
+                    self._persist()
+                except Exception:
+                    pass
         if not delete_remote:
             return
         try:
@@ -1836,10 +2175,12 @@ class Messenger:
                 tx["key"],
                 index,
                 file_id=tx["file_id"],
-                suite=protocol.XFTP_SUITE_V2,
+                suite=tx.get("suite") or protocol.XFTP_SUITE_V2,
             )
             pending[index] = blob
             pending.setdefault("_plain_hash", {})[index] = SHA256.new(plain).digest()
+            # Persist exact ciphertext before the put can become ambiguous.
+            self._xftp_persist_state()
         last_err = None
         for attempt in range(5):
             try:
@@ -1867,6 +2208,7 @@ class Messenger:
             if "_plain_hash" in pending:
                 pending["_plain_hash"].pop(index, None)
             tx["index"] = index + 1
+            self._xftp_persist_state()
             return
         raise RuntimeError(f"XFTP upload failed after retries ({last_err})")
 
@@ -1877,10 +2219,21 @@ class Messenger:
         required). Callers must not retry the same slice after abort — that
         would double-append hasher/received state. In-transfer chunk retries
         reuse pending ciphertext via `_xftp_put_plain` only.
+
+        Progress (including pending ciphertext for the current index) is
+        persisted after each accepted chunk boundary so a crash can resume
+        with identical ciphertext.
         """
         tx = self._xftp_tx
         if not tx or tx["file_id"] != file_id:
             return {"ok": False, "error": "No large-file upload in progress"}
+        if tx.get("needs_source"):
+            return {
+                "ok": False,
+                "error": "Rebind the original source file before continuing this transfer",
+                "code": "needs_source",
+                "received": tx.get("received"),
+            }
         lock = tx.setdefault("_lock", threading.Lock())
         if not lock.acquire(blocking=False):
             return {"ok": False, "error": "Upload already in progress", "code": "busy"}
@@ -1892,21 +2245,40 @@ class Messenger:
             if tx["received"] + len(data) > tx["size"]:
                 return {"ok": False, "error": "File was larger than announced"}
             # Apply slice only after we can attempt puts; on abort discard tx.
+            # Persist *before* mutating hasher/received when a prior pending
+            # ciphertext exists for the current index (ambiguous put).
             tx["hasher"].update(data)
             tx["received"] += len(data)
             tx["buf"].extend(data)
+            tx["hasher_digest"] = tx["hasher"].digest().hex()
             try:
                 while len(tx["buf"]) >= tx["chunk_size"]:
                     block = bytes(tx["buf"][: tx["chunk_size"]])
-                    # Do not drop buffered plaintext until the chunk is accepted.
+                    # Durably retain pending ciphertext before the put that
+                    # could be accepted without a local ACK.
                     self._xftp_put_plain(block)
                     del tx["buf"][: tx["chunk_size"]]
+                    tx["hasher_digest"] = tx["hasher"].digest().hex()
+                    self._xftp_persist_state()
             except Exception as e:
                 # Exhausted retries or hard failure — safe abort, not ambiguous retry.
+                try:
+                    self._xftp_persist_state()
+                except Exception:
+                    pass
                 self._xftp_abort()
                 return {"ok": False, "error": str(e), "code": "aborted"}
+            try:
+                self._xftp_persist_state()
+            except Exception as e:
+                return {
+                    "ok": False,
+                    "error": f"Upload progressed but persist failed: {e}",
+                    "code": "persist_failed",
+                    "pct": int(100 * tx["received"] / tx["size"]) if tx["size"] else 100,
+                }
             pct = int(100 * tx["received"] / tx["size"]) if tx["size"] else 100
-            return {"ok": True, "pct": pct}
+            return {"ok": True, "pct": pct, "received": tx["received"], "index": tx["index"]}
         finally:
             lock.release()
 
@@ -2085,18 +2457,30 @@ class Messenger:
                     self._persist()
             published = True
             tx["publication"] = "published"
+            with self.lock:
+                self.state["pending_xftp_upload"] = None
+                try:
+                    self._persist()
+                except Exception:
+                    pass
             self._emit({"type": "ready"})
             self._xftp_tx = None
             return {"ok": True, "file_id": offer["file_id"], "offer_id": offer_id}
         except Exception as e:
             if published:
                 self._xftp_tx = None
+                with self.lock:
+                    self.state["pending_xftp_upload"] = None
             else:
                 # Upload may be complete — retain remote + local session.
                 if self._xftp_tx is not None:
                     self._xftp_tx["publication"] = (
                         self._xftp_tx.get("publication") or "offer_ambiguous"
                     )
+                    try:
+                        self._xftp_persist_state()
+                    except Exception:
+                        pass
                 self._xftp_abort(delete_remote=False, clear_local=False)
             return {"ok": False, "error": str(e)}
 
@@ -3511,6 +3895,15 @@ class JsBridge:
 
     def xftp_finish(self, file_id):
         return self.m.xftp_finish(file_id)
+
+    def list_pending_xftp(self):
+        return self.m.list_pending_xftp()
+
+    def xftp_resume(self, file_id, source_b64_prefix=None, source_size=None):
+        return self.m.xftp_resume(file_id, source_b64_prefix, source_size)
+
+    def cancel_pending_xftp(self, file_id, revoke_remote=False):
+        return self.m.cancel_pending_xftp(file_id, revoke_remote=revoke_remote)
 
     def download_xftp(self, file_id):
         return self.m.download_xftp(file_id)
