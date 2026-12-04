@@ -54,7 +54,7 @@ An ADR / experimental harness / green CI / closed issue alone is **not** Complet
 | COR-10 | #43 | in_progress | Persist-before-fan-out + membership revalidation on retry |
 | COR-11 | #44 | in_progress | Atomic chunk commit + completed manifest + streaming rebind; download resume still open |
 | COR-12–13 | #45–#46 | blocked/design | #45 reopened; licensing + review blockers remain |
-| COR-14 | #47 | blocked/design | No PQ media |
+| COR-14 | #47 | in_progress (not Complete) | Capability harness started (`experiments/media_capability/`, `scripts/media_capability_probe.mjs`); DTLS-SRTP preserved; no PQ media / no SFrame impl |
 | COR-15 | #48 | designed | TLS probe inventory; negotiation unverified |
 | COR-16–20 | #49–#53 | pending | E2E benches, capacity, release |
 

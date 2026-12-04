@@ -1,0 +1,3 @@
+# Machine-local probe dumps (may include UA / host noise)
+*.json
+!../results.template.json

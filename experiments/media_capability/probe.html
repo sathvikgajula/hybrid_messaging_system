@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Sealed COR-14 media capability probe</title>
+  <style>
+    :root {
+      --ink: #1a1f1c;
+      --muted: #5a635c;
+      --paper: #f3f0e8;
+      --line: #c9c2b4;
+      --ok: #1f6b3a;
+      --bad: #8a1f1f;
+      --warn: #7a5b00;
+    }
+    body {
+      margin: 0;
+      font-family: "IBM Plex Sans", "Segoe UI", sans-serif;
+      background: linear-gradient(160deg, #ebe6da 0%, #dfe8e2 55%, #e8e2d4 100%);
+      color: var(--ink);
+      min-height: 100vh;
+    }
+    main {
+      max-width: 52rem;
+      margin: 0 auto;
+      padding: 2rem 1.25rem 3rem;
+    }
+    h1 {
+      font-family: "IBM Plex Serif", Georgia, serif;
+      font-weight: 600;
+      font-size: 1.75rem;
+      margin: 0 0 0.35rem;
+    }
+    .lede {
+      color: var(--muted);
+      max-width: 40rem;
+      line-height: 1.45;
+      margin-bottom: 1.25rem;
+    }
+    button {
+      font: inherit;
+      padding: 0.55rem 1rem;
+      border: 1px solid var(--ink);
+      background: var(--ink);
+      color: var(--paper);
+      cursor: pointer;
+    }
+    button.secondary {
+      background: transparent;
+      color: var(--ink);
+      margin-left: 0.5rem;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 1.25rem;
+      background: rgba(255, 255, 255, 0.45);
+    }
+    th, td {
+      text-align: left;
+      padding: 0.55rem 0.65rem;
+      border-bottom: 1px solid var(--line);
+      vertical-align: top;
+      font-size: 0.95rem;
+    }
+    th { font-weight: 600; width: 38%; }
+    .pass { color: var(--ok); font-weight: 600; }
+    .fail { color: var(--bad); font-weight: 600; }
+    .unsupported { color: var(--warn); font-weight: 600; }
+    pre {
+      margin-top: 1.25rem;
+      padding: 1rem;
+      overflow: auto;
+      background: #1a1f1c;
+      color: #e8efe9;
+      font-size: 0.78rem;
+      line-height: 1.4;
+      border-radius: 2px;
+    }
+    .note {
+      margin-top: 1.5rem;
+      padding: 0.85rem 1rem;
+      border-left: 3px solid var(--ink);
+      background: rgba(255, 255, 255, 0.35);
+      font-size: 0.9rem;
+      line-height: 1.45;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>COR-14 media capability probe</h1>
+    <p class="lede">
+      Checks WebRTC / insertable-stream APIs available in this renderer.
+      Does not claim PQ media protection. Operational voice remains DTLS-SRTP
+      (ADR 0006). Open this file in Chrome and separately inside the Sealed
+      pywebview (WKWebView on macOS) to compare.
+    </p>
+    <div>
+      <button id="run" type="button">Run probes</button>
+      <button id="copy" class="secondary" type="button">Copy JSON</button>
+    </div>
+    <table>
+      <thead>
+        <tr><th>Probe</th><th>Result</th><th>Detail</th></tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <pre id="results">{}</pre>
+    <div class="note">
+      <strong>Signaling vs media:</strong> Sealed PQ envelopes protect call
+      signaling (offer/answer/ICE). Media packets stay on classical DTLS-SRTP
+      negotiated by the browser stack. SFrame (if ever adopted) encrypts media
+      frames at the application layer but still needs an authenticated key
+      distribution path — SFrame alone does not provide PQ or authenticated
+      key agreement.
+    </div>
+  </main>
+  <script src="./probe_core.js"></script>
+  <script>
+    const rows = document.getElementById("rows");
+    const resultsEl = document.getElementById("results");
+    let last = null;
+
+    function render(report) {
+      last = report;
+      resultsEl.textContent = JSON.stringify(report, null, 2);
+      rows.replaceChildren();
+      const probes = report.probes || {};
+      Object.keys(probes).forEach((name) => {
+        const p = probes[name];
+        const tr = document.createElement("tr");
+        const tdN = document.createElement("td");
+        const tdS = document.createElement("td");
+        const tdD = document.createElement("td");
+        tdN.textContent = name;
+        tdS.textContent = p.status;
+        tdS.className = p.status;
+        tdD.textContent = p.detail || "";
+        tr.append(tdN, tdS, tdD);
+        rows.appendChild(tr);
+      });
+    }
+
+    async function run() {
+      const report = await SealedMediaCapabilityProbe.runAll();
+      report.host_note = {
+        purpose: "manual browser/WebView comparison for COR-14",
+        dtls_srtp_preserved: true,
+        no_custom_media_crypto: true,
+      };
+      render(report);
+      document.title = "SEALED_MEDIA_PROBE_DONE";
+    }
+
+    document.getElementById("run").addEventListener("click", () => {
+      run().catch((err) => {
+        resultsEl.textContent = String(err);
+      });
+    });
+    document.getElementById("copy").addEventListener("click", async () => {
+      if (!last) return;
+      await navigator.clipboard.writeText(JSON.stringify(last, null, 2));
+    });
+
+    if (new URLSearchParams(location.search).has("autorun")) {
+      run();
+    }
+  </script>
+</body>
+</html>
