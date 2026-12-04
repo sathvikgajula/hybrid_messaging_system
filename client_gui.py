@@ -116,11 +116,32 @@ def _empty_state():
         "rejected": [],
         "pending_membership": {},
         "pending_outbox": {},
+        "pending_xftp_upload": None,
     }
 
 
 MAX_PENDING_OUTBOX = 64
 MAX_PENDING_OUTBOX_BYTES = 16 * 1024 * 1024  # sealed JSON payload budget
+# Measured sealed-pq-v1 JSON for an 8 MiB attachment approaches the 16 MiB
+# outbox budget (~14.9 MiB). Cap durable inline attachments so a single file
+# cannot exhaust the budget and still leave headroom for other pending ops.
+# Larger files must use XFTP. protocol.MAX_FILE_BYTES remains the absolute
+# historical inline codec limit; operational routing uses this durable cap.
+MAX_INLINE_DURABLE_FILE_BYTES = 4 * 1024 * 1024
+
+
+def estimate_inline_file_outbox_bytes(file_size: int) -> int:
+    """Upper-bound sealed outbox JSON size for an inline file of ``file_size``.
+
+    Empirically sealed JSON ≈ 1.78× raw + ~8 KiB PQ envelope overhead.
+    """
+    try:
+        n = int(file_size)
+    except (TypeError, ValueError):
+        return MAX_PENDING_OUTBOX_BYTES + 1
+    if n < 0:
+        return MAX_PENDING_OUTBOX_BYTES + 1
+    return int(n * 1.78) + 8192
 
 
 def _size_label(n):
@@ -248,17 +269,27 @@ class Messenger:
         box = box if box is not None else (self.state.get("pending_outbox") or {})
         total = 0
         for entry in box.values():
-            if isinstance(entry, dict):
-                total += int(entry.get("nbytes") or 0)
+            if not isinstance(entry, dict):
+                continue
+            n = entry.get("nbytes")
+            if n is None:
+                n = self._outbox_payload_bytes(entry.get("payload"))
+            try:
+                total += int(n or 0)
+            except (TypeError, ValueError):
+                total += self._outbox_payload_bytes(entry.get("payload"))
         return total
 
-    def _remember_outbox(self, op_key, recipient, payload):
+    def _remember_outbox(self, op_key, recipient, payload, *, meta=None):
         """Record a sealed outgoing envelope for durable retry.
 
         Returns True on success. Never silently evicts unresolved ops to make
         room — at capacity, refuse admission of a *new* key (updates to an
         existing op_key are always allowed so retries keep the same ciphertext).
         Bounded by entry count and sealed payload bytes.
+
+        ``meta`` may carry non-sensitive finalization hints (chat_id, kind,
+        preview, sha256, file_name). Private keys / file keys are never stored.
         """
         if not op_key or not isinstance(payload, dict):
             return False
@@ -273,19 +304,98 @@ class Messenger:
             return False
         if projected > MAX_PENDING_OUTBOX_BYTES and op_key in box and nbytes > prior_n:
             return False
-        box[op_key] = {
+        entry = {
             "recipient": recipient,
             "payload": payload,
             "ts": int(time.time()),
-            "status": "pending",
+            "status": (prior or {}).get("status") or "pending",
             "nbytes": nbytes,
         }
+        # Preserve prior finalization metadata across ciphertext updates.
+        if prior:
+            for k in (
+                "chat_id",
+                "kind",
+                "preview",
+                "sha256",
+                "file_name",
+                "mime",
+                "size",
+                "local_finalized",
+                "relay_id",
+                "group_op_id",
+            ):
+                if k in prior and k not in (meta or {}):
+                    entry[k] = prior[k]
+        if isinstance(meta, dict):
+            for k in (
+                "chat_id",
+                "kind",
+                "preview",
+                "sha256",
+                "file_name",
+                "mime",
+                "size",
+                "group_op_id",
+            ):
+                if k in meta and meta[k] is not None:
+                    entry[k] = meta[k]
+        box[op_key] = entry
         return True
 
     def _clear_outbox(self, op_key):
         if not op_key:
             return
         (self.state.get("pending_outbox") or {}).pop(op_key, None)
+
+    def _finalize_outbox_entry(self, op_key, entry=None):
+        """Append local conversation state for an accepted outbox op, then clear.
+
+        Idempotent: already-finalized entries are cleared without duplicating.
+        """
+        box = self.state.get("pending_outbox") or {}
+        entry = entry if isinstance(entry, dict) else box.get(op_key)
+        if not isinstance(entry, dict):
+            return True
+        if entry.get("local_finalized"):
+            self._clear_outbox(op_key)
+            return True
+        chat_id = entry.get("chat_id")
+        kind = entry.get("kind") or "message"
+        # Group fan-out parents own the conversation append; per-recipient
+        # outbox rows only track submission.
+        if entry.get("group_op_id"):
+            entry["local_finalized"] = True
+            self._clear_outbox(op_key)
+            return True
+        if chat_id and chat_id in (self.state.get("chats") or {}):
+            if kind == "file":
+                name = entry.get("file_name") or "attachment"
+                size = int(entry.get("size") or 0)
+                preview = entry.get("preview") or f"📎 {name} ({_size_label(size)})"
+                extra = {}
+                if entry.get("sha256"):
+                    extra["file"] = {
+                        "name": name,
+                        "mime": entry.get("mime") or "application/octet-stream",
+                        "size": size,
+                        "sha256": entry["sha256"],
+                    }
+                self._append_local(
+                    chat_id, self.username, preview, self._suite_label(), extra or None
+                )
+            elif kind == "xftp":
+                preview = entry.get("preview") or "📦 large file"
+                self._append_local(chat_id, self.username, preview, self._suite_label())
+            elif kind == "message":
+                preview = entry.get("preview")
+                if preview:
+                    self._append_local(
+                        chat_id, self.username, preview, self._suite_label()
+                    )
+        entry["local_finalized"] = True
+        self._clear_outbox(op_key)
+        return True
 
     def list_pending_outbox(self):
         """Summaries only — never return sealed ciphertext to the WebView."""
@@ -301,6 +411,27 @@ class Messenger:
                     "status": entry.get("status") or "pending",
                     "ts": entry.get("ts"),
                     "nbytes": int(entry.get("nbytes") or 0),
+                    "chat_id": entry.get("chat_id"),
+                    "kind": entry.get("kind") or "message",
+                    "preview": entry.get("preview"),
+                    "local_finalized": bool(entry.get("local_finalized")),
+                    "relay_id": entry.get("relay_id"),
+                }
+            )
+        group_ops = []
+        for op_id, op in (self.state.get("pending_group_ops") or {}).items():
+            if not isinstance(op, dict):
+                continue
+            group_ops.append(
+                {
+                    "op_id": op_id,
+                    "chat_id": op.get("chat_id"),
+                    "kind": op.get("kind") or "message",
+                    "status": op.get("status") or "pending",
+                    "epoch": op.get("epoch"),
+                    "pending": list(op.get("pending") or []),
+                    "done": list(op.get("done") or []),
+                    "preview": op.get("preview"),
                 }
             )
         return {
@@ -309,24 +440,55 @@ class Messenger:
             "bytes": self._outbox_total_bytes(box),
             "limit_count": MAX_PENDING_OUTBOX,
             "limit_bytes": MAX_PENDING_OUTBOX_BYTES,
+            "max_inline_file_bytes": MAX_INLINE_DURABLE_FILE_BYTES,
             "items": items,
+            "group_ops": group_ops,
         }
 
     def cancel_pending_outbox(self, op_key):
         if not op_key:
             return {"ok": False, "error": "Missing op_key"}
         with self.lock:
-            if op_key not in (self.state.get("pending_outbox") or {}):
+            box = self.state.get("pending_outbox") or {}
+            entry = box.get(op_key)
+            if not isinstance(entry, dict):
                 return {"ok": False, "error": "Unknown pending operation"}
+            status = entry.get("status") or "pending"
+            if status == "accepted":
+                # Already accepted by relay — cancel only stops local retry /
+                # finalization bookkeeping. Does not recall a delivered message.
+                self._clear_outbox(op_key)
+                try:
+                    self._persist()
+                except Exception as e:
+                    return {
+                        "ok": False,
+                        "error": f"Cancel persist failed: {e}",
+                        "code": "persist_failed",
+                        "remote": "accepted",
+                    }
+                return {
+                    "ok": True,
+                    "cancelled": op_key,
+                    "remote": "accepted",
+                    "note": "Relay already accepted this envelope; cancel stops local bookkeeping only.",
+                }
+            snapshot = dict(entry)
             self._clear_outbox(op_key)
             try:
                 self._persist()
             except Exception as e:
-                return {"ok": False, "error": f"Cancel persist failed: {e}"}
-        return {"ok": True, "cancelled": op_key}
+                # Restore so cancellation is not reported as durable.
+                box[op_key] = snapshot
+                return {
+                    "ok": False,
+                    "error": f"Cancel persist failed: {e}",
+                    "code": "persist_failed",
+                }
+        return {"ok": True, "cancelled": op_key, "remote": "unsent"}
 
     def retry_pending_outbox(self, op_key=None):
-        """Retransmit sealed ciphertext for one or all pending ops (same op_key)."""
+        """Retransmit sealed ciphertext and finalize local state on accept."""
         box = dict(self.state.get("pending_outbox") or {})
         if op_key:
             keys = [op_key] if op_key in box else []
@@ -335,15 +497,30 @@ class Messenger:
         if not keys:
             return {"ok": True, "retried": 0}
         retried = 0
+        finalized = 0
         errors = []
         for key in keys:
             entry = (self.state.get("pending_outbox") or {}).get(key)
             if not isinstance(entry, dict):
                 continue
+            # Skip cancelled-marker / group-child ops that are already done.
+            if entry.get("status") == "cancelled":
+                continue
             recipient = entry.get("recipient")
             sealed = entry.get("payload")
             if not recipient or not isinstance(sealed, dict):
                 errors.append(f"{key}: corrupt pending entry")
+                continue
+            if entry.get("status") == "accepted" and not entry.get("local_finalized"):
+                with self.lock:
+                    self._finalize_outbox_entry(key, entry)
+                    try:
+                        self._persist()
+                    except Exception as e:
+                        errors.append(f"{key}: finalize persist failed: {e}")
+                        continue
+                finalized += 1
+                retried += 1
                 continue
             result = self._send_envelope(
                 recipient,
@@ -355,7 +532,21 @@ class Messenger:
             retried += 1
             if not result.get("ok"):
                 errors.append(f"{key}: {result.get('error')}")
-        out = {"ok": not errors, "retried": retried}
+                continue
+            with self.lock:
+                cur = (self.state.get("pending_outbox") or {}).get(key)
+                if isinstance(cur, dict):
+                    cur["status"] = "accepted"
+                    if result.get("id") is not None:
+                        cur["relay_id"] = result.get("id")
+                    self._finalize_outbox_entry(key, cur)
+                try:
+                    self._persist()
+                except Exception as e:
+                    errors.append(f"{key}: finalize persist failed: {e}")
+                    continue
+            finalized += 1
+        out = {"ok": not errors, "retried": retried, "finalized": finalized}
         if errors:
             out["error"] = "; ".join(errors[:5])
             out["code"] = "partial"
@@ -370,18 +561,60 @@ class Messenger:
         os.makedirs(path, exist_ok=True)
         return path
 
-    def _blob_key(self):
+    def _blob_dir_has_files(self):
+        path = os.path.join(DATA_DIR, f"{self.username}.blobs")
+        if not os.path.isdir(path):
+            return False
+        try:
+            for name in os.listdir(path):
+                if name.endswith(".tmp"):
+                    continue
+                if _BLOB_ID_RE.fullmatch(name) and os.path.isfile(
+                    os.path.join(path, name)
+                ):
+                    return True
+        except OSError:
+            return False
+        return False
+
+    def _blob_key(self, *, create=True):
+        """Account-scoped AES-256 key for local attachment ciphertext.
+
+        A valid existing key is always reused. A new key is generated only when
+        no usable key is present and no encrypted attachments already exist.
+        Missing/corrupt keys with existing blob files fail closed — lost keys
+        cannot be reconstructed.
+        """
         key_hex = self.state.get("blob_key")
-        if not (isinstance(key_hex, str) and len(key_hex) == 64):
-            key_hex = None
-        else:
+        if isinstance(key_hex, str) and len(key_hex) == 64:
             try:
-                return bytes.fromhex(key_hex)
+                key = bytes.fromhex(key_hex)
             except ValueError:
-                key_hex = None
+                key = None
+            else:
+                if len(key) == 32:
+                    return key
+        # Invalid / missing key material.
+        if self._blob_dir_has_files():
+            raise RuntimeError(
+                "Attachment storage key is missing or corrupted while encrypted "
+                "attachments exist. Recovery requires a prior backup of the key "
+                "material; generating a new key would permanently orphan them."
+            )
+        if not create:
+            raise RuntimeError("Attachment storage key not initialized")
+        prior = self.state.get("blob_key")
         key_hex = get_random_bytes(32).hex()
         self.state["blob_key"] = key_hex
-        self._persist()
+        try:
+            self._persist()
+        except Exception:
+            # Do not keep an unpersisted key that would encrypt then vanish.
+            if prior is None:
+                self.state.pop("blob_key", None)
+            else:
+                self.state["blob_key"] = prior
+            raise
         return bytes.fromhex(key_hex)
 
     def _blob_path(self, digest):
@@ -394,8 +627,20 @@ class Messenger:
         if os.path.exists(path):
             return
         sealed = aes_encrypt(data, self._blob_key())
-        with open(path, "w") as f:
-            f.write(sealed)
+        tmp = path + ".tmp"
+        try:
+            with open(tmp, "w") as f:
+                f.write(sealed)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+            raise
 
     def _load_blob(self, digest):
         try:
@@ -406,7 +651,12 @@ class Messenger:
             return None
         with open(path) as f:
             sealed = f.read()
-        return aes_decrypt_bytes(sealed, self._blob_key())
+        try:
+            return aes_decrypt_bytes(sealed, self._blob_key(create=False))
+        except RuntimeError:
+            return None
+        except Exception:
+            return None
 
     def _ensure_dm(self, username, fingerprint):
         cid = f"dm:{username}"
@@ -477,7 +727,10 @@ class Messenger:
                 "chats": chats,
                 "active": active,
                 "call": self._call_snapshot(),
-                "max_file_bytes": protocol.MAX_FILE_BYTES,
+                # Effective durable inline threshold (outbox-budget aware).
+                "max_file_bytes": MAX_INLINE_DURABLE_FILE_BYTES,
+                "max_inline_file_bytes": MAX_INLINE_DURABLE_FILE_BYTES,
+                "max_protocol_file_bytes": protocol.MAX_FILE_BYTES,
                 "max_xftp_bytes": protocol.MAX_XFTP_BYTES,
                 "xftp_slice": protocol.XFTP_PUSH_SLICE,
                 "max_call_participants": protocol.MAX_CALL_PARTICIPANTS,
@@ -590,13 +843,28 @@ class Messenger:
             self.state.setdefault("chats", {})
             self.state.setdefault("seen", [])
             self.state.setdefault("rejected", [])
+            self.state.setdefault("pending_outbox", {})
+            self.state.setdefault("pending_membership", {})
             self.call = None
+            self._xftp_tx = None
+            self._xftp_restore_pending()
         err = self._connect_ws()
         if err:
             return {"ok": False, "error": err}
         self._refresh_ice()
         self._emit({"type": "ready"})
-        return {"ok": True, "username": username}
+        pending_xftp = None
+        if self._xftp_tx:
+            pending_xftp = {
+                "file_id": self._xftp_tx.get("file_id"),
+                "name": self._xftp_tx.get("name"),
+                "size": self._xftp_tx.get("size"),
+                "received": self._xftp_tx.get("received"),
+                "index": self._xftp_tx.get("index"),
+                "publication": self._xftp_tx.get("publication"),
+                "needs_source": True,
+            }
+        return {"ok": True, "username": username, "pending_xftp": pending_xftp}
 
     def migrate_to_pq(self, confirm_token=""):
         """Upgrade classical RSA account to sealed-pq-v1 keeping username (COR-06)."""
@@ -1024,7 +1292,9 @@ class Messenger:
         self._emit({"type": "ready"})
         return {"ok": True}
 
-    def _send_envelope(self, to_user, plaintext, scheme=None, *, op_key=None, sealed=None):
+    def _send_envelope(
+        self, to_user, plaintext, scheme=None, *, op_key=None, sealed=None, outbox_meta=None
+    ):
         """Seal and submit via HTTP so success means durable relay acceptance.
 
         Live WebSocket push is performed by the relay after accept; local WS
@@ -1033,6 +1303,10 @@ class Messenger:
         When ``op_key`` / ``sealed`` is provided, retries retransmit the same
         ciphertext so relay idempotency can recognize an already-accepted
         submission after a lost HTTP response.
+
+        On relay accept the pending entry is marked ``accepted`` but not removed;
+        callers must finalize local conversation state then clear via
+        ``_finalize_outbox_entry``.
 
         Result codes:
         - ok: relay accepted (or identical prior accept)
@@ -1078,7 +1352,9 @@ class Messenger:
                 # Durable-before-transmit: admit + persist sealed ciphertext
                 # before any network submission. Fail closed on persist error.
                 with self.lock:
-                    if not self._remember_outbox(op_key, recipient, payload):
+                    if not self._remember_outbox(
+                        op_key, recipient, payload, meta=outbox_meta
+                    ):
                         return {
                             "ok": False,
                             "error": (
@@ -1098,6 +1374,17 @@ class Messenger:
                             "error": f"Failed to persist outgoing envelope: {e}",
                             "code": "persist_failed",
                         }
+        elif op_key and outbox_meta:
+            with self.lock:
+                entry = (self.state.get("pending_outbox") or {}).get(op_key)
+                if isinstance(entry, dict):
+                    for k, v in outbox_meta.items():
+                        if v is not None and k not in (
+                            "payload",
+                            "recipient",
+                            "nbytes",
+                        ):
+                            entry[k] = v
         ack_nonce = pq_client.envelope_replay_id(payload)
         try:
             resp = requests.post(
@@ -1121,24 +1408,42 @@ class Messenger:
                 "nonce": ack_nonce,
             }
         if resp.status_code == 200:
-            if op_key:
-                with self.lock:
-                    self._clear_outbox(op_key)
-                    try:
-                        self._persist()
-                    except Exception:
-                        pass
             mid = None
             try:
                 mid = resp.json().get("id")
             except Exception:
                 pass
+            if op_key:
+                # Mark accepted but keep the entry until the caller durably
+                # finalizes local conversation state (then clears).
+                with self.lock:
+                    box = self.state.setdefault("pending_outbox", {})
+                    entry = box.get(op_key)
+                    if isinstance(entry, dict):
+                        entry["status"] = "accepted"
+                        if mid is not None:
+                            entry["relay_id"] = mid
+                    else:
+                        self._remember_outbox(op_key, recipient, payload)
+                        entry = box.get(op_key)
+                        if isinstance(entry, dict):
+                            entry["status"] = "accepted"
+                            if mid is not None:
+                                entry["relay_id"] = mid
+                    try:
+                        self._persist()
+                    except Exception:
+                        pass
             return {"ok": True, "nonce": ack_nonce, "id": mid, "payload": payload}
         detail = _http_error(resp)
         if resp.status_code in (429, 503, 507):
             if op_key:
                 with self.lock:
-                    self._remember_outbox(op_key, recipient, payload)
+                    box = self.state.get("pending_outbox") or {}
+                    if op_key in box and isinstance(box[op_key], dict):
+                        box[op_key]["status"] = "retryable"
+                    else:
+                        self._remember_outbox(op_key, recipient, payload)
             return {
                 "ok": False,
                 "error": detail,
@@ -1150,6 +1455,10 @@ class Messenger:
         if op_key:
             with self.lock:
                 self._clear_outbox(op_key)
+                try:
+                    self._persist()
+                except Exception:
+                    pass
         return {
             "ok": False,
             "error": detail,
@@ -1173,11 +1482,15 @@ class Messenger:
             other = [m for m in chat["members"] if m != self.username][0]
             packed = protocol.pack_direct(text)
             op_key = f"dm:{chat_id}:{get_random_bytes(8).hex()}"
-            result = self._send_envelope(other, packed, scheme, op_key=op_key)
+            meta = {"chat_id": chat_id, "kind": "message", "preview": text}
+            result = self._send_envelope(
+                other, packed, scheme, op_key=op_key, outbox_meta=meta
+            )
             if not result.get("ok"):
                 return result
-            self._append_local(chat_id, self.username, text, scheme)
-            self._persist()
+            with self.lock:
+                self._finalize_outbox_entry(op_key)
+                self._persist()
             self._emit({"type": "ready"})
             return {"ok": True}
         # group: fan-out 1:1 envelopes; relay never sees a group object
@@ -1196,23 +1509,50 @@ class Messenger:
         send_id = get_random_bytes(8).hex()
         done = []
         pending = list(members)
+        # Persist complete group operation *before* any recipient submission.
+        with self.lock:
+            self.state.setdefault("pending_group_ops", {})[send_id] = {
+                "op_id": send_id,
+                "chat_id": chat_id,
+                "kind": "message",
+                "epoch": epoch,
+                "packed": packed,
+                "preview": text,
+                "pending": list(pending),
+                "done": list(done),
+                "status": "fanout",
+            }
+            try:
+                self._persist()
+            except Exception as e:
+                self.state.get("pending_group_ops", {}).pop(send_id, None)
+                return {
+                    "ok": False,
+                    "error": f"Failed to persist group operation: {e}",
+                    "code": "persist_failed",
+                }
         while pending:
             member = pending[0]
             op_key = f"gmsg:{chat_id}:{send_id}:{member}"
-            result = self._send_envelope(member, packed, scheme, op_key=op_key)
-            if not result.get("ok"):
-                # Preserve accepted recipients; remaining stay retryable under send_id.
-                self.state.setdefault("pending_group_ops", {})[send_id] = {
-                    "op_id": send_id,
+            result = self._send_envelope(
+                member,
+                packed,
+                scheme,
+                op_key=op_key,
+                outbox_meta={
                     "chat_id": chat_id,
                     "kind": "message",
-                    "epoch": epoch,
-                    "packed": packed,
-                    "preview": text,
-                    "pending": list(pending),
-                    "done": list(done),
-                }
-                self._persist()
+                    "group_op_id": send_id,
+                },
+            )
+            if not result.get("ok"):
+                with self.lock:
+                    op = (self.state.get("pending_group_ops") or {}).get(send_id)
+                    if isinstance(op, dict):
+                        op["pending"] = list(pending)
+                        op["done"] = list(done)
+                        op["status"] = "partial"
+                    self._persist()
                 return {
                     "ok": False,
                     "error": f"Could not reach @{member}: {result.get('error')}",
@@ -1221,11 +1561,20 @@ class Messenger:
                     "pending": list(pending),
                     "done": list(done),
                 }
+            with self.lock:
+                self._finalize_outbox_entry(op_key)
             done.append(member)
             pending = pending[1:]
-        self.state.get("pending_group_ops", {}).pop(send_id, None)
-        self._append_local(chat_id, self.username, text, scheme)
-        self._persist()
+            with self.lock:
+                op = (self.state.get("pending_group_ops") or {}).get(send_id)
+                if isinstance(op, dict):
+                    op["pending"] = list(pending)
+                    op["done"] = list(done)
+                    self._persist()
+        with self.lock:
+            self.state.get("pending_group_ops", {}).pop(send_id, None)
+            self._append_local(chat_id, self.username, text, scheme)
+            self._persist()
         self._emit({"type": "ready"})
         return {"ok": True, "op_id": send_id}
 
@@ -1244,21 +1593,62 @@ class Messenger:
             fields = protocol.file_fields(name, data, mime)
         except ValueError as e:
             return {"ok": False, "error": str(e)}
+        # Durable inline path must fit the pending-outbox sealed budget.
+        if fields["size"] > MAX_INLINE_DURABLE_FILE_BYTES:
+            return {
+                "ok": False,
+                "error": (
+                    f"File too large for inline durable send "
+                    f"(max {_size_label(MAX_INLINE_DURABLE_FILE_BYTES)}); "
+                    f"use large-file transfer."
+                ),
+                "code": "use_xftp",
+                "max_inline": MAX_INLINE_DURABLE_FILE_BYTES,
+            }
+        est = estimate_inline_file_outbox_bytes(fields["size"])
+        remaining = MAX_PENDING_OUTBOX_BYTES - self._outbox_total_bytes()
+        if est > remaining:
+            return {
+                "ok": False,
+                "error": (
+                    "Pending outbox lacks capacity for this inline attachment; "
+                    "resolve pending operations or use large-file transfer."
+                ),
+                "code": "use_xftp" if remaining < est else "outbox_full",
+                "max_inline": MAX_INLINE_DURABLE_FILE_BYTES,
+                "outbox_remaining": max(0, remaining),
+            }
         chat = self.state["chats"][chat_id]
         extra = {"file": {k: fields[k] for k in ("name", "mime", "size", "sha256")}}
         preview = f"📎 {fields['name']} ({_size_label(fields['size'])})"
         send_id = get_random_bytes(8).hex()
+        file_meta = {
+            "chat_id": chat_id,
+            "kind": "file",
+            "preview": preview,
+            "sha256": fields["sha256"],
+            "file_name": fields["name"],
+            "mime": fields["mime"],
+            "size": fields["size"],
+        }
         if chat["type"] == "dm":
             other = [m for m in chat["members"] if m != self.username][0]
             packed = protocol.pack_file(name, data, mime)
             op_key = f"file:{chat_id}:{send_id}:{other}"
-            result = self._send_envelope(other, packed, scheme, op_key=op_key)
+            result = self._send_envelope(
+                other, packed, scheme, op_key=op_key, outbox_meta=file_meta
+            )
             if not result.get("ok"):
                 return result
+            with self.lock:
+                self._store_blob(fields["sha256"], data)
+                self._finalize_outbox_entry(op_key)
+                self._persist()
         else:
             if chat.get("left"):
                 return {"ok": False, "error": "You are no longer a member of this group"}
             members = [m for m in chat["members"] if m != self.username]
+            epoch = int(chat.get("membership_epoch") or 1)
             packed = protocol.pack_group(
                 chat["group_id"],
                 chat["title"],
@@ -1266,38 +1656,72 @@ class Messenger:
                 fields["name"],
                 event="file",
                 file={"name": name, "data": data, "mime": mime},
-                membership_epoch=int(chat.get("membership_epoch") or 1),
+                membership_epoch=epoch,
             )
             done = []
             pending = list(members)
+            with self.lock:
+                self.state.setdefault("pending_group_ops", {})[send_id] = {
+                    "op_id": send_id,
+                    "chat_id": chat_id,
+                    "kind": "file",
+                    "epoch": epoch,
+                    "packed": packed,
+                    "preview": preview,
+                    "pending": list(pending),
+                    "done": list(done),
+                    "sha256": fields["sha256"],
+                    "file_name": fields["name"],
+                    "mime": fields["mime"],
+                    "size": fields["size"],
+                    "status": "fanout",
+                }
+                try:
+                    self._persist()
+                except Exception as e:
+                    self.state.get("pending_group_ops", {}).pop(send_id, None)
+                    return {
+                        "ok": False,
+                        "error": f"Failed to persist group file operation: {e}",
+                        "code": "persist_failed",
+                    }
             while pending:
                 member = pending[0]
                 op_key = f"file:{chat_id}:{send_id}:{member}"
-                result = self._send_envelope(member, packed, scheme, op_key=op_key)
+                child_meta = dict(file_meta)
+                child_meta["group_op_id"] = send_id
+                result = self._send_envelope(
+                    member, packed, scheme, op_key=op_key, outbox_meta=child_meta
+                )
                 if not result.get("ok"):
-                    self.state.setdefault("pending_group_ops", {})[send_id] = {
-                        "op_id": send_id,
-                        "chat_id": chat_id,
-                        "kind": "file",
-                        "epoch": int(chat.get("membership_epoch") or 1),
-                        "packed": packed,
-                        "pending": list(pending),
-                        "done": list(done),
-                        "sha256": fields["sha256"],
-                    }
-                    self._persist()
+                    with self.lock:
+                        op = (self.state.get("pending_group_ops") or {}).get(send_id)
+                        if isinstance(op, dict):
+                            op["pending"] = list(pending)
+                            op["done"] = list(done)
+                            op["status"] = "partial"
+                        self._persist()
                     return {
                         "ok": False,
                         "error": f"Could not reach @{member}: {result.get('error')}",
                         "code": result.get("code") or "partial",
                         "op_id": send_id,
                     }
+                with self.lock:
+                    self._finalize_outbox_entry(op_key)
                 done.append(member)
                 pending = pending[1:]
-            self.state.get("pending_group_ops", {}).pop(send_id, None)
-        self._store_blob(fields["sha256"], data)
-        self._append_local(chat_id, self.username, preview, scheme, extra)
-        self._persist()
+                with self.lock:
+                    op = (self.state.get("pending_group_ops") or {}).get(send_id)
+                    if isinstance(op, dict):
+                        op["pending"] = list(pending)
+                        op["done"] = list(done)
+                        self._persist()
+            with self.lock:
+                self.state.get("pending_group_ops", {}).pop(send_id, None)
+                self._store_blob(fields["sha256"], data)
+                self._append_local(chat_id, self.username, preview, scheme, extra)
+                self._persist()
         self._emit({"type": "ready"})
         return {"ok": True, "sha256": fields["sha256"]}
 
@@ -1318,7 +1742,26 @@ class Messenger:
             return {"ok": False, "error": "Empty file"}
         if size > protocol.MAX_XFTP_BYTES:
             return {"ok": False, "error": "Attachment too large (max 4 GB)"}
-        self._xftp_abort()
+        # Do not delete relay content for a prior transfer whose offer may
+        # already be accepted or still pending publication.
+        prior = self._xftp_tx
+        if prior and prior.get("publication") in (
+            "offer_pending",
+            "offer_ambiguous",
+            "offer_partial",
+            "published",
+        ):
+            return {
+                "ok": False,
+                "error": (
+                    "A previous large-file offer is still pending publication "
+                    "or was already published. Retry or cancel that transfer "
+                    "before starting another."
+                ),
+                "code": "xftp_offer_pending",
+                "prior_file_id": prior.get("file_id"),
+            }
+        self._xftp_abort(delete_remote=True)
         chunk_size = protocol.choose_xftp_chunk_size(size)
         n_chunks = protocol.xftp_chunk_count(size, chunk_size)
         auth = self._relay_auth(
@@ -1348,7 +1791,19 @@ class Messenger:
             "buf": bytearray(),
             "index": 0,
             "received": 0,
+            "publication": "uploading",
+            "suite": protocol.XFTP_SUITE_V2,
+            "needs_source": False,
         }
+        try:
+            self._xftp_persist_state()
+        except Exception as e:
+            self._xftp_abort(delete_remote=True, clear_local=True)
+            return {
+                "ok": False,
+                "error": f"Failed to persist transfer state: {e}",
+                "code": "persist_failed",
+            }
         return {
             "ok": True,
             "id": info["file_id"],
@@ -1357,10 +1812,339 @@ class Messenger:
             "chunk_size": chunk_size,
         }
 
-    def _xftp_abort(self):
+    def _xftp_serialize_pending_cipher(self, pending):
+        out = {}
+        plain_hashes = {}
+        for k, v in (pending or {}).items():
+            if k == "_plain_hash":
+                for idx, digest in (v or {}).items():
+                    if isinstance(digest, (bytes, bytearray)):
+                        plain_hashes[str(idx)] = bytes(digest).hex()
+                continue
+            if isinstance(v, (bytes, bytearray)):
+                out[str(k)] = base64.b64encode(bytes(v)).decode("ascii")
+        if plain_hashes:
+            out["_plain_hash"] = plain_hashes
+        return out
+
+    def _xftp_deserialize_pending_cipher(self, stored):
+        pending = {}
+        plain_hashes = {}
+        for k, v in (stored or {}).items():
+            if k == "_plain_hash":
+                for idx, hx in (v or {}).items():
+                    try:
+                        plain_hashes[int(idx)] = bytes.fromhex(hx)
+                    except (ValueError, TypeError):
+                        continue
+                continue
+            try:
+                pending[int(k)] = base64.b64decode(v, validate=True)
+            except (ValueError, TypeError):
+                continue
+        if plain_hashes:
+            pending["_plain_hash"] = plain_hashes
+        return pending
+
+    def _xftp_record_from_tx(self, tx):
+        """Serializable transfer record for encrypted keyfile state."""
+        return {
+            "chat_id": tx.get("chat_id"),
+            "name": tx.get("name"),
+            "mime": tx.get("mime"),
+            "size": int(tx.get("size") or 0),
+            "chunk_size": int(tx.get("chunk_size") or 0),
+            "n_chunks": int(tx.get("n_chunks") or 0),
+            "file_id": tx.get("file_id"),
+            "put_secret": tx.get("put_secret"),
+            "get_secret": tx.get("get_secret"),
+            "expires": tx.get("expires"),
+            "key_hex": bytes(tx["key"]).hex() if tx.get("key") is not None else None,
+            "hasher_digest": tx["hasher"].digest().hex() if tx.get("hasher") is not None else None,
+            "buf_b64": base64.b64encode(bytes(tx.get("buf") or b"")).decode("ascii"),
+            "index": int(tx.get("index") or 0),
+            "received": int(tx.get("received") or 0),
+            "publication": tx.get("publication") or "uploading",
+            "offer_id": tx.get("offer_id"),
+            "suite": tx.get("suite") or protocol.XFTP_SUITE_V2,
+            "pending_cipher": self._xftp_serialize_pending_cipher(
+                tx.get("pending_cipher")
+            ),
+            "needs_source": bool(tx.get("needs_source")),
+        }
+
+    def _xftp_persist_state(self):
+        """Durably record in-flight XFTP upload metadata (encrypted via keyfile)."""
+        state = getattr(self, "state", None)
+        if not isinstance(state, dict):
+            return
+        # Skip when unlocked account context is missing (narrow unit fixtures).
+        if not (getattr(self, "username", None) and getattr(self, "passphrase", None)):
+            return
+        lock = getattr(self, "lock", None)
+
+        def _write():
+            if not self._xftp_tx:
+                if self.state.get("pending_xftp_upload") is not None:
+                    self.state["pending_xftp_upload"] = None
+                    self._persist()
+                return
+            self.state["pending_xftp_upload"] = self._xftp_record_from_tx(self._xftp_tx)
+            self._persist()
+
+        if lock is not None:
+            with lock:
+                _write()
+        else:
+            _write()
+
+    def _xftp_restore_pending(self):
+        """Rebuild in-memory transfer from encrypted state after restart.
+
+        The running SHA-256 hasher cannot be safely reconstructed from a digest
+        alone. After restore the transfer requires a verified source rebind
+        (``xftp_resume``) before further plaintext is accepted.
+        """
+        rec = self.state.get("pending_xftp_upload")
+        if not isinstance(rec, dict) or not rec.get("file_id"):
+            self._xftp_tx = None
+            return
+        try:
+            key = bytes.fromhex(rec["key_hex"])
+            if len(key) != 32:
+                raise ValueError("bad key")
+        except (KeyError, ValueError, TypeError):
+            self.state["pending_xftp_upload"] = None
+            self._xftp_tx = None
+            return
+        pub = rec.get("publication") or "uploading"
+        self._xftp_tx = {
+            "chat_id": rec.get("chat_id"),
+            "name": rec.get("name"),
+            "mime": rec.get("mime"),
+            "size": int(rec.get("size") or 0),
+            "chunk_size": int(rec.get("chunk_size") or 0),
+            "n_chunks": int(rec.get("n_chunks") or 0),
+            "file_id": rec.get("file_id"),
+            "put_secret": rec.get("put_secret"),
+            "get_secret": rec.get("get_secret"),
+            "expires": rec.get("expires"),
+            "key": key,
+            "hasher": SHA256.new(),  # rebound on xftp_resume
+            "hasher_digest": rec.get("hasher_digest"),
+            "buf": bytearray(base64.b64decode(rec.get("buf_b64") or "")),
+            "index": int(rec.get("index") or 0),
+            "received": int(rec.get("received") or 0),
+            "publication": pub,
+            "offer_id": rec.get("offer_id"),
+            "suite": rec.get("suite") or protocol.XFTP_SUITE_V2,
+            "pending_cipher": self._xftp_deserialize_pending_cipher(
+                rec.get("pending_cipher")
+            ),
+            "needs_source": pub
+            not in ("offer_pending", "offer_ambiguous", "offer_partial", "published"),
+        }
+
+    def list_pending_xftp(self):
+        """Operational metadata only — never return file keys or tokens."""
         tx = self._xftp_tx
-        self._xftp_tx = None
+        rec = self.state.get("pending_xftp_upload") if isinstance(
+            self.state.get("pending_xftp_upload"), dict
+        ) else None
+        src = tx or rec
+        if not src:
+            return {"ok": True, "items": []}
+        return {
+            "ok": True,
+            "items": [
+                {
+                    "file_id": src.get("file_id"),
+                    "name": src.get("name"),
+                    "size": src.get("size"),
+                    "received": src.get("received"),
+                    "index": src.get("index"),
+                    "n_chunks": src.get("n_chunks"),
+                    "publication": src.get("publication"),
+                    "chat_id": src.get("chat_id"),
+                    "needs_source": bool(
+                        (tx or {}).get("needs_source")
+                        if tx
+                        else True
+                    ),
+                    "expires": src.get("expires"),
+                }
+            ],
+        }
+
+    def xftp_resume(self, file_id, source_b64_prefix=None, source_size=None):
+        """Rebind a restored transfer to a verified source prefix.
+
+        ``source_b64_prefix`` must be the first ``received`` bytes of the
+        original file (base64). Size must match. On success, further
+        ``xftp_push`` calls may continue from the saved offset using the
+        same file key / pending ciphertext.
+        """
+        tx = self._xftp_tx
+        if not tx or tx.get("file_id") != file_id:
+            return {"ok": False, "error": "No matching pending transfer"}
+        if tx.get("publication") in (
+            "offer_pending",
+            "offer_ambiguous",
+            "offer_partial",
+            "published",
+            "upload_complete",
+        ):
+            # Upload already finished — resume means retry finish/publish.
+            tx["needs_source"] = False
+            return {
+                "ok": True,
+                "file_id": file_id,
+                "received": tx.get("received"),
+                "index": tx.get("index"),
+                "publication": tx.get("publication"),
+                "resume": "publish",
+            }
+        try:
+            expect = int(tx.get("received") or 0)
+            announced = int(source_size) if source_size is not None else int(tx["size"])
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "Invalid source size"}
+        if announced != int(tx["size"]):
+            return {
+                "ok": False,
+                "error": "Source size does not match the pending transfer",
+                "code": "source_mismatch",
+            }
+        if expect == 0:
+            tx["hasher"] = SHA256.new()
+            tx["hasher_digest"] = tx["hasher"].digest().hex()
+            tx["needs_source"] = False
+            try:
+                self._xftp_persist_state()
+            except Exception as e:
+                return {"ok": False, "error": str(e), "code": "persist_failed"}
+            return {
+                "ok": True,
+                "file_id": file_id,
+                "received": 0,
+                "index": 0,
+                "resume": "upload",
+            }
+        if not source_b64_prefix:
+            return {
+                "ok": False,
+                "error": "Reselect the original file to verify the uploaded prefix",
+                "code": "needs_source",
+                "received": expect,
+            }
+        try:
+            prefix = base64.b64decode(source_b64_prefix, validate=True)
+        except (ValueError, TypeError):
+            return {"ok": False, "error": "Could not read source prefix"}
+        if len(prefix) != expect:
+            return {
+                "ok": False,
+                "error": f"Source prefix length {len(prefix)} != expected {expect}",
+                "code": "source_mismatch",
+            }
+        hasher = SHA256.new(prefix)
+        digest = hasher.digest().hex()
+        expected = tx.get("hasher_digest")
+        if expected and not hmac.compare_digest(digest, expected):
+            return {
+                "ok": False,
+                "error": "Source content no longer matches the pending transfer",
+                "code": "source_modified",
+            }
+        tx["hasher"] = hasher
+        tx["hasher_digest"] = digest
+        tx["needs_source"] = False
+        try:
+            self._xftp_persist_state()
+        except Exception as e:
+            return {"ok": False, "error": str(e), "code": "persist_failed"}
+        return {
+            "ok": True,
+            "file_id": file_id,
+            "received": expect,
+            "index": tx.get("index"),
+            "resume": "upload",
+            "slice": protocol.XFTP_PUSH_SLICE,
+        }
+
+    def cancel_pending_xftp(self, file_id, *, revoke_remote=False):
+        """Cancel local pending transfer bookkeeping.
+
+        ``revoke_remote`` deletes relay content only when no offer may already
+        reference it. Local cancellation never recalls distributed credentials.
+        """
+        tx = self._xftp_tx
+        if not tx or tx.get("file_id") != file_id:
+            rec = self.state.get("pending_xftp_upload")
+            if isinstance(rec, dict) and rec.get("file_id") == file_id:
+                self.state["pending_xftp_upload"] = None
+                try:
+                    self._persist()
+                except Exception as e:
+                    return {"ok": False, "error": str(e), "code": "persist_failed"}
+                return {"ok": True, "cancelled": file_id, "remote": "unknown"}
+            return {"ok": False, "error": "Unknown pending transfer"}
+        pub = tx.get("publication")
+        protect = pub in (
+            "upload_complete",
+            "offer_pending",
+            "offer_ambiguous",
+            "offer_partial",
+            "published",
+        )
+        self._xftp_abort(
+            delete_remote=bool(revoke_remote) and not protect,
+            clear_local=True,
+        )
+        self.state["pending_xftp_upload"] = None
+        try:
+            self._persist()
+        except Exception as e:
+            return {"ok": False, "error": str(e), "code": "persist_failed"}
+        return {
+            "ok": True,
+            "cancelled": file_id,
+            "remote": "retained" if protect else ("deleted" if revoke_remote else "local_only"),
+            "note": (
+                "Uploaded content retained because an offer may already reference it."
+                if protect
+                else None
+            ),
+        }
+
+    def _xftp_abort(self, *, delete_remote=True, clear_local=True):
+        """Abandon the in-progress upload session.
+
+        Never delete relay content once upload is complete or an offer may
+        already reference it.
+        """
+        tx = self._xftp_tx
         if not tx:
+            return
+        pub = tx.get("publication")
+        protect = pub in (
+            "upload_complete",
+            "offer_pending",
+            "offer_ambiguous",
+            "offer_partial",
+            "published",
+        )
+        if protect:
+            delete_remote = False
+        if clear_local:
+            self._xftp_tx = None
+            if self.state.get("pending_xftp_upload") is not None and not protect:
+                self.state["pending_xftp_upload"] = None
+                try:
+                    self._persist()
+                except Exception:
+                    pass
+        if not delete_remote:
             return
         try:
             requests.delete(
@@ -1391,10 +2175,12 @@ class Messenger:
                 tx["key"],
                 index,
                 file_id=tx["file_id"],
-                suite=protocol.XFTP_SUITE_V2,
+                suite=tx.get("suite") or protocol.XFTP_SUITE_V2,
             )
             pending[index] = blob
             pending.setdefault("_plain_hash", {})[index] = SHA256.new(plain).digest()
+            # Persist exact ciphertext before the put can become ambiguous.
+            self._xftp_persist_state()
         last_err = None
         for attempt in range(5):
             try:
@@ -1422,6 +2208,7 @@ class Messenger:
             if "_plain_hash" in pending:
                 pending["_plain_hash"].pop(index, None)
             tx["index"] = index + 1
+            self._xftp_persist_state()
             return
         raise RuntimeError(f"XFTP upload failed after retries ({last_err})")
 
@@ -1432,10 +2219,21 @@ class Messenger:
         required). Callers must not retry the same slice after abort — that
         would double-append hasher/received state. In-transfer chunk retries
         reuse pending ciphertext via `_xftp_put_plain` only.
+
+        Progress (including pending ciphertext for the current index) is
+        persisted after each accepted chunk boundary so a crash can resume
+        with identical ciphertext.
         """
         tx = self._xftp_tx
         if not tx or tx["file_id"] != file_id:
             return {"ok": False, "error": "No large-file upload in progress"}
+        if tx.get("needs_source"):
+            return {
+                "ok": False,
+                "error": "Rebind the original source file before continuing this transfer",
+                "code": "needs_source",
+                "received": tx.get("received"),
+            }
         lock = tx.setdefault("_lock", threading.Lock())
         if not lock.acquire(blocking=False):
             return {"ok": False, "error": "Upload already in progress", "code": "busy"}
@@ -1447,21 +2245,40 @@ class Messenger:
             if tx["received"] + len(data) > tx["size"]:
                 return {"ok": False, "error": "File was larger than announced"}
             # Apply slice only after we can attempt puts; on abort discard tx.
+            # Persist *before* mutating hasher/received when a prior pending
+            # ciphertext exists for the current index (ambiguous put).
             tx["hasher"].update(data)
             tx["received"] += len(data)
             tx["buf"].extend(data)
+            tx["hasher_digest"] = tx["hasher"].digest().hex()
             try:
                 while len(tx["buf"]) >= tx["chunk_size"]:
                     block = bytes(tx["buf"][: tx["chunk_size"]])
-                    # Do not drop buffered plaintext until the chunk is accepted.
+                    # Durably retain pending ciphertext before the put that
+                    # could be accepted without a local ACK.
                     self._xftp_put_plain(block)
                     del tx["buf"][: tx["chunk_size"]]
+                    tx["hasher_digest"] = tx["hasher"].digest().hex()
+                    self._xftp_persist_state()
             except Exception as e:
                 # Exhausted retries or hard failure — safe abort, not ambiguous retry.
+                try:
+                    self._xftp_persist_state()
+                except Exception:
+                    pass
                 self._xftp_abort()
                 return {"ok": False, "error": str(e), "code": "aborted"}
+            try:
+                self._xftp_persist_state()
+            except Exception as e:
+                return {
+                    "ok": False,
+                    "error": f"Upload progressed but persist failed: {e}",
+                    "code": "persist_failed",
+                    "pct": int(100 * tx["received"] / tx["size"]) if tx["size"] else 100,
+                }
             pct = int(100 * tx["received"] / tx["size"]) if tx["size"] else 100
-            return {"ok": True, "pct": pct}
+            return {"ok": True, "pct": pct, "received": tx["received"], "index": tx["index"]}
         finally:
             lock.release()
 
@@ -1469,8 +2286,12 @@ class Messenger:
         tx = self._xftp_tx
         if not tx or tx["file_id"] != file_id:
             return {"ok": False, "error": "No large-file upload in progress"}
+        # Idempotent: if offer already published under this transfer, do not
+        # mint a new logical offer_id.
+        if tx.get("publication") == "published" and tx.get("offer_id"):
+            return {"ok": True, "file_id": file_id, "offer_id": tx["offer_id"]}
         if tx["received"] != tx["size"]:
-            self._xftp_abort()
+            self._xftp_abort(delete_remote=True)
             return {"ok": False, "error": "File upload was incomplete"}
         try:
             published = False
@@ -1480,8 +2301,10 @@ class Messenger:
                 self._xftp_put_plain(last)
                 tx["buf"].clear()
             if tx["index"] != tx["n_chunks"]:
-                self._xftp_abort()
+                self._xftp_abort(delete_remote=True)
                 return {"ok": False, "error": "Chunk count mismatch"}
+            # Upload complete — subsequent failures must not delete relay bytes.
+            tx["publication"] = "upload_complete"
             offer = {
                 "name": tx["name"],
                 "mime": tx["mime"],
@@ -1498,17 +2321,61 @@ class Messenger:
             chat = self.state["chats"][tx["chat_id"]]
             extra = {"xftp": dict(offer)}
             preview = f"📦 {offer['name']} ({_size_label(offer['size'])}) · large file"
-            offer_id = get_random_bytes(8).hex()
+            offer_id = tx.get("offer_id") or get_random_bytes(8).hex()
+            tx["offer_id"] = offer_id
+            tx["offer"] = offer
+            tx["publication"] = "offer_pending"
+            xftp_meta = {
+                "chat_id": tx["chat_id"],
+                "kind": "xftp",
+                "preview": preview,
+            }
             if chat["type"] == "dm":
                 other = [m for m in chat["members"] if m != self.username][0]
                 packed = protocol.pack_xftp(offer)
                 op_key = f"xftp:{tx['chat_id']}:{offer_id}:{other}"
                 result = self._send_envelope(
-                    other, packed, self._suite_label(), op_key=op_key
+                    other,
+                    packed,
+                    self._suite_label(),
+                    op_key=op_key,
+                    outbox_meta={**xftp_meta, "preview": preview},
                 )
+                # Stash offer fields on the outbox entry for finalize.
+                with self.lock:
+                    entry = (self.state.get("pending_outbox") or {}).get(op_key)
+                    if isinstance(entry, dict):
+                        entry["xftp_offer"] = dict(offer)
                 if not result.get("ok"):
+                    code = result.get("code")
+                    tx["publication"] = (
+                        "offer_ambiguous" if code == "ambiguous" else "offer_pending"
+                    )
+                    # Keep _xftp_tx so a later begin does not delete content.
                     return result
+                with self.lock:
+                    # XFTP finalize needs the offer attached to the local message.
+                    entry = (self.state.get("pending_outbox") or {}).get(op_key)
+                    if isinstance(entry, dict) and not entry.get("local_finalized"):
+                        self._append_local(
+                            tx["chat_id"],
+                            self.username,
+                            preview,
+                            self._suite_label(),
+                            extra,
+                        )
+                        entry["local_finalized"] = True
+                    self._clear_outbox(op_key)
+                    self._persist()
             else:
+                if chat.get("left"):
+                    tx["publication"] = "offer_pending"
+                    return {
+                        "ok": False,
+                        "error": "You are no longer a member of this group",
+                        "code": "stale_membership",
+                    }
+                epoch = int(chat.get("membership_epoch") or 1)
                 packed = protocol.pack_group(
                     chat["group_id"],
                     chat["title"],
@@ -1516,49 +2383,105 @@ class Messenger:
                     offer["name"],
                     event="xftp",
                     xftp=offer,
-                    membership_epoch=int(chat.get("membership_epoch") or 1),
+                    membership_epoch=epoch,
                 )
                 members = [m for m in chat["members"] if m != self.username]
                 pending = list(members)
                 done = []
+                with self.lock:
+                    self.state.setdefault("pending_group_ops", {})[offer_id] = {
+                        "op_id": offer_id,
+                        "chat_id": tx["chat_id"],
+                        "kind": "xftp",
+                        "epoch": epoch,
+                        "packed": packed,
+                        "preview": preview,
+                        "pending": list(pending),
+                        "done": list(done),
+                        "file_id": offer["file_id"],
+                        "xftp": dict(offer),
+                        "status": "fanout",
+                    }
+                    try:
+                        self._persist()
+                    except Exception as e:
+                        self.state.get("pending_group_ops", {}).pop(offer_id, None)
+                        tx["publication"] = "offer_pending"
+                        return {
+                            "ok": False,
+                            "error": f"Failed to persist XFTP offer: {e}",
+                            "code": "persist_failed",
+                        }
                 while pending:
                     member = pending[0]
                     op_key = f"xftp:{tx['chat_id']}:{offer_id}:{member}"
+                    child = dict(xftp_meta)
+                    child["group_op_id"] = offer_id
                     result = self._send_envelope(
-                        member, packed, self._suite_label(), op_key=op_key
+                        member,
+                        packed,
+                        self._suite_label(),
+                        op_key=op_key,
+                        outbox_meta=child,
                     )
                     if not result.get("ok"):
-                        self.state.setdefault("pending_group_ops", {})[offer_id] = {
-                            "op_id": offer_id,
-                            "chat_id": tx["chat_id"],
-                            "kind": "xftp",
-                            "epoch": int(chat.get("membership_epoch") or 1),
-                            "packed": packed,
-                            "pending": list(pending),
-                            "done": list(done),
-                            "file_id": offer["file_id"],
-                        }
-                        self._persist()
+                        with self.lock:
+                            op = (self.state.get("pending_group_ops") or {}).get(offer_id)
+                            if isinstance(op, dict):
+                                op["pending"] = list(pending)
+                                op["done"] = list(done)
+                                op["status"] = "partial"
+                            self._persist()
+                        tx["publication"] = "offer_partial"
                         return {
                             "ok": False,
                             "error": f"Could not reach @{member}: {result.get('error')}",
                             "code": result.get("code") or "partial",
                             "op_id": offer_id,
                         }
+                    with self.lock:
+                        self._finalize_outbox_entry(op_key)
                     done.append(member)
                     pending = pending[1:]
-                self.state.get("pending_group_ops", {}).pop(offer_id, None)
+                    with self.lock:
+                        op = (self.state.get("pending_group_ops") or {}).get(offer_id)
+                        if isinstance(op, dict):
+                            op["pending"] = list(pending)
+                            op["done"] = list(done)
+                            self._persist()
+                with self.lock:
+                    self.state.get("pending_group_ops", {}).pop(offer_id, None)
+                    self._append_local(
+                        tx["chat_id"], self.username, preview, self._suite_label(), extra
+                    )
+                    self._persist()
             published = True
-            self._append_local(tx["chat_id"], self.username, preview, self._suite_label(), extra)
-            self._persist()
+            tx["publication"] = "published"
+            with self.lock:
+                self.state["pending_xftp_upload"] = None
+                try:
+                    self._persist()
+                except Exception:
+                    pass
             self._emit({"type": "ready"})
             self._xftp_tx = None
-            return {"ok": True, "file_id": offer["file_id"]}
+            return {"ok": True, "file_id": offer["file_id"], "offer_id": offer_id}
         except Exception as e:
             if published:
                 self._xftp_tx = None
+                with self.lock:
+                    self.state["pending_xftp_upload"] = None
             else:
-                self._xftp_abort()
+                # Upload may be complete — retain remote + local session.
+                if self._xftp_tx is not None:
+                    self._xftp_tx["publication"] = (
+                        self._xftp_tx.get("publication") or "offer_ambiguous"
+                    )
+                    try:
+                        self._xftp_persist_state()
+                    except Exception:
+                        pass
+                self._xftp_abort(delete_remote=False, clear_local=False)
             return {"ok": False, "error": str(e)}
 
     def download_xftp(self, file_id):
@@ -2276,6 +3199,42 @@ class Messenger:
         op["pending"] = []
         return None
 
+    def _revalidate_group_op(self, op, chat):
+        """Check membership/epoch before submitting new group content.
+
+        Returns (ok, error_or_none, filtered_pending).
+        Already-accepted recipients in ``done`` are preserved historically;
+        only *new* submissions are gated by current membership.
+        """
+        if not chat:
+            return False, "group chat missing", []
+        if chat.get("left"):
+            return False, "you are no longer a member of this group", []
+        current_epoch = int(chat.get("membership_epoch") or 1)
+        op_epoch = int(op.get("epoch") or 1)
+        if current_epoch != op_epoch:
+            return (
+                False,
+                (
+                    f"membership epoch changed ({op_epoch} → {current_epoch}); "
+                    "refusing to submit stale group content under a new epoch"
+                ),
+                [],
+            )
+        members = set(chat.get("members") or [])
+        if self.username not in members:
+            return False, "sender not in current membership", []
+        pending = list(op.get("pending") or [])
+        eligible = [m for m in pending if m in members]
+        removed = [m for m in pending if m not in members]
+        if removed:
+            # Drop removed targets from the retry set; do not send to them.
+            op["skipped_removed"] = list(
+                dict.fromkeys(list(op.get("skipped_removed") or []) + removed)
+            )
+            op["pending"] = eligible
+        return True, None, eligible
+
     def retry_pending_group_ops(self, op_id=None):
         """Retry remaining recipients for a partial group content fan-out."""
         ops_map = self.state.get("pending_group_ops") or {}
@@ -2290,39 +3249,65 @@ class Messenger:
         for op in ops:
             chat_id = op.get("chat_id")
             chat = (self.state.get("chats") or {}).get(chat_id)
-            if not chat:
-                errors.append(f"{op.get('op_id')}: missing chat")
+            send_id = op.get("op_id")
+            ok_mem, mem_err, pending = self._revalidate_group_op(op, chat)
+            if not ok_mem:
+                errors.append(f"{send_id}: {mem_err}")
+                op["status"] = "stale_membership"
+                self._persist()
                 continue
             packed = op.get("packed")
             if not isinstance(packed, str) or not packed:
-                errors.append(f"{op.get('op_id')}: missing packed payload")
+                errors.append(f"{send_id}: missing packed payload")
                 continue
             kind = op.get("kind") or "message"
             prefix = {"message": "gmsg", "file": "file", "xftp": "xftp"}.get(kind, "gmsg")
-            pending = list(op.get("pending") or [])
             done = list(op.get("done") or [])
-            send_id = op.get("op_id")
+            if not pending:
+                # All remaining targets removed — finalize locally if any accepts.
+                self.state.get("pending_group_ops", {}).pop(send_id, None)
+                self._finalize_group_op_local(op, chat_id, kind)
+                self._persist()
+                self._emit({"type": "ready"})
+                continue
             while pending:
                 member = pending[0]
                 op_key = f"{prefix}:{chat_id}:{send_id}:{member}"
+                meta = {
+                    "chat_id": chat_id,
+                    "kind": kind,
+                    "group_op_id": send_id,
+                    "preview": op.get("preview"),
+                    "sha256": op.get("sha256"),
+                    "file_name": op.get("file_name"),
+                    "mime": op.get("mime"),
+                    "size": op.get("size"),
+                }
                 result = self._send_envelope(
-                    member, packed, self._suite_label(), op_key=op_key
+                    member,
+                    packed,
+                    self._suite_label(),
+                    op_key=op_key,
+                    outbox_meta=meta,
                 )
                 retried += 1
                 if not result.get("ok"):
                     op["pending"] = list(pending)
                     op["done"] = list(done)
+                    op["status"] = "partial"
                     self._persist()
                     errors.append(f"@{member}: {result.get('error')}")
                     break
+                with self.lock:
+                    self._finalize_outbox_entry(op_key)
                 done.append(member)
                 pending = pending[1:]
+                op["pending"] = list(pending)
+                op["done"] = list(done)
+                self._persist()
             else:
                 self.state.get("pending_group_ops", {}).pop(send_id, None)
-                if kind == "message" and op.get("preview"):
-                    self._append_local(
-                        chat_id, self.username, op["preview"], self._suite_label()
-                    )
+                self._finalize_group_op_local(op, chat_id, kind)
                 self._persist()
                 self._emit({"type": "ready"})
                 continue
@@ -2333,6 +3318,36 @@ class Messenger:
             out["error"] = "; ".join(errors[:5])
             out["code"] = "partial"
         return out
+
+    def _finalize_group_op_local(self, op, chat_id, kind):
+        """Append the local conversation item once for a completed group op."""
+        if op.get("local_finalized"):
+            return
+        preview = op.get("preview")
+        if kind == "message" and preview:
+            self._append_local(chat_id, self.username, preview, self._suite_label())
+        elif kind == "file":
+            preview = preview or f"📎 {op.get('file_name') or 'attachment'}"
+            extra = None
+            if op.get("sha256"):
+                extra = {
+                    "file": {
+                        "name": op.get("file_name") or "attachment",
+                        "mime": op.get("mime") or "application/octet-stream",
+                        "size": int(op.get("size") or 0),
+                        "sha256": op["sha256"],
+                    }
+                }
+            self._append_local(
+                chat_id, self.username, preview, self._suite_label(), extra
+            )
+        elif kind == "xftp":
+            preview = preview or "📦 large file"
+            extra = {"xftp": op.get("xftp")} if op.get("xftp") else None
+            self._append_local(
+                chat_id, self.username, preview, self._suite_label(), extra
+            )
+        op["local_finalized"] = True
 
     def retry_pending_membership(self, op_id=None):
         """Retry durable membership fan-out after partial failure (COR-10)."""
@@ -2880,6 +3895,15 @@ class JsBridge:
 
     def xftp_finish(self, file_id):
         return self.m.xftp_finish(file_id)
+
+    def list_pending_xftp(self):
+        return self.m.list_pending_xftp()
+
+    def xftp_resume(self, file_id, source_b64_prefix=None, source_size=None):
+        return self.m.xftp_resume(file_id, source_b64_prefix, source_size)
+
+    def cancel_pending_xftp(self, file_id, revoke_remote=False):
+        return self.m.cancel_pending_xftp(file_id, revoke_remote=revoke_remote)
 
     def download_xftp(self, file_id):
         return self.m.download_xftp(file_id)

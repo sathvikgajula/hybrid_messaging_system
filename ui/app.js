@@ -57,6 +57,7 @@ function renderSnapshot(snap) {
   if (migrateBtn) {
     migrateBtn.classList.toggle("hidden", !snap.needs_pq_migration);
   }
+  refreshPendingOutbox();
 
   const list = $("chat-list");
   list.replaceChildren();
@@ -273,6 +274,21 @@ async function boot() {
     await refresh();
     await startCall();
   });
+
+  const retryAllBtn = $("btn-retry-all-outbox");
+  if (retryAllBtn) {
+    retryAllBtn.addEventListener("click", async () => {
+      showBusy("Retrying pending sends…");
+      const out = await bridge.retry_pending_outbox();
+      const group = await bridge.retry_pending_group_ops();
+      hideBusy();
+      const errs = [];
+      if (out && !out.ok) errs.push(out.error || "outbox retry failed");
+      if (group && !group.ok) errs.push(group.error || "group retry failed");
+      if (errs.length) alert(errs.join("\n"));
+      await refresh();
+    });
+  }
 
   $("btn-migrate-pq").addEventListener("click", async () => {
     const ok = confirm(
@@ -921,6 +937,216 @@ function sizeLabel(n) {
   return (Math.abs(gb - Math.round(gb)) < 0.05 ? Math.round(gb) : gb.toFixed(1)) + " GB";
 }
 
+async function resumePendingXftp(item) {
+  if (!item || !item.file_id) return;
+  const need = Number(item.received || 0);
+  if (!need) {
+    const res = await api().xftp_resume(item.file_id, null, item.size);
+    if (!res.ok) {
+      alert(res.error || "Could not resume transfer");
+      return;
+    }
+    alert("Transfer rebound. Drop or attach the same file to continue uploading from offset 0.");
+    await refresh();
+    return;
+  }
+  const input = document.createElement("input");
+  input.type = "file";
+  input.style.display = "none";
+  document.body.appendChild(input);
+  input.addEventListener("change", async () => {
+    const file = input.files && input.files[0];
+    input.remove();
+    if (!file) return;
+    if (file.size !== item.size) {
+      alert("Selected file size does not match the pending transfer.");
+      return;
+    }
+    showBusy("Verifying source for resume…");
+    try {
+      const prefix = await readFileB64(file.slice(0, need));
+      const res = await api().xftp_resume(item.file_id, prefix, file.size);
+      hideBusy();
+      if (!res.ok) {
+        alert(res.error || "Resume failed");
+        return;
+      }
+      // Continue upload from saved offset using the same transfer id.
+      showBusy("Resuming large file…");
+      const slice = (await api().snapshot()).xftp_slice || 262144;
+      let offset = need;
+      while (offset < file.size) {
+        const end = Math.min(offset + slice, file.size);
+        const data = await readFileB64(file.slice(offset, end));
+        const push = await api().xftp_push(item.file_id, data);
+        if (!push.ok) {
+          hideBusy();
+          alert(push.error || "Resume upload failed");
+          await refresh();
+          return;
+        }
+        offset = end;
+        showBusy("Resuming large file… " + (push.pct || 0) + "%");
+      }
+      const fin = await api().xftp_finish(item.file_id);
+      hideBusy();
+      if (!fin.ok) alert(fin.error || "Finish failed");
+      await refresh();
+    } catch (err) {
+      hideBusy();
+      alert(String(err));
+    }
+  });
+  input.click();
+}
+
+async function refreshPendingOutbox() {
+  const panel = $("pending-outbox");
+  const list = $("pending-list");
+  const title = $("pending-title");
+  if (!panel || !list || !api()) return;
+  let data;
+  let xftp;
+  try {
+    data = await api().list_pending_outbox();
+    xftp = await api().list_pending_xftp();
+  } catch (err) {
+    panel.classList.add("hidden");
+    return;
+  }
+  if (!data || !data.ok) {
+    panel.classList.add("hidden");
+    return;
+  }
+  const items = data.items || [];
+  const groupOps = data.group_ops || [];
+  const xftpItems = (xftp && xftp.ok && xftp.items) || [];
+  if (!items.length && !groupOps.length && !xftpItems.length) {
+    panel.classList.add("hidden");
+    list.replaceChildren();
+    return;
+  }
+  panel.classList.remove("hidden");
+  const used = data.bytes || 0;
+  const limit = data.limit_bytes || 0;
+  title.textContent =
+    "Pending sends · " +
+    items.length +
+    (groupOps.length ? " + " + groupOps.length + " group" : "") +
+    (xftpItems.length ? " + " + xftpItems.length + " file" : "") +
+    (limit ? " · " + sizeLabel(used) + " / " + sizeLabel(limit) : "");
+  list.replaceChildren();
+  items.forEach((it) => {
+    const row = document.createElement("div");
+    row.className = "pending-item";
+    const meta = document.createElement("div");
+    meta.className = "meta";
+    meta.textContent =
+      (it.kind || "message") +
+      " → @" +
+      (it.recipient || "?") +
+      " · " +
+      (it.status || "pending") +
+      (it.preview ? " · " + String(it.preview).slice(0, 40) : "");
+    const actions = document.createElement("div");
+    actions.className = "actions";
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "ghost";
+    retry.textContent = "Retry";
+    retry.addEventListener("click", async () => {
+      showBusy("Retrying pending send…");
+      const res = await api().retry_pending_outbox(it.op_key);
+      hideBusy();
+      if (!res.ok) alert(res.error || "Retry failed");
+      await refresh();
+    });
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "danger";
+    cancel.textContent = "Cancel";
+    cancel.addEventListener("click", async () => {
+      const res = await api().cancel_pending_outbox(it.op_key);
+      if (!res.ok) alert(res.error || "Cancel failed");
+      else if (res.remote === "accepted" && res.note) alert(res.note);
+      await refresh();
+    });
+    actions.append(retry, cancel);
+    row.append(meta, actions);
+    list.append(row);
+  });
+  groupOps.forEach((op) => {
+    const row = document.createElement("div");
+    row.className = "pending-item";
+    const meta = document.createElement("div");
+    meta.className = "meta";
+    const pend = (op.pending || []).length;
+    const done = (op.done || []).length;
+    meta.textContent =
+      "group " +
+      (op.kind || "message") +
+      " · " +
+      (op.status || "pending") +
+      " · " +
+      done +
+      " sent / " +
+      pend +
+      " left" +
+      (op.preview ? " · " + String(op.preview).slice(0, 40) : "");
+    const actions = document.createElement("div");
+    actions.className = "actions";
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "ghost";
+    retry.textContent = "Retry group";
+    retry.addEventListener("click", async () => {
+      showBusy("Retrying group delivery…");
+      const res = await api().retry_pending_group_ops(op.op_id);
+      hideBusy();
+      if (!res.ok) alert(res.error || "Group retry failed");
+      await refresh();
+    });
+    actions.append(retry);
+    row.append(meta, actions);
+    list.append(row);
+  });
+  xftpItems.forEach((xf) => {
+    const row = document.createElement("div");
+    row.className = "pending-item";
+    const meta = document.createElement("div");
+    meta.className = "meta";
+    meta.textContent =
+      "large file · " +
+      (xf.name || "file") +
+      " · " +
+      (xf.publication || "uploading") +
+      " · " +
+      sizeLabel(xf.received || 0) +
+      " / " +
+      sizeLabel(xf.size || 0);
+    const actions = document.createElement("div");
+    actions.className = "actions";
+    const resume = document.createElement("button");
+    resume.type = "button";
+    resume.className = "ghost";
+    resume.textContent = xf.needs_source ? "Resume…" : "Continue";
+    resume.addEventListener("click", () => resumePendingXftp(xf));
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "danger";
+    cancel.textContent = "Cancel";
+    cancel.addEventListener("click", async () => {
+      const res = await api().cancel_pending_xftp(xf.file_id, false);
+      if (!res.ok) alert(res.error || "Cancel failed");
+      else if (res.note) alert(res.note);
+      await refresh();
+    });
+    actions.append(resume, cancel);
+    row.append(meta, actions);
+    list.append(row);
+  });
+}
+
 async function sendLocalFile(file) {
   if (!file) return;
   const snap = await api().snapshot();
@@ -928,7 +1154,8 @@ async function sendLocalFile(file) {
     alert("Open a chat first, then drop or paste the file.");
     return;
   }
-  const maxInline = snap.max_file_bytes || 0;
+  // Prefer durable-inline threshold (outbox-budget aware); fall back to max_file_bytes.
+  const maxInline = snap.max_inline_file_bytes || snap.max_file_bytes || 0;
   const maxLarge = snap.max_xftp_bytes || 0;
   if (maxLarge && file.size > maxLarge) {
     alert("Attachment too large (max " + sizeLabel(maxLarge) + ")");
@@ -943,8 +1170,13 @@ async function sendLocalFile(file) {
     const data = await readFileB64(file);
     const res = await api().send_file(file.name || "attachment", data, file.type || "application/octet-stream", (snapshot && snapshot.scheme) || "rsa");
     hideBusy();
-    if (!res.ok) alert(res.error);
-    else await refresh();
+    if (!res.ok) {
+      if (res.code === "use_xftp") {
+        await sendXftpFile(file, snap);
+        return;
+      }
+      alert(res.error);
+    } else await refresh();
   } catch (err) {
     hideBusy();
     alert(String(err));
