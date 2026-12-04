@@ -238,17 +238,24 @@ class Messenger:
         return False
 
     def _remember_outbox(self, op_key, recipient, payload):
+        """Record a sealed outgoing envelope for durable retry.
+
+        Returns True on success. Never silently evicts unresolved ops to make
+        room — at capacity, refuse admission of a *new* key (updates to an
+        existing op_key are always allowed so retries keep the same ciphertext).
+        """
         if not op_key or not isinstance(payload, dict):
-            return
+            return False
         box = self.state.setdefault("pending_outbox", {})
+        if op_key not in box and len(box) >= MAX_PENDING_OUTBOX:
+            return False
         box[op_key] = {
             "recipient": recipient,
             "payload": payload,
             "ts": int(time.time()),
+            "status": "pending",
         }
-        # Bound outgoing sealed retries (FIFO by insertion order).
-        while len(box) > MAX_PENDING_OUTBOX:
-            box.pop(next(iter(box)), None)
+        return True
 
     def _clear_outbox(self, op_key):
         if not op_key:
@@ -969,12 +976,28 @@ class Messenger:
             if err:
                 return {"ok": False, "error": err}
             if op_key:
+                # Durable-before-transmit: admit + persist sealed ciphertext
+                # before any network submission. Fail closed on persist error.
                 with self.lock:
-                    self._remember_outbox(op_key, recipient, payload)
+                    if not self._remember_outbox(op_key, recipient, payload):
+                        return {
+                            "ok": False,
+                            "error": (
+                                "Outgoing pending capacity reached; "
+                                "resolve or cancel existing operations "
+                                f"(limit {MAX_PENDING_OUTBOX})."
+                            ),
+                            "code": "outbox_full",
+                        }
                     try:
                         self._persist()
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        self._clear_outbox(op_key)
+                        return {
+                            "ok": False,
+                            "error": f"Failed to persist outgoing envelope: {e}",
+                            "code": "persist_failed",
+                        }
         ack_nonce = pq_client.envelope_replay_id(payload)
         try:
             resp = requests.post(

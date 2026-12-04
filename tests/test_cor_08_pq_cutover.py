@@ -22,6 +22,7 @@ class TestCor08DefaultSuite(unittest.TestCase):
         os.environ.pop(pq_client.DEFAULT_SUITE_ENV, None)
         os.environ.pop(pq_client.ALLOW_CLASSICAL_SIGNUP_ENV, None)
         os.environ.pop(pq_client.ALLOW_CLASSICAL_MESSAGING_ENV, None)
+        os.environ.pop(pq_client.EDUCATIONAL_RELAY_ENV, None)
 
     def test_default_is_pq_even_with_legacy_env(self):
         os.environ.pop(pq_client.ALLOW_CLASSICAL_SIGNUP_ENV, None)
@@ -35,9 +36,18 @@ class TestCor08DefaultSuite(unittest.TestCase):
 
     def test_messaging_allow_distinct_from_signup(self):
         os.environ.pop(pq_client.ALLOW_CLASSICAL_MESSAGING_ENV, None)
+        os.environ.pop(pq_client.EDUCATIONAL_RELAY_ENV, None)
         os.environ[pq_client.ALLOW_CLASSICAL_SIGNUP_ENV] = "1"
         classical = protocol.generate_user_keys(1024, rsa_only=True)
         # Signup allow alone does not authorize sealing.
+        self.assertIsNotNone(
+            pq_client.require_pq_operational_keys(classical, context="send")
+        )
+
+    def test_messaging_requires_educational_flag(self):
+        os.environ[pq_client.ALLOW_CLASSICAL_MESSAGING_ENV] = "1"
+        os.environ.pop(pq_client.EDUCATIONAL_RELAY_ENV, None)
+        classical = protocol.generate_user_keys(1024, rsa_only=True)
         self.assertIsNotNone(
             pq_client.require_pq_operational_keys(classical, context="send")
         )
@@ -52,6 +62,7 @@ class TestCor08OperationalMessaging(unittest.TestCase):
         os.environ["SEALED_XFTP_DIR"] = cls.xftdir
         os.environ.pop("SEALED_ALLOW_CLASSICAL_REGISTER", None)
         os.environ.pop("SEALED_ALLOW_CLASSICAL_MESSAGING", None)
+        os.environ.pop("SEALED_EDUCATIONAL_RELAY", None)
         database.configure(cls.tmp.name)
         from fastapi.testclient import TestClient
 
@@ -68,6 +79,7 @@ class TestCor08OperationalMessaging(unittest.TestCase):
     def tearDown(self):
         os.environ.pop("SEALED_ALLOW_CLASSICAL_REGISTER", None)
         os.environ.pop("SEALED_ALLOW_CLASSICAL_MESSAGING", None)
+        os.environ.pop("SEALED_EDUCATIONAL_RELAY", None)
         server.reset_rate_limits()
 
     def test_pq_register_ok(self):
@@ -106,7 +118,21 @@ class TestCor08OperationalMessaging(unittest.TestCase):
         self.assertEqual(resp.status_code, 403)
         self.assertIn("migrate", resp.json()["detail"].lower())
 
+    def test_http_classical_send_messaging_alone_insufficient(self):
+        os.environ["SEALED_ALLOW_CLASSICAL_MESSAGING"] = "1"
+        os.environ.pop("SEALED_EDUCATIONAL_RELAY", None)
+        pubs_b = protocol.public_keys_from(self.rsa_b)
+        payload = protocol.hybrid_encrypt(
+            "nope", self.rsa_a, pubs_b, "rsa", "cutrsaa", "cutrsab"
+        )
+        resp = self.client.post(
+            "/send",
+            json={"sender": "cutrsaa", "recipient": "cutrsab", "payload": payload},
+        )
+        self.assertEqual(resp.status_code, 403)
+
     def test_http_classical_send_allowed_when_enabled(self):
+        os.environ["SEALED_EDUCATIONAL_RELAY"] = "1"
         os.environ["SEALED_ALLOW_CLASSICAL_MESSAGING"] = "1"
         pubs_b = protocol.public_keys_from(self.rsa_b)
         payload = protocol.hybrid_encrypt(
@@ -227,6 +253,7 @@ class TestCor08OperationalMessaging(unittest.TestCase):
         """Decrypt of prior classical ciphertext remains available locally."""
         pubs_b = protocol.public_keys_from(self.rsa_b)
         # Educational seal under allow, then open without allow (recovery).
+        os.environ[pq_client.EDUCATIONAL_RELAY_ENV] = "1"
         os.environ[pq_client.ALLOW_CLASSICAL_MESSAGING_ENV] = "1"
         try:
             env, err = pq_client.seal_message(
@@ -238,6 +265,7 @@ class TestCor08OperationalMessaging(unittest.TestCase):
             )
         finally:
             os.environ.pop(pq_client.ALLOW_CLASSICAL_MESSAGING_ENV, None)
+            os.environ.pop(pq_client.EDUCATIONAL_RELAY_ENV, None)
         self.assertIsNone(err)
         pt, ok, reason = pq_client.open_message(
             env,
