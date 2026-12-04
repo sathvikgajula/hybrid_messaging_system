@@ -2,7 +2,7 @@
 
 **Last updated:** 2026-12-04  
 **Main (verified):** `6b364f5` (PR [#65](https://github.com/sathvikgajula/hybrid_messaging_system/pull/65))  
-**Integration candidate (A):** `pqc/cor-11-upload-relay-publication` @ `07ddf7b`+ (process-crash + padded final + 10MiB local) — https://github.com/sathvikgajula/hybrid_messaging_system/pull/new/pqc/cor-11-upload-relay-publication  
+**Integration candidate (A):** `pqc/cor-11-upload-relay-publication` @ `a103017` (process-crash + padded final + 10MiB local) — https://github.com/sathvikgajula/hybrid_messaging_system/pull/new/pqc/cor-11-upload-relay-publication  
 **Parallel candidates (not yet merged to main):**  
 - B foundations: `pqc/cor-foundations-acceptance` @ `097e836`  
 - D TLS: `pqc/cor-15-hybrid-tls` @ `a7c2a52` (staging + `.venv-cor15-app` hybrid HTTPS; stock GUI TLS still OpenSSL 3.0.11)  
