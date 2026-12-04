@@ -345,5 +345,52 @@ class TestCor05PqRotation(unittest.TestCase):
             os.unlink(path)
 
 
+    def test_finalize_preserves_pending_outbox(self):
+        old = pq_identity.generate_pq_identity()
+        new = pq_identity.generate_pq_identity()
+        state = {
+            "pending_outbox": {
+                "dm:c:op1": {
+                    "recipient": "bob",
+                    "status": "pending",
+                    "payload": {"v": 1},
+                },
+                "dm:c:op2": {
+                    "recipient": "bob",
+                    "status": "accepted",
+                    "payload": {"v": 1},
+                    "local_finalized": False,
+                },
+            },
+            "pending_group_ops": {
+                "gop1": {"status": "partial", "pending": ["bob"], "done": []},
+            },
+        }
+        path = tempfile.NamedTemporaryFile(suffix=".key.json", delete=False).name
+        try:
+            pq_rotate.finalize_keyfile(
+                path=path,
+                username="rotbox",
+                pq_keys=new,
+                passphrase="test-passphrase-ok",
+                state=state,
+            )
+            _u, _k, _, new_state, _ = __import__("keyfile").load_keyfile(
+                path, "test-passphrase-ok", require_encrypted=True
+            )
+            box = new_state.get("pending_outbox") or {}
+            self.assertIn("dm:c:op1", box)
+            self.assertIn("dm:c:op2", box)
+            self.assertEqual(box["dm:c:op1"]["status"], "blocked_identity")
+            self.assertEqual(box["dm:c:op2"]["status"], "accepted")
+            self.assertTrue(box["dm:c:op1"].get("identity_rotated"))
+            self.assertEqual(
+                (new_state.get("pending_group_ops") or {})["gop1"]["status"],
+                "blocked_identity",
+            )
+        finally:
+            os.unlink(path)
+
+
 if __name__ == "__main__":
     unittest.main()

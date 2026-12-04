@@ -395,8 +395,30 @@ def finalize_keyfile(
     """Write finalized PQ keys; clear pending_rotation."""
     new_state = copy.deepcopy(state) if isinstance(state, dict) else {}
     new_state.pop("pending_rotation", None)
-    # Rotated identity invalidates identity-bound outbox auth; drop for exact retry safety.
-    new_state.pop("pending_outbox", None)
+    # Never silently discard durable outgoing operations. Mark unresolved
+    # submissions blocked under the new identity; accepted entries may still
+    # finalize locally without a new network submission.
+    box = new_state.get("pending_outbox")
+    if isinstance(box, dict):
+        for _key, entry in box.items():
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("status") == "accepted":
+                entry["identity_rotated"] = True
+                continue
+            entry["identity_rotated"] = True
+            entry["status"] = "blocked_identity"
+            entry["blocked_reason"] = (
+                "Identity rotated; prior sealed envelope cannot be safely "
+                "retransmitted under the new signing key"
+            )
+    groups = new_state.get("pending_group_ops")
+    if isinstance(groups, dict):
+        for _gid, op in groups.items():
+            if isinstance(op, dict) and op.get("status") not in ("done", "cancelled"):
+                op["identity_rotated"] = True
+                if op.get("status") != "accepted":
+                    op["status"] = "blocked_identity"
     keyfile.save_keyfile(
         path,
         username,

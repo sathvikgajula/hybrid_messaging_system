@@ -555,6 +555,12 @@ class Messenger:
             # Skip cancelled-marker / group-child ops that are already done.
             if entry.get("status") == "cancelled":
                 continue
+            if entry.get("status") == "blocked_identity":
+                errors.append(
+                    f"{key}: blocked after identity rotation "
+                    f"({entry.get('blocked_reason') or 'cannot retransmit'})"
+                )
+                continue
             recipient = entry.get("recipient")
             sealed = entry.get("payload")
             if not recipient or not isinstance(sealed, dict):
@@ -1186,6 +1192,34 @@ class Messenger:
         except Exception:
             pass
         self.online = False
+        with self.lock:
+            # Mark unresolved durable ops before rewrite so in-memory and
+            # keyfile stay consistent (do not silently drop pending_outbox).
+            box = self.state.get("pending_outbox")
+            if isinstance(box, dict):
+                for entry in box.values():
+                    if not isinstance(entry, dict):
+                        continue
+                    entry["identity_rotated"] = True
+                    if entry.get("status") != "accepted":
+                        entry["status"] = "blocked_identity"
+                        entry["blocked_reason"] = (
+                            "Identity rotated; prior sealed envelope cannot be "
+                            "safely retransmitted under the new signing key"
+                        )
+            groups = self.state.get("pending_group_ops")
+            if isinstance(groups, dict):
+                for op in groups.values():
+                    if isinstance(op, dict) and op.get("status") not in (
+                        "done",
+                        "cancelled",
+                    ):
+                        op["identity_rotated"] = True
+                        if op.get("status") != "accepted":
+                            op["status"] = "blocked_identity"
+            self.state.pop("pending_rotation", None)
+            self.keys = new_keys
+            self._key_session = None
         pq_rotate.finalize_keyfile(
             path=path,
             username=self.username,
@@ -1195,10 +1229,6 @@ class Messenger:
             session=None,
         )
         with self.lock:
-            self.keys = new_keys
-            self._key_session = None
-            self.state.pop("pending_rotation", None)
-            self.state.pop("pending_outbox", None)
             self._persist()
         err = self._connect_ws()
         if err:
