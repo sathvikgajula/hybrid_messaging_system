@@ -27,10 +27,12 @@ python3 scripts/tls_hybrid_probe.py
 4. Starts an isolated Sealed relay (`SEALED_EDUCATIONAL_RELAY=1`, `SEALED_EDU_ROOT=.generated/edu`, bind `127.0.0.1`).
 5. Runs **host Caddy** with `bind 127.0.0.1`, `curves x25519mlkem768 x25519`, reverse-proxy to the relay.
 6. Probes with OpenSSL `s_client` using `-verify_hostname` + `-verify_return_error` (requires successful exit) and records the negotiated TLS 1.3 group.
-7. Exercises app HTTPS `/register` + `/send` with `CERT_REQUIRED`; hybrid evidence via `OPENSSL_CONF Groups=X25519MLKEM768`.
-8. Tears down **only harness PIDs** (never global `caddy stop`).
+7. Exercises app HTTPS/WSS paths (register, keys, send, inbox, ack, live WS, reconnect, XFTP) with `CERT_REQUIRED`; hybrid evidence via `OPENSSL_CONF Groups=X25519MLKEM768`.
+8. Distinguishes **hybrid-preferred** vs **hybrid-required** Caddy curves; verifies required rejects classical X25519-only peers.
+9. Records TLS version/group/cipher/cert sigalg, handshake latency/bytes vs classical control, and tears down **only harness PIDs** (never global `caddy stop`).
 
 Certificate verification stays **ON**. The harness never sets `verify=False`.
+Edu DB/XFTP under `.generated/edu` is wiped each run.
 
 ## Prerequisites (this Mac profile)
 

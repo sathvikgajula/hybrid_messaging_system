@@ -25,7 +25,7 @@ Historical M00–M15 rows below remain for audit trail. **Active work is COR-00�
 | COR-12 | #45 | PQ session / forward secrecy | designed + feasibility (`SESSION_LIBRARY_EVAL`) | COR-04 |
 | COR-13 | #46 | Post-compromise security / ratchet | designed + feasibility (blocked on reviewed stack) | COR-12 |
 | COR-14 | #47 | PQ voice media | blocked/design | COR-12 |
-| COR-15 | #48 | Hybrid PQ TLS verification | in_progress (staging+app venv verified; stock GUI/prod open) | — |
+| COR-15 | #48 | Hybrid PQ TLS verification | in_progress (staging HTTPS/WSS+profiles verified; stock GUI/prod open) | — |
 | COR-16 | #49 | End-to-end application benchmarks | pending | COR-01+ |
 | COR-17 | #50 | Profiling / capacity / optimization | pending | COR-16 |
 | COR-18 | #51 | Security verification / fuzz / review | pending | COR-01–05 |

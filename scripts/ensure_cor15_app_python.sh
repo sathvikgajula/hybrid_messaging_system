@@ -80,8 +80,9 @@ fi
 APP_PY="$VENV/bin/python"
 openssl_ok "$APP_PY" >/dev/null || die "venv python lacks OpenSSL ≥3.5"
 
-# Install app deps if cryptography missing (needed for PQ register/send probe).
-if ! "$APP_PY" -c "import cryptography, fastapi, uvicorn" 2>/dev/null; then
+# Install app deps if missing (PQ crypto + FastAPI relay + server-side WS).
+# `websockets` is required for uvicorn to accept /ws (websocket-client is client-only).
+if ! "$APP_PY" -c "import cryptography, fastapi, uvicorn, websockets, websocket" 2>/dev/null; then
   info "installing requirements.txt into $VENV"
   "$APP_PY" -m pip install -q --upgrade pip
   "$APP_PY" -m pip install -q -r "$ROOT/requirements.txt"
