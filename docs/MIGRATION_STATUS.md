@@ -1,6 +1,6 @@
 # Migration status
 
-**Last updated:** 2026-12-04  
+**Last updated:** 2026-12-05  
 **Main (verified):** `a85e72e` (PR [#64](https://github.com/sathvikgajula/hybrid_messaging_system/pull/64) educational path isolation)  
 **Active branch:** `pqc/cor-11-xftp-atomic-progress`  
 **Prior:** PR [#63](https://github.com/sathvikgajula/hybrid_messaging_system/pull/63) blob/outbox/XFTP; PR [#64](https://github.com/sathvikgajula/hybrid_messaging_system/pull/64) edu roots  
@@ -56,8 +56,8 @@ An ADR / experimental harness / green CI / closed issue alone is **not** Complet
 | COR-12–13 | #45–#46 | blocked/design | #45 reopened; licensing + review blockers remain |
 | COR-14 | #47 | blocked/design | No PQ media |
 | COR-15 | #48 | designed | TLS probe inventory; negotiation unverified |
-| COR-16 | #49 | Implemented+Benchmarked (partial) | `pqc/cor-16-17-app-benchmarks`: `scripts/app_bench_cor16.py` + `docs/evidence/app_bench_cor16_latest.json` (online/offline/fan-out/WS/XFTP≤10MiB); 100MiB–4GiB still open |
-| COR-17 | #50 | in_progress | Outbox persist growth samples in same harness; capacity/replay scale pending |
+| COR-16 | #49 | Implemented+Benchmarked (partial) | Branch `pqc/cor-16-17-app-benchmarks`: real relay harness `scripts/app_bench_cor16.py`; evidence `docs/APP_BENCH_COR16.md` + `docs/evidence/app_bench_cor16_latest.json` (online n=30, offline n=20, fan-out 2/4, ws:// n=15, XFTP 4MiB+1 + 10MiB); **not** Complete — 100MiB–4GiB / WSS / multi-host open |
+| COR-17 | #50 | Implemented+Benchmarked (partial) | Outbox warm-persist growth 1→64 in same harness; peak RSS + payload-byte counters recorded; capacity/optimization/soak still open |
 | COR-18–20 | #51–#53 | pending | Adversarial, packaging, final gate |
 
 ## Exact next action

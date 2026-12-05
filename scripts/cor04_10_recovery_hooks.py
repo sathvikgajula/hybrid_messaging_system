@@ -84,12 +84,15 @@ def main() -> int:
     env["SEALED_PORT"] = str(port)
     env.pop("SEALED_TESTING", None)
 
+    err_log = tempfile.NamedTemporaryFile(
+        prefix="sealed-hook-err-", suffix=".log", delete=False
+    )
     proc = subprocess.Popen(
         [sys.executable, "-c", "import server; server.run_relay()"],
         cwd=ROOT,
         env=env,
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
+        stderr=err_log,
     )
     summary = {"hooks": {}, "ok": True}
     try:
@@ -292,14 +295,21 @@ def main() -> int:
     except Exception as e:
         summary["ok"] = False
         summary["error"] = repr(e)
-        err = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
-        summary["relay_stderr_tail"] = err[-2000:]
     finally:
         proc.terminate()
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
+            proc.wait(timeout=3)
+        try:
+            err_log.flush()
+            err_log.close()
+            with open(err_log.name, "r", errors="replace") as ef:
+                summary["relay_stderr_tail"] = ef.read()[-2000:]
+            os.unlink(err_log.name)
+        except OSError:
+            pass
 
     print(json.dumps(summary, indent=2))
     return 0 if summary.get("ok") else 1

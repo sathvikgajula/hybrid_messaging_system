@@ -1,6 +1,6 @@
 {
   "harness": "scripts/app_bench_cor16.py",
-  "commit": "6b364f5608bff374cdbfbb99c5b69199435a4bc5",
+  "commit": "b2d050af5b9cc0cfe09b9c7c6c36cd9f7ba57863",
   "hardware": {
     "platform": "macOS-15.5-arm64-arm-64bit",
     "processor": "arm",
@@ -23,13 +23,13 @@
       "error_rate": 0.0,
       "e2e": {
         "n": 30,
-        "mean_ms": 6.755,
-        "p50_ms": 6.741,
-        "min_ms": 5.339,
-        "max_ms": 9.396,
+        "mean_ms": 7.371,
+        "p50_ms": 6.972,
+        "min_ms": 5.16,
+        "max_ms": 12.922,
         "label": "e2e_ms",
-        "p95_ms": 8.07,
-        "p99_ms": 9.02
+        "p95_ms": 10.014,
+        "p99_ms": 12.29
       }
     },
     "offline": {
@@ -42,31 +42,31 @@
       "error_rate": 0.0,
       "send_accept": {
         "n": 20,
-        "mean_ms": 3.902,
-        "p50_ms": 3.037,
-        "min_ms": 2.134,
-        "max_ms": 9.863,
+        "mean_ms": 2.704,
+        "p50_ms": 2.521,
+        "min_ms": 1.96,
+        "max_ms": 4.331,
         "label": "send_accept_ms",
-        "p95_ms": 7.892,
-        "p99_ms": 9.469
+        "p95_ms": 4.141,
+        "p99_ms": 4.293
       },
-      "drain_wall_ms": 9.397,
-      "drain_msgs_per_s": 2128.311
+      "drain_wall_ms": 11.311,
+      "drain_msgs_per_s": 1768.151
     },
     "group_fanout_2": {
       "workload": "group_fanout_2",
       "recipients": 2,
       "measures": "pairwise seal+/send wall for all recipients (not membership protocol)",
-      "errors": 5,
-      "error_rate": 0.1667,
+      "errors": 0,
+      "error_rate": 0.0,
       "fanout_wall": {
-        "n": 10,
-        "mean_ms": 6.009,
-        "p50_ms": 5.787,
-        "min_ms": 4.918,
-        "max_ms": 7.56,
+        "n": 15,
+        "mean_ms": 14.597,
+        "p50_ms": 9.365,
+        "min_ms": 7.273,
+        "max_ms": 66.574,
         "label": "fanout_wall_ms",
-        "p95_ms": 7.497,
+        "p95_ms": 34.893,
         "p99_ms": null,
         "p99_note": "omitted (n < 20)"
       }
@@ -75,12 +75,18 @@
       "workload": "group_fanout_4",
       "recipients": 4,
       "measures": "pairwise seal+/send wall for all recipients (not membership protocol)",
-      "errors": 33,
-      "error_rate": 0.825,
+      "errors": 0,
+      "error_rate": 0.0,
       "fanout_wall": {
-        "n": 0,
-        "error": "no samples",
-        "label": "fanout_wall_ms"
+        "n": 10,
+        "mean_ms": 19.775,
+        "p50_ms": 19.676,
+        "min_ms": 14.413,
+        "max_ms": 27.032,
+        "label": "fanout_wall_ms",
+        "p95_ms": 24.937,
+        "p99_ms": null,
+        "p99_note": "omitted (n < 20)"
       }
     },
     "outbox_persist": {
@@ -92,10 +98,10 @@
           "approx_state_json_bytes": 2264,
           "persist_warm": {
             "n": 5,
-            "mean_ms": 0.582,
-            "p50_ms": 0.596,
-            "min_ms": 0.5,
-            "max_ms": 0.659,
+            "mean_ms": 0.984,
+            "p50_ms": 0.928,
+            "min_ms": 0.607,
+            "max_ms": 1.44,
             "label": "persist_warm_ms",
             "p99_ms": null,
             "p99_note": "omitted (n < 20)"
@@ -103,13 +109,13 @@
         },
         {
           "outbox_entries": 8,
-          "approx_state_json_bytes": 17421,
+          "approx_state_json_bytes": 17423,
           "persist_warm": {
             "n": 5,
-            "mean_ms": 0.679,
-            "p50_ms": 0.666,
-            "min_ms": 0.637,
-            "max_ms": 0.737,
+            "mean_ms": 1.064,
+            "p50_ms": 1.052,
+            "min_ms": 0.731,
+            "max_ms": 1.351,
             "label": "persist_warm_ms",
             "p99_ms": null,
             "p99_note": "omitted (n < 20)"
@@ -117,13 +123,13 @@
         },
         {
           "outbox_entries": 16,
-          "approx_state_json_bytes": 34752,
+          "approx_state_json_bytes": 34753,
           "persist_warm": {
             "n": 5,
-            "mean_ms": 0.997,
-            "p50_ms": 1.046,
-            "min_ms": 0.893,
-            "max_ms": 1.077,
+            "mean_ms": 1.758,
+            "p50_ms": 1.588,
+            "min_ms": 1.094,
+            "max_ms": 2.631,
             "label": "persist_warm_ms",
             "p99_ms": null,
             "p99_note": "omitted (n < 20)"
@@ -131,13 +137,13 @@
         },
         {
           "outbox_entries": 32,
-          "approx_state_json_bytes": 69437,
+          "approx_state_json_bytes": 69435,
           "persist_warm": {
             "n": 5,
-            "mean_ms": 1.601,
-            "p50_ms": 1.53,
-            "min_ms": 1.37,
-            "max_ms": 1.95,
+            "mean_ms": 2.268,
+            "p50_ms": 2.397,
+            "min_ms": 1.785,
+            "max_ms": 2.676,
             "label": "persist_warm_ms",
             "p99_ms": null,
             "p99_note": "omitted (n < 20)"
@@ -145,13 +151,13 @@
         },
         {
           "outbox_entries": 64,
-          "approx_state_json_bytes": 138785,
+          "approx_state_json_bytes": 138779,
           "persist_warm": {
             "n": 5,
-            "mean_ms": 2.638,
-            "p50_ms": 2.529,
-            "min_ms": 2.38,
-            "max_ms": 3.23,
+            "mean_ms": 3.862,
+            "p50_ms": 3.531,
+            "min_ms": 3.257,
+            "max_ms": 4.635,
             "label": "persist_warm_ms",
             "p99_ms": null,
             "p99_note": "omitted (n < 20)"
@@ -175,11 +181,11 @@
           "size_bytes": 4194305,
           "chunk_size": 1048576,
           "n_chunks": 5,
-          "create_ms": 2.287,
-          "put_total_ms": 19.242,
-          "get_total_ms": 9.834,
-          "transfer_wall_ms": 121.75,
-          "throughput_mib_s": 32.854,
+          "create_ms": 8.823,
+          "put_total_ms": 48.064,
+          "get_total_ms": 9.929,
+          "transfer_wall_ms": 167.103,
+          "throughput_mib_s": 23.937,
           "above_inline_threshold": true
         },
         {
@@ -187,11 +193,11 @@
           "size_bytes": 4194305,
           "chunk_size": 1048576,
           "n_chunks": 5,
-          "create_ms": 2.456,
-          "put_total_ms": 17.281,
-          "get_total_ms": 8.646,
-          "transfer_wall_ms": 109.26,
-          "throughput_mib_s": 36.61,
+          "create_ms": 2.448,
+          "put_total_ms": 17.678,
+          "get_total_ms": 7.988,
+          "transfer_wall_ms": 114.667,
+          "throughput_mib_s": 34.884,
           "above_inline_threshold": true
         },
         {
@@ -199,11 +205,11 @@
           "size_bytes": 4194305,
           "chunk_size": 1048576,
           "n_chunks": 5,
-          "create_ms": 2.2,
-          "put_total_ms": 28.69,
-          "get_total_ms": 8.342,
-          "transfer_wall_ms": 131.555,
-          "throughput_mib_s": 30.406,
+          "create_ms": 2.453,
+          "put_total_ms": 17.116,
+          "get_total_ms": 9.12,
+          "transfer_wall_ms": 117.567,
+          "throughput_mib_s": 34.023,
           "above_inline_threshold": true
         },
         {
@@ -211,11 +217,11 @@
           "size_bytes": 10485760,
           "chunk_size": 1048576,
           "n_chunks": 10,
-          "create_ms": 2.347,
-          "put_total_ms": 35.732,
-          "get_total_ms": 14.464,
-          "transfer_wall_ms": 203.108,
-          "throughput_mib_s": 49.235,
+          "create_ms": 2.393,
+          "put_total_ms": 39.773,
+          "get_total_ms": 16.663,
+          "transfer_wall_ms": 222.598,
+          "throughput_mib_s": 44.924,
           "above_inline_threshold": true
         },
         {
@@ -223,11 +229,11 @@
           "size_bytes": 10485760,
           "chunk_size": 1048576,
           "n_chunks": 10,
-          "create_ms": 2.682,
-          "put_total_ms": 34.738,
-          "get_total_ms": 13.071,
-          "transfer_wall_ms": 201.564,
-          "throughput_mib_s": 49.612,
+          "create_ms": 4.947,
+          "put_total_ms": 40.909,
+          "get_total_ms": 13.894,
+          "transfer_wall_ms": 219.431,
+          "throughput_mib_s": 45.572,
           "above_inline_threshold": true
         },
         {
@@ -235,31 +241,31 @@
           "size_bytes": 10485760,
           "chunk_size": 1048576,
           "n_chunks": 10,
-          "create_ms": 2.529,
-          "put_total_ms": 32.222,
-          "get_total_ms": 17.396,
-          "transfer_wall_ms": 200.879,
-          "throughput_mib_s": 49.781,
+          "create_ms": 2.402,
+          "put_total_ms": 38.811,
+          "get_total_ms": 17.306,
+          "transfer_wall_ms": 212.441,
+          "throughput_mib_s": 47.072,
           "above_inline_threshold": true
         }
       ],
       "wall_by_size": {
         "4194305": {
           "n": 3,
-          "mean_ms": 120.855,
-          "p50_ms": 121.75,
-          "min_ms": 109.26,
-          "max_ms": 131.555,
+          "mean_ms": 133.112,
+          "p50_ms": 117.567,
+          "min_ms": 114.667,
+          "max_ms": 167.103,
           "label": "xftp_4194305_wall_ms",
           "p99_ms": null,
           "p99_note": "omitted (n < 20)"
         },
         "10485760": {
           "n": 3,
-          "mean_ms": 201.85,
-          "p50_ms": 201.564,
-          "min_ms": 200.879,
-          "max_ms": 203.108,
+          "mean_ms": 218.157,
+          "p50_ms": 219.431,
+          "min_ms": 212.441,
+          "max_ms": 222.598,
           "label": "xftp_10485760_wall_ms",
           "p99_ms": null,
           "p99_note": "omitted (n < 20)"
@@ -271,27 +277,34 @@
     },
     "ws": {
       "workload": "ws_online_delivery",
-      "skipped": true,
-      "reason": "connect failed: Handshake status 404 Not Found -+-+- {'date': 'Fri, 04 Dec 2026 20:12:50 GMT', 'server': 'uvicorn', 'content-length': '22', 'content-type': 'application/json'} -+-+- {\"detail\":\"Not Found\"}"
+      "measures": "WS send + HTTP inbox/open/ack (plain ws:// loopback, not WSS/TLS)",
+      "transport": "ws:// (not wss)",
+      "errors": 0,
+      "error_rate": 0.0,
+      "e2e": {
+        "n": 15,
+        "mean_ms": 8.424,
+        "p50_ms": 8.462,
+        "min_ms": 6.328,
+        "max_ms": 11.007,
+        "label": "ws_e2e_ms",
+        "p95_ms": 10.015,
+        "p99_ms": null,
+        "p99_note": "omitted (n < 20)"
+      }
     }
   },
+  "rate_limit_note": "Production limits retained: register 8/hour (exactly 8 accounts), IP send 90/min (61s pace after online+offline), pair 40/min. 100MiB/1GiB/4GiB XFTP not run.",
   "network": {
-    "bytes_sent": 48332171,
-    "bytes_recv": 47505245,
-    "bytes_total": 95837416
+    "bytes_sent": 48598518,
+    "bytes_recv": 48565279,
+    "bytes_total": 97163797
   },
   "resources": {
-    "relay_peak_rss_kb": 78416,
-    "relay_rss_samples": 8,
-    "harness_ru_maxrss": 56115200,
+    "relay_peak_rss_kb": 71888,
+    "relay_rss_samples": 244,
+    "harness_ru_maxrss": 46104576,
     "harness_ru_maxrss_unit_note": "bytes on macOS; kilobytes on Linux"
   },
-  "rate_limit_note": "Fan-out error rates in this snapshot were contaminated by shared IP send budget 90/min across earlier workloads. Harness now paces 61s between fan-out blocks; re-run evidence pending. WS 404 on this snapshot is incomplete — not claimed verified.",
-  "incomplete": [
-    "100MiB XFTP",
-    "1GiB XFTP",
-    "4GiB XFTP",
-    "clean fan-out after pacing (code landed; evidence refresh pending)",
-    "WS delivery path"
-  ]
+  "relay_stderr_tail": "INFO:     Started server process [33366]\nINFO:     Waiting for application startup.\nINFO:     Application startup complete.\nINFO:     Uvicorn running on http://127.0.0.1:8795 (Press CTRL+C to quit)\nINFO:     127.0.0.1:52791 - \"WebSocket /ws\" [accepted]\nINFO:     connection open\nINFO:     connection closed\nINFO:     Shutting down\nINFO:     Waiting for application shutdown.\nINFO:     Application shutdown complete.\nINFO:     Finished server process [33366]\n"
 }

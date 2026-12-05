@@ -643,31 +643,42 @@ def _bench_ws_delivery(base, alice, bob, alice_id, bob_id, net, n: int) -> dict:
     auth["type"] = "auth"
     try:
         ws = websocket.create_connection(ws_url, timeout=30)
+        # Prevent indefinite recv hang (deadline alone does not interrupt blocking recv).
+        ws.settimeout(3.0)
     except Exception as e:
         return {
             "workload": "ws_online_delivery",
             "skipped": True,
             "reason": f"connect failed: {e}",
         }
+
+    def _recv_until(types: set[str], timeout_s: float) -> dict | None:
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            try:
+                raw = ws.recv()
+            except Exception:
+                continue
+            net.add(0, len(raw) if isinstance(raw, (bytes, str)) else 0)
+            try:
+                msg = json.loads(raw)
+            except Exception:
+                continue
+            if msg.get("type") in types:
+                return msg
+        return None
+
     try:
         ws.send(json.dumps(auth))
-        # May receive ok and optional queued.
-        deadline = time.time() + 10
-        authed = False
-        while time.time() < deadline:
-            raw = ws.recv()
-            net.add(0, len(raw) if isinstance(raw, (bytes, str)) else 0)
-            msg = json.loads(raw)
-            if msg.get("type") == "ok":
-                authed = True
-                break
-            if msg.get("type") == "queued":
-                continue
-        if not authed:
+        ok_msg = _recv_until({"ok"}, 10.0)
+        if not ok_msg:
+            # Drain optional queued frames once more.
+            ok_msg = _recv_until({"ok"}, 3.0)
+        if not ok_msg:
             return {
                 "workload": "ws_online_delivery",
                 "ok": False,
-                "reason": "auth failed",
+                "reason": "auth failed or timed out",
             }
 
         for i in range(n):
@@ -682,18 +693,8 @@ def _bench_ws_delivery(base, alice, bob, alice_id, bob_id, net, n: int) -> dict:
             t0 = time.perf_counter()
             ws.send(frame)
             net.add(len(frame.encode()), 0)
-            # Wait for sent or error
-            ok_send = False
-            while time.time() < t0 + 15:
-                raw = ws.recv()
-                net.add(0, len(raw) if isinstance(raw, (bytes, str)) else 0)
-                msg = json.loads(raw)
-                if msg.get("type") == "sent":
-                    ok_send = True
-                    break
-                if msg.get("type") == "error":
-                    break
-            if not ok_send:
+            sent_msg = _recv_until({"sent", "error"}, 10.0)
+            if not sent_msg or sent_msg.get("type") != "sent":
                 errors += 1
                 continue
             # Recipient HTTP inbox + open + ack (authenticated)
@@ -785,12 +786,17 @@ def main() -> int:
     # Production rate limits for honesty; sample counts stay under pair 40/min.
     env.pop("SEALED_TESTING", None)
 
+    # Use a file for relay stderr — PIPE deadlocks when the parent later
+    # reads stderr while uvicorn is still alive and writing logs.
+    relay_err = tempfile.NamedTemporaryFile(
+        prefix="sealed-relay-err-", suffix=".log", delete=False
+    )
     proc = subprocess.Popen(
         [sys.executable, "-c", "import server; server.run_relay()"],
         cwd=ROOT,
         env=env,
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
+        stderr=relay_err,
     )
     net = NetCounter()
     rss_samples = []
@@ -829,51 +835,56 @@ def main() -> int:
 
     try:
         _wait_http(base + "/")
-        # Dedicated sender/recipient pairs per workload so production pair
-        # rate-limits (40/min) do not cross-contaminate samples.
-        ids = {name: pq_identity.generate_pq_identity() for name in (
-            "balice", "bbob",
-            "oalice", "ocarol",
-            "f2alice", "f2r1", "f2r2",
-            "f4alice", "f4r1", "f4r2", "f4r3", "f4r4",
-            "xalice",
-            "walice", "wbob",
-        )}
+        # Stay within production /register budget (8/hour/IP): exactly 8 accounts.
+        # Pair isolation via distinct sender where needed; recipients reused after
+        # the IP send-window pace where pair counters allow.
+        names = (
+            "balice", "bbob",  # online
+            "oalice", "ocarol",  # offline
+            "falice", "fr1", "fr2",  # fan-out sender + 2 dedicated recipients
+            "xalice",  # XFTP
+        )
+        print(f"[app_bench] registering {len(names)} identities", file=sys.stderr, flush=True)
+        ids = {name: pq_identity.generate_pq_identity() for name in names}
         for name, ident in ids.items():
             _register(base, name, ident, net)
 
+        print("[app_bench] direct_online", file=sys.stderr, flush=True)
         results["workloads"]["direct_online"] = _bench_direct_online(
             base, "balice", "bbob", ids["balice"], ids["bbob"], net, args.online_n
         )
+        print("[app_bench] offline", file=sys.stderr, flush=True)
         results["workloads"]["offline"] = _bench_offline(
             base, "oalice", "ocarol", ids["oalice"], ids["ocarol"], net, args.offline_n
         )
-        # Production IP send budget is 90/min. Prior workloads consume that
-        # shared budget; wait out the window before fan-out sampling so
-        # measured errors reflect the fan-out path, not cross-workload 429s.
+        # Production IP send budget is 90/min (shared). online+offline ≈ 50;
+        # fanout2 (30) + fanout4 (40) + ws (≤15) ≈ 85 after one window reset.
+        print("[app_bench] pacing 61s for IP send budget", file=sys.stderr, flush=True)
         time.sleep(61.0)
+        print("[app_bench] group_fanout_2", file=sys.stderr, flush=True)
         results["workloads"]["group_fanout_2"] = _bench_group_fanout(
             base,
-            "f2alice",
-            ids["f2alice"],
-            [("f2r1", ids["f2r1"]), ("f2r2", ids["f2r2"])],
+            "falice",
+            ids["falice"],
+            [("fr1", ids["fr1"]), ("fr2", ids["fr2"])],
             net,
             args.fanout2_n,
         )
-        time.sleep(61.0)
+        print("[app_bench] group_fanout_4", file=sys.stderr, flush=True)
         results["workloads"]["group_fanout_4"] = _bench_group_fanout(
             base,
-            "f4alice",
-            ids["f4alice"],
+            "falice",
+            ids["falice"],
             [
-                ("f4r1", ids["f4r1"]),
-                ("f4r2", ids["f4r2"]),
-                ("f4r3", ids["f4r3"]),
-                ("f4r4", ids["f4r4"]),
+                ("bbob", ids["bbob"]),
+                ("ocarol", ids["ocarol"]),
+                ("fr1", ids["fr1"]),
+                ("fr2", ids["fr2"]),
             ],
             net,
             args.fanout4_n,
         )
+        print("[app_bench] outbox_persist", file=sys.stderr, flush=True)
         results["workloads"]["outbox_persist"] = _bench_outbox_persist(
             ids["balice"], [1, 8, 16, 32, 64]
         )
@@ -881,16 +892,19 @@ def main() -> int:
         xftp_sizes = [INLINE_THRESHOLD + 1]  # just over inline
         if do_10mib:
             xftp_sizes.append(10 * 1024 * 1024)
+        print(f"[app_bench] xftp {xftp_sizes}", file=sys.stderr, flush=True)
         results["workloads"]["xftp"] = _bench_xftp(
             base, "xalice", ids["xalice"], net, xftp_sizes, args.xftp_repeats
         )
+        # falice→ocarol already used ≤10 in fanout4; +ws_n stays under pair 40.
+        print("[app_bench] ws", file=sys.stderr, flush=True)
         results["workloads"]["ws"] = _bench_ws_delivery(
-            base, "walice", "wbob", ids["walice"], ids["wbob"], net, args.ws_n
+            base, "falice", "ocarol", ids["falice"], ids["ocarol"], net, args.ws_n
         )
         results["rate_limit_note"] = (
-            "Production IP send limit 90/min retained; 61s pacing between fan-out "
-            "blocks avoids cross-workload 429 contamination. Isolated identity pairs "
-            "per workload. 100MiB/1GiB/4GiB XFTP not run."
+            "Production limits retained: register 8/hour (exactly 8 accounts), "
+            "IP send 90/min (61s pace after online+offline), pair 40/min. "
+            "100MiB/1GiB/4GiB XFTP not run."
         )
 
         results["network"] = net.snapshot()
@@ -902,9 +916,7 @@ def main() -> int:
         }
     except Exception as e:
         results["fatal_error"] = repr(e)
-        err = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
-        results["relay_stderr_tail"] = err[-4000:]
-        raise
+        print(f"[app_bench] fatal: {e!r}", file=sys.stderr, flush=True)
     finally:
         stop_rss.set()
         proc.terminate()
@@ -912,6 +924,17 @@ def main() -> int:
             proc.wait(timeout=8)
         except subprocess.TimeoutExpired:
             proc.kill()
+            proc.wait(timeout=3)
+        try:
+            relay_err.flush()
+            relay_err.close()
+            with open(relay_err.name, "r", errors="replace") as ef:
+                tail = ef.read()[-4000:]
+            if results.get("fatal_error") or tail.strip():
+                results["relay_stderr_tail"] = tail
+            os.unlink(relay_err.name)
+        except OSError:
+            pass
         try:
             os.unlink(db.name)
         except OSError:
