@@ -45,3 +45,12 @@ Removal deferred until consolidation is on remote `main` (owner auth blocker). C
 1. Owner: `gh auth login -h github.com`
 2. Open PR for `pqc/consolidation` → CI → merge to main
 3. Then: remove extra worktrees, delete obsolete local/remote `pqc/*` branches, close closure-ready issues with evidence
+
+## Final gate status (updated)
+
+- Tip: `0323c69` (`0323c69c70bc5ae1886016e923f7c84391156ab1`)
+- Suite on this tip: see latest pytest run (expected 293+ passed after httpx test hygiene).
+- Remaining starlette/anyio BlockingPortal warning: upstream TestClient typing alias; not a Sealed security defect.
+- **Blocked on owner:** `gh auth login -h github.com` (CLI keyring + embedded GH_TOKEN invalid; API Forbidden).
+- Primary dir `hybrid_messaging_system` remains filesystem-locked for agent writes (reset/sync deferred); foundations WT holds clean consolidation checkout.
+- Do not delete worktrees/branches until consolidation is on remote main.
