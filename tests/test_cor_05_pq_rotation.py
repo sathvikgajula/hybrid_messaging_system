@@ -321,7 +321,7 @@ class TestCor05PqRotation(unittest.TestCase):
         raw = raw[:-1] + ',"scope":"both"}'
         resp = self.client.post(
             "/identity/rotate-pq",
-            data=raw,
+            content=raw.encode(),
             headers={"content-type": "application/json"},
         )
         self.assertEqual(resp.status_code, 400)
