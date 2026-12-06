@@ -2,7 +2,7 @@
 
 **Last updated:** 2026-12-06  
 **Main (verified):** `6b364f5` (PR [#65](https://github.com/sathvikgajula/hybrid_messaging_system/pull/65))  
-**Consolidation branch:** `pqc/consolidation` (sequential integration of COR-11 → foundations → COR-05 → COR-15 → COR-14 → COR-16/17)  
+**Consolidation branch:** `pqc/consolidation` @ `273e89f` (`273e89f7ce374037c33c4ba41a2256aeaf0d8905`) — pushed; PR/merge blocked on `gh auth login`
 
 **Source tips being integrated:**
 
