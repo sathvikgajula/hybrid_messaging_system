@@ -14,6 +14,7 @@ python3 main.py          # GUI → http://127.0.0.1:8000
 - `deploy/docker-compose.yml` — relay + Caddy + coturn
 - Secrets in `deploy/.env` (**gitignored**); template `deploy/env.example`
 - Public clients require HTTPS/WSS (`netconfig.py`)
+- Set reverse-proxy HTTP body limits to at least `server.MAX_JSON_REQUEST_BYTES` (~59 MiB) for `/send` (and chunk wire size for XFTP PUT). App-level 413 caps exist after ASGI handoff; they do not replace proxy early rejection (see `docs/ARCHITECTURE.md`).
 
 ## PQC notes
 

@@ -10,16 +10,16 @@ Historical M00–M15 rows below remain for audit trail. **Active work is COR-00�
 
 | ID | GH | Title | Status | Deps |
 |---|---|---|---|---|
-| COR-00 | #33 | Correct migration status / acceptance taxonomy | in_review (PR #54) | — |
-| COR-01 | #34 | Strict protocol parsing / serialization | in_review (PR #54) | COR-00 |
-| COR-02 | #35 | Relay suite + identity policy | in_review (PR #54) | COR-01 |
-| COR-03 | #36 | Offline delivery / freshness separation | in_review (PR #54) | COR-01 |
+| COR-00 | #33 | Correct migration status / acceptance taxonomy | verified (`pqc/cor-foundations-acceptance`; GH close blocked) | — |
+| COR-01 | #34 | Strict protocol parsing / serialization | **complete** (incl. `/xftp/create`+`/ice`; GH close blocked) | COR-00 |
+| COR-02 | #35 | Relay suite + identity policy | **complete** (foundations evidence; GH close blocked) | COR-01 |
+| COR-03 | #36 | Offline delivery / freshness separation | **complete** (foundations evidence; GH close blocked) | COR-01 |
 | COR-04 | #37 | Durable replay + delivery acks | in_review (PR #54) | COR-03 |
 | COR-05 | #38 | Identity verification + pinned key confirm | in_review (PR #54) | COR-02 |
-| COR-06 | #39 | Classical→PQ account migration | in_progress (`pqc/issue-40-cli-pq`) | COR-05 |
-| COR-07 | #40 | Networked CLI PQ | in_progress (`pqc/issue-40-cli-pq`) | COR-02, COR-06 |
+| COR-06 | #39 | Classical→PQ account migration | verified (live CLI process + soak residual; GH close blocked) | COR-05 |
+| COR-07 | #40 | Networked CLI PQ | verified (live uvicorn CLI process + soak residual; GH close blocked) | COR-02, COR-06 |
 | COR-08 | #41 | Eliminate operational classical fallback | **complete** (PR #59) | COR-06, COR-07 |
-| COR-09 | #42 | Encrypted local persistence performance | pending | — |
+| COR-09 | #42 | Encrypted local persistence performance | verified (state-growth bench residual) | — |
 | COR-10 | #43 | Group messaging security + scale | pending | COR-02, COR-04 |
 | COR-11 | #44 | Attachments / XFTP completeness | pending | COR-04 |
 | COR-12 | #45 | PQ session / forward secrecy | designed + feasibility (`SESSION_LIBRARY_EVAL`) | COR-04 |

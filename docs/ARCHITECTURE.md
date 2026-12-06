@@ -49,6 +49,19 @@ Group membership is client-side; fan-out of N 1:1 envelopes can still leak cardi
 | Auth signature (b64) | ≤8192 (admits ML-DSA-65 ≈4412) |
 | Identity bundle JSON | ≤32768 (measured PQ ≈8.7 KiB) |
 | Envelope JSON | `protocol.MAX_ENVELOPE_BYTES` (~62 MiB; file path) |
+| JSON POST body (app) | `server.MAX_JSON_REQUEST_BYTES` = envelope + 64 KiB wrapper |
+
+### Request-body bounding (honest layering)
+
+| Layer | What is enforced | What is not |
+|---|---|---|
+| Reverse proxy | Operator-configured (`client_max_body_size`, etc.) if deployed | Not configured by this repo’s default `run_relay()` |
+| ASGI / uvicorn | WebSocket frame cap via `ws_max_size=WS_MAX_BYTES` | No HTTP max-body setting in `uvicorn.run(...)` |
+| App JSON parser | `_read_body_capped` on strict-JSON routes: Content-Length reject + stream cap → 413; then `strict_json_loads` | Does **not** prevent the proxy/ASGI from accepting the TCP connection or buffering before the app reads |
+| App XFTP PUT | `_xftp_limited_body` streams with `xftp.MAX_CHUNK_WIRE` | Same ASGI caveat |
+| Post-parse | Envelope / identity field size checks | N/A |
+
+Do not claim “early framework allocation prevention” for HTTP JSON: the application bound is after the ASGI server has handed the request to the route.
 
 ## Data-flow index
 
