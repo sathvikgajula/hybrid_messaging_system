@@ -123,20 +123,21 @@ class TestCorCliLiveRelay(unittest.TestCase):
         alice_kf = os.path.join(self.workdir, "alice_live.json")
         bob_kf = os.path.join(self.workdir, "bob_live.json")
 
-        alice_reg = self._run_cli(alice_kf, "alicecli\n4\n")
+        # Menu: 1 send, 2 inbox, 3 migrate, 4 rotate, 5 exit
+        alice_reg = self._run_cli(alice_kf, "alicecli\n5\n")
         self.assertEqual(alice_reg.returncode, 0, alice_reg.stderr + alice_reg.stdout)
         self.assertIn("Registered on server successfully", alice_reg.stdout)
         self.assertTrue(os.path.isfile(alice_kf))
 
-        bob_reg = self._run_cli(bob_kf, "bobbycli\n4\n")
+        bob_reg = self._run_cli(bob_kf, "bobbycli\n5\n")
         self.assertEqual(bob_reg.returncode, 0, bob_reg.stderr + bob_reg.stdout)
         self.assertIn("Registered on server successfully", bob_reg.stdout)
 
-        send = self._run_cli(alice_kf, "1\nbobbycli\nlive pq hello\n4\n")
+        send = self._run_cli(alice_kf, "1\nbobbycli\nlive pq hello\n5\n")
         self.assertEqual(send.returncode, 0, send.stderr + send.stdout)
         self.assertIn("Message sent", send.stdout)
 
-        inbox = self._run_cli(bob_kf, "2\n4\n")
+        inbox = self._run_cli(bob_kf, "2\n5\n")
         self.assertEqual(inbox.returncode, 0, inbox.stderr + inbox.stdout)
         self.assertIn("live pq hello", inbox.stdout)
         self.assertIn("sealed-pq-v1", inbox.stdout)
@@ -166,7 +167,7 @@ class TestCorCliLiveRelay(unittest.TestCase):
             {"contacts": {}, "seen": [], "rejected": []},
         )
 
-        mig = self._run_cli(kf, "3\nMIGRATE\n4\n", timeout=120.0)
+        mig = self._run_cli(kf, "3\nMIGRATE\n5\n", timeout=120.0)
         self.assertEqual(mig.returncode, 0, mig.stderr + mig.stdout)
         self.assertIn("Migrated", mig.stdout)
 
