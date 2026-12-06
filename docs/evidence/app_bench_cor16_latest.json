@@ -1,0 +1,310 @@
+{
+  "harness": "scripts/app_bench_cor16.py",
+  "commit": "b2d050af5b9cc0cfe09b9c7c6c36cd9f7ba57863",
+  "hardware": {
+    "platform": "macOS-15.5-arm64-arm-64bit",
+    "processor": "arm",
+    "python": "3.12.0",
+    "cryptography": "51.0.0"
+  },
+  "metric_notes": {
+    "e2e_ms": "Client seal + HTTP /send + /inbox + open + /inbox/ack",
+    "network_bytes": "HTTP/WS application payload sizes observed by harness only",
+    "relay_peak_rss_kb": "macOS/Linux ps RSS (kilobytes) peak sampled ~4 Hz",
+    "harness_ru_maxrss": "resource.ru_maxrss \u2014 bytes on macOS, KB on Linux",
+    "xftp_4GiB": "NOT run \u2014 explicitly incomplete for max-size capacity",
+    "wss": "WS sampled on ws:// loopback; WSS/hybrid TLS is COR-15 surface"
+  },
+  "workloads": {
+    "direct_online": {
+      "workload": "direct_online_delivery",
+      "measures": "seal+/send+/inbox+open+/inbox/ack wall (HTTP)",
+      "errors": 0,
+      "error_rate": 0.0,
+      "e2e": {
+        "n": 30,
+        "mean_ms": 7.371,
+        "p50_ms": 6.972,
+        "min_ms": 5.16,
+        "max_ms": 12.922,
+        "label": "e2e_ms",
+        "p95_ms": 10.014,
+        "p99_ms": 12.29
+      }
+    },
+    "offline": {
+      "workload": "offline_delivery",
+      "measures": "N durable /send while recipient idle; then inbox drain+open+ack",
+      "queued": 20,
+      "opened": 20,
+      "acked": 20,
+      "errors": 0,
+      "error_rate": 0.0,
+      "send_accept": {
+        "n": 20,
+        "mean_ms": 2.704,
+        "p50_ms": 2.521,
+        "min_ms": 1.96,
+        "max_ms": 4.331,
+        "label": "send_accept_ms",
+        "p95_ms": 4.141,
+        "p99_ms": 4.293
+      },
+      "drain_wall_ms": 11.311,
+      "drain_msgs_per_s": 1768.151
+    },
+    "group_fanout_2": {
+      "workload": "group_fanout_2",
+      "recipients": 2,
+      "measures": "pairwise seal+/send wall for all recipients (not membership protocol)",
+      "errors": 0,
+      "error_rate": 0.0,
+      "fanout_wall": {
+        "n": 15,
+        "mean_ms": 14.597,
+        "p50_ms": 9.365,
+        "min_ms": 7.273,
+        "max_ms": 66.574,
+        "label": "fanout_wall_ms",
+        "p95_ms": 34.893,
+        "p99_ms": null,
+        "p99_note": "omitted (n < 20)"
+      }
+    },
+    "group_fanout_4": {
+      "workload": "group_fanout_4",
+      "recipients": 4,
+      "measures": "pairwise seal+/send wall for all recipients (not membership protocol)",
+      "errors": 0,
+      "error_rate": 0.0,
+      "fanout_wall": {
+        "n": 10,
+        "mean_ms": 19.775,
+        "p50_ms": 19.676,
+        "min_ms": 14.413,
+        "max_ms": 27.032,
+        "label": "fanout_wall_ms",
+        "p95_ms": 24.937,
+        "p99_ms": null,
+        "p99_note": "omitted (n < 20)"
+      }
+    },
+    "outbox_persist": {
+      "workload": "pending_outbox_growth",
+      "measures": "warm keyfile persist with growing pending_outbox (encrypted)",
+      "samples": [
+        {
+          "outbox_entries": 1,
+          "approx_state_json_bytes": 2264,
+          "persist_warm": {
+            "n": 5,
+            "mean_ms": 0.984,
+            "p50_ms": 0.928,
+            "min_ms": 0.607,
+            "max_ms": 1.44,
+            "label": "persist_warm_ms",
+            "p99_ms": null,
+            "p99_note": "omitted (n < 20)"
+          }
+        },
+        {
+          "outbox_entries": 8,
+          "approx_state_json_bytes": 17423,
+          "persist_warm": {
+            "n": 5,
+            "mean_ms": 1.064,
+            "p50_ms": 1.052,
+            "min_ms": 0.731,
+            "max_ms": 1.351,
+            "label": "persist_warm_ms",
+            "p99_ms": null,
+            "p99_note": "omitted (n < 20)"
+          }
+        },
+        {
+          "outbox_entries": 16,
+          "approx_state_json_bytes": 34753,
+          "persist_warm": {
+            "n": 5,
+            "mean_ms": 1.758,
+            "p50_ms": 1.588,
+            "min_ms": 1.094,
+            "max_ms": 2.631,
+            "label": "persist_warm_ms",
+            "p99_ms": null,
+            "p99_note": "omitted (n < 20)"
+          }
+        },
+        {
+          "outbox_entries": 32,
+          "approx_state_json_bytes": 69435,
+          "persist_warm": {
+            "n": 5,
+            "mean_ms": 2.268,
+            "p50_ms": 2.397,
+            "min_ms": 1.785,
+            "max_ms": 2.676,
+            "label": "persist_warm_ms",
+            "p99_ms": null,
+            "p99_note": "omitted (n < 20)"
+          }
+        },
+        {
+          "outbox_entries": 64,
+          "approx_state_json_bytes": 138779,
+          "persist_warm": {
+            "n": 5,
+            "mean_ms": 3.862,
+            "p50_ms": 3.531,
+            "min_ms": 3.257,
+            "max_ms": 4.635,
+            "label": "persist_warm_ms",
+            "p99_ms": null,
+            "p99_note": "omitted (n < 20)"
+          }
+        }
+      ]
+    },
+    "xftp": {
+      "workload": "xftp_size_classes",
+      "measures": "create+put-all+get-all for each size; decrypt spot-check",
+      "inline_threshold_bytes": 4194304,
+      "sizes_run_bytes": [
+        4194305,
+        10485760
+      ],
+      "repeats_per_size": 3,
+      "errors": 0,
+      "runs": [
+        {
+          "ok": true,
+          "size_bytes": 4194305,
+          "chunk_size": 1048576,
+          "n_chunks": 5,
+          "create_ms": 8.823,
+          "put_total_ms": 48.064,
+          "get_total_ms": 9.929,
+          "transfer_wall_ms": 167.103,
+          "throughput_mib_s": 23.937,
+          "above_inline_threshold": true
+        },
+        {
+          "ok": true,
+          "size_bytes": 4194305,
+          "chunk_size": 1048576,
+          "n_chunks": 5,
+          "create_ms": 2.448,
+          "put_total_ms": 17.678,
+          "get_total_ms": 7.988,
+          "transfer_wall_ms": 114.667,
+          "throughput_mib_s": 34.884,
+          "above_inline_threshold": true
+        },
+        {
+          "ok": true,
+          "size_bytes": 4194305,
+          "chunk_size": 1048576,
+          "n_chunks": 5,
+          "create_ms": 2.453,
+          "put_total_ms": 17.116,
+          "get_total_ms": 9.12,
+          "transfer_wall_ms": 117.567,
+          "throughput_mib_s": 34.023,
+          "above_inline_threshold": true
+        },
+        {
+          "ok": true,
+          "size_bytes": 10485760,
+          "chunk_size": 1048576,
+          "n_chunks": 10,
+          "create_ms": 2.393,
+          "put_total_ms": 39.773,
+          "get_total_ms": 16.663,
+          "transfer_wall_ms": 222.598,
+          "throughput_mib_s": 44.924,
+          "above_inline_threshold": true
+        },
+        {
+          "ok": true,
+          "size_bytes": 10485760,
+          "chunk_size": 1048576,
+          "n_chunks": 10,
+          "create_ms": 4.947,
+          "put_total_ms": 40.909,
+          "get_total_ms": 13.894,
+          "transfer_wall_ms": 219.431,
+          "throughput_mib_s": 45.572,
+          "above_inline_threshold": true
+        },
+        {
+          "ok": true,
+          "size_bytes": 10485760,
+          "chunk_size": 1048576,
+          "n_chunks": 10,
+          "create_ms": 2.402,
+          "put_total_ms": 38.811,
+          "get_total_ms": 17.306,
+          "transfer_wall_ms": 212.441,
+          "throughput_mib_s": 47.072,
+          "above_inline_threshold": true
+        }
+      ],
+      "wall_by_size": {
+        "4194305": {
+          "n": 3,
+          "mean_ms": 133.112,
+          "p50_ms": 117.567,
+          "min_ms": 114.667,
+          "max_ms": 167.103,
+          "label": "xftp_4194305_wall_ms",
+          "p99_ms": null,
+          "p99_note": "omitted (n < 20)"
+        },
+        "10485760": {
+          "n": 3,
+          "mean_ms": 218.157,
+          "p50_ms": 219.431,
+          "min_ms": 212.441,
+          "max_ms": 222.598,
+          "label": "xftp_10485760_wall_ms",
+          "p99_ms": null,
+          "p99_note": "omitted (n < 20)"
+        }
+      },
+      "not_run": {
+        "4GiB": "not executed in this harness run \u2014 do not claim complete"
+      }
+    },
+    "ws": {
+      "workload": "ws_online_delivery",
+      "measures": "WS send + HTTP inbox/open/ack (plain ws:// loopback, not WSS/TLS)",
+      "transport": "ws:// (not wss)",
+      "errors": 0,
+      "error_rate": 0.0,
+      "e2e": {
+        "n": 15,
+        "mean_ms": 8.424,
+        "p50_ms": 8.462,
+        "min_ms": 6.328,
+        "max_ms": 11.007,
+        "label": "ws_e2e_ms",
+        "p95_ms": 10.015,
+        "p99_ms": null,
+        "p99_note": "omitted (n < 20)"
+      }
+    }
+  },
+  "rate_limit_note": "Production limits retained: register 8/hour (exactly 8 accounts), IP send 90/min (61s pace after online+offline), pair 40/min. 100MiB/1GiB/4GiB XFTP not run.",
+  "network": {
+    "bytes_sent": 48598518,
+    "bytes_recv": 48565279,
+    "bytes_total": 97163797
+  },
+  "resources": {
+    "relay_peak_rss_kb": 71888,
+    "relay_rss_samples": 244,
+    "harness_ru_maxrss": 46104576,
+    "harness_ru_maxrss_unit_note": "bytes on macOS; kilobytes on Linux"
+  },
+  "relay_stderr_tail": "INFO:     Started server process [33366]\nINFO:     Waiting for application startup.\nINFO:     Application startup complete.\nINFO:     Uvicorn running on http://127.0.0.1:8795 (Press CTRL+C to quit)\nINFO:     127.0.0.1:52791 - \"WebSocket /ws\" [accepted]\nINFO:     connection open\nINFO:     connection closed\nINFO:     Shutting down\nINFO:     Waiting for application shutdown.\nINFO:     Application shutdown complete.\nINFO:     Finished server process [33366]\n"
+}
