@@ -18,9 +18,11 @@ python3 main.py          # GUI → http://127.0.0.1:8000
 
 ## PQC notes
 
-- Upgrading OpenSSL on the Mac does not automatically enable PQ hybrid TLS in Caddy/Go stacks — verify negotiated groups separately (see ADR 0007 / M12).
+- Upgrading OpenSSL on the Mac does not automatically enable PQ hybrid TLS in Caddy/Go stacks — verify negotiated groups separately (see ADR 0007 / COR-15).
 - Prefer documenting negotiated TLS groups after any Caddy upgrade; application `sealed-pq-v1` remains mandatory regardless of transport hybrid KEMs.
-- Local inventory (`scripts/tls_hybrid_probe.py`, 2026-12-03): Python `ssl` reported OpenSSL **3.0.11**; `cryptography` backend OpenSSL **4.1.1**; system `openssl` CLI was **LibreSSL 3.3.6** without `list -groups` / hybrid ML-KEM groups. **Application client negotiation of X25519MLKEM768 is not verified.** Hybrid PQ KEM ≠ PQ certificate authentication.
+- Staging harness: `scripts/run_tls_staging_harness.sh` + `deploy/tls-staging/` (loopback bind; local test CA; verify ON; PID-scoped Caddy stop). Status: `docs/COR15_TLS_STATUS.md`.
+- App TLS interpreter: `scripts/ensure_cor15_app_python.sh` → gitignored `.venv-cor15-app` from Homebrew `python@3.14` (stdlib `ssl` OpenSSL **3.6.2**). Do not replace system Python.
+- Inventory (`scripts/tls_hybrid_probe.py`): stock Python `ssl` OpenSSL **3.0.11** (classical); COR-15 app venv OpenSSL **3.6.2** (hybrid HTTPS/WSS evidenced in staging harness); Homebrew OpenSSL **3.6.2** lists `X25519MLKEM768`. Hybrid PQ KEM ≠ PQ certificate authentication. Server-side `websockets` is required for uvicorn `/ws`.
 - Native PQ libs must ship with PyInstaller builds (M15 / migration runbook).
 - Voice **media** remains DTLS-SRTP (classical); only signaling rides PQ envelopes (ADR 0006).
 
