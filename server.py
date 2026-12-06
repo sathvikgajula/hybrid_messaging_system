@@ -18,6 +18,7 @@ import protocol
 import pq_auth
 import pq_envelope
 import pq_identity
+import pq_rotate
 import xftp
 
 
@@ -50,7 +51,7 @@ async def _read_body_capped(request: Request, max_bytes: int) -> bytes:
 
 
 async def _strict_json_object(request: Request) -> dict:
-    """Parse request JSON with duplicate-key rejection (COR-01)."""
+    """Parse request JSON with duplicate-key rejection (COR-01 / COR-05)."""
     try:
         raw = await _read_body_capped(request, MAX_JSON_REQUEST_BYTES)
         body = protocol.strict_json_loads(raw)
@@ -683,6 +684,128 @@ async def migrate_to_pq(request: Request):
     }
 
 
+class RotatePqRequest(BaseModel):
+    username: str = Field(min_length=3, max_length=32)
+    timestamp: int
+    nonce: str = Field(min_length=16, max_length=MAX_AUTH_NONCE_CHARS)
+    old_key_id: str = Field(min_length=16, max_length=16)
+    expected_identity_version: int = Field(ge=1)
+    scope: str = Field(min_length=3, max_length=8)
+    rotation_signature: str = Field(min_length=20, max_length=16384)
+    public_keys: dict
+    identity_sig: str = Field(min_length=20, max_length=16384)
+
+
+@app.post("/identity/rotate-pq")
+async def rotate_pq_identity(request: Request):
+    """Authenticated PQ→PQ identity rotation (COR-05).
+
+    The currently registered ML-DSA-65 key must authorize the new sealed-pq-v1
+    bundle. Classical RSA auth cannot rotate a PQ account. Contacts must
+    re-verify the new fingerprint (TOFU mismatch — no silent overwrite).
+
+    Idempotent ``already`` responses (same registered key_id/fingerprint) are a
+    public no-op: they do not mutate state and do not prove a fresh authenticated
+    transition. Clients recovering from response loss must still match the
+    pending target fingerprint locally.
+    """
+    if not _rate_ok("rot:" + _client_ip(request), 10, 3600):
+        raise HTTPException(status_code=429, detail="Too many attempts")
+    body = await _strict_json_object(request)
+    req = _model_from_strict(RotatePqRequest, body)
+    try:
+        username = protocol.normalize_username(req.username)
+        scope = pq_rotate.normalize_scope(req.scope)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    existing = database.get_user_bundle(username)
+    if not existing:
+        raise HTTPException(status_code=404, detail="User not found")
+    old_pubs = existing["public_keys"]
+    if not pq_auth.is_pq_public_keys(old_pubs):
+        raise HTTPException(
+            status_code=400,
+            detail="PQ identity required; use /identity/migrate-pq for classical accounts",
+        )
+    current_ver = int(existing.get("identity_version") or 1)
+    if type(req.expected_identity_version) is not int:
+        raise HTTPException(status_code=422, detail="expected_identity_version must be int")
+    if int(req.expected_identity_version) != current_ver:
+        raise HTTPException(
+            status_code=409,
+            detail="Stale identity_version; refresh and retry rotation",
+        )
+    stored_key_id = old_pubs.get("key_id")
+    if not isinstance(stored_key_id, str) or stored_key_id != req.old_key_id:
+        raise HTTPException(
+            status_code=409,
+            detail="Stale old_key_id; identity changed concurrently",
+        )
+    if not isinstance(req.public_keys, dict) or not _public_keys_size_ok(req.public_keys):
+        raise HTTPException(status_code=400, detail="Identity bundle too large or invalid")
+    bundle = dict(req.public_keys)
+    if "signature" not in bundle:
+        bundle["signature"] = req.identity_sig
+    bundle["username"] = username
+    if bundle.get("suite") != pq_identity.SUITE_ID:
+        raise HTTPException(status_code=400, detail="Rotation target must be sealed-pq-v1")
+    if not pq_identity.verify_identity_bundle(bundle):
+        raise HTTPException(status_code=400, detail="PQ identity signature invalid")
+    new_fp = pq_identity.public_fingerprint(bundle)
+    old_fp = pq_identity.public_fingerprint(old_pubs)
+    # Idempotent public no-op when the registered bundle already is the request
+    # target (same key_id/fingerprint). Does not mutate or prove a new transition.
+    if protocol.fingerprint_equal(old_fp, new_fp) and old_pubs.get("key_id") == bundle.get(
+        "key_id"
+    ):
+        return {
+            "ok": True,
+            "username": username,
+            "suite": pq_identity.SUITE_ID,
+            "fingerprint": new_fp,
+            "identity_version": current_ver,
+            "scope": scope,
+            "already": True,
+            "note": "Identity already matches rotation target; contacts should re-verify if newly rotated.",
+        }
+    try:
+        pq_rotate.enforce_rotation_scope(old_pubs, bundle, scope)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    if not pq_rotate.verify_rotation_authorization(
+        username,
+        req.timestamp,
+        req.nonce,
+        old_key_id=req.old_key_id,
+        expected_identity_version=req.expected_identity_version,
+        scope=scope,
+        new_fingerprint=new_fp,
+        rotation_signature_b64=req.rotation_signature,
+        old_sig_public=_pq_sig_public(old_pubs),
+    ):
+        raise HTTPException(status_code=401, detail="PQ rotation authorization failed")
+    if not _fresh_nonce("rotate-pq:" + username + ":" + str(req.nonce)):
+        raise HTTPException(status_code=401, detail="Replayed rotation")
+    expected_sig = existing.get("identity_sig") or ""
+    if not database.replace_user_keys_if(
+        username, expected_sig, bundle, bundle["signature"]
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Identity changed concurrently; rotation aborted",
+        )
+    manager.invalidate(username)
+    return {
+        "ok": True,
+        "username": username,
+        "suite": pq_identity.SUITE_ID,
+        "fingerprint": new_fp,
+        "identity_version": database.get_identity_version(username),
+        "scope": scope,
+        "note": "Contacts must re-verify this PQ fingerprint; prior TOFU pins are invalid.",
+    }
+
+
 @app.get("/keys/{username}")
 def get_keys(username: str, request: Request):
     if not _rate_ok("keys:" + _client_ip(request), 120, 60):
@@ -695,6 +818,7 @@ def get_keys(username: str, request: Request):
     if not bundle:
         raise HTTPException(status_code=404, detail="User not found")
     pubs = bundle["public_keys"]
+    ident_ver = int(bundle.get("identity_version") or 1)
     if pq_auth.is_pq_public_keys(pubs):
         full = dict(pubs)
         if "signature" not in full:
@@ -707,10 +831,12 @@ def get_keys(username: str, request: Request):
             "identity_sig": full["signature"],
             "fingerprint": pq_identity.public_fingerprint(full),
             "suite": pq_identity.SUITE_ID,
+            "identity_version": ident_ver,
         }
     if not protocol.verify_identity_bundle(username, pubs, bundle["identity_sig"]):
         raise HTTPException(status_code=500, detail="Stored identity bundle is corrupt")
     bundle["fingerprint"] = protocol.public_fingerprint(pubs)
+    bundle["identity_version"] = ident_ver
     return bundle
 
 

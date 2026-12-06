@@ -57,6 +57,14 @@ function renderSnapshot(snap) {
   if (migrateBtn) {
     migrateBtn.classList.toggle("hidden", !snap.needs_pq_migration);
   }
+  const rotateBtn = $("btn-rotate-pq");
+  if (rotateBtn) {
+    const showRotate = !!snap.can_rotate_pq;
+    rotateBtn.classList.toggle("hidden", !showRotate);
+    rotateBtn.textContent = snap.pending_rotation
+      ? "Retry pending key rotation"
+      : "Rotate post-quantum keys";
+  }
   refreshPendingOutbox();
 
   const list = $("chat-list");
@@ -311,6 +319,57 @@ async function boot() {
     );
     await refresh();
   });
+
+  const rotateBtnEl = $("btn-rotate-pq");
+  if (rotateBtnEl) {
+    rotateBtnEl.addEventListener("click", async () => {
+      const snap = await bridge.snapshot();
+      const pending = !!(snap && snap.pending_rotation);
+      let scope = "both";
+      if (!pending) {
+        const choice = (prompt(
+          "Rotate sealed-pq-v1 keys.\n\n" +
+            "Scope: both (default), sig, or kem.\n" +
+            "Contacts must re-verify your new safety number.\n" +
+            "SIG/both leaves undelivered sender-signed messages unverifiable under the new directory key.\n" +
+            "Unresolved outbox entries are blocked, not deleted.",
+          "both"
+        ) || "").trim().toLowerCase();
+        if (!choice) return;
+        if (["both", "sig", "kem"].indexOf(choice) < 0) {
+          alert("Scope must be both, sig, or kem");
+          return;
+        }
+        scope = choice;
+        const ok = confirm(
+          "Type confirmation next. Rotate " + scope + " keys now?\n\n" +
+            "Current fingerprint:\n" + (snap.fingerprint || "")
+        );
+        if (!ok) return;
+      } else {
+        const ok = confirm(
+          "Retry durable pending PQ rotation?\n\n" +
+            "Current fingerprint:\n" + (snap.fingerprint || "")
+        );
+        if (!ok) return;
+      }
+      showBusy(pending ? "Retrying rotation…" : "Rotating identity…");
+      const res = await bridge.rotate_pq_identity(pending ? "RETRY" : "ROTATE", scope);
+      hideBusy();
+      if (!res.ok) {
+        alert((res.error || "Rotation failed") + (res.code ? " [" + res.code + "]" : ""));
+        await refresh();
+        return;
+      }
+      alert(
+        "Rotated post-quantum identity (" + (res.scope || scope) + ").\n" +
+          "New fingerprint:\n" + (res.fingerprint || "") +
+          "\n\nContacts must re-verify." +
+          (res.note ? "\n\n" + res.note : "")
+      );
+      await refresh();
+    });
+  }
 
   $("btn-group").addEventListener("click", () => openGroupModal("create"));
   $("btn-invite").addEventListener("click", () => openGroupModal("invite"));
