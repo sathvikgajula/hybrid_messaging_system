@@ -21,3 +21,4 @@ messenger.db
 deploy/tls-staging/.generated/
 deploy/tls-staging/_probe_certs/
 deploy/tls-staging/**/*.key
+experiments/media_capability/results/*.json
