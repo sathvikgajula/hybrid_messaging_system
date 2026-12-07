@@ -1,0 +1,15 @@
+[package]
+name = "sealed-mls-trial"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+openmls = { git = "https://github.com/openmls/openmls", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_basic_credential = { git = "https://github.com/openmls/openmls", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_libcrux_crypto = { git = "https://github.com/openmls/openmls", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_rust_crypto = { git = "https://github.com/openmls/openmls", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["draft-ietf-mls-pq-ciphersuites"] }
+tls_codec = "=0.5.0"
