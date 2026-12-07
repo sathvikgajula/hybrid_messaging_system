@@ -30,7 +30,7 @@ _CHILD_CRASH_AFTER_CHUNK = textwrap.dedent(
 
     root = os.environ["SEALED_XFTP_DIR"]
     info = json.loads(os.environ["SEALED_XFTP_INFO"])
-    blob = bytes.fromhex(os.environ["SEALED_XFTP_BLOB"])
+    blob = sys.stdin.buffer.read()
     # Crash after durable chunk bytes land, before readiness meta is written.
     path = xftp._chunk_path(info["file_id"], 0)
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -52,7 +52,7 @@ _CHILD_CRASH_DURING_META = textwrap.dedent(
     import xftp
 
     info = json.loads(os.environ["SEALED_XFTP_INFO"])
-    blob = bytes.fromhex(os.environ["SEALED_XFTP_BLOB"])
+    blob = sys.stdin.buffer.read()
 
     real_save = xftp._save_meta
 
@@ -118,12 +118,12 @@ class TestRelayProcessCrash(unittest.TestCase):
         import json
 
         env["SEALED_XFTP_INFO"] = json.dumps(self.info)
-        env["SEALED_XFTP_BLOB"] = self.blob.hex()
         return subprocess.run(
             [sys.executable, "-c", source],
             env=env,
+            # A full encrypted chunk exceeds Linux's single environment-string limit.
+            input=self.blob,
             capture_output=True,
-            text=True,
             timeout=30,
         )
 
