@@ -12,6 +12,10 @@ mldsa65, 0-RTT off, pinned ML-DSA trust). The `pure-pq-transport` CTest uses
 memory BIOs only; see [`docs/v2/TRANSPORT_GATE.md`](../docs/v2/TRANSPORT_GATE.md).
 It is not a public listener or messaging transport.
 
+`sealed-mailbox` is a development-only opaque mailbox with provisioned node
+identities, expiring capabilities, durable receipts and quotas. See
+[`docs/v2/MAILBOX_HARNESS.md`](../docs/v2/MAILBOX_HARNESS.md). No sockets.
+
 `sealed-crypto` is a reusable local primitive library (`sealed/crypto.hpp`).
 KEM and signing keys have separate private/public handle types. It accepts raw
 1184/1952-byte public keys and **seeds only** (64-byte `d || z` for ML-KEM,
