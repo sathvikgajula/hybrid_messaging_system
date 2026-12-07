@@ -1,0 +1,257 @@
+#include "sealed/client.hpp"
+
+#include <algorithm>
+#include <fstream>
+#include <stdexcept>
+
+namespace sealed::client {
+namespace {
+
+[[noreturn]] void fail(const char* why) { throw std::runtime_error(why); }
+void need(bool ok, const char* why) {
+  if (!ok) {
+    fail(why);
+  }
+}
+
+void write_atomic(const std::filesystem::path& path, View bytes) {
+  auto tmp = path;
+  tmp += ".tmp";
+  {
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    need(static_cast<bool>(out), "open tmp");
+    if (!bytes.empty()) {
+      out.write(reinterpret_cast<const char*>(bytes.data()),
+                static_cast<std::streamsize>(bytes.size()));
+    }
+    out.flush();
+    out.close();
+    need(static_cast<bool>(out), "close tmp");
+  }
+  std::filesystem::rename(tmp, path);
+}
+
+Bytes read_all(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  need(static_cast<bool>(in), "open");
+  in.seekg(0, std::ios::end);
+  const auto n = in.tellg();
+  need(n >= 0, "size");
+  in.seekg(0, std::ios::beg);
+  Bytes out(static_cast<std::size_t>(n));
+  if (!out.empty()) {
+    in.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(out.size()));
+    need(static_cast<bool>(in), "read");
+  }
+  return out;
+}
+
+std::string hex(View bytes) {
+  static constexpr char alphabet[] = "0123456789abcdef";
+  std::string out(bytes.size() * 2, '\0');
+  for (std::size_t i = 0; i < bytes.size(); ++i) {
+    out[2 * i] = alphabet[bytes[i] >> 4];
+    out[2 * i + 1] = alphabet[bytes[i] & 15];
+  }
+  return out;
+}
+
+std::array<Byte, 32> require_id() {
+  auto secret = crypto::random_secret(32);
+  std::array<Byte, 32> out{};
+  std::copy_n(secret.view().begin(), 32, out.begin());
+  return out;
+}
+
+}  // namespace
+
+struct DevelopmentKeyMaterial::Impl {
+  crypto::Secret active{32};
+  crypto::Secret history{32};
+};
+
+DevelopmentKeyMaterial::DevelopmentKeyMaterial(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+DevelopmentKeyMaterial::~DevelopmentKeyMaterial() = default;
+DevelopmentKeyMaterial::DevelopmentKeyMaterial(DevelopmentKeyMaterial&&) noexcept = default;
+DevelopmentKeyMaterial& DevelopmentKeyMaterial::operator=(DevelopmentKeyMaterial&&) noexcept = default;
+
+DevelopmentKeyMaterial DevelopmentKeyMaterial::create(const std::filesystem::path& root) {
+  need(!std::filesystem::exists(root / "keys"), "key material exists");
+  std::filesystem::create_directories(root / "keys");
+  auto active = crypto::random_secret(32);
+  auto history = crypto::random_secret(32);
+  write_atomic(root / "keys" / "active.key", active.view());
+  write_atomic(root / "keys" / "history.key", history.view());
+  // Marker distinguishes development file keys from future platform wrapping.
+  write_atomic(root / "keys" / "protection.txt",
+               View{reinterpret_cast<const Byte*>("development-file-keys-v1"), 24});
+  auto impl = std::make_unique<Impl>();
+  std::copy(active.view().begin(), active.view().end(), impl->active.writable().begin());
+  std::copy(history.view().begin(), history.view().end(), impl->history.writable().begin());
+  return DevelopmentKeyMaterial{std::move(impl)};
+}
+
+DevelopmentKeyMaterial DevelopmentKeyMaterial::open(const std::filesystem::path& root) {
+  need(std::filesystem::exists(root / "keys" / "protection.txt"), "missing key protection marker");
+  auto marker = read_all(root / "keys" / "protection.txt");
+  need(std::string(marker.begin(), marker.end()) == "development-file-keys-v1",
+       "unsupported key protection");
+  auto active_bytes = read_all(root / "keys" / "active.key");
+  auto history_bytes = read_all(root / "keys" / "history.key");
+  need(active_bytes.size() == 32 && history_bytes.size() == 32, "key length");
+  auto impl = std::make_unique<Impl>();
+  std::copy(active_bytes.begin(), active_bytes.end(), impl->active.writable().begin());
+  std::copy(history_bytes.begin(), history_bytes.end(), impl->history.writable().begin());
+  return DevelopmentKeyMaterial{std::move(impl)};
+}
+
+View DevelopmentKeyMaterial::active_key() const { return impl_->active.view(); }
+View DevelopmentKeyMaterial::history_key() const { return impl_->history.view(); }
+
+struct Core::Impl {
+  std::filesystem::path root;
+  DevelopmentKeyMaterial keys;
+  storage::Vault vault;
+  Account account{};
+
+  std::filesystem::path account_path() const { return root / "account.bin"; }
+  std::filesystem::path contacts_dir() const { return root / "contacts"; }
+
+  void persist_account() {
+    Bytes blob;
+    blob.insert(blob.end(), account.account.begin(), account.account.end());
+    blob.insert(blob.end(), account.device.begin(), account.device.end());
+    const auto label_bytes = reinterpret_cast<const Byte*>(account.label.data());
+    blob.insert(blob.end(), label_bytes, label_bytes + account.label.size());
+    write_atomic(account_path(), blob);
+  }
+
+  void load_account() {
+    auto blob = read_all(account_path());
+    need(blob.size() >= 64, "account size");
+    std::copy_n(blob.begin(), 32, account.account.begin());
+    std::copy_n(blob.begin() + 32, 32, account.device.begin());
+    account.label.assign(reinterpret_cast<const char*>(blob.data() + 64), blob.size() - 64);
+  }
+
+  void persist_contact(const Contact& contact) {
+    Bytes blob;
+    blob.insert(blob.end(), contact.peer.begin(), contact.peer.end());
+    blob.push_back(static_cast<Byte>(contact.trust));
+    const auto label_bytes = reinterpret_cast<const Byte*>(contact.label.data());
+    blob.insert(blob.end(), label_bytes, label_bytes + contact.label.size());
+    write_atomic(contacts_dir() / (hex(contact.peer) + ".contact"), blob);
+  }
+};
+
+Core::Core(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+Core::~Core() = default;
+Core::Core(Core&&) noexcept = default;
+Core& Core::operator=(Core&&) noexcept = default;
+
+Core Core::create(const std::filesystem::path& root, std::string_view label) {
+  need(!std::filesystem::exists(root), "client root exists");
+  std::filesystem::create_directories(root);
+  std::filesystem::create_directories(root / "contacts");
+  auto keys = DevelopmentKeyMaterial::create(root);
+  // Vault::create exclusively mkdir(0700)s its own directory.
+  auto vault = storage::Vault::create(root / "vault", keys.active_key(), keys.history_key());
+  auto impl = std::make_unique<Impl>(Impl{root, std::move(keys), std::move(vault), {}});
+  impl->account.account = require_id();
+  impl->account.device = require_id();
+  impl->account.label = std::string(label);
+  impl->persist_account();
+  return Core{std::move(impl)};
+}
+
+Core Core::open(const std::filesystem::path& root) {
+  need(std::filesystem::exists(root / "account.bin"), "client missing");
+  auto keys = DevelopmentKeyMaterial::open(root);
+  auto vault = storage::Vault::reopen(root / "vault", keys.active_key(), keys.history_key());
+  auto impl = std::make_unique<Impl>(Impl{root, std::move(keys), std::move(vault), {}});
+  impl->load_account();
+  return Core{std::move(impl)};
+}
+
+const std::filesystem::path& Core::root() const noexcept { return impl_->root; }
+Account Core::account() const { return impl_->account; }
+
+void Core::set_account_label(std::string_view label) {
+  impl_->account.label = std::string(label);
+  impl_->persist_account();
+}
+
+ProtocolStatus Core::status() const { return {}; }
+
+void Core::upsert_contact(const PeerId& peer, std::string_view label, Trust trust) {
+  Contact contact{.peer = peer, .label = std::string(label), .trust = trust};
+  std::filesystem::create_directories(impl_->contacts_dir());
+  impl_->persist_contact(contact);
+}
+
+std::vector<Contact> Core::contacts() const {
+  std::vector<Contact> out;
+  if (!std::filesystem::exists(impl_->contacts_dir())) {
+    return out;
+  }
+  for (const auto& entry : std::filesystem::directory_iterator(impl_->contacts_dir())) {
+    if (!entry.is_regular_file() || entry.path().extension() != ".contact") {
+      continue;
+    }
+    auto blob = read_all(entry.path());
+    need(blob.size() >= 33, "contact size");
+    Contact contact{};
+    std::copy_n(blob.begin(), 32, contact.peer.begin());
+    contact.trust = static_cast<Trust>(blob[32]);
+    contact.label.assign(reinterpret_cast<const char*>(blob.data() + 33), blob.size() - 33);
+    out.push_back(std::move(contact));
+  }
+  std::sort(out.begin(), out.end(), [](const Contact& a, const Contact& b) {
+    return a.label < b.label;
+  });
+  return out;
+}
+
+void Core::enqueue(const Id& op, const Id& stream, std::int64_t expected_revision, View next_state,
+                   View wire) {
+  need(!can_send_direct() && !can_send_group(), "messaging gates unexpectedly open");
+  // Durable opaque queue only — not a protocol send.
+  impl_->vault.enqueue(op, stream, expected_revision, next_state, wire);
+}
+
+std::optional<Bytes> Core::queued(const Id& op) { return impl_->vault.queued(op); }
+std::optional<Id> Core::pending_outgoing() { return impl_->vault.pending_outgoing(); }
+void Core::confirm_delivered(const Id& op) { impl_->vault.confirm_delivered(op); }
+
+void Core::stage_verified(const Id& op, const Id& stream, std::int64_t expected_revision,
+                          View next_state, View authenticated_wire, View history_record) {
+  impl_->vault.stage_verified(op, stream, expected_revision, next_state, authenticated_wire,
+                              history_record);
+}
+void Core::complete_received(const Id& op) { impl_->vault.complete_received(op); }
+std::optional<Id> Core::pending_received() { return impl_->vault.pending_received(); }
+std::optional<crypto::Secret> Core::history(const Id& op) { return impl_->vault.history(op); }
+
+void Core::backup_history(const std::filesystem::path& destination) {
+  auto backup_key = crypto::random_secret(32);
+  impl_->vault.backup_history(destination, backup_key.view());
+}
+
+bool Core::can_send_direct() const noexcept { return false; }
+bool Core::can_send_group() const noexcept { return false; }
+
+std::string availability_name(Availability value) {
+  switch (value) {
+    case Availability::unavailable:
+      return "unavailable";
+    case Availability::research_only:
+      return "research_only";
+    case Availability::development_only:
+      return "development_only";
+    case Availability::ready:
+      return "ready";
+  }
+  return "unknown";
+}
+
+}  // namespace sealed::client
