@@ -26,6 +26,12 @@ V2-02 integrated in [PR 85](https://github.com/sathvikgajula/hybrid_messaging_sy
 
 [Bounded codec, CBOR subset and simulator](../../native/FRAMING.md): local combined Release CTest passed all eight targets. LLVM 22.1.5 libFuzzer/ASan/UBSan on arm64 macOS ran 100,000 units (`-max_len=8192 -seed=9420`), exit 0. This host's Apple Command Line Tools omit libFuzzer; the installed Homebrew LLVM build required `-DCMAKE_EXE_LINKER_FLAGS=-Wl,-ld_classic` with the installed Apple linker. No external traffic or protocol identifiers. Framing does not authenticate, suppress replay or establish a session.
 
+V2-03 integrated in [PR 86](https://github.com/sathvikgajula/hybrid_messaging_system/pull/86), main `2b4ba73cc42df68b48fd448bf604bbb3d00f447b` ([candidate](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/47792079679), [main](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/47792894726)).
+
+## Identity research, not activation
+
+[V2-04 feasibility and open gate](IDENTITY_GATE.md): synthetic ML-DSA-65 certificate link/rotation and signed CRL verification exercised; replaying a still-valid old CRL demonstrated the freshness limit. Two new research CTests; ten combined local Release tests and ten ASan/UBSan tests passed. No approved identity recovery or PQ private directory proof system. [V2-04](https://github.com/sathvikgajula/hybrid_messaging_system/issues/72) remains open; research on independent session/group/transport candidates can proceed.
+
 ## Sequential work packages
 
 The rows define acceptance, not achievements. See evidence above and each linked issue for integration and CI. Dependencies govern integration/activation; independent feasibility work may proceed when a release gate is blocked.
