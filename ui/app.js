@@ -57,6 +57,14 @@ function renderSnapshot(snap) {
   if (migrateBtn) {
     migrateBtn.classList.toggle("hidden", !snap.needs_pq_migration);
   }
+  const rotateBtn = $("btn-rotate-pq");
+  if (rotateBtn) {
+    const showRotate = !!snap.can_rotate_pq;
+    rotateBtn.classList.toggle("hidden", !showRotate);
+    rotateBtn.textContent = snap.pending_rotation
+      ? "Retry pending key rotation"
+      : "Rotate post-quantum keys";
+  }
   refreshPendingOutbox();
 
   const list = $("chat-list");
@@ -311,6 +319,57 @@ async function boot() {
     );
     await refresh();
   });
+
+  const rotateBtnEl = $("btn-rotate-pq");
+  if (rotateBtnEl) {
+    rotateBtnEl.addEventListener("click", async () => {
+      const snap = await bridge.snapshot();
+      const pending = !!(snap && snap.pending_rotation);
+      let scope = "both";
+      if (!pending) {
+        const choice = (prompt(
+          "Rotate sealed-pq-v1 keys.\n\n" +
+            "Scope: both (default), sig, or kem.\n" +
+            "Contacts must re-verify your new safety number.\n" +
+            "SIG/both leaves undelivered sender-signed messages unverifiable under the new directory key.\n" +
+            "Unresolved outbox entries are blocked, not deleted.",
+          "both"
+        ) || "").trim().toLowerCase();
+        if (!choice) return;
+        if (["both", "sig", "kem"].indexOf(choice) < 0) {
+          alert("Scope must be both, sig, or kem");
+          return;
+        }
+        scope = choice;
+        const ok = confirm(
+          "Type confirmation next. Rotate " + scope + " keys now?\n\n" +
+            "Current fingerprint:\n" + (snap.fingerprint || "")
+        );
+        if (!ok) return;
+      } else {
+        const ok = confirm(
+          "Retry durable pending PQ rotation?\n\n" +
+            "Current fingerprint:\n" + (snap.fingerprint || "")
+        );
+        if (!ok) return;
+      }
+      showBusy(pending ? "Retrying rotation…" : "Rotating identity…");
+      const res = await bridge.rotate_pq_identity(pending ? "RETRY" : "ROTATE", scope);
+      hideBusy();
+      if (!res.ok) {
+        alert((res.error || "Rotation failed") + (res.code ? " [" + res.code + "]" : ""));
+        await refresh();
+        return;
+      }
+      alert(
+        "Rotated post-quantum identity (" + (res.scope || scope) + ").\n" +
+          "New fingerprint:\n" + (res.fingerprint || "") +
+          "\n\nContacts must re-verify." +
+          (res.note ? "\n\n" + res.note : "")
+      );
+      await refresh();
+    });
+  }
 
   $("btn-group").addEventListener("click", () => openGroupModal("create"));
   $("btn-invite").addEventListener("click", () => openGroupModal("invite"));
@@ -937,17 +996,32 @@ function sizeLabel(n) {
   return (Math.abs(gb - Math.round(gb)) < 0.05 ? Math.round(gb) : gb.toFixed(1)) + " GB";
 }
 
+async function xftpPushWithReconcile(fileId, dataB64) {
+  let push = await api().xftp_push(fileId, dataB64);
+  let guard = 0;
+  while (push && push.code === "commit_pending" && guard < 8) {
+    guard += 1;
+    const rec = await api().xftp_reconcile_commit(fileId);
+    if (!rec.ok) return rec;
+    // Same source slice was not consumed; retry it after reconciliation.
+    push = await api().xftp_push(fileId, dataB64);
+  }
+  return push;
+}
+
 async function continueXftpUpload(file, fileId, startOffset) {
   const slice = (await api().snapshot()).xftp_slice || 262144;
-  let offset = startOffset;
+  let offset = Number(startOffset) || 0;
   while (offset < file.size) {
     const end = Math.min(offset + slice, file.size);
     const data = await readFileB64(file.slice(offset, end));
-    const push = await api().xftp_push(fileId, data);
+    const push = await xftpPushWithReconcile(fileId, data);
     if (!push.ok) {
       return push;
     }
-    offset = end;
+    // Authoritative backend received offset; fall back to local end.
+    const next = Number(push.received);
+    offset = Number.isFinite(next) ? next : end;
     showBusy("Resuming large file… " + (push.pct || 0) + "%");
   }
   return await api().xftp_finish(fileId);
@@ -1036,9 +1110,11 @@ async function refreshPendingOutbox() {
   if (!panel || !list || !api()) return;
   let data;
   let xftp;
+  let downloads;
   try {
     data = await api().list_pending_outbox();
     xftp = await api().list_pending_xftp();
+    downloads = await api().list_pending_downloads();
   } catch (err) {
     panel.classList.add("hidden");
     return;
@@ -1050,7 +1126,8 @@ async function refreshPendingOutbox() {
   const items = data.items || [];
   const groupOps = data.group_ops || [];
   const xftpItems = (xftp && xftp.ok && xftp.items) || [];
-  if (!items.length && !groupOps.length && !xftpItems.length) {
+  const dlItems = (downloads && downloads.ok && downloads.items) || [];
+  if (!items.length && !groupOps.length && !xftpItems.length && !dlItems.length) {
     panel.classList.add("hidden");
     list.replaceChildren();
     return;
@@ -1063,6 +1140,7 @@ async function refreshPendingOutbox() {
     items.length +
     (groupOps.length ? " + " + groupOps.length + " group" : "") +
     (xftpItems.length ? " + " + xftpItems.length + " file" : "") +
+    (dlItems.length ? " + " + dlItems.length + " download" : "") +
     (limit ? " · " + sizeLabel(used) + " / " + sizeLabel(limit) : "");
   list.replaceChildren();
   items.forEach((it) => {
@@ -1174,6 +1252,47 @@ async function refreshPendingOutbox() {
     row.append(meta, actions);
     list.append(row);
   });
+  dlItems.forEach((dl) => {
+    const row = document.createElement("div");
+    row.className = "pending-item";
+    const meta = document.createElement("div");
+    meta.className = "meta";
+    meta.textContent =
+      "download · " +
+      (dl.name || "file") +
+      " · " +
+      (dl.status || "downloading") +
+      " · " +
+      sizeLabel(dl.written || 0) +
+      " / " +
+      sizeLabel(dl.size || 0);
+    const actions = document.createElement("div");
+    actions.className = "actions";
+    const resume = document.createElement("button");
+    resume.type = "button";
+    resume.className = "ghost";
+    resume.textContent = "Resume";
+    resume.addEventListener("click", async () => {
+      showBusy("Resuming sealed download…");
+      const res = await api().resume_xftp_download(dl.download_id);
+      hideBusy();
+      if (!res.ok) alert(res.error || "Resume failed");
+      else alert("Saved to:\n" + res.path);
+      await refresh();
+    });
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "danger";
+    cancel.textContent = "Cancel";
+    cancel.addEventListener("click", async () => {
+      const res = await api().cancel_xftp_download(dl.download_id, true);
+      if (!res.ok) alert(res.error || "Cancel failed");
+      await refresh();
+    });
+    actions.append(resume, cancel);
+    row.append(meta, actions);
+    list.append(row);
+  });
 }
 
 async function sendLocalFile(file) {
@@ -1226,13 +1345,14 @@ async function sendXftpFile(file, snap) {
     while (offset < file.size) {
       const end = Math.min(offset + slice, file.size);
       const data = await readFileB64(file.slice(offset, end));
-      const res = await api().xftp_push(begin.id, data);
+      const res = await xftpPushWithReconcile(begin.id, data);
       if (!res.ok) {
         hideBusy();
         alert(res.error);
         return;
       }
-      offset = end;
+      const next = Number(res.received);
+      offset = Number.isFinite(next) ? next : end;
       showBusy("Uploading sealed chunks… " + (res.pct || Math.round(100 * offset / file.size)) + "%");
     }
     showBusy("Sending file description…");
@@ -1248,14 +1368,29 @@ async function sendXftpFile(file, snap) {
 
 async function downloadXftp(fileId) {
   showBusy("Choose where to save, then downloading sealed chunks…");
-  const res = await api().download_xftp(fileId);
+  let res = await api().download_xftp(fileId);
   hideBusy();
   if (res.cancelled) return;
+  if (!res.ok && res.recoverable && res.download_id) {
+    const again = confirm(
+      (res.error || "Download interrupted") +
+        "\n\nResume from the last verified chunk?"
+    );
+    if (!again) {
+      await refresh();
+      return;
+    }
+    showBusy("Resuming sealed download…");
+    res = await api().resume_xftp_download(res.download_id);
+    hideBusy();
+  }
   if (!res.ok) {
-    alert(res.error);
+    alert(res.error || "Download failed");
+    await refresh();
     return;
   }
   alert("Saved to:\n" + res.path + "\n\nFinder will highlight the file.");
+  await refresh();
 }
 
 function clipHasFiles(transfer) {

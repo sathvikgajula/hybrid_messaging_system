@@ -1,13 +1,16 @@
 """Desktop messenger client. Crypto stays in this process; the WebView is display-only."""
 import base64
+import errno
 import hmac
 import json
 import os
 import queue
 import re
+import shutil
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -74,6 +77,36 @@ def _http_error(resp):
     return text[:300] if text else f"HTTP {resp.status_code}"
 
 
+class _XftpPersistError(RuntimeError):
+    """Relay accepted a chunk but local durable commit failed (recoverable)."""
+
+
+def _move_no_clobber(source, destination):
+    """Atomically publish a complete file only if the destination does not exist."""
+    if os.name == "nt":
+        os.rename(source, destination)  # On Windows this refuses an existing file.
+        return
+    # Native exclusive rename also works on volumes without hard links.
+    if sys.platform in ("darwin", "linux"):
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        paths = os.fsencode(source), os.fsencode(destination)
+        if sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+            result = libc.renamex_np(*paths, 0x4)  # RENAME_EXCL
+        elif sys.platform == "linux" and hasattr(libc, "renameat2"):
+            result = libc.renameat2(-100, paths[0], -100, paths[1], 1)  # AT_FDCWD, RENAME_NOREPLACE
+        else:
+            result = None
+        if result == 0:
+            return
+        if result is not None:
+            err = ctypes.get_errno()
+            if err not in (errno.ENOSYS, errno.ENOTSUP, errno.EINVAL):
+                raise OSError(err, os.strerror(err), destination)
+    os.link(source, destination)  # Atomic no-replace fallback; fail closed if unsupported.
+    os.unlink(source)
+
+
 def _sanitize_ice_servers(servers):
     if not isinstance(servers, list):
         return []
@@ -117,11 +150,13 @@ def _empty_state():
         "pending_membership": {},
         "pending_outbox": {},
         "pending_xftp_upload": None,
+        "pending_xftp_downloads": {},
     }
 
 
 MAX_PENDING_OUTBOX = 64
 MAX_PENDING_OUTBOX_BYTES = 16 * 1024 * 1024  # sealed JSON payload budget
+MAX_PENDING_XFTP_DOWNLOADS = 8
 # Measured sealed-pq-v1 JSON for an 8 MiB attachment approaches the 16 MiB
 # outbox budget (~14.9 MiB). Cap durable inline attachments so a single file
 # cannot exhaust the budget and still leave headroom for other pending ops.
@@ -464,10 +499,12 @@ class Messenger:
             if status == "accepted":
                 # Already accepted by relay — cancel only stops local retry /
                 # finalization bookkeeping. Does not recall a delivered message.
+                snapshot = dict(entry)
                 self._clear_outbox(op_key)
                 try:
                     self._persist()
                 except Exception as e:
+                    box[op_key] = snapshot
                     return {
                         "ok": False,
                         "error": f"Cancel persist failed: {e}",
@@ -480,6 +517,14 @@ class Messenger:
                     "remote": "accepted",
                     "note": "Relay already accepted this envelope; cancel stops local bookkeeping only.",
                 }
+            # Non-accepted entries may still have been submitted (lost response).
+            # Do not claim confirmed remote non-delivery.
+            if status in ("ambiguous", "submitted", "in_flight"):
+                remote = "acceptance_unknown"
+            elif entry.get("submit_attempted") or entry.get("ambiguous"):
+                remote = "acceptance_unknown"
+            else:
+                remote = "local_cancel_only"
             snapshot = dict(entry)
             self._clear_outbox(op_key)
             try:
@@ -491,8 +536,18 @@ class Messenger:
                     "ok": False,
                     "error": f"Cancel persist failed: {e}",
                     "code": "persist_failed",
+                    "remote": remote,
                 }
-        return {"ok": True, "cancelled": op_key, "remote": "unsent"}
+        return {
+            "ok": True,
+            "cancelled": op_key,
+            "remote": remote,
+            "note": (
+                "Local retry cancelled; remote acceptance may still be unknown."
+                if remote == "acceptance_unknown"
+                else "Local pending operation cancelled."
+            ),
+        }
 
     def _outbox_group_submit_allowed(self, op_key, entry, recipient):
         """Enforce current membership/epoch for any new group-child submission.
@@ -523,20 +578,12 @@ class Messenger:
                     f"@{recipient} is not eligible under current membership",
                 )
             return True, None
-        # No parent record — still enforce live membership for group chats.
-        if not chat or chat.get("type") != "group":
-            return False, "missing group context for pending group envelope"
-        if chat.get("left") or self.username not in (chat.get("members") or []):
-            return False, "sender not authorized for this group"
-        members = set(chat.get("members") or [])
-        if recipient not in members:
-            return False, f"@{recipient} is not a current group member"
-        entry_epoch = entry.get("epoch")
-        if entry_epoch is not None and int(entry_epoch) != int(
-            chat.get("membership_epoch") or 1
-        ):
-            return False, "membership epoch changed; refusing stale group submission"
-        return True, None
+        # Missing parent: current membership alone does not authorize a new
+        # submission of ordinary durable group content (epoch/context unknown).
+        return (
+            False,
+            "missing parent group operation; refusing new group submission",
+        )
 
     def retry_pending_outbox(self, op_key=None):
         """Retransmit sealed ciphertext and finalize local state on accept."""
@@ -556,6 +603,12 @@ class Messenger:
                 continue
             # Skip cancelled-marker / group-child ops that are already done.
             if entry.get("status") == "cancelled":
+                continue
+            if entry.get("status") == "blocked_identity":
+                errors.append(
+                    f"{key}: blocked after identity rotation "
+                    f"({entry.get('blocked_reason') or 'cannot retransmit'})"
+                )
                 continue
             recipient = entry.get("recipient")
             sealed = entry.get("payload")
@@ -808,6 +861,10 @@ class Messenger:
                 "ice_servers": list(self.ice_servers),
                 "scheme": self._suite_label(),
                 "needs_pq_migration": not pq_client.is_pq_keys(self.keys),
+                "can_rotate_pq": pq_client.is_pq_keys(self.keys),
+                "pending_rotation": bool(
+                    isinstance(self.state, dict) and self.state.get("pending_rotation")
+                ),
             }
 
     def poll(self):
@@ -961,12 +1018,13 @@ class Messenger:
             self._persist()
 
         with self.lock:
-            new_keys, pq_fp, _pending = pq_migrate.ensure_pending(
-                username=self.username,
-                classical_keys=self.keys,
-                state=self.state,
-                persist=persist,
-            )
+            try:
+                new_keys, pq_fp, _pending = pq_migrate.ensure_pending(
+                    username=self.username, classical_keys=self.keys, state=self.state,
+                    persist=persist,
+                )
+            except (OSError, ValueError):
+                return {"ok": False, "error": "Cannot validate or save pending migration; no relay update attempted."}
         status, data, detail = pq_migrate.run_migrate_http(
             server_url=SERVER,
             username=self.username,
@@ -1049,6 +1107,303 @@ class Messenger:
             "suite": pq_client.SUITE_PQ,
             "note": note,
             "backup": backup,
+        }
+
+    def rotate_pq_identity(self, confirm_token="", scope="both"):
+        """Authenticated PQ→PQ rotation of signing and/or KEM keys (COR-05)."""
+        import pq_rotate
+
+        if not (self.username and self.keys and self.passphrase):
+            return {"ok": False, "error": "Not signed in"}
+        if not pq_client.is_pq_keys(self.keys):
+            return {
+                "ok": False,
+                "error": "PQ identity required; migrate classical accounts first",
+                "code": "migrate_required",
+            }
+        try:
+            scope = pq_rotate.normalize_scope(scope)
+        except ValueError as e:
+            return {"ok": False, "error": str(e), "code": "scope"}
+        pending = pq_rotate.pending_from_state(self.state)
+        if pending and confirm_token != "ROTATE" and confirm_token != "RETRY":
+            # Allow finalize/retry of durable pending without re-confirming mint.
+            confirm_token = "RETRY"
+        if confirm_token not in ("ROTATE", "RETRY"):
+            return {
+                "ok": False,
+                "error": (
+                    "Confirm by passing ROTATE. Contacts must re-verify your new "
+                    "PQ fingerprint. Lost ML-DSA keys cannot be rotated. "
+                    "SIG/both rotation leaves undelivered sender-signed envelopes "
+                    "unverifiable under the new directory key."
+                ),
+                "code": "confirm",
+                "fingerprint": self._fp_display(pq_client.own_fingerprint(self.keys)),
+                "scope": scope,
+            }
+
+        session_gen = self._session_gen
+        account = self.username
+
+        def persist():
+            if self._session_gen != session_gen or self.username != account:
+                raise pq_rotate.PersistFailed("account switched during persist")
+            self._persist()
+
+        # Resolve current relay identity_version for stale rejection binding.
+        _pubs, remote_fp, remote_ver, fetch_err = pq_rotate.fetch_remote_identity(
+            SERVER, self.username
+        )
+        if self._session_gen != session_gen or self.username != account:
+            return {
+                "ok": False,
+                "error": "Account switched during rotation",
+                "code": "stale_session",
+            }
+        if pending:
+            verr = pq_rotate.validate_pending_record(
+                pending,
+                username=self.username,
+                current_keys=self.keys,
+                scope=pending.get("scope") or scope,
+            )
+            if verr:
+                return {"ok": False, "error": verr, "code": "pending_invalid"}
+            target = pending.get("target_fingerprint")
+            if remote_fp and target and protocol.fingerprint_equal(remote_fp, target):
+                return self._finalize_pending_rotation(
+                    server_fp=remote_fp,
+                    note="Rotation already applied on relay; finalized pending keys",
+                    session_gen=session_gen,
+                    account=account,
+                )
+
+        try:
+            with self.lock:
+                if self._session_gen != session_gen or self.username != account:
+                    return {
+                        "ok": False,
+                        "error": "Account switched during rotation",
+                        "code": "stale_session",
+                    }
+                new_keys, pq_fp, pending = pq_rotate.ensure_pending(
+                    username=self.username,
+                    current_keys=self.keys,
+                    state=self.state,
+                    persist=persist,
+                    scope=scope if not pending else (pending.get("scope") or scope),
+                    expected_identity_version=remote_ver,
+                )
+        except pq_rotate.PersistFailed as e:
+            return {"ok": False, "error": str(e), "code": "persist_failed"}
+        except ValueError as e:
+            return {"ok": False, "error": str(e), "code": "pending_invalid"}
+
+        expected_ver = pending.get("expected_identity_version")
+        if expected_ver is None:
+            if remote_ver is None:
+                return {
+                    "ok": False,
+                    "error": fetch_err or "Could not read identity_version for rotation",
+                    "code": "pending",
+                }
+            pending["expected_identity_version"] = int(remote_ver)
+            expected_ver = int(remote_ver)
+            try:
+                persist()
+            except Exception as e:
+                return {
+                    "ok": False,
+                    "error": f"Could not persist rotation version: {e}",
+                    "code": "persist_failed",
+                }
+
+        # Response-loss: remote already shows pending target.
+        if remote_fp and protocol.fingerprint_equal(remote_fp, pq_fp):
+            return self._finalize_pending_rotation(
+                server_fp=remote_fp,
+                note="Rotation already applied on relay; finalized pending keys",
+                session_gen=session_gen,
+                account=account,
+            )
+
+        status, data, detail = pq_rotate.run_rotate_http(
+            server_url=SERVER,
+            username=account,
+            old_keys=self.keys,
+            new_keys=new_keys,
+            scope=pending.get("scope") or scope,
+            expected_identity_version=int(expected_ver),
+        )
+        if self._session_gen != session_gen or self.username != account:
+            return {
+                "ok": False,
+                "error": "Account switched during rotation; pending keys retained for the original account keyfile",
+                "code": "stale_session",
+            }
+        if status == "ok":
+            return self._finalize_pending_rotation(
+                server_fp=(data or {}).get("fingerprint"),
+                note=(data or {}).get("note"),
+                session_gen=session_gen,
+                account=account,
+            )
+        if status in ("stale", "conflict", "error", "already"):
+            ok, reason = pq_rotate.verify_remote_matches_pending(
+                server_url=SERVER,
+                username=account,
+                expected_fp=pq_fp,
+            )
+            if self._session_gen != session_gen or self.username != account:
+                return {
+                    "ok": False,
+                    "error": "Account switched during rotation",
+                    "code": "stale_session",
+                }
+            if ok:
+                return self._finalize_pending_rotation(
+                    server_fp=None,
+                    note=detail or "Rotation recovered after relay response loss",
+                    session_gen=session_gen,
+                    account=account,
+                )
+            if status == "stale":
+                return {"ok": False, "error": detail, "code": "stale"}
+            if status == "conflict":
+                return {"ok": False, "error": detail, "code": "conflict"}
+            return {"ok": False, "error": detail or reason, "code": "pending"}
+        if status == "offline":
+            return {
+                "ok": False,
+                "error": f"Relay offline ({detail}); pending rotation keys retained for retry",
+                "code": "pending",
+                "fingerprint": pq_fp,
+            }
+        return {"ok": False, "error": detail, "code": "pending"}
+
+    def _finalize_pending_rotation(
+        self, server_fp=None, note=None, session_gen=None, account=None
+    ):
+        import pq_rotate
+
+        if session_gen is not None and self._session_gen != session_gen:
+            return {
+                "ok": False,
+                "error": "Account switched during rotation finalize",
+                "code": "stale_session",
+            }
+        if account is not None and self.username != account:
+            return {
+                "ok": False,
+                "error": "Account switched during rotation finalize",
+                "code": "stale_session",
+            }
+        pending = pq_rotate.pending_from_state(self.state) or {}
+        raw_keys = pending.get("pq_keys")
+        if not raw_keys:
+            return {"ok": False, "error": "No pending rotation"}
+        verr = pq_rotate.validate_pending_record(
+            pending,
+            username=self.username,
+            current_keys=self.keys,
+            scope=pending.get("scope"),
+        )
+        if verr:
+            return {"ok": False, "error": verr, "code": "pending_invalid"}
+        new_keys = pq_rotate.load_pending_keys(pending)
+        expected = pending.get("target_fingerprint")
+        local_fp = pq_client.own_fingerprint(new_keys)
+        if expected and local_fp != expected:
+            return {
+                "ok": False,
+                "error": "Pending PQ keys do not match stored target fingerprint",
+                "code": "mismatch",
+            }
+        ok, reason = pq_rotate.verify_remote_matches_pending(
+            server_url=SERVER,
+            username=self.username,
+            expected_fp=expected or local_fp,
+            response_fp=server_fp,
+        )
+        if not ok:
+            return {"ok": False, "error": reason, "code": "mismatch"}
+        if session_gen is not None and self._session_gen != session_gen:
+            return {
+                "ok": False,
+                "error": "Account switched during rotation finalize",
+                "code": "stale_session",
+            }
+        path = _key_path(self.username)
+        try:
+            if self.ws:
+                self.ws.close()
+        except Exception:
+            pass
+        self.online = False
+        prior_keys = self.keys
+        scope = pending.get("scope") or "both"
+        with self.lock:
+            if session_gen is not None and self._session_gen != session_gen:
+                return {
+                    "ok": False,
+                    "error": "Account switched during rotation finalize",
+                    "code": "stale_session",
+                }
+            pq_rotate.mark_unresolved_ops_after_rotation(self.state)
+            if self._xftp_tx and isinstance(self._xftp_tx, dict):
+                pub = self._xftp_tx.get("publication") or ""
+                if pub not in ("published", "done", "offered"):
+                    self._xftp_tx["identity_rotated"] = True
+                    self._xftp_tx["status"] = "blocked_identity"
+            self.state.pop("pending_rotation", None)
+            self.keys = new_keys
+            self._key_session = None
+        try:
+            pq_rotate.finalize_keyfile(
+                path=path,
+                username=self.username,
+                pq_keys=new_keys,
+                passphrase=self.passphrase,
+                state=self.state,
+                session=None,
+                prior_keys=prior_keys,
+                scope=scope,
+            )
+        except Exception as e:
+            # Restore in-memory pending so retry can continue.
+            with self.lock:
+                self.keys = prior_keys
+                self.state["pending_rotation"] = pending
+            return {
+                "ok": False,
+                "error": f"Finalize persist failed: {e}",
+                "code": "persist_failed",
+            }
+        # Reload durable state written by finalize (historical_pq_open, blocked ops).
+        try:
+            _u, _k, _, restored, session = keyfile.load_keyfile(
+                path, self.passphrase, require_encrypted=True
+            )
+            with self.lock:
+                self.state = restored or self.state
+                self._key_session = session
+                self.keys = new_keys
+        except Exception:
+            with self.lock:
+                self._persist()
+        err = self._connect_ws()
+        if err:
+            self._emit({"type": "error", "error": err})
+        self._emit({"type": "ready"})
+        return {
+            "ok": True,
+            "username": self.username,
+            "fingerprint": expected or local_fp,
+            "suite": pq_client.SUITE_PQ,
+            "scope": scope,
+            "note": note,
+            "reverify": True,
         }
 
     def _refresh_ice(self):
@@ -1914,17 +2269,27 @@ class Messenger:
                 if not isinstance(v, dict):
                     raise ValueError("corrupt pending plain hashes")
                 for idx, hx in v.items():
-                    plain_hashes[int(idx)] = bytes.fromhex(hx)
+                    digest = bytes.fromhex(hx)
+                    if len(digest) != 32:
+                        raise ValueError("pending plain digest length invalid")
+                    plain_hashes[int(idx)] = digest
                 continue
-            pending[int(k)] = base64.b64decode(v, validate=True)
+            ct = base64.b64decode(v, validate=True)
+            if not ct:
+                raise ValueError("empty pending ciphertext")
+            pending[int(k)] = ct
+        cipher_idxs = [idx for idx in pending if idx != "_plain_hash"]
+        # Any pending ciphertext requires a matching plaintext digest map.
+        if cipher_idxs and not plain_hashes:
+            raise ValueError("pending ciphertext missing plain digest map")
+        for idx in cipher_idxs:
+            if idx not in plain_hashes:
+                raise ValueError("pending ciphertext missing plain digest")
         if plain_hashes:
             pending["_plain_hash"] = plain_hashes
-            # Every pending ciphertext index must have a plain digest.
-            for idx in pending:
-                if idx == "_plain_hash":
-                    continue
-                if idx not in plain_hashes:
-                    raise ValueError("pending ciphertext missing plain digest")
+            for idx in plain_hashes:
+                if idx not in cipher_idxs:
+                    raise ValueError("orphan pending plain digest")
         return pending
 
     def _xftp_record_from_tx(self, tx):
@@ -2026,16 +2391,56 @@ class Messenger:
                 else:
                     raise ValueError("accepted/buffer/received inconsistent")
             pending = self._xftp_deserialize_pending_cipher(rec.get("pending_cipher"))
+            pending_idxs = [k for k in pending if k != "_plain_hash"]
+            if len(pending_idxs) > 1:
+                raise ValueError("unexpected additional pending chunks")
+            if pending_idxs:
+                pidx = pending_idxs[0]
+                if pidx != index:
+                    raise ValueError("pending ciphertext index mismatch")
+                wire = chunk_size + protocol.XFTP_TAG_LEN
+                if len(pending[pidx]) != wire:
+                    raise ValueError("pending ciphertext length invalid")
             manifest = rec.get("completed_manifest")
             if manifest is not None and not isinstance(manifest, dict):
                 raise ValueError("bad completed_manifest")
             if isinstance(manifest, dict):
-                if manifest.get("sha256") in (None, "", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"):
-                    # Empty-input SHA-256 is never a valid completed file digest here.
-                    if size > 0:
-                        raise ValueError("invalid completed manifest digest")
+                digest = manifest.get("sha256")
+                if not isinstance(digest, str) or len(digest) != 64:
+                    raise ValueError("invalid completed manifest digest")
+                try:
+                    bytes.fromhex(digest)
+                except ValueError as exc:
+                    raise ValueError("invalid completed manifest digest") from exc
+                empty_sha = SHA256.new().hexdigest()
+                if digest == empty_sha and size > 0:
+                    raise ValueError("invalid completed manifest digest")
                 if int(manifest.get("size") or -1) != size:
                     raise ValueError("manifest size mismatch")
+                if int(manifest.get("chunk_size") or -1) != chunk_size:
+                    raise ValueError("manifest chunk_size mismatch")
+                if int(manifest.get("n_chunks") or -1) != n_chunks:
+                    raise ValueError("manifest n_chunks mismatch")
+                if manifest.get("file_id") not in (None, rec.get("file_id")):
+                    raise ValueError("manifest file_id mismatch")
+                pub_state = rec.get("publication") or "uploading"
+                if pub_state in (
+                    "upload_complete",
+                    "offer_pending",
+                    "offer_ambiguous",
+                    "offer_partial",
+                    "published",
+                ):
+                    if index != n_chunks or accepted != size:
+                        raise ValueError("completed transfer progress inconsistent")
+            elif (rec.get("publication") or "") in (
+                "upload_complete",
+                "offer_pending",
+                "offer_ambiguous",
+                "offer_partial",
+                "published",
+            ):
+                raise ValueError("publication state missing completed manifest")
         except (KeyError, ValueError, TypeError) as e:
             # Keep durable record for user inspection; do not continue unsafely.
             self._xftp_tx = {
@@ -2208,6 +2613,17 @@ class Messenger:
         rb = tx.get("_rebind")
         if not isinstance(rb, dict) or rb.get("hasher") is None:
             return {"ok": False, "error": "Rebind not started", "code": "needs_rebind_begin"}
+        max_decoded = protocol.XFTP_PUSH_SLICE * 2
+        # Reject oversized Base64 *before* allocating the decoded buffer.
+        max_b64 = ((max_decoded + 2) // 3) * 4 + 8
+        if not isinstance(data_b64, str):
+            return {"ok": False, "error": "Could not read source slice"}
+        if len(data_b64) > max_b64:
+            return {
+                "ok": False,
+                "error": "Source rebind slice too large",
+                "code": "slice_too_large",
+            }
         try:
             data = base64.b64decode(data_b64 or "", validate=True)
         except (ValueError, TypeError):
@@ -2219,7 +2635,7 @@ class Messenger:
                 "error": "Source slice exceeds remaining rebind length",
                 "code": "source_mismatch",
             }
-        if len(data) > protocol.XFTP_PUSH_SLICE * 2:
+        if len(data) > max_decoded:
             return {
                 "ok": False,
                 "error": "Source rebind slice too large",
@@ -2253,7 +2669,33 @@ class Messenger:
             }
         digest = rb["hasher"].digest().hex()
         expected = tx.get("hasher_digest")
-        if expected and not hmac.compare_digest(digest, expected):
+        target = int(rb.get("target") or 0)
+        # Nonempty restored prefixes require a valid expected commitment.
+        if target > 0:
+            if not isinstance(expected, str) or len(expected) != 64:
+                tx.pop("_rebind", None)
+                return {
+                    "ok": False,
+                    "error": "Missing expected source digest for rebind",
+                    "code": "missing_source_digest",
+                }
+            try:
+                bytes.fromhex(expected)
+            except ValueError:
+                tx.pop("_rebind", None)
+                return {
+                    "ok": False,
+                    "error": "Invalid expected source digest for rebind",
+                    "code": "missing_source_digest",
+                }
+            if not hmac.compare_digest(digest, expected):
+                tx.pop("_rebind", None)
+                return {
+                    "ok": False,
+                    "error": "Source content no longer matches the pending transfer",
+                    "code": "source_modified",
+                }
+        elif expected and not hmac.compare_digest(digest, expected):
             tx.pop("_rebind", None)
             return {
                 "ok": False,
@@ -2299,11 +2741,23 @@ class Messenger:
                 "target": begin.get("target"),
                 "slice": begin.get("slice"),
             }
+        max_decoded = protocol.XFTP_PUSH_SLICE
+        max_b64 = ((max_decoded + 2) // 3) * 4 + 8
+        if not isinstance(source_b64_prefix, str):
+            return {"ok": False, "error": "Could not read source prefix"}
+        if len(source_b64_prefix) > max_b64:
+            return {
+                "ok": False,
+                "error": "Source prefix too large for single-shot resume; use streaming rebind",
+                "code": "needs_streaming_rebind",
+                "target": begin.get("target"),
+                "slice": protocol.XFTP_PUSH_SLICE,
+            }
         try:
             prefix = base64.b64decode(source_b64_prefix, validate=True)
         except (ValueError, TypeError):
             return {"ok": False, "error": "Could not read source prefix"}
-        if len(prefix) > protocol.XFTP_PUSH_SLICE:
+        if len(prefix) > max_decoded:
             return {
                 "ok": False,
                 "error": "Source prefix too large for single-shot resume; use streaming rebind",
@@ -2407,6 +2861,86 @@ class Messenger:
         except Exception:
             pass
 
+    def _xftp_retry_commit_pending(self, file_id):
+        """Retransmit pending ciphertext after relay-accept/local-commit failure.
+
+        Does not ingest new source bytes. Uses the buffered plaintext head and
+        exact pending ciphertext (nonce-safe identical retransmission).
+        Final padded chunks may have ``len(buf) < chunk_size``; padding is
+        reconstructed only for AEAD plaintext verification and is not counted
+        as source progress (``buf_consume`` remains the unpadded length).
+        """
+        tx = self._xftp_tx
+        if not tx or tx.get("file_id") != file_id:
+            return {"ok": False, "error": "No large-file upload in progress"}
+        if tx.get("publication") != "relay_accepted_commit_pending":
+            return {"ok": False, "error": "No commit-pending transfer", "code": "invalid_state"}
+        lock = tx.setdefault("_lock", threading.Lock())
+        if not lock.acquire(blocking=False):
+            return {"ok": False, "error": "Upload already in progress", "code": "busy"}
+        try:
+            chunk_size = int(tx["chunk_size"])
+            buf = tx.get("buf")
+            pending = tx.get("pending_cipher") or {}
+            index = int(tx.get("index") or 0)
+            if index not in pending or not isinstance(buf, (bytes, bytearray)) or not buf:
+                return {
+                    "ok": False,
+                    "error": "Commit-pending transfer missing buffered plaintext or ciphertext",
+                    "code": "unrecoverable",
+                }
+            if len(buf) > chunk_size:
+                return {
+                    "ok": False,
+                    "error": "Commit-pending buffer longer than chunk size",
+                    "code": "unrecoverable",
+                }
+            # Full chunks: buf == chunk_size. Final padded: buf < chunk_size.
+            source_len = len(buf)
+            if source_len < chunk_size:
+                plain = bytes(buf) + (b"\x00" * (chunk_size - source_len))
+            else:
+                plain = bytes(buf[:chunk_size])
+            try:
+                self._xftp_put_plain(plain, buf_consume=source_len)
+            except _XftpPersistError as e:
+                return {
+                    "ok": False,
+                    "error": str(e),
+                    "code": "persist_failed",
+                    "recoverable": True,
+                    "file_id": file_id,
+                    "index": tx.get("index"),
+                    "accepted_offset": tx.get("accepted_offset"),
+                    "received": tx.get("received"),
+                }
+            except Exception as e:
+                return {"ok": False, "error": str(e), "code": "aborted"}
+            if tx.get("publication") == "relay_accepted_commit_pending":
+                tx["publication"] = "uploading"
+            else:
+                tx["publication"] = tx.get("publication") or "uploading"
+            try:
+                self._xftp_persist_state()
+            except Exception as e:
+                return {
+                    "ok": False,
+                    "error": f"Commit succeeded but persist failed: {e}",
+                    "code": "persist_failed",
+                    "recoverable": True,
+                }
+            return {
+                "ok": True,
+                "resumed": True,
+                "file_id": file_id,
+                "index": tx.get("index"),
+                "accepted_offset": tx.get("accepted_offset"),
+                "received": tx.get("received"),
+                "pct": int(100 * tx["received"] / tx["size"]) if tx["size"] else 100,
+            }
+        finally:
+            lock.release()
+
     def _xftp_put_plain(self, plain, *, buf_consume=None):
         """Seal once per index; retries retransmit the same ciphertext (nonce safety).
 
@@ -2480,7 +3014,13 @@ class Messenger:
                 continue
             if resp.status_code != 200:
                 raise RuntimeError(_http_error(resp))
-            # Atomic local commit after relay acceptance.
+            # Snapshot pre-commit state. Relay has accepted this ciphertext;
+            # if local persistence fails, restore the prior consistent view and
+            # keep the exact pending ciphertext for safe retransmission.
+            pre_index = int(tx["index"])
+            pre_offset = int(tx.get("accepted_offset") or 0)
+            pre_buf = bytes(tx["buf"]) if isinstance(tx.get("buf"), (bytes, bytearray)) else b""
+            pre_digest = tx.get("hasher_digest")
             pending.pop(index, None)
             if "_plain_hash" in pending:
                 pending["_plain_hash"].pop(index, None)
@@ -2495,7 +3035,29 @@ class Messenger:
                 tx["accepted_offset"] = int(tx["index"]) * chunk_size
             if tx.get("hasher") is not None:
                 tx["hasher_digest"] = tx["hasher"].digest().hex()
-            self._xftp_persist_state()
+            try:
+                self._xftp_persist_state()
+            except Exception as e:
+                # Roll back in-memory progress; restore pending ciphertext so a
+                # later retry retransmits the same sealed bytes (nonce safety).
+                pending[index] = blob
+                pending.setdefault("_plain_hash", {})[index] = SHA256.new(plain).digest()
+                tx["index"] = pre_index
+                tx["accepted_offset"] = pre_offset
+                tx["buf"] = bytearray(pre_buf)
+                if pre_digest is not None:
+                    tx["hasher_digest"] = pre_digest
+                tx["publication"] = "relay_accepted_commit_pending"
+                try:
+                    # Best-effort: keep pending ciphertext durable under prior index.
+                    self._xftp_persist_state()
+                except Exception:
+                    pass
+                raise _XftpPersistError(
+                    f"Relay accepted chunk {index} but local commit failed: {e}"
+                ) from e
+            if tx.get("publication") == "relay_accepted_commit_pending":
+                tx["publication"] = "uploading"
             return
         raise RuntimeError(f"XFTP upload failed after retries ({last_err})")
 
@@ -2508,7 +3070,8 @@ class Messenger:
         reuse pending ciphertext via `_xftp_put_plain` only.
 
         Each accepted chunk commits index + buffer consumption + accepted
-        offset in one durable record.
+        offset in one durable record. Persistence failure after relay
+        acceptance does **not** abort a recoverable transfer.
         """
         tx = self._xftp_tx
         if not tx or tx["file_id"] != file_id:
@@ -2527,14 +3090,45 @@ class Messenger:
                 "received": tx.get("received"),
                 "accepted_offset": tx.get("accepted_offset"),
             }
+        if tx.get("publication") == "relay_accepted_commit_pending":
+            # Do not consume the caller's new source slice. Frontend must call
+            # xftp_reconcile_commit, then retry the same slice if needed.
+            return {
+                "ok": False,
+                "error": "Prior chunk commit pending reconciliation",
+                "code": "commit_pending",
+                "needs_reconcile": True,
+                "consumed": 0,
+                "recoverable": True,
+                "file_id": file_id,
+                "index": tx.get("index"),
+                "accepted_offset": tx.get("accepted_offset"),
+                "received": tx.get("received"),
+            }
         lock = tx.setdefault("_lock", threading.Lock())
         if not lock.acquire(blocking=False):
             return {"ok": False, "error": "Upload already in progress", "code": "busy"}
         try:
+            max_decoded = protocol.XFTP_PUSH_SLICE * 2
+            max_b64 = ((max_decoded + 2) // 3) * 4 + 8
+            if not isinstance(data_b64, str):
+                return {"ok": False, "error": "Could not read the file"}
+            if len(data_b64) > max_b64:
+                return {
+                    "ok": False,
+                    "error": "Upload slice too large",
+                    "code": "slice_too_large",
+                }
             try:
                 data = base64.b64decode(data_b64 or "", validate=True)
             except (ValueError, TypeError):
                 return {"ok": False, "error": "Could not read the file"}
+            if len(data) > max_decoded:
+                return {
+                    "ok": False,
+                    "error": "Upload slice too large",
+                    "code": "slice_too_large",
+                }
             if tx["received"] + len(data) > tx["size"]:
                 return {"ok": False, "error": "File was larger than announced"}
             tx["hasher"].update(data)
@@ -2545,6 +3139,18 @@ class Messenger:
                 while len(tx["buf"]) >= tx["chunk_size"]:
                     block = bytes(tx["buf"][: tx["chunk_size"]])
                     self._xftp_put_plain(block, buf_consume=tx["chunk_size"])
+            except _XftpPersistError as e:
+                # Relay may already hold the chunk; do not abort/delete remote.
+                return {
+                    "ok": False,
+                    "error": str(e),
+                    "code": "persist_failed",
+                    "recoverable": True,
+                    "file_id": file_id,
+                    "index": tx.get("index"),
+                    "accepted_offset": tx.get("accepted_offset"),
+                    "received": tx.get("received"),
+                }
             except Exception as e:
                 try:
                     self._xftp_persist_state()
@@ -2568,9 +3174,18 @@ class Messenger:
                 "received": tx["received"],
                 "accepted_offset": tx.get("accepted_offset"),
                 "index": tx["index"],
+                "consumed": len(data),
             }
         finally:
             lock.release()
+
+    def xftp_reconcile_commit(self, file_id):
+        """Explicit commit reconciliation — does not consume new source input."""
+        out = self._xftp_retry_commit_pending(file_id)
+        if out.get("ok"):
+            out["reconciled"] = True
+            out["consumed"] = 0
+        return out
 
     def _xftp_ensure_completed_manifest(self, tx):
         """Freeze immutable completed-file digest after all chunks are accepted."""
@@ -2638,7 +3253,16 @@ class Messenger:
                     raw_len = len(tx["buf"])
                     pad = tx["chunk_size"] - raw_len
                     last = bytes(tx["buf"]) + (b"\x00" * pad)
-                    self._xftp_put_plain(last, buf_consume=raw_len)
+                    try:
+                        self._xftp_put_plain(last, buf_consume=raw_len)
+                    except _XftpPersistError as e:
+                        return {
+                            "ok": False,
+                            "error": str(e),
+                            "code": "persist_failed",
+                            "recoverable": True,
+                            "file_id": file_id,
+                        }
                 if tx["index"] != tx["n_chunks"]:
                     self._xftp_abort(delete_remote=True)
                     return {"ok": False, "error": "Chunk count mismatch"}
@@ -2728,48 +3352,76 @@ class Messenger:
                         "error": "You are no longer a member of this group",
                         "code": "stale_membership",
                     }
-                epoch = int(chat.get("membership_epoch") or 1)
-                packed = protocol.pack_group(
-                    chat["group_id"],
-                    chat["title"],
-                    chat["members"],
-                    offer["name"],
-                    event="xftp",
-                    xftp=offer,
-                    membership_epoch=epoch,
-                )
-                members = [m for m in chat["members"] if m != self.username]
-                pending = list(members)
-                done = []
+                # Create the logical publication operation exactly once.
+                # Re-invoking finish must preserve prior recipient progress.
                 with self.lock:
-                    self.state.setdefault("pending_group_ops", {})[offer_id] = {
-                        "op_id": offer_id,
-                        "chat_id": tx["chat_id"],
-                        "kind": "xftp",
-                        "epoch": epoch,
-                        "packed": packed,
-                        "preview": preview,
-                        "pending": list(pending),
-                        "done": list(done),
-                        "file_id": offer["file_id"],
-                        "xftp": dict(offer),
-                        "status": "fanout",
-                    }
-                    try:
-                        self._persist()
-                    except Exception as e:
-                        self.state.get("pending_group_ops", {}).pop(offer_id, None)
-                        tx["publication"] = "offer_pending"
+                    existing_op = (self.state.get("pending_group_ops") or {}).get(
+                        offer_id
+                    )
+                if isinstance(existing_op, dict) and existing_op.get("kind") == "xftp":
+                    if existing_op.get("file_id") not in (None, offer["file_id"]):
                         return {
                             "ok": False,
-                            "error": f"Failed to persist XFTP offer: {e}",
-                            "code": "persist_failed",
+                            "error": "Existing publication operation conflicts with this transfer",
+                            "code": "publication_conflict",
+                            "op_id": offer_id,
                         }
+                    packed = existing_op.get("packed")
+                    if not isinstance(packed, dict):
+                        return {
+                            "ok": False,
+                            "error": "Publication operation missing sealed payload",
+                            "code": "publication_corrupt",
+                            "op_id": offer_id,
+                        }
+                    pending = list(existing_op.get("pending") or [])
+                    done = list(existing_op.get("done") or [])
+                    epoch = int(existing_op.get("epoch") or 1)
+                    # Do not rebuild from current membership / reset done→pending.
+                else:
+                    epoch = int(chat.get("membership_epoch") or 1)
+                    packed = protocol.pack_group(
+                        chat["group_id"],
+                        chat["title"],
+                        chat["members"],
+                        offer["name"],
+                        event="xftp",
+                        xftp=offer,
+                        membership_epoch=epoch,
+                    )
+                    members = [m for m in chat["members"] if m != self.username]
+                    pending = list(members)
+                    done = []
+                    with self.lock:
+                        self.state.setdefault("pending_group_ops", {})[offer_id] = {
+                            "op_id": offer_id,
+                            "chat_id": tx["chat_id"],
+                            "kind": "xftp",
+                            "epoch": epoch,
+                            "packed": packed,
+                            "preview": preview,
+                            "pending": list(pending),
+                            "done": list(done),
+                            "file_id": offer["file_id"],
+                            "xftp": dict(offer),
+                            "status": "fanout",
+                        }
+                        try:
+                            self._persist()
+                        except Exception as e:
+                            self.state.get("pending_group_ops", {}).pop(offer_id, None)
+                            tx["publication"] = "offer_pending"
+                            return {
+                                "ok": False,
+                                "error": f"Failed to persist XFTP offer: {e}",
+                                "code": "persist_failed",
+                            }
                 while pending:
                     member = pending[0]
                     op_key = f"xftp:{tx['chat_id']}:{offer_id}:{member}"
                     child = dict(xftp_meta)
                     child["group_op_id"] = offer_id
+                    child["epoch"] = epoch
                     result = self._send_envelope(
                         member,
                         packed,
@@ -2837,48 +3489,466 @@ class Messenger:
                 self._xftp_abort(delete_remote=False, clear_local=False)
             return {"ok": False, "error": str(e)}
 
-    def download_xftp(self, file_id):
-        if not self.username:
-            return {"ok": False, "error": "Not signed in"}
-        offer = None
+    def _xftp_dl_dir(self):
+        path = os.path.join(DATA_DIR, f"{self.username}.xftp_dl")
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        return path
+
+    def _xftp_find_offer(self, file_id):
         for chat in self.state.get("chats", {}).values():
             for msg in chat.get("messages", []):
                 info = msg.get("xftp") or {}
                 if info.get("file_id") == file_id:
-                    offer = info
+                    return info
+        return None
+
+    def _xftp_dl_records(self):
+        box = self.state.setdefault("pending_xftp_downloads", {})
+        if not isinstance(box, dict):
+            self.state["pending_xftp_downloads"] = {}
+            return self.state["pending_xftp_downloads"]
+        return box
+
+    def _xftp_dl_lock_for(self, download_id):
+        """Process-local locks — never stored in the encrypted keyfile."""
+        locks = getattr(self, "_xftp_dl_locks", None)
+        if locks is None:
+            self._xftp_dl_locks = {}
+            locks = self._xftp_dl_locks
+        return locks.setdefault(download_id, threading.Lock())
+
+    def _xftp_dl_persist(self):
+        if not (getattr(self, "username", None) and getattr(self, "passphrase", None)):
+            return
+        with self.lock:
+            # Strip non-serializable runtime fields before AEAD persistence.
+            box = self.state.get("pending_xftp_downloads")
+            if isinstance(box, dict):
+                for rec in box.values():
+                    if isinstance(rec, dict):
+                        rec.pop("_lock", None)
+            self._persist()
+
+    def _xftp_dl_open_partial(self, partial_path, *, resume):
+        """Open partial plaintext with exclusive create or validated resume."""
+        flags = os.O_RDWR
+        if resume:
+            if not os.path.isfile(partial_path):
+                raise RuntimeError("Partial download missing")
+            fd = os.open(partial_path, flags)
+        else:
+            flags |= os.O_CREAT | os.O_EXCL
+            fd = os.open(partial_path, flags, 0o600)
+        return fd
+
+    def _xftp_dl_stream_sha256(self, path):
+        """Bounded-memory SHA-256 of a file; returns (size, hex digest)."""
+        written = 0
+        hasher = SHA256.new()
+        with open(path, "rb") as f:
+            while True:
+                block = f.read(1024 * 1024)
+                if not block:
                     break
-            if offer:
-                break
-        parsed = protocol._xftp_offer_fields(offer or {})
-        if not parsed:
-            return {"ok": False, "error": "Unknown large file"}
-        path, cancelled = self._pick_save_path(parsed["name"])
-        if cancelled or not path:
-            return {"ok": False, "cancelled": True, "error": "Save cancelled"}
-        path = os.path.abspath(os.path.expanduser(str(path)))
+                hasher.update(block)
+                written += len(block)
+        return written, hasher.hexdigest()
+
+    def _xftp_dl_verify_partial(self, partial_path, expected_written, expected_sha_prefix=None):
+        """Stream-verify retained partial output; return (written, hasher)."""
+        if int(expected_written) > 0:
+            if not isinstance(expected_sha_prefix, str) or len(expected_sha_prefix) != 64:
+                raise RuntimeError("Missing saved partial integrity digest")
+            try:
+                bytes.fromhex(expected_sha_prefix)
+            except ValueError as exc:
+                raise RuntimeError("Invalid saved partial integrity digest") from exc
+        written = 0
+        hasher = SHA256.new()
+        flags = os.O_RDONLY
+        # Prefer no-follow where available so verification opens the same inode.
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(partial_path, flags | nofollow)
+        try:
+            with os.fdopen(fd, "rb") as f:
+                fd = -1
+                while True:
+                    block = f.read(1024 * 1024)
+                    if not block:
+                        break
+                    hasher.update(block)
+                    written += len(block)
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        if written != int(expected_written):
+            raise RuntimeError(
+                f"Partial download size mismatch ({written} != {expected_written})"
+            )
+        if expected_sha_prefix and not hmac.compare_digest(
+            hasher.hexdigest(), expected_sha_prefix
+        ):
+            raise RuntimeError("Partial download content no longer matches saved digest")
+        return written, hasher
+
+    def _xftp_dl_publish_destination(self, partial, path, expected_size, expected_sha256):
+        """Publish verified partial to destination without unsafe overwrite."""
+        parent = os.path.dirname(path) or "."
+        try:
+            _move_no_clobber(partial, path)
+        except OSError as e:
+            if getattr(e, "errno", None) != errno.EXDEV:
+                raise
+            # Cross-filesystem: exclusive temp on the destination volume.
+            fd, tmp_dest = tempfile.mkstemp(
+                prefix=".sealed-final-", suffix=".tmp", dir=parent
+            )
+            try:
+                with os.fdopen(fd, "wb") as dst, open(partial, "rb") as src:
+                    while True:
+                        block = src.read(1024 * 1024)
+                        if not block:
+                            break
+                        dst.write(block)
+                    dst.flush()
+                    os.fsync(dst.fileno())
+                size, digest = self._xftp_dl_stream_sha256(tmp_dest)
+                if size != int(expected_size) or not hmac.compare_digest(
+                    digest, expected_sha256
+                ):
+                    raise RuntimeError("Cross-filesystem finalization digest mismatch")
+                _move_no_clobber(tmp_dest, path)
+                tmp_dest = None
+                try:
+                    os.unlink(partial)
+                except OSError:
+                    pass
+            finally:
+                if tmp_dest is not None:
+                    try:
+                        os.unlink(tmp_dest)
+                    except OSError:
+                        pass
+        # Both the private partial and mkstemp copy are created owner-only.
+        return path
+
+    def list_pending_downloads(self):
+        """Operational download metadata only — never keys or access tokens."""
+        if not self.username:
+            return {"ok": False, "error": "Not signed in"}
+        items = []
+        for dl_id, rec in list(self._xftp_dl_records().items()):
+            if not isinstance(rec, dict):
+                continue
+            items.append(
+                {
+                    "download_id": dl_id,
+                    "file_id": rec.get("file_id"),
+                    "name": rec.get("name"),
+                    "size": rec.get("size"),
+                    "written": rec.get("written"),
+                    "next_index": rec.get("next_index"),
+                    "n_chunks": rec.get("n_chunks"),
+                    "destination": rec.get("destination"),
+                    "status": rec.get("status"),
+                    "expires": rec.get("expires"),
+                }
+            )
+        return {"ok": True, "items": items}
+
+    def cancel_xftp_download(self, download_id, *, delete_partial=True):
+        if not self.username:
+            return {"ok": False, "error": "Not signed in"}
+        box = self._xftp_dl_records()
+        rec = box.get(download_id)
+        if not isinstance(rec, dict):
+            return {"ok": False, "error": "Unknown download"}
+        # Persist cancellation before deleting the only recoverable partial.
+        rec["status"] = "cancelled"
+        rec["cancel_delete_partial"] = bool(delete_partial)
+        try:
+            self._xftp_dl_persist()
+        except Exception as e:
+            return {"ok": False, "error": str(e), "code": "persist_failed"}
+        box.pop(download_id, None)
+        try:
+            self._xftp_dl_persist()
+        except Exception as e:
+            # Record removal failed — keep cancelled marker + partial for recovery.
+            box[download_id] = rec
+            return {
+                "ok": False,
+                "error": str(e),
+                "code": "persist_failed",
+                "partial_retained": True,
+            }
+        if delete_partial:
+            partial = rec.get("partial_path")
+            if isinstance(partial, str):
+                try:
+                    os.unlink(partial)
+                except OSError:
+                    pass
+        return {"ok": True, "cancelled": download_id}
+
+    def download_xftp(self, file_id, *, destination=None, download_id=None, resume=False):
+        """Download an XFTP offer with durable restart-resume support.
+
+        Partial plaintext is kept under the account download directory with
+        exclusive creation and 0600 permissions. Progress advances only after
+        authenticated decryption and durable local write. Secrets stay in the
+        encrypted keyfile and are never returned to the frontend.
+        """
+        if not self.username:
+            return {"ok": False, "error": "Not signed in"}
+        box = self._xftp_dl_records()
+        rec = None
+        if download_id and download_id in box:
+            rec = box[download_id]
+            resume = True
+        elif resume:
+            for did, candidate in box.items():
+                if isinstance(candidate, dict) and candidate.get("file_id") == file_id:
+                    rec = candidate
+                    download_id = did
+                    break
+        if resume and isinstance(rec, dict):
+            parsed = {
+                "file_id": rec["file_id"],
+                "name": rec["name"],
+                "size": int(rec["size"]),
+                "chunk_size": int(rec["chunk_size"]),
+                "n_chunks": int(rec["n_chunks"]),
+                "sha256": rec["sha256"],
+                "key": rec["key_hex"],
+                "get_secret": rec["get_secret"],
+                "expires": rec.get("expires"),
+                "xftp_suite": rec.get("suite") or protocol.XFTP_SUITE_V2,
+            }
+            path = rec.get("destination")
+            if destination:
+                path = os.path.abspath(os.path.expanduser(str(destination)))
+            if not path:
+                return {"ok": False, "error": "Missing download destination"}
+        else:
+            offer = self._xftp_find_offer(file_id)
+            parsed = protocol._xftp_offer_fields(offer or {})
+            if not parsed:
+                return {"ok": False, "error": "Unknown large file"}
+            if destination:
+                path = os.path.abspath(os.path.expanduser(str(destination)))
+                cancelled = False
+            else:
+                path, cancelled = self._pick_save_path(parsed["name"])
+            if cancelled or not path:
+                return {"ok": False, "cancelled": True, "error": "Save cancelled"}
+            path = os.path.abspath(os.path.expanduser(str(path)))
+            # Same-file pending download must resume — do not mint a parallel record.
+            for did, existing in box.items():
+                if (
+                    isinstance(existing, dict)
+                    and existing.get("file_id") == file_id
+                    and existing.get("status") != "cancelled"
+                ):
+                    return {
+                        "ok": False,
+                        "error": "A download for this file is already pending; resume it",
+                        "code": "download_already_pending",
+                        "download_id": did,
+                        "recoverable": True,
+                    }
+            if len(box) >= MAX_PENDING_XFTP_DOWNLOADS:
+                return {
+                    "ok": False,
+                    "error": "Too many pending downloads",
+                    "code": "download_limit",
+                }
+            download_id = get_random_bytes(8).hex()
+            rec = {
+                "download_id": download_id,
+                "account": self.username,
+                "file_id": parsed["file_id"],
+                "name": parsed["name"],
+                "size": parsed["size"],
+                "chunk_size": parsed["chunk_size"],
+                "n_chunks": parsed["n_chunks"],
+                "sha256": parsed["sha256"],
+                "key_hex": parsed["key"],
+                "get_secret": parsed["get_secret"],
+                "expires": parsed.get("expires"),
+                "suite": parsed.get("xftp_suite") or protocol.XFTP_SUITE_V2,
+                "destination": path,
+                "partial_path": os.path.join(self._xftp_dl_dir(), f"{download_id}.partial"),
+                "next_index": 0,
+                "written": 0,
+                "prefix_sha256": SHA256.new().hexdigest(),
+                "status": "downloading",
+                "record_version": 1,
+            }
+            box[download_id] = rec
+            try:
+                self._xftp_dl_persist()
+            except Exception as e:
+                box.pop(download_id, None)
+                return {"ok": False, "error": str(e), "code": "persist_failed"}
+
+        if rec.get("account") and rec.get("account") != self.username:
+            return {"ok": False, "error": "Download belongs to another account"}
+        if rec.get("status") == "cancelled":
+            return {"ok": False, "error": "Download was cancelled", "code": "cancelled"}
+
         parent = os.path.dirname(path)
         if not parent or not os.path.isdir(parent):
             return {"ok": False, "error": "That folder does not exist"}
+        # Destination safety: never overwrite an unexpected existing file.
+        if os.path.lexists(path):
+            if os.path.islink(path):
+                return {
+                    "ok": False,
+                    "error": "Destination path is a symlink; choose another path",
+                    "code": "unsafe_destination",
+                }
+            if resume and rec.get("destination") == path and os.path.isfile(path):
+                # Recovered completion requires size AND authenticated digest.
+                try:
+                    size, digest = self._xftp_dl_stream_sha256(path)
+                except OSError as e:
+                    return {
+                        "ok": False,
+                        "error": f"Cannot verify existing destination: {e}",
+                        "code": "destination_unreadable",
+                        "download_id": download_id,
+                        "recoverable": True,
+                    }
+                if size == int(parsed["size"]) and hmac.compare_digest(
+                    digest, parsed["sha256"]
+                ):
+                    box.pop(download_id, None)
+                    try:
+                        self._xftp_dl_persist()
+                    except Exception as e:
+                        # Keep record until cleanup is durable.
+                        box[download_id] = rec
+                        return {
+                            "ok": False,
+                            "error": f"Verified complete but cleanup persist failed: {e}",
+                            "code": "persist_failed",
+                            "path": path,
+                            "already_complete": True,
+                        }
+                    return {"ok": True, "path": path, "already_complete": True}
+                # Same-size unrelated/corrupt file — preserve it; pick another path
+                # and force a full authenticated re-download (do not trust a
+                # next_index==n_chunks record tied to a failed destination digest).
+                path = self._unique_path(parent, os.path.basename(path))
+                rec["destination"] = path
+                rec["next_index"] = 0
+                rec["written"] = 0
+                rec["prefix_sha256"] = SHA256.new().hexdigest()
+                rec["status"] = "downloading"
+                try:
+                    self._xftp_dl_persist()
+                except Exception:
+                    pass
+            elif not resume or rec.get("destination") != path:
+                path = self._unique_path(parent, os.path.basename(path))
+                rec["destination"] = path
         if int(parsed.get("expires") or 0) < int(time.time()):
-            return {"ok": False, "error": "File offer has expired"}
+            rec["status"] = "expired"
+            try:
+                self._xftp_dl_persist()
+            except Exception:
+                pass
+            return {"ok": False, "error": "File offer has expired", "code": "expired"}
+
         key = bytes.fromhex(parsed["key"])
-        hasher = SHA256.new()
-        written = 0
-        tmp = path + ".part"
+        partial = rec["partial_path"]
+        next_index = int(rec.get("next_index") or 0)
+        written = int(rec.get("written") or 0)
+        wire_max = int(parsed["chunk_size"]) + protocol.XFTP_TAG_LEN
+        # Bound response body slightly above wire size (reject oversized relay).
+        max_resp = wire_max + 64
+        lock = self._xftp_dl_lock_for(download_id)
+        if not lock.acquire(blocking=False):
+            return {
+                "ok": False,
+                "error": "Download already in progress",
+                "code": "busy",
+                "download_id": download_id,
+            }
         try:
-            with open(tmp, "wb") as out:
-                for index in range(parsed["n_chunks"]):
-                    resp = requests.get(
-                        self._xftp_url(parsed["file_id"], index),
-                        headers={"X-Sealed-Get": parsed["get_secret"]},
-                        timeout=180,
-                    )
-                    if resp.status_code != 200:
-                        raise RuntimeError(_http_error(resp) if resp.text is not None else "Download failed")
-                    # Full chunks are padded to chunk_size except possibly the last.
+            if resume and next_index > 0:
+                written, hasher = self._xftp_dl_verify_partial(
+                    partial, written, rec.get("prefix_sha256")
+                )
+                fd = self._xftp_dl_open_partial(partial, resume=True)
+                os.lseek(fd, 0, os.SEEK_END)
+            else:
+                # Fresh or restart-from-zero: exclusive create (replace corrupt partial).
+                try:
+                    os.unlink(partial)
+                except OSError:
+                    pass
+                fd = self._xftp_dl_open_partial(partial, resume=False)
+                hasher = SHA256.new()
+                written = 0
+                next_index = 0
+                rec["next_index"] = 0
+                rec["written"] = 0
+                rec["prefix_sha256"] = hasher.hexdigest()
+            with os.fdopen(fd, "r+b", closefd=True) as out:
+                for index in range(next_index, parsed["n_chunks"]):
+                    last_err = None
+                    blob = None
+                    for attempt in range(5):
+                        try:
+                            with requests.get(
+                                self._xftp_url(parsed["file_id"], index),
+                                headers={"X-Sealed-Get": parsed["get_secret"]},
+                                timeout=180,
+                                stream=True,
+                            ) as resp:
+                                if resp.status_code == 429:
+                                    retry_after = resp.headers.get("Retry-After")
+                                    try:
+                                        delay = (
+                                            float(retry_after)
+                                            if retry_after
+                                            else 2 ** attempt
+                                        )
+                                    except ValueError:
+                                        delay = 2 ** attempt
+                                    time.sleep(min(max(delay, 0.5), 30))
+                                    continue
+                                if resp.status_code != 200:
+                                    raise RuntimeError(_http_error(resp))
+                                buf = bytearray()
+                                for chunk in resp.iter_content(chunk_size=65536):
+                                    if not chunk:
+                                        continue
+                                    if len(buf) + len(chunk) > max_resp:
+                                        raise RuntimeError(
+                                            "Relay returned oversized chunk response"
+                                        )
+                                    buf.extend(chunk)
+                                if len(buf) != wire_max:
+                                    raise RuntimeError(
+                                        "Unexpected chunk wire length from relay"
+                                    )
+                                blob = bytes(buf)
+                                break
+                        except requests.RequestException as e:
+                            last_err = e
+                            time.sleep(min(2 ** attempt, 8))
+                            continue
+                    if blob is None:
+                        raise RuntimeError(f"Download failed ({last_err})")
                     expect_len = parsed["chunk_size"]
                     plain = protocol.xftp_open_chunk(
-                        resp.content,
+                        blob,
                         key,
                         index,
                         file_id=parsed["file_id"],
@@ -2892,19 +3962,74 @@ class Messenger:
                         plain = plain[:remain]
                     hasher.update(plain)
                     out.write(plain)
+                    out.flush()
+                    os.fsync(out.fileno())
                     written += len(plain)
-            if written != parsed["size"] or hasher.hexdigest() != parsed["sha256"]:
+                    rec["next_index"] = index + 1
+                    rec["written"] = written
+                    rec["prefix_sha256"] = hasher.hexdigest()
+                    rec["status"] = "downloading"
+                    self._xftp_dl_persist()
+            if written != parsed["size"] or not hmac.compare_digest(
+                hasher.hexdigest(), parsed["sha256"]
+            ):
                 raise RuntimeError("File failed integrity check")
-            os.replace(tmp, path)
-        except Exception as e:
+            path = self._xftp_dl_publish_destination(
+                partial, path, parsed["size"], parsed["sha256"]
+            )
+            rec["destination"] = path
+            box.pop(download_id, None)
             try:
-                os.unlink(tmp)
-            except OSError:
+                self._xftp_dl_persist()
+            except Exception as e:
+                box[download_id] = rec
+                return {
+                    "ok": False,
+                    "error": f"Download complete but cleanup persist failed: {e}",
+                    "code": "persist_failed",
+                    "download_id": download_id,
+                    "recoverable": True,
+                    "path": path,
+                }
+        except Exception as e:
+            rec["status"] = "recoverable_failure"
+            rec["last_error"] = str(e)[:300]
+            try:
+                self._xftp_dl_persist()
+            except Exception:
                 pass
-            return {"ok": False, "error": str(e)}
+            return {
+                "ok": False,
+                "error": str(e),
+                "code": "download_failed",
+                "recoverable": True,
+                "download_id": download_id,
+                "written": rec.get("written"),
+                "next_index": rec.get("next_index"),
+            }
+        finally:
+            lock.release()
         self._save_dir = parent
         self._reveal_path(path)
-        return {"ok": True, "path": path}
+        return {
+            "ok": True,
+            "path": path,
+            "download_id": download_id,
+            "written": written,
+        }
+
+    def resume_xftp_download(self, download_id):
+        """Resume a previously interrupted XFTP download by durable id."""
+        if not self.username:
+            return {"ok": False, "error": "Not signed in"}
+        rec = self._xftp_dl_records().get(download_id)
+        if not isinstance(rec, dict):
+            return {"ok": False, "error": "Unknown download"}
+        return self.download_xftp(
+            rec.get("file_id"),
+            download_id=download_id,
+            resume=True,
+        )
 
     def export_file(self, digest):
         if not self.username:
@@ -2949,7 +4074,7 @@ class Messenger:
         base, ext = os.path.splitext(name)
         path = os.path.join(folder, name)
         n = 1
-        while os.path.exists(path):
+        while os.path.lexists(path):
             path = os.path.join(folder, f"{base} ({n}){ext}")
             n += 1
         return path
@@ -4015,11 +5140,14 @@ class Messenger:
                 return "blocked"
             if not looked.get("ok"):
                 return "retry"
-            plaintext, ok, reason = pq_client.open_message(
+            import pq_rotate
+
+            plaintext, ok, reason = pq_rotate.open_message_with_historical(
                 payload,
                 recipient_keys=self.keys,
                 sender_pubs=looked["public_keys"],
                 expected_recipient=self.username,
+                state=self.state,
             )
             if not ok:
                 snap = self._clone_state() if persist else None
@@ -4249,6 +5377,9 @@ class JsBridge:
     def xftp_finish(self, file_id):
         return self.m.xftp_finish(file_id)
 
+    def xftp_reconcile_commit(self, file_id):
+        return self.m.xftp_reconcile_commit(file_id)
+
     def list_pending_xftp(self):
         return self.m.list_pending_xftp()
 
@@ -4269,6 +5400,17 @@ class JsBridge:
 
     def download_xftp(self, file_id):
         return self.m.download_xftp(file_id)
+
+    def list_pending_downloads(self):
+        return self.m.list_pending_downloads()
+
+    def resume_xftp_download(self, download_id):
+        return self.m.resume_xftp_download(download_id)
+
+    def cancel_xftp_download(self, download_id, delete_partial=True):
+        return self.m.cancel_xftp_download(
+            download_id, delete_partial=bool(delete_partial)
+        )
 
     def export_file(self, digest):
         return self.m.export_file(digest)
@@ -4305,6 +5447,9 @@ class JsBridge:
 
     def migrate_to_pq(self, confirm_token=""):
         return self.m.migrate_to_pq(confirm_token)
+
+    def rotate_pq_identity(self, confirm_token="", scope="both"):
+        return self.m.rotate_pq_identity(confirm_token, scope=scope)
 
     def list_pending_outbox(self):
         return self.m.list_pending_outbox()

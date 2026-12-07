@@ -56,6 +56,17 @@ def _b64d(text: str, *, expect_len: int | None = None, label: str = "field") -> 
     return raw
 
 
+def _ciphertext_bytes(text: str) -> bytes:
+    tag = SEALED_PQ_V1.aead_tag_bytes
+    maximum = MAX_PLAINTEXT + tag
+    if not isinstance(text, str) or len(text) > 4 * ((maximum + 2) // 3):
+        raise ValueError("invalid ciphertext length")
+    raw = _b64d(text, label="ciphertext")
+    if not tag <= len(raw) <= maximum:
+        raise ValueError("invalid ciphertext length")
+    return raw
+
+
 def _aad(sender: str, recipient: str, timestamp: int, msg_nonce: str, kem_ct: bytes) -> bytes:
     digest = SHA256.new(kem_ct).hexdigest()
     return (
@@ -189,7 +200,7 @@ def open_envelope(
     try:
         kem_ct = _b64d(payload["kem_ct"], expect_len=SEALED_PQ_V1.kem_ciphertext_bytes, label="kem_ct")
         aes_nonce = _b64d(payload["aes_nonce"], expect_len=SEALED_PQ_V1.aead_nonce_bytes, label="aes_nonce")
-        ciphertext = _b64d(payload["ciphertext"], label="ciphertext")
+        ciphertext = _ciphertext_bytes(payload["ciphertext"])
         signature = _b64d(
             payload["signature"], expect_len=SEALED_PQ_V1.sig_signature_bytes, label="signature"
         )
@@ -277,7 +288,7 @@ def verify_send_envelope(
         int(msg_nonce, 16)
         _b64d(payload["kem_ct"], expect_len=SEALED_PQ_V1.kem_ciphertext_bytes, label="kem_ct")
         _b64d(payload["aes_nonce"], expect_len=SEALED_PQ_V1.aead_nonce_bytes, label="aes_nonce")
-        _b64d(payload["ciphertext"], label="ciphertext")
+        _ciphertext_bytes(payload["ciphertext"])
         signature = _b64d(
             payload["signature"], expect_len=SEALED_PQ_V1.sig_signature_bytes, label="signature"
         )

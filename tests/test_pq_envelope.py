@@ -1,7 +1,9 @@
 """Tests for sealed-pq-v1 envelopes (M04)."""
+import base64
 import os
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -35,6 +37,29 @@ class TestPqEnvelope(unittest.TestCase):
         )
         self.assertTrue(ok, reason)
         self.assertEqual(pt, b"hello bob")
+
+    def test_relay_and_recipient_enforce_same_ciphertext_bounds(self):
+        with patch.object(pq_envelope, "MAX_PLAINTEXT", 2):
+            for content in (b"", b"ab"):
+                env = pq_envelope.seal(
+                    content, sender="alice", recipient="bob",
+                    recipient_kem_public=self.bob_kem.public_key,
+                    sender_sig_secret_seed=self.alice_sig.secret_seed,
+                )
+                def check(payload):
+                    relay_ok, why = pq_envelope.verify_send_envelope(
+                        "alice", "bob", payload, self.alice_sig.public_key)
+                    plain, ok, reason = pq_envelope.open_envelope(
+                        payload, expected_recipient="bob",
+                        recipient_kem_secret_seed=self.bob_kem.secret_seed,
+                        sender_sig_public=self.alice_sig.public_key)
+                    return relay_ok, why, plain, ok, reason
+
+                self.assertEqual(check(env), (True, "ok", content, True, "ok"))
+                for size in (15, 19, 21):
+                    bad = dict(env, ciphertext=base64.b64encode(bytes(size)).decode())
+                    self.assertEqual(check(bad), (
+                        False, "invalid ciphertext length", None, False, "invalid ciphertext length"))
 
     def test_tampered_ciphertext_fails(self):
         env = pq_envelope.seal(

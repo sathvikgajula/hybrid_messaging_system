@@ -11,14 +11,65 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 import database
 import protocol
 import pq_auth
 import pq_envelope
 import pq_identity
+import pq_rotate
 import xftp
+
+
+# JSON POSTs are capped at envelope budget + small wrapper overhead. This is an
+# application-layer stream cap after ASGI has accepted the connection — not a
+# reverse-proxy / uvicorn pre-buffer limit (see docs/ARCHITECTURE.md).
+MAX_JSON_REQUEST_BYTES = protocol.MAX_ENVELOPE_BYTES + 64 * 1024
+
+
+async def _read_body_capped(request: Request, max_bytes: int) -> bytes:
+    """Stream request body; reject when wire bytes exceed max_bytes (413)."""
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            declared = int(content_length)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail="invalid content-length") from e
+        if declared < 0:
+            raise HTTPException(status_code=400, detail="invalid content-length")
+        if declared > max_bytes:
+            raise HTTPException(status_code=413, detail="Request body too large")
+    pieces = []
+    total = 0
+    async for piece in request.stream():
+        total += len(piece)
+        if total > max_bytes:
+            raise HTTPException(status_code=413, detail="Request body too large")
+        pieces.append(piece)
+    return b"".join(pieces)
+
+
+async def _strict_json_object(request: Request) -> dict:
+    """Parse request JSON with duplicate-key rejection (COR-01 / COR-05)."""
+    try:
+        raw = await _read_body_capped(request, MAX_JSON_REQUEST_BYTES)
+        body = protocol.strict_json_loads(raw)
+    except HTTPException:
+        raise
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError) as e:
+        raise HTTPException(status_code=400, detail=f"invalid json: {e}") from e
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="invalid json object")
+    return body
+
+
+def _model_from_strict(model_cls, body: dict):
+    try:
+        return model_cls.model_validate(body, strict=True)
+    except ValidationError as e:
+        # A missing-field error can otherwise reflect the entire request.
+        raise HTTPException(status_code=422, detail="Invalid request fields") from e
 
 
 def _canon_path(path):
@@ -73,18 +124,11 @@ def assert_safe_bind():
             "Educational relay requires SEALED_EDU_ROOT pointing at a dedicated "
             "directory (marker .sealed-educational will be ensured there)."
         )
+    # Resolve/validate configuration before creating markers or databases.
     try:
-        os.makedirs(edu_root, exist_ok=True)
         edu_root_r = _canon_path(edu_root)
     except OSError as e:
         raise SystemExit(f"Educational SEALED_EDU_ROOT unusable: {e}") from e
-    marker = os.path.join(edu_root_r, ".sealed-educational")
-    if not os.path.exists(marker):
-        try:
-            with open(marker, "w") as f:
-                f.write("sealed-educational-relay\n")
-        except OSError as e:
-            raise SystemExit(f"Cannot write educational marker: {e}") from e
 
     db = (os.environ.get("SEALED_DB") or "").strip() or os.path.join(
         edu_root_r, "messenger.edu.db"
@@ -93,12 +137,15 @@ def assert_safe_bind():
         edu_root_r, "xftp"
     )
     try:
-        db_r = _canon_path(db)
-        # Parent may not exist yet; ensure parent and re-resolve.
-        os.makedirs(os.path.dirname(db_r) or ".", exist_ok=True)
-        os.makedirs(xftp_dir, exist_ok=True)
-        xftp_r = _canon_path(xftp_dir)
-        db_r = _canon_path(db)
+        # Canonize without creating storage yet (parent may be absent).
+        db_parent = os.path.dirname(os.path.abspath(db)) or "."
+        db_r = os.path.join(_canon_path(db_parent), os.path.basename(db))
+        xftp_abs = os.path.abspath(xftp_dir)
+        xftp_parent = os.path.dirname(xftp_abs) or "."
+        if os.path.exists(xftp_abs):
+            xftp_r = _canon_path(xftp_abs)
+        else:
+            xftp_r = os.path.join(_canon_path(xftp_parent), os.path.basename(xftp_abs))
     except OSError as e:
         raise SystemExit(f"Educational storage paths unusable: {e}") from e
 
@@ -128,11 +175,6 @@ def assert_safe_bind():
             "refuse to reuse operational storage."
         )
 
-    # Publish resolved paths so database/xftp modules see the same roots.
-    os.environ["SEALED_DB"] = db_r
-    os.environ["SEALED_XFTP_DIR"] = xftp_r
-    database.configure(db_r)
-
     bind = (os.environ.get("SEALED_BIND") or "127.0.0.1").strip()
     if bind not in ("127.0.0.1", "::1", "localhost"):
         raise SystemExit(
@@ -140,6 +182,29 @@ def assert_safe_bind():
             "(SEALED_BIND=127.0.0.1). Reverse proxies can still expose it — "
             "do not publish educational relays."
         )
+
+    # Only after validation: create roots, marker, and approved database.
+    try:
+        os.makedirs(edu_root_r, exist_ok=True)
+        os.makedirs(os.path.dirname(db_r) or ".", exist_ok=True)
+        os.makedirs(xftp_r, exist_ok=True)
+        db_r = _canon_path(db_r)
+        xftp_r = _canon_path(xftp_r)
+    except OSError as e:
+        raise SystemExit(f"Educational storage paths unusable: {e}") from e
+    marker = os.path.join(edu_root_r, ".sealed-educational")
+    if not os.path.exists(marker):
+        try:
+            with open(marker, "w") as f:
+                f.write("sealed-educational-relay\n")
+        except OSError as e:
+            raise SystemExit(f"Cannot write educational marker: {e}") from e
+
+    # Publish resolved paths so database/xftp modules see the same roots.
+    os.environ["SEALED_DB"] = db_r
+    os.environ["SEALED_XFTP_DIR"] = xftp_r
+    database.configure(db_r)
+
     note = (
         "EDUCATIONAL RELAY — not for production accounts or public exposure. "
         f"root={edu_root_r}"
@@ -488,9 +553,11 @@ def _public_keys_size_ok(pubs) -> bool:
 
 
 @app.post("/register")
-def register(req: RegisterRequest, request: Request):
+async def register(request: Request):
     if not _rate_ok("reg:" + _client_ip(request), 8, 3600):
         raise HTTPException(status_code=429, detail="Too many attempts")
+    body = await _strict_json_object(request)
+    req = _model_from_strict(RegisterRequest, body)
     try:
         username = protocol.normalize_username(req.username)
     except ValueError as e:
@@ -552,7 +619,7 @@ class MigratePqRequest(BaseModel):
 
 
 @app.post("/identity/migrate-pq")
-def migrate_to_pq(req: MigratePqRequest, request: Request):
+async def migrate_to_pq(request: Request):
     """Replace a classical RSA identity with sealed-pq-v1 (COR-06).
 
     Requires a fresh classical RSA signature over the new PQ fingerprint.
@@ -561,6 +628,8 @@ def migrate_to_pq(req: MigratePqRequest, request: Request):
     """
     if not _rate_ok("mig:" + _client_ip(request), 10, 3600):
         raise HTTPException(status_code=429, detail="Too many attempts")
+    body = await _strict_json_object(request)
+    req = _model_from_strict(MigratePqRequest, body)
     try:
         username = protocol.normalize_username(req.username)
     except ValueError as e:
@@ -616,6 +685,128 @@ def migrate_to_pq(req: MigratePqRequest, request: Request):
     }
 
 
+class RotatePqRequest(BaseModel):
+    username: str = Field(min_length=3, max_length=32)
+    timestamp: int
+    nonce: str = Field(min_length=16, max_length=MAX_AUTH_NONCE_CHARS)
+    old_key_id: str = Field(min_length=16, max_length=16)
+    expected_identity_version: int = Field(ge=1)
+    scope: str = Field(min_length=3, max_length=8)
+    rotation_signature: str = Field(min_length=20, max_length=16384)
+    public_keys: dict
+    identity_sig: str = Field(min_length=20, max_length=16384)
+
+
+@app.post("/identity/rotate-pq")
+async def rotate_pq_identity(request: Request):
+    """Authenticated PQ→PQ identity rotation (COR-05).
+
+    The currently registered ML-DSA-65 key must authorize the new sealed-pq-v1
+    bundle. Classical RSA auth cannot rotate a PQ account. Contacts must
+    re-verify the new fingerprint (TOFU mismatch — no silent overwrite).
+
+    Idempotent ``already`` responses (same registered key_id/fingerprint) are a
+    public no-op: they do not mutate state and do not prove a fresh authenticated
+    transition. Clients recovering from response loss must still match the
+    pending target fingerprint locally.
+    """
+    if not _rate_ok("rot:" + _client_ip(request), 10, 3600):
+        raise HTTPException(status_code=429, detail="Too many attempts")
+    body = await _strict_json_object(request)
+    req = _model_from_strict(RotatePqRequest, body)
+    try:
+        username = protocol.normalize_username(req.username)
+        scope = pq_rotate.normalize_scope(req.scope)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    existing = database.get_user_bundle(username)
+    if not existing:
+        raise HTTPException(status_code=404, detail="User not found")
+    old_pubs = existing["public_keys"]
+    if not pq_auth.is_pq_public_keys(old_pubs):
+        raise HTTPException(
+            status_code=400,
+            detail="PQ identity required; use /identity/migrate-pq for classical accounts",
+        )
+    current_ver = int(existing.get("identity_version") or 1)
+    if type(req.expected_identity_version) is not int:
+        raise HTTPException(status_code=422, detail="expected_identity_version must be int")
+    if int(req.expected_identity_version) != current_ver:
+        raise HTTPException(
+            status_code=409,
+            detail="Stale identity_version; refresh and retry rotation",
+        )
+    stored_key_id = old_pubs.get("key_id")
+    if not isinstance(stored_key_id, str) or stored_key_id != req.old_key_id:
+        raise HTTPException(
+            status_code=409,
+            detail="Stale old_key_id; identity changed concurrently",
+        )
+    if not isinstance(req.public_keys, dict) or not _public_keys_size_ok(req.public_keys):
+        raise HTTPException(status_code=400, detail="Identity bundle too large or invalid")
+    bundle = dict(req.public_keys)
+    if "signature" not in bundle:
+        bundle["signature"] = req.identity_sig
+    bundle["username"] = username
+    if bundle.get("suite") != pq_identity.SUITE_ID:
+        raise HTTPException(status_code=400, detail="Rotation target must be sealed-pq-v1")
+    if not pq_identity.verify_identity_bundle(bundle):
+        raise HTTPException(status_code=400, detail="PQ identity signature invalid")
+    new_fp = pq_identity.public_fingerprint(bundle)
+    old_fp = pq_identity.public_fingerprint(old_pubs)
+    # Idempotent public no-op when the registered bundle already is the request
+    # target (same key_id/fingerprint). Does not mutate or prove a new transition.
+    if protocol.fingerprint_equal(old_fp, new_fp) and old_pubs.get("key_id") == bundle.get(
+        "key_id"
+    ):
+        return {
+            "ok": True,
+            "username": username,
+            "suite": pq_identity.SUITE_ID,
+            "fingerprint": new_fp,
+            "identity_version": current_ver,
+            "scope": scope,
+            "already": True,
+            "note": "Identity already matches rotation target; contacts should re-verify if newly rotated.",
+        }
+    try:
+        pq_rotate.enforce_rotation_scope(old_pubs, bundle, scope)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    if not pq_rotate.verify_rotation_authorization(
+        username,
+        req.timestamp,
+        req.nonce,
+        old_key_id=req.old_key_id,
+        expected_identity_version=req.expected_identity_version,
+        scope=scope,
+        new_fingerprint=new_fp,
+        rotation_signature_b64=req.rotation_signature,
+        old_sig_public=_pq_sig_public(old_pubs),
+    ):
+        raise HTTPException(status_code=401, detail="PQ rotation authorization failed")
+    if not _fresh_nonce("rotate-pq:" + username + ":" + str(req.nonce)):
+        raise HTTPException(status_code=401, detail="Replayed rotation")
+    expected_sig = existing.get("identity_sig") or ""
+    if not database.replace_user_keys_if(
+        username, expected_sig, bundle, bundle["signature"]
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Identity changed concurrently; rotation aborted",
+        )
+    manager.invalidate(username)
+    return {
+        "ok": True,
+        "username": username,
+        "suite": pq_identity.SUITE_ID,
+        "fingerprint": new_fp,
+        "identity_version": database.get_identity_version(username),
+        "scope": scope,
+        "note": "Contacts must re-verify this PQ fingerprint; prior TOFU pins are invalid.",
+    }
+
+
 @app.get("/keys/{username}")
 def get_keys(username: str, request: Request):
     if not _rate_ok("keys:" + _client_ip(request), 120, 60):
@@ -628,6 +819,7 @@ def get_keys(username: str, request: Request):
     if not bundle:
         raise HTTPException(status_code=404, detail="User not found")
     pubs = bundle["public_keys"]
+    ident_ver = int(bundle.get("identity_version") or 1)
     if pq_auth.is_pq_public_keys(pubs):
         full = dict(pubs)
         if "signature" not in full:
@@ -640,10 +832,12 @@ def get_keys(username: str, request: Request):
             "identity_sig": full["signature"],
             "fingerprint": pq_identity.public_fingerprint(full),
             "suite": pq_identity.SUITE_ID,
+            "identity_version": ident_ver,
         }
     if not protocol.verify_identity_bundle(username, pubs, bundle["identity_sig"]):
         raise HTTPException(status_code=500, detail="Stored identity bundle is corrupt")
     bundle["fingerprint"] = protocol.public_fingerprint(pubs)
+    bundle["identity_version"] = ident_ver
     return bundle
 
 
@@ -770,12 +964,7 @@ async def send_message(request: Request):
     # Parse raw body with duplicate-key rejection before pydantic/framework merge (COR-01).
     if not _rate_ok("send:" + _client_ip(request), 90, 60):
         raise HTTPException(status_code=429, detail="Too many attempts")
-    try:
-        body = protocol.strict_json_loads(await request.body())
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError) as e:
-        raise HTTPException(status_code=400, detail=f"invalid json: {e}") from e
-    if not isinstance(body, dict):
-        raise HTTPException(status_code=400, detail="invalid json object")
+    body = await _strict_json_object(request)
     sender, recipient, payload, replay_nonce = _accept_envelope(
         body.get("sender"), body.get("recipient"), body.get("payload")
     )
@@ -784,9 +973,11 @@ async def send_message(request: Request):
 
 
 @app.post("/inbox")
-def get_inbox(req: InboxAuthRequest, request: Request):
+async def get_inbox(request: Request):
     if not _rate_ok("inbox:" + _client_ip(request), 60, 60):
         raise HTTPException(status_code=429, detail="Too many attempts")
+    body = await _strict_json_object(request)
+    req = _model_from_strict(InboxAuthRequest, body)
     username, _keys = _authed_user(req, purpose="inbox")
     if not _fresh_nonce("inbox:" + username + ":" + str(req.nonce)):
         raise HTTPException(status_code=401, detail="Replayed inbox auth")
@@ -801,9 +992,11 @@ def get_inbox(req: InboxAuthRequest, request: Request):
 
 
 @app.post("/inbox/ack")
-def ack_inbox(req: InboxAckRequest, request: Request):
+async def ack_inbox(request: Request):
     if not _rate_ok("inbox-ack:" + _client_ip(request), 60, 60):
         raise HTTPException(status_code=429, detail="Too many attempts")
+    body = await _strict_json_object(request)
+    req = _model_from_strict(InboxAckRequest, body)
     username, _keys = _authed_user(req, purpose="inbox-ack")
     if not _fresh_nonce("inbox-ack:" + username + ":" + str(req.nonce)):
         raise HTTPException(status_code=401, detail="Replayed inbox ack auth")
@@ -812,9 +1005,11 @@ def ack_inbox(req: InboxAckRequest, request: Request):
 
 
 @app.post("/ice")
-def get_ice(req: InboxAuthRequest, request: Request):
+async def get_ice(request: Request):
     if not _rate_ok("ice:" + _client_ip(request), 30, 60):
         raise HTTPException(status_code=429, detail="Too many attempts")
+    body = await _strict_json_object(request)
+    req = _model_from_strict(InboxAuthRequest, body)
     username, _keys = _authed_user(req, purpose="ice")
     if not _fresh_nonce("ice:" + username + ":" + str(req.nonce)):
         raise HTTPException(status_code=401, detail="Replayed ice auth")
@@ -848,9 +1043,11 @@ async def _xftp_limited_body(request):
 
 
 @app.post("/xftp/create")
-def xftp_create(req: XftpCreateRequest, request: Request):
+async def xftp_create(request: Request):
     if not _rate_ok("xftp-c:" + _client_ip(request), 20, 60):
         raise HTTPException(status_code=429, detail="Too many attempts")
+    body = await _strict_json_object(request)
+    req = _model_from_strict(XftpCreateRequest, body)
     username, _keys = _authed_user(req, purpose="xftp-create")
     if not _fresh_nonce("xftp-c:" + req.username + ":" + str(req.nonce)):
         raise HTTPException(status_code=401, detail="Replayed xftp auth")
@@ -1023,8 +1220,14 @@ async def websocket_endpoint(ws: WebSocket):
                 await ws.send_json(
                     {"type": "sent", "to": recipient, "nonce": ack_nonce, "id": mid}
                 )
-    except (WebSocketDisconnect, ValueError):
+    except WebSocketDisconnect:
         pass
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError, TypeError):
+        # COR-01: malformed / duplicate-key frames must fail closed with an explicit close.
+        try:
+            await ws.close(code=1008)
+        except Exception:
+            pass
     finally:
         if username:
             manager.disconnect(username, ws)

@@ -1,6 +1,6 @@
 # Local backlog (stable IDs)
 
-Sync to GitHub issues when `gh auth` works. Search before creating duplicates.
+Milestone 17 is the live issue inventory. See `MIGRATION_STATUS.md` for acceptance boundaries.
 
 Status values: `pending` | `ready` | `in_progress` | `in_review` | `blocked` | `completed`
 
@@ -10,24 +10,24 @@ Historical M00–M15 rows below remain for audit trail. **Active work is COR-00�
 
 | ID | GH | Title | Status | Deps |
 |---|---|---|---|---|
-| COR-00 | #33 | Correct migration status / acceptance taxonomy | in_review (PR #54) | — |
-| COR-01 | #34 | Strict protocol parsing / serialization | in_review (PR #54) | COR-00 |
-| COR-02 | #35 | Relay suite + identity policy | in_review (PR #54) | COR-01 |
-| COR-03 | #36 | Offline delivery / freshness separation | in_review (PR #54) | COR-01 |
-| COR-04 | #37 | Durable replay + delivery acks | in_review (PR #54) | COR-03 |
-| COR-05 | #38 | Identity verification + pinned key confirm | in_review (PR #54) | COR-02 |
-| COR-06 | #39 | Classical→PQ account migration | in_progress (`pqc/issue-40-cli-pq`) | COR-05 |
-| COR-07 | #40 | Networked CLI PQ | in_progress (`pqc/issue-40-cli-pq`) | COR-02, COR-06 |
+| COR-00 | #33 | Correct migration status / acceptance taxonomy | verified (status, criteria and milestone reconciliation) | — |
+| COR-01 | #34 | Strict protocol parsing / serialization | verified (strict ingress and envelope validation) | COR-00 |
+| COR-02 | #35 | Relay suite + identity policy | verified (combined suite) | COR-01 |
+| COR-03 | #36 | Offline delivery / freshness separation | verified (combined suite) | COR-01 |
+| COR-04 | #37 | Durable replay + delivery acks | partial (restart and ack coverage) | COR-03 |
+| COR-05 | #38 | Identity verification + authenticated PQ rotation | in_progress (Implemented+Tested on consolidation; not Complete) | COR-02 |
+| COR-06 | #39 | Classical→PQ account migration | partial (single-account migration verified; multi-device/recovery open) | COR-05 |
+| COR-07 | #40 | Networked CLI PQ | verified (network CLI); GUI parity/soak not claimed | COR-02, COR-06 |
 | COR-08 | #41 | Eliminate operational classical fallback | **complete** (PR #59) | COR-06, COR-07 |
-| COR-09 | #42 | Encrypted local persistence performance | pending | — |
-| COR-10 | #43 | Group messaging security + scale | pending | COR-02, COR-04 |
-| COR-11 | #44 | Attachments / XFTP completeness | pending | COR-04 |
+| COR-09 | #42 | Encrypted local persistence performance | partial (encrypted keyfile and growth costs tested; partial-file/backup access review open) | — |
+| COR-10 | #43 | Group messaging security + scale | partial (pairwise fan-out and epochs) | COR-02, COR-04 |
+| COR-11 | #44 | Attachments / XFTP completeness | partial (4 GiB recovery unverified) | COR-04 |
 | COR-12 | #45 | PQ session / forward secrecy | designed + feasibility (`SESSION_LIBRARY_EVAL`) | COR-04 |
 | COR-13 | #46 | Post-compromise security / ratchet | designed + feasibility (blocked on reviewed stack) | COR-12 |
-| COR-14 | #47 | PQ voice media | blocked/design | COR-12 |
-| COR-15 | #48 | Hybrid PQ TLS verification | designed | — |
-| COR-16 | #49 | End-to-end application benchmarks | pending | COR-01+ |
-| COR-17 | #50 | Profiling / capacity / optimization | pending | COR-16 |
+| COR-14 | #47 | PQ voice media | capability research only | COR-12 |
+| COR-15 | #48 | Hybrid PQ TLS verification | in_progress (staging HTTPS/WSS+profiles verified; stock GUI/prod open) | — |
+| COR-16 | #49 | End-to-end application benchmarks | partial (local harness and results) | COR-01+ |
+| COR-17 | #50 | Profiling / capacity / optimization | partial (local growth and RSS samples) | COR-16 |
 | COR-18 | #51 | Security verification / fuzz / review | pending | COR-01–05 |
 | COR-19 | #52 | Packaging / cross-platform / migration | pending | COR-06 |
 | COR-20 | #53 | Final acceptance / release readiness | pending | all |

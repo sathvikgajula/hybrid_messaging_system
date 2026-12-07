@@ -2,6 +2,7 @@
 import os
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -36,6 +37,26 @@ class TestCorPersistSession(unittest.TestCase):
             self.assertEqual(user, "alice")
             self.assertEqual(state["tofu"]["bob"], "x" * 64)
             self.assertEqual(loaded_session["salt"], session2["salt"])
+
+    def test_warm_persist_faster_than_cold(self):
+        """Behavioral sanity vs docs/SMOKE_BENCH_CHECKPOINT.md warm-path claim."""
+        ident = pq_identity.generate_pq_identity()
+        stored = pq_client.serialize_keys_for_keyfile(ident)
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "alice.keys")
+            t0 = time.perf_counter()
+            session = keyfile.save_keyfile(
+                path, "alice", stored, "passphrase-ok", {"n": 0}
+            )
+            cold_ms = (time.perf_counter() - t0) * 1000
+            t1 = time.perf_counter()
+            keyfile.save_keyfile(
+                path, "alice", stored, "passphrase-ok", {"n": 1}, session=session
+            )
+            warm_ms = (time.perf_counter() - t1) * 1000
+        # Warm path must be clearly cheaper than cold PBKDF2 (200k iters).
+        self.assertLess(warm_ms, cold_ms)
+        self.assertLess(warm_ms, 50.0)
 
 
 if __name__ == "__main__":

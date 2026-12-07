@@ -41,6 +41,14 @@ class TestCorCliPq(unittest.TestCase):
     def test_default_suite_is_pq(self):
         self.assertEqual(pq_client.default_suite_id(), "sealed-pq-v1")
 
+    def test_refused_peer_returns_to_menu_without_sending(self):
+        with patch.object(client_app, "my_keys", self.alice), \
+             patch("client_app.input", side_effect=["clibobby"]), \
+             patch("client_app._lookup_peer", return_value={"ok": False, "error": "invalid identity"}), \
+             patch("client_app.requests.post") as post:
+            client_app.send_msg_flow()
+            post.assert_not_called()
+
     def test_cli_helpers_roundtrip_via_shared_client(self):
         # Mimic CLI seal/open path without interactive prompts.
         payload, err = pq_client.seal_message(

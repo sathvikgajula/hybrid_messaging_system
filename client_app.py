@@ -10,6 +10,7 @@ import netconfig
 import pq_client
 import pq_identity
 import pq_migrate
+import pq_rotate
 import protocol
 
 SERVER_URL, _WS = netconfig.load_relay_urls()
@@ -136,6 +137,10 @@ def load_or_generate_keys():
         elif pending and pq_client.is_pq_keys(my_keys):
             my_state.pop("pending_migration", None)
             _persist()
+        rot_pending = pq_rotate.pending_from_state(my_state)
+        if rot_pending and pq_client.is_pq_keys(my_keys):
+            print("Pending PQ rotation detected — recovering.")
+            rotate_pq_flow(resume=True)
         _ensure_registered()
         return
 
@@ -201,6 +206,8 @@ def send_msg_flow():
                     return
             else:
                 return
+        else:
+            return
     message = input("Message: ")
     env, err = pq_client.seal_message(
         message,
@@ -264,12 +271,13 @@ def migrate_to_pq_flow(confirm=None, resume=False):
     def persist():
         _persist()
 
-    new_keys, pq_fp, _pending = pq_migrate.ensure_pending(
-        username=my_identity,
-        classical_keys=my_keys,
-        state=my_state,
-        persist=persist,
-    )
+    try:
+        new_keys, pq_fp, _pending = pq_migrate.ensure_pending(
+            username=my_identity, classical_keys=my_keys, state=my_state, persist=persist
+        )
+    except (OSError, ValueError):
+        print("Cannot validate or save pending migration; no relay update attempted.")
+        return
     # Reuse classical keys for auth while pending.
     if not (isinstance(my_keys, dict) and "rsa" in my_keys):
         print("Cannot authorize migration without classical RSA key.")
@@ -307,6 +315,149 @@ def migrate_to_pq_flow(confirm=None, resume=False):
     print(f"Migrated. New fingerprint: {_fingerprint_display(my_keys, own=True)}")
     if backup:
         print(f"Classical keyfile backup: {backup}")
+    if status == "ok" and data:
+        print(data.get("note", ""))
+
+
+
+def rotate_pq_flow(confirm=None, scope=None, resume=False):
+    """Authenticated PQ→PQ identity rotation (COR-05)."""
+    global my_keys
+    if not pq_client.is_pq_keys(my_keys):
+        pending = pq_rotate.pending_from_state(my_state)
+        if pending:
+            print("Pending rotation found but current keys are not PQ; unlock the PQ keyfile.")
+        else:
+            print("PQ identity required. Migrate classical accounts first.")
+        return
+    pending = pq_rotate.pending_from_state(my_state)
+    if pending and not resume:
+        print("Durable pending rotation found; resuming.")
+        resume = True
+    if not resume:
+        print(
+            "Rotate sealed-pq-v1 signing and/or encapsulation keys while keeping "
+            f"username @{my_identity}."
+        )
+        print(
+            "Contacts must re-verify your new fingerprint. SIG/both rotation leaves "
+            "undelivered sender-signed envelopes unverifiable under the new directory key."
+        )
+        print("Unresolved outbox entries are blocked, not deleted.")
+        scope = (scope or input("Scope [both|sig|kem] (default both): ").strip() or "both")
+        try:
+            scope = pq_rotate.normalize_scope(scope)
+        except ValueError as e:
+            print(e)
+            return
+        confirm = confirm or input("Type ROTATE to continue: ").strip()
+        if confirm != "ROTATE":
+            print("Aborted.")
+            return
+        if my_passphrase is None:
+            globals()["my_passphrase"] = keyfile.prompt_passphrase(confirm=True)
+    else:
+        scope = (pending or {}).get("scope") or scope or "both"
+        try:
+            scope = pq_rotate.normalize_scope(scope)
+        except ValueError as e:
+            print(e)
+            return
+
+    def persist():
+        _persist()
+
+    _pubs, remote_fp, remote_ver, fetch_err = pq_rotate.fetch_remote_identity(
+        SERVER_URL, my_identity
+    )
+    if pending:
+        verr = pq_rotate.validate_pending_record(
+            pending, username=my_identity, current_keys=my_keys, scope=scope
+        )
+        if verr:
+            print(f"Pending rotation invalid: {verr}")
+            return
+        target = pending.get("target_fingerprint")
+        if remote_fp and target and protocol.fingerprint_equal(remote_fp, target):
+            print("Relay already shows pending target; finalizing.")
+        else:
+            remote_fp = None
+    try:
+        new_keys, pq_fp, pending = pq_rotate.ensure_pending(
+            username=my_identity,
+            current_keys=my_keys,
+            state=my_state,
+            persist=persist,
+            scope=scope,
+            expected_identity_version=remote_ver,
+        )
+    except pq_rotate.PersistFailed as e:
+        print(f"Persist failed: {e}")
+        return
+    except ValueError as e:
+        print(e)
+        return
+    expected_ver = pending.get("expected_identity_version")
+    if expected_ver is None:
+        if remote_ver is None:
+            print(fetch_err or "Could not read identity_version")
+            return
+        pending["expected_identity_version"] = int(remote_ver)
+        expected_ver = int(remote_ver)
+        persist()
+    if remote_fp and protocol.fingerprint_equal(remote_fp, pq_fp):
+        status, data, detail = "ok", {"fingerprint": remote_fp}, "already on relay"
+    else:
+        status, data, detail = pq_rotate.run_rotate_http(
+            server_url=SERVER_URL,
+            username=my_identity,
+            old_keys=my_keys,
+            new_keys=new_keys,
+            scope=pending.get("scope") or scope,
+            expected_identity_version=int(expected_ver),
+        )
+    if status not in ("ok", "already"):
+        ok, reason = pq_rotate.verify_remote_matches_pending(
+            server_url=SERVER_URL, username=my_identity, expected_fp=pq_fp
+        )
+        if not ok:
+            print(f"Rotation incomplete ({status}): {detail or reason}")
+            print("Pending rotation keys remain in the keyfile for retry.")
+            return
+    response_fp = (data or {}).get("fingerprint") if status == "ok" else None
+    ok, reason = pq_rotate.verify_remote_matches_pending(
+        server_url=SERVER_URL,
+        username=my_identity,
+        expected_fp=pq_fp,
+        response_fp=response_fp,
+    )
+    if not ok:
+        print(f"Refusing to finalize: {reason}")
+        return
+    prior = my_keys
+    pq_rotate.finalize_keyfile(
+        path=KEY_FILE,
+        username=my_identity,
+        pq_keys=new_keys,
+        passphrase=my_passphrase,
+        state=my_state,
+        prior_keys=prior,
+        scope=pending.get("scope") or scope,
+    )
+    my_keys = new_keys
+    my_state.pop("pending_rotation", None)
+    # Reload historical open retention written by finalize.
+    try:
+        _u, _k, _, restored, _ = keyfile.load_keyfile(
+            KEY_FILE, my_passphrase, require_encrypted=True
+        )
+        if isinstance(restored, dict):
+            my_state.clear()
+            my_state.update(restored)
+    except Exception:
+        pass
+    print(f"Rotated. New fingerprint: {_fingerprint_display(my_keys, own=True)}")
+    print("Contacts must re-verify. Unresolved outbox entries were blocked, not deleted.")
     if status == "ok" and data:
         print(data.get("note", ""))
 
@@ -355,11 +506,12 @@ def check_inbox():
             if not looked.get("ok"):
                 print(f"[{idx}] From {sender}: {looked.get('error')} (not acked)")
                 continue
-            plaintext, ok, reason = pq_client.open_message(
+            plaintext, ok, reason = pq_rotate.open_message_with_historical(
                 data,
                 recipient_keys=my_keys,
                 sender_pubs=looked["public_keys"],
                 expected_recipient=my_identity,
+                state=my_state,
             )
             if not ok:
                 print(f"[{idx}] From {sender}: failed ({reason}) — terminal reject")
@@ -401,7 +553,8 @@ def check_inbox():
                 params={"message_ids": ack_ids},
             )
             try:
-                requests.post(f"{SERVER_URL}/inbox/ack", json=ack, timeout=15)
+                response = requests.post(f"{SERVER_URL}/inbox/ack", json=ack, timeout=15)
+                response.raise_for_status()
             except requests.RequestException:
                 print("Warning: could not acknowledge inbox messages; they may reappear.")
         if not body.get("has_more"):
@@ -418,7 +571,7 @@ def run(keyfile_path="my_private_keys.json"):
     load_or_generate_keys()
 
     while True:
-        print("\n1. Send Message  2. Check Inbox  3. Migrate to PQ  4. Exit")
+        print("\n1. Send Message  2. Check Inbox  3. Migrate to PQ  4. Rotate PQ  5. Exit")
         c = input("> ").strip()
         if c == "1":
             send_msg_flow()
@@ -427,6 +580,8 @@ def run(keyfile_path="my_private_keys.json"):
         elif c == "3":
             migrate_to_pq_flow()
         elif c == "4":
+            rotate_pq_flow()
+        elif c == "5":
             break
         else:
             print("Invalid choice.")

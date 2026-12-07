@@ -1,13 +1,22 @@
 # Migration status
 
-**Last updated:** 2026-12-04  
-**Main (verified):** `a85e72e` (PR [#64](https://github.com/sathvikgajula/hybrid_messaging_system/pull/64) educational path isolation)  
-**Active branch:** `pqc/cor-11-xftp-atomic-progress`  
-**Prior:** PR [#63](https://github.com/sathvikgajula/hybrid_messaging_system/pull/63) blob/outbox/XFTP; PR [#64](https://github.com/sathvikgajula/hybrid_messaging_system/pull/64) edu roots  
+**Acceptance checkpoint: 2026-12-07.** See the [consolidation PR](https://github.com/sathvikgajula/hybrid_messaging_system/pull/66) for the exact reviewed head, merge commit and CI. The six source tips below are historical inputs, not six active branches. `main` before integration was `6b364f5608bff374cdbfbb99c5b69199435a4bc5`.
+
+| Stream | Branch | Tip |
+|---|---|---|
+| XFTP / COR-11 | `pqc/cor-11-upload-relay-publication` | `07d667d` |
+| Foundations | `pqc/cor-foundations-acceptance` | `67e1bb1` (`24ec0aa` evidence) |
+| Rotation | `pqc/cor-05-pq-rotation` | `e111897` (`65816d5` impl) |
+| Hybrid TLS | `pqc/cor-15-hybrid-tls` | `ad7594c` |
+| Media | `pqc/cor-14-media-capability` | `e1fc5fb` |
+| Benchmarks | `pqc/cor-16-17-app-benchmarks` | `7c9897e` |
 
 **Remote:** `https://github.com/sathvikgajula/hybrid_messaging_system.git`  
 **Corrective milestone:** [Corrective PQ migration (COR)](https://github.com/sathvikgajula/hybrid_messaging_system/milestone/17) (#33–#53)  
-**GitHub CLI:** Prefer `env -u GH_TOKEN` + unsandboxed shell.
+
+## Combined verification
+
+Run `.venv-pqc/bin/python -m pytest tests/ -q --tb=line -ra` using isolated relay and client data. The [consolidation inventory](CONSOLIDATION_INVENTORY.md) records functional verification. The local Python cryptography backend and the interpreter's TLS stack are distinct; a passing ML-KEM test does not establish a hybrid TLS connection.
 
 ## Completion taxonomy (mandatory)
 
@@ -31,13 +40,13 @@ An ADR / experimental harness / green CI / closed issue alone is **not** Complet
 |---|---|---|
 | M00–M02 | **Complete** | PR #10 |
 | M03–M05 | **Complete** | PR #11/#13/#16/#17 |
-| M06–M07 | **Mostly complete** | COR-07/08 on main; CLI soak / parity still open |
+| M06–M07 | **Mostly complete** | COR-07 live CLI process evidenced; long production soak / GUI interop still open |
 | M08 groups | **Partial** | Epochs + membership pending; content fan-out durability expanding → COR-10 |
-| M09 XFTP | **Partial** | v2 AAD; persistent restart-resume incomplete → COR-11 |
+| M09 XFTP | **Partial** | COR-11 has resume/crash/padded recovery; max-size still open → #44 |
 | M10 FS/PCS | **Designed + feasibility** | Not operational → COR-12/#13 (AGPL + review blockers) |
-| M11 voice media | **Partial** | PQ signaling; DTLS-SRTP media → COR-14 |
-| M12 hybrid TLS | **Inventory only** | App negotiation unverified → COR-15 |
-| M13–M15 | **Partial** | COR-18–20 |
+| M11 voice media | **Partial** | PQ signaling; DTLS-SRTP media; COR-14 capability harness @ `e1fc5fb` (not PQ media) |
+| M12 hybrid TLS | **Staging + app HTTPS/WSS** | `ad7594c`: hybrid preferred/required via `.venv-cor15-app`; stock GUI OpenSSL 3.0.11 → #48 |
+| M13–M15 | **Partial** | COR-16 harness started; COR-18–20 open |
 
 **Do not claim migration complete or production-ready PQ while COR-12–15 and COR-16–20 remain unmet.**
 
@@ -45,26 +54,34 @@ An ADR / experimental harness / green CI / closed issue alone is **not** Complet
 
 | COR | Issue | Status | Notes |
 |---|---|---|---|
-| COR-00 | #33 | in_progress | Status/traceability refresh |
-| COR-01–03 | #34–#36 | in_progress | Acceptance evidence still expanding |
-| COR-04 | #37 | in_progress | Outbox finalize lifecycle + GUI retry/cancel; blob-key stability |
-| COR-05–07 | #38–#40 | in_progress | PQ rotation lifecycle / CLI parity incomplete |
-| COR-08 | #41 | **Complete** / hardening | PR #59 dual-flag; PR #63+ `SEALED_EDU_ROOT` resolved-path isolation |
-| COR-09 | #42 | in_progress | Warm persist; state-growth benches pending |
-| COR-10 | #43 | in_progress | Persist-before-fan-out + membership revalidation on retry |
-| COR-11 | #44 | in_progress | Atomic chunk commit + completed manifest + streaming rebind; download resume still open |
-| COR-12–13 | #45–#46 | blocked/design | #45 reopened; licensing + review blockers remain |
-| COR-14 | #47 | blocked/design | No PQ media |
-| COR-15 | #48 | designed | TLS probe inventory; negotiation unverified |
-| COR-16–20 | #49–#53 | pending | E2E benches, capacity, release |
+| COR-00 | #33 | Verified | Milestone reconciled with backlog and traceability; testable Priority A criteria below. |
+| COR-01 | #34 | Verified | Strict envelope/identity schemas, bounded JSON, authenticated field types, deterministic transcripts and ciphertext bounds. |
+| COR-02 | #35 | Verified | Register and HTTP/WS policy reject incomplete/mixed/classical operational configurations; request-validation errors omit inputs. |
+| COR-03 | #36 | Verified | Auth freshness vs seven-day open/retention; offline fetch, retry, ack and expiry. Unknown-age legacy rows have explicit operator treatment. |
+| COR-04 | #37 | Partial | Durable accept/ack and recovery hooks; bounded client replay state and remaining lifecycle coverage. |
+| COR-05 | #38 | Implemented + tested | Scoped authenticated rotation, history and outbox tested; broader GUI/contact acceptance remains. |
+| COR-06 | #39 | Partial | Single-account live migration and pending-key recovery tested; multi-device/recovery acceptance outstanding. A classical backup is not a relay rollback. |
+| COR-07 | #40 | Verified (network CLI) | Real CLI registration, reload, send, receive; invalid peer stops send. Full GUI interop/soak is not established by this CLI test. |
+| COR-08 | #41 | Complete | Existing PQ-required cutover retained. |
+| COR-09 | #42 | Partial | Encrypted keyfile, warm saves and growth samples verified; retained plaintext download partials and platform access/backup coverage remain. |
+| COR-10 | #43 | in_progress | Group durability / scale |
+| COR-11 | #44 | Implemented+Tested (partial) | Crash/padded/10MiB; 4 GiB transfer/recovery not verified |
+| COR-12–13 | #45–#46 | blocked/design | Licensing + independent review |
+| COR-14 | #47 | in_progress (not Complete) | Capability harness; no PQ media |
+| COR-15 | #48 | Implemented+Tested (partial) | HTTPS/WSS hybrid; stock client + prod Caddy open |
+| COR-16 | #49 | Benchmarked (partial) | App bench ≤10MiB; larger sizes open |
+| COR-17 | #50 | in_progress | Outbox persist growth; capacity pending |
+| COR-18–20 | #51–#53 | pending | Adversarial, packaging, final gate |
 
-## Exact next action
+## Priority A acceptance boundaries
 
-1. Land atomic XFTP progress / manifest / streaming-rebind / group-child auth branch → CI → merge.
-2. COR-11 download-side persistent resume + transfer-scale benches.
-3. COR-15 isolated PQ-capable Python TLS + actual hybrid handshake evidence.
-4. Owner: license file + AGPL decision (`docs/LICENSING_DECISION_PACKAGE.md`).
+- COR-00: every COR maps to source/evidence, a milestone issue and a visible gap or acceptance decision.
+- COR-01: invalid fields, types, lengths and ambiguous JSON fail closed; authenticated serialization is deterministic.
+- COR-02: both HTTP and WS reject disallowed sender/recipient suites; invalid identities cannot register or authorize delivery.
+- COR-03: eligible recipients can reopen queued ciphertext after the auth window; expired messages are rejected/purged according to the documented legacy policy.
+- COR-04: process restart must not lose accepted pending deliveries or make duplicates fresh; retry/ack must be idempotent and failures observable.
+- COR-05: only the current signer can authorize the scoped replacement; old sessions must lose authority, peers must explicitly re-pin, and interrupted operations must retain recoverable state.
 
-## Agent note
+## Next sequential engineering task
 
-Use unsandboxed `env -u GH_TOKEN gh …` when keyring credentials are valid. Avoid auto-closing keywords on research PRs for #45/#46.
+COR-11: verify a full 4 GiB attachment with interruption/restart, digest-checked recovery and resource accounting. No capacity or power-loss claim follows from small transfers or process-crash tests. Use only the primary workspace per `AGENTS.md`.

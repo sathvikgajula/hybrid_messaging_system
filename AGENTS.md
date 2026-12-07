@@ -40,22 +40,37 @@ Sensitive exploit details belong under gitignored `private/` (never commit). Pub
 - Do not declare “migration complete” while open COR issues (#33–#53) for mandatory gaps remain unmet.
 - Prefer implementation + evidence over additional roadmaps. Keep `docs/MIGRATION_STATUS.md` and `docs/REQUIREMENTS_TRACEABILITY.md` synchronized with checkout reality.
 
+## Development strategy (mandatory)
+
+Work sequentially in **one** primary project directory (`hybrid_messaging_system`):
+
+- One active Cursor agent for implementation.
+- One active engineering task at a time.
+- One authoritative `main` branch after verified integration.
+- **Do not** create additional git worktrees for parallel COR streams.
+- **Do not** launch autonomous parallel agents against separate checkouts.
+- **Do not** accumulate unmerged development branches.
+
+A short-lived branch inside the primary workspace may be used only for the normal PR/CI workflow. Integrate and delete it before starting the next implementation task.
+
 ## Corrective backlog
 
-GitHub milestone **Corrective PQ migration (COR)** (#33–#53). Priority: A correctness/security (COR-00–05) → B operational migration (COR-06–11) → C advanced PQ (COR-12–15) → D verification (COR-16–20). Continue autonomously through safely actionable work; record genuine blockers only.
+GitHub milestone **Corrective PQ migration (COR)** (#33–#53). Priority: A correctness/security (COR-00–05) → B operational migration (COR-06–11) → C advanced PQ (COR-12–15) → D verification (COR-16–20). Continue autonomously through safely actionable work; record genuine blockers only. Sequential execution does **not** waive verification.
 
 ## GitHub access
 
-If `gh auth status` fails in the parent sandbox, retry with `required_permissions: ["all"]` and `env -u GH_TOKEN` (inherited `GH_TOKEN` can override keyring). Continue local engineering if API access is temporarily unavailable; never fabricate issue/PR results.
+If sandboxed `gh auth status` fails, compare a command-specific approved local check with `env -u GH_TOKEN -u GITHUB_TOKEN gh api user --jq .login` and check `gh repo view` permissions. Do not expose tokens or infer invalid credentials from a sandbox denial. Continue local engineering if API access is temporarily unavailable; never fabricate issue/PR results.
 
 ## Execution loop
 
-1. Read this file and `docs/MIGRATION_STATUS.md`.
-2. Reconcile GitHub state when authenticated.
-3. Take the next dependency-ready COR / backlog item.
-4. Work on an isolated branch `pqc/cor-*` or `pqc/issue-<id>-slug`.
-5. Implement → test → document → commit → PR when possible → merge when authorized.
-6. Close issues only when acceptance criteria are evidenced; update status and continue.
+1. Read this file and `docs/MIGRATION_STATUS.md` (do not restart audits/roadmaps).
+2. Reconcile GitHub state when authenticated; if `gh` auth fails, continue local work.
+3. Take the next dependency-ready COR item only after prior verified work is integrated (or explicitly blocked).
+4. Acceptance-first: map states/transitions/failure boundaries before editing stateful paths.
+5. Implement → behavioral + crash/restart tests → full relevant suite (`.venv-pqc`) → commit → PR → merge when authorized.
+6. After merge: delete the short-lived branch locally and remotely; update issue status with evidence.
+7. Close issues only with integrated acceptance evidence on `main`. Never use closing keywords on incomplete work (#45/#46).
+8. Continue autonomously through dependency-ready work; genuine blockers (license/AGPL/review/deploy) stay explicit and must not stop unrelated sequential engineering.
 
 ## Baseline commit
 

@@ -35,11 +35,19 @@ def strict_json_loads(raw):
         out = {}
         for key, value in pairs:
             if key in out:
-                raise ValueError(f"duplicate field: {key}")
+                raise ValueError("duplicate field")
             out[key] = value
         return out
 
-    return json.loads(raw, object_pairs_hook=_no_dupes)
+    def _invalid_constant(_):
+        raise ValueError("invalid JSON numeric constant")
+
+    try:
+        return json.loads(raw, object_pairs_hook=_no_dupes, parse_constant=_invalid_constant)
+    except RecursionError as exc:
+        raise ValueError("JSON nesting too deep") from exc
+
+
 SCHEMES = ("rsa", "elgamal", "rabin")
 # Networked/operational messaging allowlist. ElGamal/Rabin remain available for
 # local educational demos and tests only (PQC-M01-03).
