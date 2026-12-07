@@ -2,6 +2,12 @@
 
 Authoritative persistent instructions for humans and AI agents working on this repository.
 
+## Active work: native V2
+
+Start at [V2 status and work packages](docs/v2/STATUS.md), [architecture](docs/v2/ARCHITECTURE.md), [threat model](docs/v2/THREAT_MODEL.md), [decisions](docs/v2/DECISIONS.md) and [traceability](docs/v2/TRACEABILITY.md). These govern new work under `native/`; the mission, roadmap and COR priorities below document V1. Preserve the Python regression baseline; do not restart V1 migration or implement V2 wire fallback. Python is not a V2 runtime dependency.
+
+Work sequentially in this checkout. Select the next dependency-ready V2 package, verify its exact candidate and merged main CI, and remove only its integrated branch. A primitive, synthetic harness, draft suite or green CI does not authorize messaging activation, public networking, deployment, licensing changes or live migration. Do not invent a session protocol when a review gate is blocked.
+
 ## Mission
 
 Migrate Sealed from classical asymmetric cryptography to finalized NIST post-quantum standards (ML-KEM / ML-DSA), while remediating verified classical weaknesses, preserving E2EE guarantees against an untrusted relay, and measuring performance honestly.
