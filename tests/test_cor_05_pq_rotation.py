@@ -309,6 +309,25 @@ class TestCor05PqRotation(unittest.TestCase):
         resp2 = self.client.post("/identity/rotate-pq", json=payload2)
         self.assertEqual(resp2.status_code, 400)
 
+    def test_rotation_version_requires_a_json_integer(self):
+        old, _ = _seed_pq("rotint")
+        version = database.get_identity_version("rotint")
+        body = pq_rotate.build_rotate_request(
+            "rotint", old, pq_rotate.mint_rotated_identity(old, "kem"),
+            scope="kem", expected_identity_version=version,
+        )
+        for value in (str(version), True, float(version)):
+            response = self.client.post("/identity/rotate-pq", json={
+                **body, "expected_identity_version": value,
+            })
+            self.assertEqual(response.status_code, 422)
+            self.assertEqual(database.get_identity_version("rotint"), version)
+
+    def test_validation_errors_do_not_echo_submitted_data(self):
+        response = self.client.post("/register", json={"invite": "test-only-marker"})
+        self.assertEqual(response.status_code, 422)
+        self.assertNotIn("test-only-marker", response.text)
+
     def test_strict_json_rejects_duplicate_fields(self):
         old, _ = _seed_pq("rotdupe")
         new = pq_rotate.mint_rotated_identity(old, "kem")

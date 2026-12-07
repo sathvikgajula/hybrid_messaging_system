@@ -91,6 +91,11 @@ class TestCorOfflineOpen(unittest.TestCase):
         with self.assertRaises(ValueError):
             pq_envelope.loads(raw)
 
+    def test_wire_json_numbers_must_follow_json_grammar(self):
+        for token in ("NaN", "Infinity", "-Infinity"):
+            with self.assertRaises(ValueError):
+                pq_envelope.loads('{"timestamp":' + token + '}')
+
     def test_open_at_retention_boundaries(self):
         alice = pq_identity.generate_pq_identity()
         bob = pq_identity.generate_pq_identity()

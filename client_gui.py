@@ -81,6 +81,32 @@ class _XftpPersistError(RuntimeError):
     """Relay accepted a chunk but local durable commit failed (recoverable)."""
 
 
+def _move_no_clobber(source, destination):
+    """Atomically publish a complete file only if the destination does not exist."""
+    if os.name == "nt":
+        os.rename(source, destination)  # On Windows this refuses an existing file.
+        return
+    # Native exclusive rename also works on volumes without hard links.
+    if sys.platform in ("darwin", "linux"):
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        paths = os.fsencode(source), os.fsencode(destination)
+        if sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+            result = libc.renamex_np(*paths, 0x4)  # RENAME_EXCL
+        elif sys.platform == "linux" and hasattr(libc, "renameat2"):
+            result = libc.renameat2(-100, paths[0], -100, paths[1], 1)  # AT_FDCWD, RENAME_NOREPLACE
+        else:
+            result = None
+        if result == 0:
+            return
+        if result is not None:
+            err = ctypes.get_errno()
+            if err not in (errno.ENOSYS, errno.ENOTSUP, errno.EINVAL):
+                raise OSError(err, os.strerror(err), destination)
+    os.link(source, destination)  # Atomic no-replace fallback; fail closed if unsupported.
+    os.unlink(source)
+
+
 def _sanitize_ice_servers(servers):
     if not isinstance(servers, list):
         return []
@@ -3570,13 +3596,8 @@ class Messenger:
     def _xftp_dl_publish_destination(self, partial, path, expected_size, expected_sha256):
         """Publish verified partial to destination without unsafe overwrite."""
         parent = os.path.dirname(path) or "."
-        if os.path.lexists(path):
-            if os.path.islink(path):
-                raise RuntimeError("Destination path is a symlink")
-            # Do not clobber an unexpected existing file — choose a unique path.
-            path = self._unique_path(parent, os.path.basename(path))
         try:
-            os.replace(partial, path)
+            _move_no_clobber(partial, path)
         except OSError as e:
             if getattr(e, "errno", None) != errno.EXDEV:
                 raise
@@ -3585,8 +3606,7 @@ class Messenger:
                 prefix=".sealed-final-", suffix=".tmp", dir=parent
             )
             try:
-                os.close(fd)
-                with open(partial, "rb") as src, open(tmp_dest, "wb") as dst:
+                with os.fdopen(fd, "wb") as dst, open(partial, "rb") as src:
                     while True:
                         block = src.read(1024 * 1024)
                         if not block:
@@ -3599,14 +3619,7 @@ class Messenger:
                     digest, expected_sha256
                 ):
                     raise RuntimeError("Cross-filesystem finalization digest mismatch")
-                try:
-                    os.chmod(tmp_dest, 0o600)
-                except OSError:
-                    pass
-                # No-clobber publish: exclusive create then replace into place.
-                if os.path.lexists(path):
-                    path = self._unique_path(parent, os.path.basename(path))
-                os.replace(tmp_dest, path)
+                _move_no_clobber(tmp_dest, path)
                 tmp_dest = None
                 try:
                     os.unlink(partial)
@@ -3618,10 +3631,7 @@ class Messenger:
                         os.unlink(tmp_dest)
                     except OSError:
                         pass
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
+        # Both the private partial and mkstemp copy are created owner-only.
         return path
 
     def list_pending_downloads(self):
@@ -3971,10 +3981,13 @@ class Messenger:
             try:
                 self._xftp_dl_persist()
             except Exception as e:
+                box[download_id] = rec
                 return {
                     "ok": False,
                     "error": f"Download complete but cleanup persist failed: {e}",
                     "code": "persist_failed",
+                    "download_id": download_id,
+                    "recoverable": True,
                     "path": path,
                 }
         except Exception as e:
@@ -4060,7 +4073,7 @@ class Messenger:
         base, ext = os.path.splitext(name)
         path = os.path.join(folder, name)
         n = 1
-        while os.path.exists(path):
+        while os.path.lexists(path):
             path = os.path.join(folder, f"{base} ({n}){ext}")
             n += 1
         return path

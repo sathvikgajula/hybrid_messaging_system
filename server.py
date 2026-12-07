@@ -66,9 +66,10 @@ async def _strict_json_object(request: Request) -> dict:
 
 def _model_from_strict(model_cls, body: dict):
     try:
-        return model_cls.model_validate(body)
+        return model_cls.model_validate(body, strict=True)
     except ValidationError as e:
-        raise HTTPException(status_code=422, detail=e.errors()) from e
+        # A missing-field error can otherwise reflect the entire request.
+        raise HTTPException(status_code=422, detail="Invalid request fields") from e
 
 
 def _canon_path(path):

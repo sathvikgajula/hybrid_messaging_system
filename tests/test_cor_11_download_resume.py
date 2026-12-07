@@ -1,5 +1,7 @@
 """COR-11: persistent XFTP download restart-resume."""
+import errno
 import os
+from pathlib import Path
 import sys
 import tempfile
 import threading
@@ -98,6 +100,29 @@ class TestXftpDownloadResume(unittest.TestCase):
             {"from": "dlbob", "text": "file", "xftp": offer}
         )
         return offer, blobs
+
+    def test_publication_never_replaces_an_existing_destination(self):
+        source = Path(self.tmp) / "complete.partial"
+        dest = Path(self.dest_dir) / "out.bin"
+        source.write_bytes(b"download")
+        dest.write_bytes(b"existing")
+        digest = SHA256.new(b"download").hexdigest()
+        move = client_gui._move_no_clobber
+        def cross_volume(src, dst):
+            if src == source:
+                raise OSError(errno.EXDEV, "different volume")
+            return move(src, dst)
+        for mover in (move, cross_volume):
+            with mock.patch.object(client_gui, "_move_no_clobber", side_effect=mover):
+                with self.assertRaises(FileExistsError):
+                    self.m._xftp_dl_publish_destination(source, dest, 8, digest)
+                self.assertEqual(dest.read_bytes(), b"existing")
+                self.assertEqual(source.read_bytes(), b"download")
+        dest.unlink()
+        with mock.patch.object(client_gui, "_move_no_clobber", side_effect=cross_volume):
+            self.m._xftp_dl_publish_destination(source, dest, 8, digest)
+        self.assertEqual(dest.read_bytes(), b"download")
+        self.assertFalse(source.exists())
 
     def test_interrupt_after_one_chunk_then_resume(self):
         payload = os.urandom(protocol.XFTP_CHUNK_SIZES[0] + 100)

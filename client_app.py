@@ -206,6 +206,8 @@ def send_msg_flow():
                     return
             else:
                 return
+        else:
+            return
     message = input("Message: ")
     env, err = pq_client.seal_message(
         message,
