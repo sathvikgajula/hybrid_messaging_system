@@ -82,6 +82,13 @@ An ADR / experimental harness / green CI / closed issue alone is **not** Complet
 - COR-04: process restart must not lose accepted pending deliveries or make duplicates fresh; retry/ack must be idempotent and failures observable.
 - COR-05: only the current signer can authorize the scoped replacement; old sessions must lose authority, peers must explicitly re-pin, and interrupted operations must retain recoverable state.
 
-## Next sequential engineering task
+## Native V2 work and V1 baseline
+
+The [C++23 native provider check](../native/README.md) is a separate development
+target. Its test fixture checks primitive interoperability against synthetic
+Python baseline data. It does not implement V2 messaging or change any V1
+acceptance decision above. V2 has no wire fallback to the Python application.
+
+## Outstanding V1 transfer acceptance
 
 COR-11: verify a full 4 GiB attachment with interruption/restart, digest-checked recovery and resource accounting. No capacity or power-loss claim follows from small transfers or process-crash tests. Use only the primary workspace per `AGENTS.md`.
