@@ -103,8 +103,9 @@ jobs:
       if: runner.os == 'Linux'
       run: |
         CXX=clang++ cmake -S native -B build/san -DCMAKE_BUILD_TYPE=Debug \
-          -DSEALED_TEST_PYTHON=OFF -DOPENSSL_USE_STATIC_LIBS=TRUE \
+          -DSEALED_TEST_PYTHON=OFF -DSEALED_FUZZ_FRAMING=ON -DOPENSSL_USE_STATIC_LIBS=TRUE \
           "-DOPENSSL_INCLUDE_DIR=$PWD/build/provider/include" "-DOPENSSL_CRYPTO_LIBRARY=$PWD/build/provider/lib/libcrypto.a" \
           '-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer'
         cmake --build build/san --parallel 3
         ctest --test-dir build/san --output-on-failure --no-tests=error
+        build/san/sealed-framing-fuzz -runs=50000 -max_len=8192 -seed=9420

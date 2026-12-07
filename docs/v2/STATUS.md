@@ -20,6 +20,12 @@ V2-01 integrated in [PR 84](https://github.com/sathvikgajula/hybrid_messaging_sy
 
 [Raw 200 persistence timings](../../native/bench/v2-02-warm.csv): Apple M1, macOS 15.5, Apple Clang 17 Release, SQLCipher Community 4.21.0 + OpenSSL 3.6.2; Python 3.12.0 V1 baseline. Warm appends with 1000–1099 existing synthetic 2 KiB outbox entries; nearest-rank p50/p95/p99 native **0.191/0.265/0.277 ms**, V1 whole-keyfile save **34.890/41.522/55.389 ms**. Native times include state+outbox commit; V1 times include serialization of its different JSON representation. Not a transport, power-loss, or user-facing latency benchmark.
 
+V2-02 integrated in [PR 85](https://github.com/sathvikgajula/hybrid_messaging_system/pull/85), main `75c73ce81f68cf6f082bf19525179cf908d6887e` ([candidate](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/47789537110), [main](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/47790832909)). Vault exercised on macOS and Linux; Windows checks cover primitives only.
+
+## Local framing evidence
+
+[Bounded codec, CBOR subset and simulator](../../native/FRAMING.md): local combined Release CTest passed all eight targets. LLVM 22.1.5 libFuzzer/ASan/UBSan on arm64 macOS ran 100,000 units (`-max_len=8192 -seed=9420`), exit 0. This host's Apple Command Line Tools omit libFuzzer; the installed Homebrew LLVM build required `-DCMAKE_EXE_LINKER_FLAGS=-Wl,-ld_classic` with the installed Apple linker. No external traffic or protocol identifiers. Framing does not authenticate, suppress replay or establish a session.
+
 ## Sequential work packages
 
 The rows define acceptance, not achievements. See evidence above and each linked issue for integration and CI. Dependencies govern integration/activation; independent feasibility work may proceed when a release gate is blocked.
