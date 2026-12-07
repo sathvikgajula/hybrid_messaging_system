@@ -1,17 +1,17 @@
 #pragma once
 
-// Development-only opaque mailbox/relay harness. Explicit synthetic node
-// identities and expiring capabilities — not anonymous admission or a mixnet.
+// Development-only opaque mailbox harness. Explicit synthetic node identities
+// and resource-scoped expiring capabilities — not anonymous admission.
 
 #include "sealed/crypto.hpp"
 
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <vector>
 
 namespace sealed::mailbox {
 
@@ -20,6 +20,7 @@ using crypto::Bytes;
 using crypto::View;
 using NodeId = std::array<Byte, 32>;
 using CapToken = std::array<Byte, 32>;
+using ResourceId = std::array<Byte, 16>;  // mailbox namespace / object binding
 using ObjectId = std::array<Byte, 16>;
 using Digest = std::array<Byte, 32>;
 
@@ -27,6 +28,7 @@ enum class Scope : std::uint8_t {
   put = 1,
   get = 2,
   remove = 4,
+  receipt = 8,
 };
 
 struct Limits {
@@ -38,16 +40,18 @@ struct Limits {
 struct Capability {
   CapToken token{};
   NodeId issuer{};
+  ResourceId resource{};  // authorized object namespace (exact object id)
   std::uint8_t scopes = 0;
-  std::uint64_t expires_at = 0;  // virtual clock; exclusive upper bound
+  std::uint64_t expires_at = 0;
   std::uint64_t byte_budget = 0;
   std::uint32_t put_budget = 0;
   std::uint32_t get_budget = 0;
 };
 
+// Durable receipt never contains the bearer token.
 struct Receipt {
   ObjectId object{};
-  CapToken capability{};
+  Digest capability_commitment{};  // SHA-256(token)
   Digest wire_digest{};
   std::uint64_t size = 0;
   std::uint64_t accepted_at = 0;
@@ -61,7 +65,6 @@ struct OperatorView {
   std::uint32_t gets_served = 0;
   std::uint32_t rejects = 0;
   std::uint32_t retries = 0;
-  // No plaintext, capability secrets, or object contents.
 };
 
 class Denied : public std::runtime_error {
@@ -69,7 +72,6 @@ public:
   using std::runtime_error::runtime_error;
 };
 
-// One independently provisioned mailbox operator. Durable under `root`.
 class Node {
 public:
   static Node provision(const std::filesystem::path& root, NodeId id, Limits limits = {});
@@ -81,16 +83,14 @@ public:
   const NodeId& id() const noexcept;
   void set_clock(std::uint64_t now) noexcept;
 
-  Capability issue(std::uint8_t scopes, std::uint64_t ttl, std::uint64_t byte_budget,
-                   std::uint32_t put_budget, std::uint32_t get_budget);
+  // resource binds the capability to exactly one object id.
+  Capability issue(ResourceId resource, std::uint8_t scopes, std::uint64_t ttl,
+                   std::uint64_t byte_budget, std::uint32_t put_budget, std::uint32_t get_budget);
 
-  // Persist exact wire bytes before returning a receipt. Identical retry is
-  // idempotent and counted; conflicting bytes for the same object are denied.
   Receipt put(const Capability& cap, const ObjectId& object, View wire);
   Bytes get(const Capability& cap, const ObjectId& object);
   void remove(const Capability& cap, const ObjectId& object);
-
-  std::optional<Receipt> receipt(const ObjectId& object) const;
+  std::optional<Receipt> receipt(const Capability& cap, const ObjectId& object);
   OperatorView visibility() const;
 
 private:

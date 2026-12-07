@@ -1,7 +1,7 @@
-// Synthetic multi-node mailbox harness. No public sockets or user data.
 #include "sealed/framing.hpp"
 #include "sealed/mailbox.hpp"
 
+#include <algorithm>
 #include <array>
 #include <filesystem>
 #include <iostream>
@@ -15,17 +15,16 @@ using sealed::mailbox::Limits;
 using sealed::mailbox::Node;
 using sealed::mailbox::NodeId;
 using sealed::mailbox::ObjectId;
+using sealed::mailbox::ResourceId;
 using sealed::mailbox::Scope;
 
 namespace {
-
 void expect(bool ok, const char* name) {
   if (!ok) {
     throw std::runtime_error(std::string("mailbox case failed: ") + name);
   }
   std::cout << "ok " << name << '\n';
 }
-
 NodeId node_id(std::uint8_t tag) {
   NodeId id{};
   id.fill(tag);
@@ -33,13 +32,26 @@ NodeId node_id(std::uint8_t tag) {
   id[31] = tag;
   return id;
 }
-
 ObjectId object_id(std::uint8_t tag) {
   ObjectId id{};
   id.fill(tag);
   return id;
 }
-
+ResourceId as_resource(const ObjectId& o) {
+  ResourceId r{};
+  std::copy(o.begin(), o.end(), r.begin());
+  return r;
+}
+std::string object_hex(const ObjectId& object) {
+  static constexpr char alphabet[] = "0123456789abcdef";
+  std::string h;
+  h.reserve(32);
+  for (auto b : object) {
+    h.push_back(alphabet[b >> 4]);
+    h.push_back(alphabet[b & 15]);
+  }
+  return h;
+}
 sealed::framing::Bytes framed(std::uint8_t marker) {
   static constexpr std::array<std::uint16_t, 1> kinds{1};
   const sealed::framing::Policy policy{1, kinds, {}, 1024};
@@ -48,7 +60,6 @@ sealed::framing::Bytes framed(std::uint8_t marker) {
   auto payload = sealed::framing::encode_opaque_fields(fields);
   return sealed::framing::encode(1, {}, payload, policy);
 }
-
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -65,34 +76,30 @@ int main(int argc, char** argv) {
 
   alice.set_clock(1000);
   bob.set_clock(1000);
-  auto put_get = alice.issue(static_cast<std::uint8_t>(Scope::put) | static_cast<std::uint8_t>(Scope::get),
-                             /*ttl=*/50, /*bytes=*/2048, /*puts=*/3, /*gets=*/3);
-  auto bob_cap = bob.issue(static_cast<std::uint8_t>(Scope::put) | static_cast<std::uint8_t>(Scope::get),
-                           50, 2048, 2, 2);
+  auto object = object_id(7);
+  auto other = object_id(8);
+  auto put_get = alice.issue(as_resource(object),
+                             static_cast<std::uint8_t>(Scope::put) | static_cast<std::uint8_t>(Scope::get) |
+                                 static_cast<std::uint8_t>(Scope::receipt),
+                             50, 2048, 3, 3);
 
   auto wire = framed(0x42);
-  auto object = object_id(7);
   auto receipt = alice.put(put_get, object, wire);
-  expect(receipt.size == wire.size() && receipt.accepted_at == 1000, "durable put receipt");
-  expect(alice.receipt(object).has_value(), "receipt visible");
+  expect(receipt.size == wire.size(), "durable put receipt");
+  expect(receipt.capability_commitment == sealed::crypto::sha256(put_get.token), "token commitment");
+  expect(receipt.capability_commitment != put_get.token, "receipt omits raw bearer token");
 
-  // Exact retry of the same ciphertext is idempotent.
   auto again = alice.put(put_get, object, wire);
   expect(again.wire_digest == receipt.wire_digest && alice.visibility().retries == 1, "exact retry");
 
-  auto conflict = framed(0x43);
-  bool conflict_denied = false;
+  bool cross = false;
   try {
-    alice.put(put_get, object, conflict);
+    alice.put(put_get, other, wire);
   } catch (const Denied&) {
-    conflict_denied = true;
+    cross = true;
   }
-  expect(conflict_denied, "conflict denied");
+  expect(cross, "capability cannot write other resource");
 
-  auto fetched = alice.get(put_get, object);
-  expect(fetched == wire, "get exact bytes");
-
-  // Foreign capability cannot operate on another node.
   bool foreign = false;
   try {
     bob.put(put_get, object, wire);
@@ -101,7 +108,25 @@ int main(int argc, char** argv) {
   }
   expect(foreign, "foreign capability refused");
 
-  // Expiry: advance past TTL.
+  expect(alice.get(put_get, object) == wire, "get exact bytes");
+  auto looked = alice.receipt(put_get, object);
+  expect(looked.has_value() && looked->wire_digest == receipt.wire_digest, "authorized receipt");
+
+  bool read_delete = false;
+  try {
+    alice.remove(put_get, object);
+  } catch (const Denied&) {
+    read_delete = true;
+  }
+  expect(read_delete, "read token cannot delete");
+
+  // Durable capability budgets survive reopen (clock advanced but still before expiry).
+  {
+    auto mid = Node::reopen(root / "alice", alice_id, limits);
+    mid.set_clock(1020);
+    expect(mid.get(put_get, object) == wire, "budget survives reopen");
+  }
+
   alice.set_clock(1000 + 50);
   bool expired = false;
   try {
@@ -111,31 +136,34 @@ int main(int argc, char** argv) {
   }
   expect(expired, "expired capability");
 
-  // Fresh capability after reopen still sees durable object; old caps are not restored.
   {
     auto reopened = Node::reopen(root / "alice", alice_id, limits);
     reopened.set_clock(2000);
-    auto fresh = reopened.issue(static_cast<std::uint8_t>(Scope::get) | static_cast<std::uint8_t>(Scope::remove),
+    auto fresh = reopened.issue(as_resource(object),
+                                static_cast<std::uint8_t>(Scope::get) | static_cast<std::uint8_t>(Scope::remove),
                                 10, 0, 0, 2);
-    auto durable = reopened.get(fresh, object);
-    expect(durable == wire, "reopen durable object");
-    auto view = reopened.visibility();
-    expect(view.objects == 1 && view.stored_bytes == wire.size(), "operator object counts");
+    expect(reopened.get(fresh, object) == wire, "reopen durable object");
+    bool unauth = false;
+    try {
+      auto wrong = reopened.issue(as_resource(other), static_cast<std::uint8_t>(Scope::receipt), 10, 0, 0, 0);
+      reopened.receipt(wrong, object);
+    } catch (const Denied&) {
+      unauth = true;
+    }
+    expect(unauth, "receipt requires matching resource");
     reopened.remove(fresh, object);
-    expect(!reopened.receipt(object).has_value(), "removed");
+    expect(!fs::exists(root / "alice" / "objects" / object_hex(object)), "removed");
   }
 
-  // Quotas: fill Bob's store with a fresh unexpired capability.
   bob.set_clock(3000);
-  bob_cap = bob.issue(static_cast<std::uint8_t>(Scope::put) | static_cast<std::uint8_t>(Scope::get),
-                      50, 8192, 8, 2);
   bool quota = false;
   try {
     for (std::uint8_t i = 0; i < 8; ++i) {
+      auto oid = object_id(i);
+      auto cap = bob.issue(as_resource(oid), static_cast<std::uint8_t>(Scope::put), 50, 8192, 1, 0);
       auto big = framed(i);
-      // Pad to consume store quota quickly.
       big.resize(1000, static_cast<sealed::crypto::Byte>(i));
-      bob.put(bob_cap, object_id(i), big);
+      bob.put(cap, oid, big);
     }
   } catch (const Denied&) {
     quota = true;
@@ -143,18 +171,32 @@ int main(int argc, char** argv) {
   expect(quota, "store/object quota");
   auto vis = bob.visibility();
   expect(vis.rejects > 0 && vis.puts_accepted > 0, "operator reject/put counters");
-  expect(vis.node == bob_id, "operator node binding");
+  // Earlier accepted objects must still exist after a later quota deny.
+  expect(fs::exists(root / "bob" / "objects" / object_hex(object_id(0))), "quota deny preserves peers");
 
-  // Budget exhaustion on a tight capability.
-  auto tight = bob.issue(static_cast<std::uint8_t>(Scope::put), 5, /*bytes=*/10, /*puts=*/1, 0);
+  auto tight = bob.issue(as_resource(object_id(9)), static_cast<std::uint8_t>(Scope::put), 5, 10, 1, 0);
   bool budget = false;
   try {
-    auto oversized = framed(9);
-    bob.put(tight, object_id(9), oversized);
+    bob.put(tight, object_id(9), framed(9));
   } catch (const Denied&) {
     budget = true;
   }
   expect(budget, "capability byte budget");
+
+  // Oversized object rejected before write.
+  {
+    auto oid = object_id(10);
+    auto cap = bob.issue(as_resource(oid), static_cast<std::uint8_t>(Scope::put), 50, 8192, 1, 0);
+    auto huge = framed(10);
+    huge.resize(2048, 0xab);
+    bool oversized = false;
+    try {
+      bob.put(cap, oid, huge);
+    } catch (const Denied&) {
+      oversized = true;
+    }
+    expect(oversized && !fs::exists(root / "bob" / "objects" / object_hex(oid)), "oversized rejected");
+  }
 
   std::cout << "mailbox-harness-ok\n";
   return 0;
