@@ -54,7 +54,11 @@ Direct-session feasibility integrated in [PR 88](https://github.com/sathvikgajul
 
 ## Shared client core evidence
 
-[Client core notes](../../native/CLIENT.md). `sealed-client` application service shared by `sealed-cli` and optional Qt 6 `sealed-desktop` (`SEALED_DESKTOP`). Local account/device identifiers, development file key markers, contact trust markers, opaque vault outbox/inbox, honest protocol availability (direct/group unavailable). `shared-client-core` CTest; no fabricated sessions or network sends. Offline history import with fresh trust/sessions and full CLI/desktop parity acceptance remain open. Keep [V2-10](https://github.com/sathvikgajula/hybrid_messaging_system/issues/78) open.
+[Client core notes](../../native/CLIENT.md). Integrated in [PR 94](https://github.com/sathvikgajula/hybrid_messaging_system/pull/94), candidate `88d0eadcc1dfd00352309709269d55dd32b7cb26`, main `46dfcf63209e410b7d8030da1f08598e9413f42c` ([candidate CI](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/47815803089)). `sealed-client` application service shared by `sealed-cli` and optional Qt 6 `sealed-desktop` (`SEALED_DESKTOP`). Local account/device identifiers, development file key markers, contact trust markers, opaque vault outbox/inbox, honest protocol availability (direct/group unavailable). `shared-client-core` CTest; no fabricated sessions or network sends. Offline history import with fresh trust/sessions and full CLI/desktop parity acceptance remain open. Keep [V2-10](https://github.com/sathvikgajula/hybrid_messaging_system/issues/78) open.
+
+## Platform vault evidence
+
+[Platform notes](../../native/PLATFORM.md). `sealed-platform`: Argon2id passphrase wrap of vault keys, lock session with cleansed memory, history-only backup gate refusing active DB paths, opaque wakeup tokens. Optional macOS Keychain wrapping when available. `platform-vaults` CTest. Mobile Swift/Kotlin shells and device battery measurements remain open. Keep [V2-11](https://github.com/sathvikgajula/hybrid_messaging_system/issues/79) open.
 
 ## Sequential work packages
 
