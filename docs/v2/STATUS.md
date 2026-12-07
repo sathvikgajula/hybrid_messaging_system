@@ -1,6 +1,6 @@
 # Sealed V2 implementation status
 
-[Architecture](ARCHITECTURE.md) · [Threat model](THREAT_MODEL.md) · [Decision and activation gates](DECISIONS.md) · [COR evidence and successors](TRACEABILITY.md) · [Transport gate](TRANSPORT_GATE.md) · [Mailbox harness](MAILBOX_HARNESS.md) · [Files gate](FILES_GATE.md) · [V2 milestone](https://github.com/sathvikgajula/hybrid_messaging_system/milestone/18)
+[Architecture](ARCHITECTURE.md) · [Threat model](THREAT_MODEL.md) · [Decision and activation gates](DECISIONS.md) · [COR evidence and successors](TRACEABILITY.md) · [Transport gate](TRANSPORT_GATE.md) · [Mailbox harness](MAILBOX_HARNESS.md) · [Files gate](FILES_GATE.md) · [Media gate](MEDIA_GATE.md) · [V2 milestone](https://github.com/sathvikgajula/hybrid_messaging_system/milestone/18)
 
 V1 remains a separate regression baseline. Its consolidation [PR 66](https://github.com/sathvikgajula/hybrid_messaging_system/pull/66) reached `95e3573c798feac2c1fb208c34211853d56540bc` (300 tests plus six subtests previously reported). No V2 fallback, online importer or active session migration.
 
@@ -58,7 +58,13 @@ Direct-session feasibility integrated in [PR 88](https://github.com/sathvikgajul
 
 ## Platform vault evidence
 
-[Platform notes](../../native/PLATFORM.md). `sealed-platform`: Argon2id passphrase wrap of vault keys, lock session with cleansed memory, history-only backup gate refusing active DB paths, opaque wakeup tokens. Optional macOS Keychain wrapping when available. `platform-vaults` CTest. Mobile Swift/Kotlin shells and device battery measurements remain open. Keep [V2-11](https://github.com/sathvikgajula/hybrid_messaging_system/issues/79) open.
+[Platform notes](../../native/PLATFORM.md). Integrated in [PR 95](https://github.com/sathvikgajula/hybrid_messaging_system/pull/95), main `914f4dea90a811d3d01e3002281be6d327999a3b`. `sealed-platform`: Argon2id passphrase wrap of vault keys, lock session with cleansed memory, history-only backup gate refusing active DB paths, opaque wakeup tokens. Optional macOS Keychain wrapping when available. `platform-vaults` CTest. Mobile Swift/Kotlin shells and device battery measurements remain open. Keep [V2-11](https://github.com/sathvikgajula/hybrid_messaging_system/issues/79) open (reopened after PR auto-close from negated closing keywords).
+
+## Media research evidence
+
+[V2-12 gate notes](MEDIA_GATE.md). Research harness for RFC 9605 `AES_256_GCM_SHA512_128`: HKDF-SHA512 key/salt derivation, compact headers, persist-before-use CTR, receiver replay window, sender ratchet, synthetic opaque SFU forwarder. `research-media-sframe` CTest. cisco/sframe (BSD-2-Clause) is the preferred maintained pin candidate; not yet FetchContent-integrated. No PQ session/MLS-derived keys, codecs, or multi-party call matrix. Keep [V2-12](https://github.com/sathvikgajula/hybrid_messaging_system/issues/80) and [COR-47](https://github.com/sathvikgajula/hybrid_messaging_system/issues/47) open.
+
+**Issue hygiene.** PRs #93–#95 used `Do not close #N` in test plans; GitHub still treated `#N` as a closing keyword and closed #75/#78/#79. Those issues were reopened. Future PR text must avoid closing keywords unless acceptance is complete (prefer `Related issue: #N. Acceptance remains outstanding.`).
 
 ## Sequential work packages
 
