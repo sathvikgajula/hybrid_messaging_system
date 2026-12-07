@@ -1,6 +1,6 @@
 # Sealed V2 implementation status
 
-[Architecture](ARCHITECTURE.md) · [Threat model](THREAT_MODEL.md) · [Decision and activation gates](DECISIONS.md) · [COR evidence and successors](TRACEABILITY.md) · [V2 milestone](https://github.com/sathvikgajula/hybrid_messaging_system/milestone/18)
+[Architecture](ARCHITECTURE.md) · [Threat model](THREAT_MODEL.md) · [Decision and activation gates](DECISIONS.md) · [COR evidence and successors](TRACEABILITY.md) · [Transport gate](TRANSPORT_GATE.md) · [V2 milestone](https://github.com/sathvikgajula/hybrid_messaging_system/milestone/18)
 
 V1 remains a separate regression baseline. Its consolidation [PR 66](https://github.com/sathvikgajula/hybrid_messaging_system/pull/66) reached `95e3573c798feac2c1fb208c34211853d56540bc` (300 tests plus six subtests previously reported). No V2 fallback, online importer or active session migration.
 
@@ -39,6 +39,10 @@ Identity feasibility integrated in [PR 87](https://github.com/sathvikgajula/hybr
 Direct-session feasibility integrated in [PR 88](https://github.com/sathvikgajula/hybrid_messaging_system/pull/88), main `13f4eabb3f9aa7d72a78a5d7341a832aa50cc875` ([candidate](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/47795386075), [main](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/47795793310)).
 
 **Gate G remains open.** [Exact draft-suite OpenMLS evidence](GROUP_GATE.md). Synthetic two-device tests pass for Welcome, application delivery, tampering, replay, removal, new-epoch exclusion and rejection of cross-fork application data. Identifying divergent epochs is not repair. No operational group connector or new Sealed membership credential.
+
+## Pure-PQ transport evidence
+
+[V2-07 gate notes](TRANSPORT_GATE.md): `sealed-transport` plus `pure-pq-transport` CTest configure OpenSSL TLS 1.3 with exact `MLKEM768` and `mldsa65`, ALPN `h2`, pinned ML-DSA-65 CA, tickets/0-RTT off. Memory-BIO handshake records negotiated group and peer signature type; classical/hybrid group clients fail; trust-anchor rotation rejects the previous CA; early-data writes fail. OpenSSL QUIC method contexts take the same constraints; a completed loopback HTTP/3 handshake is still outstanding. No public listener or messaging activation. Keep [V2-07](https://github.com/sathvikgajula/hybrid_messaging_system/issues/75) and [COR-48](https://github.com/sathvikgajula/hybrid_messaging_system/issues/48) open.
 
 ## Sequential work packages
 

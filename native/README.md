@@ -5,7 +5,12 @@ can its configured OpenSSL provider supply ML-KEM-768, ML-DSA-65, AES-256-GCM
 and HKDF with SHA-384? It returns nonzero if any lookup fails. It needs no
 Python, opens no sockets, and does not read Sealed identities or application
 state. OpenSSL is being exercised here as a native provider, not selected as a
-session protocol or a transport.
+session protocol.
+
+`sealed-transport` configures fail-closed pure-PQ TLS 1.3 contexts (MLKEM768 +
+mldsa65, 0-RTT off, pinned ML-DSA trust). The `pure-pq-transport` CTest uses
+memory BIOs only; see [`docs/v2/TRANSPORT_GATE.md`](../docs/v2/TRANSPORT_GATE.md).
+It is not a public listener or messaging transport.
 
 `sealed-crypto` is a reusable local primitive library (`sealed/crypto.hpp`).
 KEM and signing keys have separate private/public handle types. It accepts raw
