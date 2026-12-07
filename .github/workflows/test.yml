@@ -92,6 +92,11 @@ jobs:
         python -m pip install --only-binary=:all: --require-hashes -r native/tests/oracle-requirements.txt
         lib=libcrypto.a
         vault=("-DSEALED_SQLCIPHER_DIR=$PWD/build/vault-dep")
+        if [[ "$RUNNER_OS" == Linux ]]; then
+          rustup toolchain install 1.96.1 --profile minimal
+          export RUSTUP_TOOLCHAIN=1.96.1
+          vault+=("-DSEALED_RESEARCH_MLS=ON")
+        fi
         if [[ "$RUNNER_OS" == Windows ]]; then lib=libcrypto.lib; vault=(); fi
         prefix="$(python -c 'from pathlib import Path; print(Path("build/provider").resolve().as_posix())')"
         cmake -S native -B build/native -DCMAKE_BUILD_TYPE=Release -DOPENSSL_USE_STATIC_LIBS=TRUE \

@@ -36,6 +36,10 @@ Identity feasibility integrated in [PR 87](https://github.com/sathvikgajula/hybr
 
 **Gate D remains blocked.** [Candidate evidence and activation requirements](DIRECT_GATE.md). Distinct synthetic one-time slot claims are tested at transactional crash boundaries. No evaluated implementation supplies the complete reviewed deniable asynchronous pure-PQ AKE plus FS/PCS session. No ordinary message signing, fallback or new composition.
 
+Direct-session feasibility integrated in [PR 88](https://github.com/sathvikgajula/hybrid_messaging_system/pull/88), main `13f4eabb3f9aa7d72a78a5d7341a832aa50cc875` ([candidate](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/47795386075), [main](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/47795793310)).
+
+**Gate G remains open.** [Exact draft-suite OpenMLS evidence](GROUP_GATE.md). Synthetic two-device tests pass for Welcome, application delivery, tampering, replay, removal, new-epoch exclusion and rejection of cross-fork application data. Identifying divergent epochs is not repair. No operational group connector or new Sealed membership credential.
+
 ## Sequential work packages
 
 The rows define acceptance, not achievements. See evidence above and each linked issue for integration and CI. Dependencies govern integration/activation; independent feasibility work may proceed when a release gate is blocked.
