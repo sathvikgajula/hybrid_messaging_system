@@ -1,5 +1,8 @@
 // Isolated pure-PQ TLS 1.3 evidence for V2-07. Loopback BIO only; no public bind.
 #include "sealed/transport.hpp"
+#if defined(SEALED_HAVE_NGHTTP2)
+#include "sealed/http2.hpp"
+#endif
 
 #include <openssl/bio.h>
 #include <openssl/err.h>
@@ -274,11 +277,30 @@ int main() {
                                                   .alpn = http2_alpn});
   expect(handshake(loose_client.get(), wrong_server.get()), "CA-only accepts sibling node");
 
-  // Authenticated application bytes over the negotiated TLS session (not HTTP/2 framing).
+  // Authenticated application bytes over the negotiated TLS session (baseline).
   std::string reply;
   expect(app_exchange(client.get(), server.get(), "SEALED-V2-07-REQ", &reply),
          "tls application exchange");
   expect(reply == "ACK:SEALED-V2-07-REQ", "application response");
+
+#if defined(SEALED_HAVE_NGHTTP2)
+  // Real HTTP/2 POST/response framing (nghttp2) over the same pure-PQ TLS Memory-BIO path.
+  {
+    auto pair = open_pair(client.get(), server.get());
+    expect(drive_handshake(pair.client, pair.server), "http2 handshake");
+    sealed::transport::Negotiated h2got = inspect(pair.client, client.get());
+    expect(acceptable(h2got, "h2"), "http2 policy");
+    sealed::http2::ExchangeResult h2;
+    expect(sealed::http2::post_exchange(pair.client, pair.server, "/sealed", "SEALED-V2-07-H2", &h2),
+           "http2 post exchange");
+    expect(h2.status == "200" && h2.body == "ACK:SEALED-V2-07-H2", "http2 response");
+    expect(h2.client_bytes_written > 0 && h2.server_bytes_written > 0, "http2 framed bytes");
+    SSL_free(pair.client);
+    SSL_free(pair.server);
+  }
+#else
+  std::cout << "skip http2 post exchange (libnghttp2 not linked)\n";
+#endif
 
   // 0-RTT write must fail when max_early_data is zero.
   {

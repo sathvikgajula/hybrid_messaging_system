@@ -8,7 +8,7 @@ Checklist for independently executable verification. Items marked **done** have 
 | Vault crash/reopen | done | V2-02 |
 | Framing fuzz (local) | done | V2-03 |
 | ASan/UBSan native (Linux CI) | done | workflow sanitizer job |
-| Pure-PQ TLS policy tests | partial | tickets/SPKI/app bytes; H2/H3 libraries outstanding |
+| Pure-PQ TLS policy tests | partial | tickets/SPKI/app bytes + nghttp2 H2 loopback; H3 outstanding |
 | Controlled multi-node directory | done | V2-13 harness |
 | SFrame primitive tests | partial | research only |
 | SBOM generation | in progress | `native/tools/sbom_stub.py` |

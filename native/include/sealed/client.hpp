@@ -45,7 +45,8 @@ struct ProtocolStatus {
   Availability platform = Availability::development_only;
   std::string direct_reason = "gate D blocked: no reviewed pure-PQ asynchronous AKE";
   std::string group_reason = "gate G open: research OpenMLS harness only";
-  std::string transport_reason = "pure-PQ TLS context factory; H2/H3 app framing outstanding";
+  std::string transport_reason =
+      "pure-PQ TLS + optional nghttp2 H2 loopback; H3 app framing outstanding";
   std::string mailbox_reason = "development harness; not permissionless admission";
   std::string files_reason = "Tink streaming AEAD not pinned; research profile only";
   std::string media_reason = "SFrame research harness; no PQ session-derived call keys";

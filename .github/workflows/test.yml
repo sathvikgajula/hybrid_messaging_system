@@ -87,6 +87,15 @@ jobs:
         curl --fail --location --retry 2 -o build/sqlcipher-4.21.0.tgz \
           https://api.github.com/repos/sqlcipher/sqlcipher/tarball/367f8d64f4252a7c1dd478a56ebe4b31c66b1867
         python native/tools/sqlcipher_amalgamation.py build/sqlcipher-4.21.0.tgz build/vault-dep
+    - name: Install libnghttp2 for HTTP/2 loopback (POSIX)
+      if: runner.os != 'Windows'
+      run: |
+        if [[ "$RUNNER_OS" == Linux ]]; then
+          sudo apt-get update
+          sudo apt-get install -y libnghttp2-dev pkg-config
+        elif [[ "$RUNNER_OS" == macOS ]]; then
+          brew list nghttp2 >/dev/null 2>&1 || brew install nghttp2
+        fi
     - name: Configure pinned library, build, and run all native tests
       shell: bash
       run: |
