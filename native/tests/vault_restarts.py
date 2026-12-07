@@ -134,6 +134,27 @@ class VaultRestarts(unittest.TestCase):
         race("finish", [0,0,0])
         self.status("1,1,1,1,0,1")
 
+    def test_one_time_slot_restart_and_distinct_claims(self):
+        # A crash before commit does not burn the slot. Once A's handoff is
+        # durable, B cannot consume it, even with queue capacity available.
+        self.run_op("claim-b", 71, "incoming-before-handoff")
+        self.run_op("claim-a", 71, "handoff-durable")
+        self.run_op("claim-b", 1)
+        self.run_op("claim-a")
+        self.run_op("finish")
+        self.run_op("claim-b", 1)
+        self.status("0,1,0,0,0,1")
+        race_root = self.root / "race"
+        self.run_op("init", root=race_root)
+        actions = ["claim-a","claim-b"]
+        procs = [subprocess.Popen([FIXTURE, action, race_root], stderr=subprocess.PIPE) for action in actions]
+        for p in procs:
+            p.communicate(timeout=15)
+        results = [p.returncode for p in procs]
+        self.assertEqual(sorted(results), [0,1])
+        for action, code in zip(actions, results):
+            self.run_op(action, code, root=race_root)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
