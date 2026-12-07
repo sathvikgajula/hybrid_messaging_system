@@ -80,15 +80,22 @@ jobs:
         mkdir ..\provider\lib
         xcopy /E /I /Q include\openssl ..\provider\include\openssl || exit /b 1
         copy libcrypto.lib ..\provider\lib\libcrypto.lib || exit /b 1
+    - name: Generate the pinned SQLCipher Community amalgamation (POSIX vault)
+      if: runner.os != 'Windows'
+      run: |
+        curl --fail --location --retry 2 -o build/sqlcipher-4.21.0.tgz \
+          https://api.github.com/repos/sqlcipher/sqlcipher/tarball/367f8d64f4252a7c1dd478a56ebe4b31c66b1867
+        python native/tools/sqlcipher_amalgamation.py build/sqlcipher-4.21.0.tgz build/vault-dep
     - name: Configure pinned library, build, and run all native tests
       shell: bash
       run: |
         python -m pip install --only-binary=:all: --require-hashes -r native/tests/oracle-requirements.txt
         lib=libcrypto.a
-        if [[ "$RUNNER_OS" == Windows ]]; then lib=libcrypto.lib; fi
+        vault=("-DSEALED_SQLCIPHER_DIR=$PWD/build/vault-dep")
+        if [[ "$RUNNER_OS" == Windows ]]; then lib=libcrypto.lib; vault=(); fi
         prefix="$(python -c 'from pathlib import Path; print(Path("build/provider").resolve().as_posix())')"
         cmake -S native -B build/native -DCMAKE_BUILD_TYPE=Release -DOPENSSL_USE_STATIC_LIBS=TRUE \
-          "-DOPENSSL_INCLUDE_DIR=$prefix/include" "-DOPENSSL_CRYPTO_LIBRARY=$prefix/lib/$lib" \
+          "-DOPENSSL_INCLUDE_DIR=$prefix/include" "-DOPENSSL_CRYPTO_LIBRARY=$prefix/lib/$lib" "${vault[@]}" \
           "-DPython3_EXECUTABLE=$(python -c 'import sys; print(sys.executable)')"
         cmake --build build/native --config Release --parallel 3
         ctest --test-dir build/native -C Release --output-on-failure --no-tests=error
