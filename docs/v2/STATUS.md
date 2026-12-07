@@ -32,6 +32,10 @@ V2-03 integrated in [PR 86](https://github.com/sathvikgajula/hybrid_messaging_sy
 
 [V2-04 feasibility and open gate](IDENTITY_GATE.md): synthetic ML-DSA-65 certificate link/rotation and signed CRL verification exercised; replaying a still-valid old CRL demonstrated the freshness limit. Two new research CTests; ten combined local Release tests and ten ASan/UBSan tests passed. No approved identity recovery or PQ private directory proof system. [V2-04](https://github.com/sathvikgajula/hybrid_messaging_system/issues/72) remains open; research on independent session/group/transport candidates can proceed.
 
+Identity feasibility integrated in [PR 87](https://github.com/sathvikgajula/hybrid_messaging_system/pull/87), main `5105efce7fb7d5973214d002062b9d68d9ee5217` ([candidate](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/47794024860), [main](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/47794642595)).
+
+**Gate D remains blocked.** [Candidate evidence and activation requirements](DIRECT_GATE.md). Distinct synthetic one-time slot claims are tested at transactional crash boundaries. No evaluated implementation supplies the complete reviewed deniable asynchronous pure-PQ AKE plus FS/PCS session. No ordinary message signing, fallback or new composition.
+
 ## Sequential work packages
 
 The rows define acceptance, not achievements. See evidence above and each linked issue for integration and CI. Dependencies govern integration/activation; independent feasibility work may proceed when a release gate is blocked.

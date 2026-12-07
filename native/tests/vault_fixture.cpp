@@ -50,7 +50,9 @@ int run(std::string_view action,const fs::path& dir) {
         check(i.number("SELECT count(*) FROM sqlite_schema WHERE name IN ('received','streams','outbox','delivered')")==0);
         return 0;
     }
-    const Limits limits=action=="byte-limit"?Limits{2,8}:action=="bench"?Limits{2048,8*1024*1024}:Limits{1,1024*1024};
+    const bool slot_test=action=="claim-a" || action=="claim-b";
+    const Limits limits=action=="byte-limit"?Limits{2,8}:action=="bench"?Limits{2048,8*1024*1024}:
+        Limits{slot_test?4u:1u,1024*1024};
     auto v=Vault::reopen(dir,a,h,limits);
     if(action=="send" || action=="byte-limit") v.enqueue(op,stream,0,state_marker,wire);
     else if(action=="other-send") v.enqueue(other,stream,1,state_marker,wire);
@@ -58,6 +60,10 @@ int run(std::string_view action,const fs::path& dir) {
     else if(action=="stale") v.enqueue(other,stream,0,state_marker,wire);
     else if(action=="confirm") v.confirm_delivered(op);
     else if(action=="receive") v.stage_verified(incoming,sender,0,state_marker,wire,record);
+    // Both attempts start from revision zero of the SAME synthetic slot.
+    // This checks a storage prerequisite, not verification of an AKE/prekey.
+    else if(slot_test) v.stage_verified(action=="claim-a"?incoming:other,sender,0,state_marker,
+                                        action=="claim-a"?wire:record,record);
     else if(action=="collision") v.stage_verified(incoming,sender,1,state_marker,record,record);
     else if(action=="finish") v.complete_received(incoming);
     else if(action=="backup") v.backup_history(dir/"snapshot",b);
