@@ -26,3 +26,22 @@ jobs:
     - name: Run tests
       run: |
         python3 -m pytest tests/ -q --tb=line
+
+  native-profile:
+    runs-on: ubuntu-latest
+    container: debian:trixie-slim
+    permissions:
+      contents: read
+    steps:
+    - name: Install native test toolchain
+      run: |
+        apt-get update
+        apt-get install -y --no-install-recommends ca-certificates git g++ cmake make libssl-dev python3-venv
+    - uses: actions/checkout@v4
+    - name: Build C++23 and compare provider output with the Python baseline
+      run: |
+        python3 -m venv /tmp/sealed-oracle
+        /tmp/sealed-oracle/bin/python -m pip install -c requirements.txt cryptography
+        cmake -S native -B build/native -DCMAKE_BUILD_TYPE=Release -DPython3_EXECUTABLE=/tmp/sealed-oracle/bin/python
+        cmake --build build/native
+        ctest --test-dir build/native --output-on-failure --no-tests=error
