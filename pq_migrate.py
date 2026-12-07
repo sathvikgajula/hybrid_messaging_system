@@ -46,10 +46,16 @@ def ensure_pending(
     pending = pending_from_state(state)
     if pending:
         keys = load_pending_keys(pending)
-        fp = pending.get("target_fingerprint") or pq_client.own_fingerprint(keys)
-        if pending.get("target_fingerprint") != fp:
+        fp = pq_client.own_fingerprint(keys)
+        if pending.get("username", username) != username or pending.get("target_fingerprint") not in (None, fp):
+            raise ValueError("Pending migration does not match local account or keys")
+        if pending.get("target_fingerprint") is None:
             pending["target_fingerprint"] = fp
-            persist()
+            try:
+                persist()
+            except Exception:
+                pending.pop("target_fingerprint", None)
+                raise
         return keys, fp, pending
     keys = pq_identity.generate_pq_identity()
     fp = pq_client.own_fingerprint(keys)
@@ -62,7 +68,11 @@ def ensure_pending(
         "source_suite": "classical-rsa",
     }
     state["pending_migration"] = pending
-    persist()
+    try:
+        persist()
+    except Exception:
+        state.pop("pending_migration", None)
+        raise
     return keys, fp, pending
 
 

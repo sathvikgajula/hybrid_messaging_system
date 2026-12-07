@@ -15,6 +15,22 @@ import protocol
 
 
 class TestMigrateStateMachine(unittest.TestCase):
+    def test_failed_save_cannot_be_reused_as_durable(self):
+        state = {}
+        args = dict(username="migsave", classical_keys={}, state=state)
+        with self.assertRaises(OSError):
+            pq_migrate.ensure_pending(**args, persist=mock.Mock(side_effect=OSError("disk full")))
+        self.assertNotIn("pending_migration", state)
+        persist = mock.Mock()
+        _, fp, pending = pq_migrate.ensure_pending(**args, persist=persist)
+        persist.assert_called_once()
+        del pending["target_fingerprint"]  # Compatible with an older recovery record.
+        self.assertEqual(pq_migrate.ensure_pending(**args, persist=persist)[1], fp)
+        self.assertEqual(pending["target_fingerprint"], fp)
+        pending["username"] = "different"
+        with self.assertRaises(ValueError):
+            pq_migrate.ensure_pending(**args, persist=persist)
+
     def test_ensure_pending_reuses_keys(self):
         state = {}
         classical = protocol.generate_user_keys(1024, rsa_only=True)

@@ -1018,12 +1018,13 @@ class Messenger:
             self._persist()
 
         with self.lock:
-            new_keys, pq_fp, _pending = pq_migrate.ensure_pending(
-                username=self.username,
-                classical_keys=self.keys,
-                state=self.state,
-                persist=persist,
-            )
+            try:
+                new_keys, pq_fp, _pending = pq_migrate.ensure_pending(
+                    username=self.username, classical_keys=self.keys, state=self.state,
+                    persist=persist,
+                )
+            except (OSError, ValueError):
+                return {"ok": False, "error": "Cannot validate or save pending migration; no relay update attempted."}
         status, data, detail = pq_migrate.run_migrate_http(
             server_url=SERVER,
             username=self.username,

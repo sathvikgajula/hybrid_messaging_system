@@ -271,12 +271,13 @@ def migrate_to_pq_flow(confirm=None, resume=False):
     def persist():
         _persist()
 
-    new_keys, pq_fp, _pending = pq_migrate.ensure_pending(
-        username=my_identity,
-        classical_keys=my_keys,
-        state=my_state,
-        persist=persist,
-    )
+    try:
+        new_keys, pq_fp, _pending = pq_migrate.ensure_pending(
+            username=my_identity, classical_keys=my_keys, state=my_state, persist=persist
+        )
+    except (OSError, ValueError):
+        print("Cannot validate or save pending migration; no relay update attempted.")
+        return
     # Reuse classical keys for auth while pending.
     if not (isinstance(my_keys, dict) and "rsa" in my_keys):
         print("Cannot authorize migration without classical RSA key.")
@@ -552,7 +553,8 @@ def check_inbox():
                 params={"message_ids": ack_ids},
             )
             try:
-                requests.post(f"{SERVER_URL}/inbox/ack", json=ack, timeout=15)
+                response = requests.post(f"{SERVER_URL}/inbox/ack", json=ack, timeout=15)
+                response.raise_for_status()
             except requests.RequestException:
                 print("Warning: could not acknowledge inbox messages; they may reappear.")
         if not body.get("has_more"):
