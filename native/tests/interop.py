@@ -26,14 +26,33 @@ class ProfileInterop(unittest.TestCase):
         result = self.bridge(self.public_data)
         self.assertEqual(result.returncode, 0, result.stderr)
         cut = SEALED_PQ_V1.kem_ciphertext_bytes
-        plain, aad, nonce = b"test\0bytes", b"fixture-aad", bytes(12)
-        self.assertEqual(len(result.stdout), cut + len(plain) + SEALED_PQ_V1.aead_tag_bytes)
-        encapsulation, sealed = result.stdout[:cut], result.stdout[cut:]
+        plain, aad = b"test\0bytes", b"fixture-aad"
+        self.assertEqual(len(result.stdout), cut + 12 + len(plain) + SEALED_PQ_V1.aead_tag_bytes)
+        encapsulation, nonce, sealed = result.stdout[:cut], result.stdout[cut:cut+12], result.stdout[cut+12:]
         shared = kem.decapsulate(self.kem.secret_seed, encapsulation)
         key = kdf.derive_key(shared, info=b"sealed-test-only/kdf")
         self.assertEqual(aead.decrypt(key, nonce, sealed, aad=aad), plain)
         with self.assertRaises(AuthenticationFailed):
             aead.decrypt(key, nonce, sealed, aad=b"other")
+
+    def test_native_keys_python_encapsulates_and_verifies(self):
+        with subprocess.Popen([fixture, "reverse"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as proc:
+            try:
+                kem_pk = proc.stdout.read(1184)
+                verify_pk = proc.stdout.read(1952)
+                sig = proc.stdout.read(3309)
+                signatures.verify(verify_pk, sig, self.message, context=b"sealed-test-only")
+                encaps = kem.encapsulate(kem_pk)
+                key = kdf.derive_key(encaps.shared_secret, info=b"sealed-test-only/kdf")
+                nonce = os.urandom(12)
+                encrypted = aead.encrypt(key, nonce, b"test\0bytes", aad=b"fixture-aad")
+                out, err = proc.communicate(encaps.ciphertext + nonce + encrypted, timeout=10)
+                self.assertEqual(proc.returncode, 0, err)
+                self.assertEqual(out, b"")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
 
     def test_signature_context_and_integrity(self):
         wrong_context = signatures.sign(self.signer.secret_seed, self.message, context=b"other")
