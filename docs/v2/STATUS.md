@@ -6,9 +6,15 @@ V1 remains a separate regression baseline. Its consolidation [PR 66](https://git
 
 Native checkpoint: [PR 67](https://github.com/sathvikgajula/hybrid_messaging_system/pull/67), head `fb3e645b6ef1a83ae2f23171130240aa57473595`, main `7d11390a9309fedac27fb09b4ccdebdfd4af985e`. [PR CI](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/47780217416) and [main CI](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/47780563167): provider inventory and one-direction synthetic interop, not a session or two independent crypto implementations. No native messaging mode approved.
 
+## Native provider evidence
+
+- [Architecture PR 83](https://github.com/sathvikgajula/hybrid_messaging_system/pull/83) integrated at `b1700038b2db8d8f5e20b485cb8255aa407fcfeb` ([candidate](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/47784463664), [main](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/47784730012)).
+- V2-01 source and benchmark revision `4274600b34bd118e6f4d898a1fe198f4be639173`. See [native API limits and KAT provenance](../../native/README.md). Local Release and ASan/UBSan CTest: six cases passed; Python-disabled build: five native cases passed. Optional RFC vectors passed; split GCM-SIV payload updates did **not** reproduce the one-shot answer on this library. Interop tests exercise both directions with distinct OpenSSL versions, not independent algorithms. V1 `.venv-pqc/bin/python -m pytest tests/ -q --tb=line -ra` using isolated temporary storage: 300 passed, six subtests, zero skips/failures, one upstream Starlette `anyio.abc.BlockingPortal` alias deprecation.
+- [Raw latencies](../../native/bench/v2-01-macos-arm64.csv.gz), uncompressed SHA-256 `342a6f86f06d07bbff42020d9abfe9856986533bec69526f94ee15fb4461ebf9`. Apple M1, macOS 15.5 arm64, Apple Clang 17.0.0, CMake 4.3.2 Release, native OpenSSL 3.6.2; Python 3.12.0/cryptography 51.0.0 with OpenSSL 4.1.1 used for interop, not timed. `build/native/sealed-primitive-bench`: ten untimed warmups and 500 samples per operation/size, steady clock, single process, zero errors. Nearest-rank p50/p95/p99 in µs: encapsulation 23.33/25.08/29.75, decapsulation 36.67/38.63/40.25, 1 KiB sign 511.79/1599.75/2080.21, verify 116.17/125.29/139.33. Includes provider calls, allocation and cleanup; excludes networking, disk and contention. No claim about application capacity.
+
 ## Sequential work packages
 
-The rows define acceptance, not achievements. At this checkpoint only the architecture records and PR 67 fixture exist. Dependencies below govern integration/activation; independent feasibility work may proceed when a release gate is blocked.
+The rows define acceptance, not achievements. See evidence above and each linked issue for integration and CI. Dependencies govern integration/activation; independent feasibility work may proceed when a release gate is blocked.
 
 | Package | Depends on | Acceptance evidence | V1 COR issues |
 |---|---|---|---|
