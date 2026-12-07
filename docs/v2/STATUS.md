@@ -1,6 +1,6 @@
 # Sealed V2 implementation status
 
-[Architecture](ARCHITECTURE.md) · [Threat model](THREAT_MODEL.md) · [Decision and activation gates](DECISIONS.md) · [COR evidence and successors](TRACEABILITY.md) · [Transport gate](TRANSPORT_GATE.md) · [Mailbox harness](MAILBOX_HARNESS.md) · [V2 milestone](https://github.com/sathvikgajula/hybrid_messaging_system/milestone/18)
+[Architecture](ARCHITECTURE.md) · [Threat model](THREAT_MODEL.md) · [Decision and activation gates](DECISIONS.md) · [COR evidence and successors](TRACEABILITY.md) · [Transport gate](TRANSPORT_GATE.md) · [Mailbox harness](MAILBOX_HARNESS.md) · [Files gate](FILES_GATE.md) · [V2 milestone](https://github.com/sathvikgajula/hybrid_messaging_system/milestone/18)
 
 V1 remains a separate regression baseline. Its consolidation [PR 66](https://github.com/sathvikgajula/hybrid_messaging_system/pull/66) reached `95e3573c798feac2c1fb208c34211853d56540bc` (300 tests plus six subtests previously reported). No V2 fallback, online importer or active session migration.
 
@@ -47,6 +47,10 @@ Direct-session feasibility integrated in [PR 88](https://github.com/sathvikgajul
 ## Mailbox harness evidence
 
 [V2-08 development harness](MAILBOX_HARNESS.md). Integrated in [PR 91](https://github.com/sathvikgajula/hybrid_messaging_system/pull/91), candidate `30d6e8d`, main `43751b8` ([candidate CI](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/47807896942)). `sealed-mailbox` stores opaque framed ciphertext under independently provisioned node directories with expiring scoped capabilities, durable receipts, exact retries, quotas and operator counters. `mailbox-harness` CTest; no sockets. Routing privacy and permissionless admission remain separate. Keep [V2-08](https://github.com/sathvikgajula/hybrid_messaging_system/issues/76) open.
+
+## Files and shards evidence
+
+[V2-09 gate notes](FILES_GATE.md): Tink `Aes256GcmHkdf1MB` remains the preferred streaming candidate but is not pinned in OpenSSL-static CI yet. Development profile seals multi-segment AES-256-GCM objects (HKDF-SHA-384 segment keys), requires `ready` only after durable ciphertext+manifest, rejects truncation/tamper, and reconstructs from any three of five authenticated GF(2^8) shards with measured byte amplification. `files-shards` CTest. Full 4 GiB soak and Tink interoperability still outstanding. Keep [V2-09](https://github.com/sathvikgajula/hybrid_messaging_system/issues/77) open.
 
 ## Sequential work packages
 
