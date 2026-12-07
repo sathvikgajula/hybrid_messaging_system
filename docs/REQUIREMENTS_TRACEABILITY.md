@@ -1,11 +1,6 @@
 # Requirements traceability (corrective)
 
-Maps original / corrective requirements to verified source state on
-`pqc/cor-foundations-acceptance` @ `24ec0aa` (branched from main `6b364f5`).
-Status uses the taxonomy in `MIGRATION_STATUS.md`.
-
-Foundations verification run (`24ec0aa`):  
-`.venv-pqc/bin/python -m pytest tests/test_cor_offline_and_suite.py tests/test_cor_migrate_pq.py tests/test_cor_migrate_recover.py tests/test_cor_cli_pq.py tests/test_cor_cli_live_relay.py tests/test_cor_persist_session.py tests/test_cor_08_pq_cutover.py` → **49 passed** (6 subtests).
+Combined-tree acceptance evidence. The [consolidation PR](https://github.com/sathvikgajula/hybrid_messaging_system/pull/66) records local and CI results; [migration status](MIGRATION_STATUS.md) distinguishes integrated features from unmet release requirements.
 
 | Requirement | Milestone | Implementation | Sources | Tests | Evidence | Gap | Issue | Status |
 |---|---|---|---|---|---|---|---|---|
@@ -20,18 +15,18 @@ Foundations verification run (`24ec0aa`):
 | Strict parse | COR-01 | `strict_json_loads` on `/send`, `/register`, `/identity/migrate-pq`, `/inbox`, `/inbox/ack`, `/ice`, `/xftp/create`, WS; app JSON body stream cap | `protocol.py`, `server.py` | `test_cor_offline_and_suite`, `test_cor_migrate_pq` | regression | Proxy/ASGI early body reject is deploy-time (documented) | #34 | **Complete** |
 | Durable delivery/ack | COR-04 | non-destructive fetch + ack | `database.py`, `server.py`, GUI ack | `test_cor_durable_ack` | regression | Crash mid-ack paths still expanding | #37 | Partial |
 | Identity confirm pin + PQ rotation | COR-05 | pin reviewed bundle; authenticated PQ→PQ rotate | `client_gui.confirm_key`, `pq_rotate.py`, `server./identity/rotate-pq` | `test_cor_confirm_key`, `test_cor_05_pq_rotation` | regression | GUI soak / contact notify UX | #38 | Implemented+Tested |
-| Classical→PQ migrate | COR-06 | API + shared `pq_migrate` + CLI/GUI + live CLI process | `server.py`, `pq_migrate.py`, `client_app.py`, `client_gui.py` | `test_cor_migrate_pq`, `test_cor_migrate_recover`, `test_cor_cli_live_relay` | live uvicorn subprocess | Production soak / multi-device | #39 | Verified |
-| Acceptance taxonomy | COR-00 | status + traceability honesty | `docs/MIGRATION_STATUS.md`, this file, `docs/BACKLOG.md` | n/a (docs) | this branch refresh | GitHub milestone sync when `gh` auth healthy | #33 | Verified |
+| Classical→PQ migrate | COR-06 | API + shared `pq_migrate` + CLI/GUI + live CLI process | `server.py`, `pq_migrate.py`, `client_app.py`, `client_gui.py` | `test_cor_migrate_pq`, `test_cor_migrate_recover`, `test_cor_cli_live_relay` | live uvicorn subprocess | Production soak / multi-device | #39 | Partial |
+| Acceptance taxonomy | COR-00 | status + traceability honesty | `docs/MIGRATION_STATUS.md`, this file, `docs/BACKLOG.md` | n/a (docs) | combined-tree reconciliation | See milestone 17 and consolidation PR | #33 | Verified |
 | No classical fallback | COR-08 | PQ-required signup/register/messaging | `pq_client.py`, `server._accept_envelope`, GUI/CLI | `test_cor_08_pq_cutover` | PR #59/#64 + CI | — | #41 | **Complete** |
-| Local persist perf | COR-09 | session-cached KDF | `keyfile.py`, `client_gui._persist` | `test_cor_persist_session` | unit + `docs/SMOKE_BENCH_CHECKPOINT.md` | State-growth / dirty-flag benches | #42 | Verified |
+| Local persist perf | COR-09 | session-cached KDF | `keyfile.py`, `client_gui._persist` | `test_cor_persist_session` | unit + `docs/SMOKE_BENCH_CHECKPOINT.md` | Retained plaintext partials; platform and backup access verification | #42 | Partial |
 | Groups security/scale | M08/COR-10 | pairwise fan-out + epoch | `protocol.pack_group`, `client_gui._ingest_group` | `test_cor_group_epoch` | unit | Scale benches | #43 | Partial |
-| XFTP complete | M09/COR-11 | chunked AES + PQ key + AAD | `xftp.py`, `protocol.xftp_*` | `test_cor_xftp*` | unit | Transfer-scale / resume UX | #44 | Partial |
+| XFTP complete | M09/COR-11 | chunked AES + PQ key + AAD | `xftp.py`, `protocol.xftp_*` | `test_cor_xftp*` | unit | 4 GiB transfer/recovery under quota | #44 | Partial |
 | Forward secrecy | M10/COR-12 | feasibility only (not in path) | ADR 0005, `docs/SESSION_LIBRARY_EVAL.md`, `experiments/pq_session_feasibility/` | optional harness | SPQR cargo + ratchetkit | Reviewed Python stack + AGPL/owner decision | #45 | Designed + feasibility |
 | Post-compromise | COR-13 | depends COR-12 | same | same | same | Operational integration | #46 | Designed + feasibility |
-| PQ voice media | M11/COR-14 | signaling only | ADR 0006 | signaling tests | ADR | Media encryption | #47 | Designed |
+| PQ voice media | M11/COR-14 | signaling only | ADR 0006 | signaling tests; `experiments/media_capability/` | capability probes only | Media encryption | #47 | Designed |
 | Hybrid PQ TLS | M12/COR-15 | staging HTTPS/WSS + profiles | ADR 0007, `deploy/tls-staging/`, `scripts/run_tls_staging_harness.sh`, `cor15_relay_https_probe.py`, `docs/COR15_TLS_STATUS.md` | harness report (gitignored) | preferred/required profiles; app register→XFTP/WSS hybrid | Stock GUI Python; prod Caddy | #48 | Implemented/tested (staging paths+profiles); not Complete |
-| E2E benchmarks | M14/COR-16 | micro only | `benchmark_pq.py` | gates micro | micro | App harness | #49 | Incomplete |
-| Capacity/profile | COR-17 | — | — | — | — | After #49 | #50 | Incomplete |
+| E2E benchmarks | M14/COR-16 | local live relay harness | `scripts/app_bench_cor16.py` | HTTP, WS, XFTP, fan-out | `docs/APP_BENCH_COR16.md` | Larger classes / sustained workloads | #49 | Partial |
+| Capacity/profile | COR-17 | warm outbox growth / relay RSS | `scripts/app_bench_cor16.py` | local samples | `docs/evidence/app_bench_cor16_latest.json` | Sustained concurrency and capacity | #50 | Partial |
 | Security verification | M13/COR-18 | adversarial unit | `test_pq_adversarial` | unit | unit | Fuzz + review | #51 | Partial |
 | Packaging/platforms | M15/COR-19 | notes | docs/runbook | — | docs | Matrix runs | #52 | Incomplete |
 | Release readiness | COR-20 | — | — | — | — | Final matrix | #53 | Incomplete |

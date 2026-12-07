@@ -1,24 +1,6 @@
-# Consolidation inventory (2026-12-06)
+# Consolidation inventory (2026-12-07)
 
-## Combined candidate
-
-- Branch: `pqc/consolidation`
-- Tip: `f764616` (docs after `273e89f` verified suite)
-- Previous main: `6b364f5608bff374cdbfbb99c5b69199435a4bc5`
-- Remote: pushed to `origin/pqc/consolidation`
-- PR: blocked — `gh` keyring token invalid (`gh auth login -h github.com`)
-- Open PR URL (create after auth): https://github.com/sathvikgajula/hybrid_messaging_system/pull/new/pqc/consolidation
-
-## Integrated verification
-
-```bash
-.venv-pqc/bin/python -m pytest tests/ -q --tb=line
-```
-
-Result on `273e89f`: **293 passed**, 2 warnings, **6 subtests passed** (~108s).  
-`node --check ui/app.js`: OK.
-
-Combined-tree correction: live CLI tests updated for menu Exit=`5` after Rotate option.
+Base `6b364f5`, initial published consolidation `d08e9cd` (38 ahead, zero behind, 49 files). See the [consolidation PR](https://github.com/sathvikgajula/hybrid_messaging_system/pull/66) for the reviewed head, Actions checks and integration record.
 
 ## Active stream dispositions
 
@@ -31,26 +13,14 @@ Combined-tree correction: live CLI tests updated for menu Exit=`5` after Rotate 
 | `pqc/cor-14-media-capability` | `e1fc5fb` | Merged (capability harness only) |
 | `pqc/cor-16-17-app-benchmarks` | `7c9897e` | Merged (harness + evidence JSON) |
 
-## Historical `pqc/*` branches
+## Preservation and verification
 
-Most tips are **ancestors of main** (already squash/merged historically) or **ancestors of consolidation**.  
-Exception noted: `pqc/issue-43-group-membership-epoch` tip `ff27ede` is a CI retrigger commit; membership feature content already on main via later PRs. Safe to delete **after** consolidation reaches main.
+All six tips are ancestors of `488874b` and its consolidation successors. The only other historical branch tip outside the consolidated ancestry, `ff27ede`, has exactly its integrated parent’s tree. The published XFTP tip matched the stale primary index. The untracked recovery note and local instruction whitespace were preserved separately, along with worktree data and refs, before path-specific recovery. The GitHub account and project write access worked in the approved local execution context; no credential reset was needed.
 
-## Worktrees (not removed yet)
+The full command is `.venv-pqc/bin/python -m pytest tests/ -q --tb=line -ra`. Additional checks exercised frontend syntax, live relay recovery hooks, benchmark workloads, and nine HTTPS/WSS staging paths, including rejection of classical-only peers under the hybrid-required profile. Neither local transport staging nor a media capability survey establishes production deployment, PQ certificates or PQ media. See the PR for exact run evidence.
 
-Removal deferred until consolidation is on remote `main` (owner auth blocker). Current registered worktrees remain under the parent course directory.
-
-## Cleanup blockers
-
-1. Owner: `gh auth login -h github.com`
-2. Open PR for `pqc/consolidation` → CI → merge to main
-3. Then: remove extra worktrees, delete obsolete local/remote `pqc/*` branches, close closure-ready issues with evidence
-
-## Final gate status (updated)
-
-- Tip: `0323c69` (`0323c69c70bc5ae1886016e923f7c84391156ab1`)
-- Suite on this tip: see latest pytest run (expected 293+ passed after httpx test hygiene).
-- Remaining starlette/anyio BlockingPortal warning: upstream TestClient typing alias; not a Sealed security defect.
-- **Blocked on owner:** `gh auth login -h github.com` (CLI keyring + embedded GH_TOKEN invalid; API Forbidden).
-- Primary dir `hybrid_messaging_system` remains filesystem-locked for agent writes (reset/sync deferred); foundations WT holds clean consolidation checkout.
-- Do not delete worktrees/branches until consolidation is on remote main.
+On functional tip `f95f6161c72bd37d6b42de4563897cba322b317d`, macOS Python
+3.12.0 (`cryptography==51.0.0`): **300 passed, 0 failed, 0 skipped, 6 subtests
+passed**. One upstream warning: Starlette TestClient uses AnyIO's deprecated
+`BlockingPortal` type alias. Isolated `SEALED_DB`, `SEALED_XFTP_DIR`, and
+`SEALED_DATA_DIR` were used; no operational database was migrated.

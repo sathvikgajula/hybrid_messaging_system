@@ -59,7 +59,7 @@ GitHub milestone **Corrective PQ migration (COR)** (#33–#53). Priority: A corr
 
 ## GitHub access
 
-If `gh auth status` fails in the parent sandbox, retry with `required_permissions: ["all"]` and `env -u GH_TOKEN` (inherited `GH_TOKEN` can override keyring). Continue local engineering if API access is temporarily unavailable; never fabricate issue/PR results.
+If sandboxed `gh auth status` fails, compare a command-specific approved local check with `env -u GH_TOKEN -u GITHUB_TOKEN gh api user --jq .login` and check `gh repo view` permissions. Do not expose tokens or infer invalid credentials from a sandbox denial. Continue local engineering if API access is temporarily unavailable; never fabricate issue/PR results.
 
 ## Execution loop
 

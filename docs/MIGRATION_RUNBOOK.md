@@ -18,6 +18,12 @@
 - Classical keyfiles unlock for **migrate-to-PQ** and **historical open**; ordinary send is rejected with migrate-required (client + relay).
 - Inbox auth / migrate endpoints remain available for classical accounts under PQ-required policy.
 
+For an existing RSA account, unlock its encrypted keyfile, select **Migrate to PQ**,
+and confirm `MIGRATE`. Keep the same keyfile if the response is lost: retry uses the
+pending PQ keys and checks the registered bundle before finalizing. Re-verify the
+new fingerprint with contacts out of band. Restoring an old local RSA backup does
+not reverse an accepted relay transition; do not enable classical messaging as rollback.
+
 ### Operator checklist (friends / staging)
 
 1. Relay deployed from a commit that includes COR-08 messaging cutover (PR #59 lineage).

@@ -1,10 +1,6 @@
 # Migration status
 
-**Last updated:** 2026-12-06  
-**Main (verified):** `6b364f5` (PR [#65](https://github.com/sathvikgajula/hybrid_messaging_system/pull/65))  
-**Consolidation branch:** `pqc/consolidation` @ `273e89f` (`273e89f7ce374037c33c4ba41a2256aeaf0d8905`) — pushed; PR/merge blocked on `gh auth login`
-
-**Source tips being integrated:**
+**Acceptance checkpoint: 2026-12-07.** See the [consolidation PR](https://github.com/sathvikgajula/hybrid_messaging_system/pull/66) for the exact reviewed head, merge commit and CI. The six source tips below are historical inputs, not six active branches. `main` before integration was `6b364f5608bff374cdbfbb99c5b69199435a4bc5`.
 
 | Stream | Branch | Tip |
 |---|---|---|
@@ -17,28 +13,10 @@
 
 **Remote:** `https://github.com/sathvikgajula/hybrid_messaging_system.git`  
 **Corrective milestone:** [Corrective PQ migration (COR)](https://github.com/sathvikgajula/hybrid_messaging_system/milestone/17) (#33–#53)  
-**Blocker:** `gh` keyring token invalid — cannot open/merge PRs or close issues via API until `gh auth login -h github.com`.
 
-## Foundations acceptance evidence (integrated)
+## Combined verification
 
-```bash
-.venv-pqc/bin/python -m pytest \
-  tests/test_cor_offline_and_suite.py \
-  tests/test_cor_migrate_pq.py \
-  tests/test_cor_migrate_recover.py \
-  tests/test_cor_cli_pq.py \
-  tests/test_cor_cli_live_relay.py \
-  tests/test_cor_persist_session.py \
-  tests/test_cor_08_pq_cutover.py -q
-```
-
-Prior foundations result: **49 passed** (6 subtests). Re-run required on the combined consolidation tree.
-
-Concrete foundations work retained:
-
-- `/xftp/create` and `/ice` use `strict_json_loads`.
-- App-layer JSON body stream cap (`MAX_JSON_REQUEST_BYTES`) documented honestly (not proxy/ASGI pre-buffer prevention).
-- Live uvicorn + `client_app.py` subprocess tests (`tests/test_cor_cli_live_relay.py`).
+Run `.venv-pqc/bin/python -m pytest tests/ -q --tb=line -ra` using isolated relay and client data. The [consolidation inventory](CONSOLIDATION_INVENTORY.md) records functional verification. The local Python cryptography backend and the interpreter's TLS stack are distinct; a passing ML-KEM test does not establish a hybrid TLS connection.
 
 ## Completion taxonomy (mandatory)
 
@@ -76,18 +54,18 @@ An ADR / experimental harness / green CI / closed issue alone is **not** Complet
 
 | COR | Issue | Status | Notes |
 |---|---|---|---|
-| COR-00 | #33 | Verified (closure-ready) | Foundations; GH sync pending auth |
-| COR-01 | #34 | **Complete** (closure-ready) | Strict JSON including `/xftp/create` + `/ice`; GH close pending |
-| COR-02 | #35 | **Complete** (closure-ready) | Close when consolidation merges + auth |
-| COR-03 | #36 | **Complete** (closure-ready) | Close when consolidation merges + auth |
-| COR-04 | #37 | in_progress | Outbox/cancel + recovery hooks |
-| COR-05 | #38 | Implemented+Tested | Rotation scope/history/persist/UX; keep #38 open |
-| COR-06 | #39 | Verified | Live CLI migrate; soak residual |
-| COR-07 | #40 | Verified | Live CLI register/send/inbox; soak residual |
-| COR-08 | #41 | **Complete** | Preserve |
-| COR-09 | #42 | Verified | Warm persist; growth benches → COR-17 |
+| COR-00 | #33 | Verified | Milestone reconciled with backlog and traceability; testable Priority A criteria below. |
+| COR-01 | #34 | Verified | Strict envelope/identity schemas, bounded JSON, authenticated field types, deterministic transcripts and ciphertext bounds. |
+| COR-02 | #35 | Verified | Register and HTTP/WS policy reject incomplete/mixed/classical operational configurations; request-validation errors omit inputs. |
+| COR-03 | #36 | Verified | Auth freshness vs seven-day open/retention; offline fetch, retry, ack and expiry. Unknown-age legacy rows have explicit operator treatment. |
+| COR-04 | #37 | Partial | Durable accept/ack and recovery hooks; bounded client replay state and remaining lifecycle coverage. |
+| COR-05 | #38 | Implemented + tested | Scoped authenticated rotation, history and outbox tested; broader GUI/contact acceptance remains. |
+| COR-06 | #39 | Partial | Single-account live migration and pending-key recovery tested; multi-device/recovery acceptance outstanding. A classical backup is not a relay rollback. |
+| COR-07 | #40 | Verified (network CLI) | Real CLI registration, reload, send, receive; invalid peer stops send. Full GUI interop/soak is not established by this CLI test. |
+| COR-08 | #41 | Complete | Existing PQ-required cutover retained. |
+| COR-09 | #42 | Partial | Encrypted keyfile, warm saves and growth samples verified; retained plaintext download partials and platform access/backup coverage remain. |
 | COR-10 | #43 | in_progress | Group durability / scale |
-| COR-11 | #44 | Implemented+Tested (partial) | Crash/padded/10MiB; max-size + CI open |
+| COR-11 | #44 | Implemented+Tested (partial) | Crash/padded/10MiB; 4 GiB transfer/recovery not verified |
 | COR-12–13 | #45–#46 | blocked/design | Licensing + independent review |
 | COR-14 | #47 | in_progress (not Complete) | Capability harness; no PQ media |
 | COR-15 | #48 | Implemented+Tested (partial) | HTTPS/WSS hybrid; stock client + prod Caddy open |
@@ -95,15 +73,15 @@ An ADR / experimental harness / green CI / closed issue alone is **not** Complet
 | COR-17 | #50 | in_progress | Outbox persist growth; capacity pending |
 | COR-18–20 | #51–#53 | pending | Adversarial, packaging, final gate |
 
-## Exact next action
+## Priority A acceptance boundaries
 
-1. Finish `pqc/consolidation` merges + combined-tree verification; push and open one integration PR.
-2. Owner: `gh auth login -h github.com` → merge consolidation to main, close #34–#36 when evidenced on main.
-3. Keep #44/#38/#48/#47/#49/#45/#46 open until remaining acceptance complete.
-4. Owner: license/AGPL decision for COR-12/13.
+- COR-00: every COR maps to source/evidence, a milestone issue and a visible gap or acceptance decision.
+- COR-01: invalid fields, types, lengths and ambiguous JSON fail closed; authenticated serialization is deterministic.
+- COR-02: both HTTP and WS reject disallowed sender/recipient suites; invalid identities cannot register or authorize delivery.
+- COR-03: eligible recipients can reopen queued ciphertext after the auth window; expired messages are rejected/purged according to the documented legacy policy.
+- COR-04: process restart must not lose accepted pending deliveries or make duplicates fresh; retry/ack must be idempotent and failures observable.
+- COR-05: only the current signer can authorize the scoped replacement; old sessions must lose authority, peers must explicitly re-pin, and interrupted operations must retain recoverable state.
 
-## Agent note
+## Next sequential engineering task
 
-**Sequential single-workspace mode:** one primary directory, one active task, no parallel worktrees/agents. See `AGENTS.md`.
-
-Use unsandboxed `env -u GH_TOKEN gh …` when keyring credentials are valid. Avoid auto-closing keywords on research PRs for #45/#46.
+COR-11: verify a full 4 GiB attachment with interruption/restart, digest-checked recovery and resource accounting. No capacity or power-loss claim follows from small transfers or process-crash tests. Use only the primary workspace per `AGENTS.md`.

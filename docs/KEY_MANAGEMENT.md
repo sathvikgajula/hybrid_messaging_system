@@ -17,7 +17,13 @@
 - Signed identity bundles with suite/version/key IDs.
 - Full fingerprint internally; QR / safety-number UX.
 - Authenticated rotation; no silent TOFU overwrite.
-- Document Python secret zeroization limits (immutable `bytes`/`str`).
+- Unlocking keeps the derived key in process memory for warm saves. Python cannot
+  guarantee zeroization of immutable values or interpreter copies. At-rest
+  encryption does not protect an unlocked or compromised client.
+- XFTP download recovery writes decrypted partial data in a per-account private
+  directory; unlike the transfer credentials in the encrypted keyfile, partials
+  are permission-protected, not passphrase-encrypted. A verified user export is
+  also plaintext. Include retained partials and backups in the storage review.
 
 ## Authenticated PQ rotation (COR-05)
 
