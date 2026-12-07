@@ -1,5 +1,7 @@
 #include "sealed/client.hpp"
 
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
@@ -19,7 +21,11 @@ std::string hex32(const std::array<sealed::crypto::Byte, 32>& id) {
 
 void usage() {
   std::cerr << "sealed-cli <root> create [label]\n"
+            << "sealed-cli <root> create-passphrase <pass> [label]\n"
+            << "sealed-cli <root> open-passphrase <pass>\n"
             << "sealed-cli <root> status\n"
+            << "sealed-cli <root> lock <pass>\n"
+            << "sealed-cli <root> unlock <pass>\n"
             << "sealed-cli <root> label <text>\n"
             << "sealed-cli <root> contact-add <peer-hex32> <label> [unverified|local]\n"
             << "sealed-cli <root> contacts\n"
@@ -78,6 +84,43 @@ int main(int argc, char** argv) {
       std::cout << "created account=" << hex32(account.account) << " device=" << hex32(account.device)
                 << " label=" << account.label << '\n';
       return 0;
+    }
+    if (cmd == "create-passphrase" && argc > 3) {
+      setenv("SEALED_PLATFORM_FAST_KDF", "1", 0);
+      const std::string label = argc > 4 ? argv[4] : "local";
+      sealed::crypto::View pass{reinterpret_cast<const sealed::crypto::Byte*>(argv[3]),
+                                std::strlen(argv[3])};
+      auto core = sealed::client::Core::create_with_passphrase(root, pass, label);
+      std::cout << "created-passphrase label=" << core.account().label << '\n';
+      return 0;
+    }
+    if (cmd == "open-passphrase" && argc > 3) {
+      sealed::crypto::View pass{reinterpret_cast<const sealed::crypto::Byte*>(argv[3]),
+                                std::strlen(argv[3])};
+      auto core = sealed::client::Core::open_with_passphrase(root, pass);
+      std::cout << "opened-passphrase unlocked=" << (core.unlocked() ? "yes" : "no") << '\n';
+      return 0;
+    }
+    if (cmd == "lock" && argc > 3) {
+      sealed::crypto::View pass{reinterpret_cast<const sealed::crypto::Byte*>(argv[3]),
+                                std::strlen(argv[3])};
+      auto core = sealed::client::Core::open_with_passphrase(root, pass);
+      core.lock();
+      std::cout << "locked\n";
+      return 0;
+    }
+    if (cmd == "unlock" && argc > 3) {
+      sealed::crypto::View pass{reinterpret_cast<const sealed::crypto::Byte*>(argv[3]),
+                                std::strlen(argv[3])};
+      auto core = sealed::client::Core::open_with_passphrase(root, pass);
+      // open_with_passphrase already unlocks; demonstrate lock then unlock.
+      core.lock();
+      core.unlock(pass);
+      std::cout << "unlocked\n";
+      return 0;
+    }
+    if (std::filesystem::exists(root / "keys" / "wrapped.bin")) {
+      throw std::runtime_error("passphrase account: use open-passphrase");
     }
     auto core = sealed::client::Core::open(root);
     if (cmd == "status") {

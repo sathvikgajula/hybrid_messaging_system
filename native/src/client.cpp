@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <optional>
 #include <stdexcept>
 
 namespace sealed::client {
@@ -110,12 +111,15 @@ View DevelopmentKeyMaterial::history_key() const { return impl_->history.view();
 
 struct Core::Impl {
   std::filesystem::path root;
-  DevelopmentKeyMaterial keys;
-  storage::Vault vault;
+  bool passphrase_mode = false;
+  std::optional<DevelopmentKeyMaterial> file_keys;
+  platform::Session session;
+  std::optional<storage::Vault> vault;
   Account account{};
 
   std::filesystem::path account_path() const { return root / "account.bin"; }
   std::filesystem::path contacts_dir() const { return root / "contacts"; }
+  std::filesystem::path wrapped_path() const { return root / "keys" / "wrapped.bin"; }
 
   void persist_account() {
     Bytes blob;
@@ -142,6 +146,26 @@ struct Core::Impl {
     blob.insert(blob.end(), label_bytes, label_bytes + contact.label.size());
     write_atomic(contacts_dir() / (hex(contact.peer) + ".contact"), blob);
   }
+
+  void require_unlocked() const {
+    need(vault.has_value(), "client locked");
+  }
+
+  View active_key() const {
+    if (passphrase_mode) {
+      return session.active_key();
+    }
+    need(file_keys.has_value(), "keys");
+    return file_keys->active_key();
+  }
+
+  View history_key() const {
+    if (passphrase_mode) {
+      return session.history_key();
+    }
+    need(file_keys.has_value(), "keys");
+    return file_keys->history_key();
+  }
 };
 
 Core::Core(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -156,7 +180,11 @@ Core Core::create(const std::filesystem::path& root, std::string_view label) {
   auto keys = DevelopmentKeyMaterial::create(root);
   // Vault::create exclusively mkdir(0700)s its own directory.
   auto vault = storage::Vault::create(root / "vault", keys.active_key(), keys.history_key());
-  auto impl = std::make_unique<Impl>(Impl{root, std::move(keys), std::move(vault), {}});
+  auto impl = std::make_unique<Impl>();
+  impl->root = root;
+  impl->passphrase_mode = false;
+  impl->file_keys = std::move(keys);
+  impl->vault = std::move(vault);
   impl->account.account = require_id();
   impl->account.device = require_id();
   impl->account.label = std::string(label);
@@ -166,9 +194,63 @@ Core Core::create(const std::filesystem::path& root, std::string_view label) {
 
 Core Core::open(const std::filesystem::path& root) {
   need(std::filesystem::exists(root / "account.bin"), "client missing");
+  need(!std::filesystem::exists(root / "keys" / "wrapped.bin"), "use open_with_passphrase");
   auto keys = DevelopmentKeyMaterial::open(root);
   auto vault = storage::Vault::reopen(root / "vault", keys.active_key(), keys.history_key());
-  auto impl = std::make_unique<Impl>(Impl{root, std::move(keys), std::move(vault), {}});
+  auto impl = std::make_unique<Impl>();
+  impl->root = root;
+  impl->passphrase_mode = false;
+  impl->file_keys = std::move(keys);
+  impl->vault = std::move(vault);
+  impl->load_account();
+  return Core{std::move(impl)};
+}
+
+Core Core::create_with_passphrase(const std::filesystem::path& root, View passphrase,
+                                  std::string_view label) {
+  need(!std::filesystem::exists(root), "client root exists");
+  need(!passphrase.empty(), "passphrase");
+  std::filesystem::create_directories(root);
+  std::filesystem::create_directories(root / "contacts");
+  std::filesystem::create_directories(root / "keys");
+  auto active = crypto::random_secret(32);
+  auto history = crypto::random_secret(32);
+  auto wrapped = platform::wrap_with_passphrase(passphrase, active.view(), history.view());
+  write_atomic(root / "keys" / "wrapped.bin", wrapped.blob);
+  write_atomic(root / "keys" / "protection.txt",
+               View{reinterpret_cast<const Byte*>("passphrase-wrap-v1"), 18});
+  auto vault = storage::Vault::create(root / "vault", active.view(), history.view());
+  auto impl = std::make_unique<Impl>();
+  impl->root = root;
+  impl->passphrase_mode = true;
+  impl->session.unlock(std::move(active), std::move(history));
+  impl->vault = std::move(vault);
+  impl->account.account = require_id();
+  impl->account.device = require_id();
+  impl->account.label = std::string(label);
+  impl->persist_account();
+  return Core{std::move(impl)};
+}
+
+Core Core::open_with_passphrase(const std::filesystem::path& root, View passphrase) {
+  need(std::filesystem::exists(root / "account.bin"), "client missing");
+  need(std::filesystem::exists(root / "keys" / "wrapped.bin"), "missing wrapped keys");
+  auto marker = read_all(root / "keys" / "protection.txt");
+  need(std::string(marker.begin(), marker.end()) == "passphrase-wrap-v1", "protection marker");
+  auto blob = read_all(root / "keys" / "wrapped.bin");
+  need(!blob.empty(), "wrapped empty");
+  platform::WrappedKeys wrapped;
+  wrapped.kind = static_cast<platform::ProtectorKind>(blob[0]);
+  wrapped.blob = blob;
+  crypto::Secret active(32);
+  crypto::Secret history(32);
+  platform::unwrap_with_passphrase(passphrase, wrapped, active, history);
+  auto vault = storage::Vault::reopen(root / "vault", active.view(), history.view());
+  auto impl = std::make_unique<Impl>();
+  impl->root = root;
+  impl->passphrase_mode = true;
+  impl->session.unlock(std::move(active), std::move(history));
+  impl->vault = std::move(vault);
   impl->load_account();
   return Core{std::move(impl)};
 }
@@ -181,7 +263,39 @@ void Core::set_account_label(std::string_view label) {
   impl_->persist_account();
 }
 
-ProtocolStatus Core::status() const { return {}; }
+ProtocolStatus Core::status() const {
+  ProtocolStatus st;
+  if (impl_->passphrase_mode) {
+    st.platform = Availability::development_only;
+    st.platform_reason = "passphrase Argon2id wrap via sealed-platform; mobile shells outstanding";
+  }
+  return st;
+}
+
+bool Core::unlocked() const noexcept { return impl_ && impl_->vault.has_value(); }
+
+void Core::lock() noexcept {
+  if (!impl_ || !impl_->passphrase_mode) {
+    return;
+  }
+  impl_->vault.reset();
+  impl_->session.lock();
+}
+
+void Core::unlock(View passphrase) {
+  need(impl_->passphrase_mode, "not passphrase mode");
+  need(!impl_->vault.has_value(), "already unlocked");
+  auto blob = read_all(impl_->wrapped_path());
+  need(!blob.empty(), "wrapped empty");
+  platform::WrappedKeys wrapped;
+  wrapped.kind = static_cast<platform::ProtectorKind>(blob[0]);
+  wrapped.blob = blob;
+  crypto::Secret active(32);
+  crypto::Secret history(32);
+  platform::unwrap_with_passphrase(passphrase, wrapped, active, history);
+  impl_->vault = storage::Vault::reopen(impl_->root / "vault", active.view(), history.view());
+  impl_->session.unlock(std::move(active), std::move(history));
+}
 
 void Core::upsert_contact(const PeerId& peer, std::string_view label, Trust trust) {
   Contact contact{.peer = peer, .label = std::string(label), .trust = trust};
@@ -214,27 +328,49 @@ std::vector<Contact> Core::contacts() const {
 
 void Core::enqueue(const Id& op, const Id& stream, std::int64_t expected_revision, View next_state,
                    View wire) {
+  impl_->require_unlocked();
   need(!can_send_direct() && !can_send_group(), "messaging gates unexpectedly open");
   // Durable opaque queue only — not a protocol send.
-  impl_->vault.enqueue(op, stream, expected_revision, next_state, wire);
+  impl_->vault->enqueue(op, stream, expected_revision, next_state, wire);
 }
 
-std::optional<Bytes> Core::queued(const Id& op) { return impl_->vault.queued(op); }
-std::optional<Id> Core::pending_outgoing() { return impl_->vault.pending_outgoing(); }
-void Core::confirm_delivered(const Id& op) { impl_->vault.confirm_delivered(op); }
+std::optional<Bytes> Core::queued(const Id& op) {
+  impl_->require_unlocked();
+  return impl_->vault->queued(op);
+}
+std::optional<Id> Core::pending_outgoing() {
+  impl_->require_unlocked();
+  return impl_->vault->pending_outgoing();
+}
+void Core::confirm_delivered(const Id& op) {
+  impl_->require_unlocked();
+  impl_->vault->confirm_delivered(op);
+}
 
 void Core::stage_verified(const Id& op, const Id& stream, std::int64_t expected_revision,
                           View next_state, View authenticated_wire, View history_record) {
-  impl_->vault.stage_verified(op, stream, expected_revision, next_state, authenticated_wire,
-                              history_record);
+  impl_->require_unlocked();
+  impl_->vault->stage_verified(op, stream, expected_revision, next_state, authenticated_wire,
+                               history_record);
 }
-void Core::complete_received(const Id& op) { impl_->vault.complete_received(op); }
-std::optional<Id> Core::pending_received() { return impl_->vault.pending_received(); }
-std::optional<crypto::Secret> Core::history(const Id& op) { return impl_->vault.history(op); }
+void Core::complete_received(const Id& op) {
+  impl_->require_unlocked();
+  impl_->vault->complete_received(op);
+}
+std::optional<Id> Core::pending_received() {
+  impl_->require_unlocked();
+  return impl_->vault->pending_received();
+}
+std::optional<crypto::Secret> Core::history(const Id& op) {
+  impl_->require_unlocked();
+  return impl_->vault->history(op);
+}
 
 void Core::backup_history(const std::filesystem::path& destination) {
+  impl_->require_unlocked();
   auto backup_key = crypto::random_secret(32);
-  impl_->vault.backup_history(destination, backup_key.view());
+  impl_->vault->backup_history(destination, backup_key.view());
+  platform::assert_history_backup_only(destination);
 }
 
 bool Core::can_send_direct() const noexcept { return false; }

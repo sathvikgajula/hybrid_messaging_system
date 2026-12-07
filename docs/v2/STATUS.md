@@ -66,7 +66,11 @@ Direct-session feasibility integrated in [PR 88](https://github.com/sathvikgajul
 
 ## Controlled network evidence
 
-[Admission gate](ADMISSION_GATE.md). `sealed-network` provisioned ML-DSA-65 node descriptors with roles, TTL, quotas, revocation and fail-closed permissionless policy. `controlled-network` CTest. Outfox/OHTTP/MASQUE remain evaluation-only; PQ blind signatures / PQ-RLN stay release blockers. Keep [V2-13](https://github.com/sathvikgajula/hybrid_messaging_system/issues/81) open.
+[Admission gate](ADMISSION_GATE.md). Integrated in [PR 97](https://github.com/sathvikgajula/hybrid_messaging_system/pull/97), main `7b8cf9bbb39f7fef1f49fc3bbd3ab216cdc33222`. `sealed-network` provisioned ML-DSA-65 node descriptors with roles, TTL, quotas, revocation and fail-closed permissionless policy. `controlled-network` CTest. Outfox/OHTTP/MASQUE remain evaluation-only; PQ blind signatures / PQ-RLN stay release blockers. Keep [V2-13](https://github.com/sathvikgajula/hybrid_messaging_system/issues/81) open.
+
+## Verification / backfill evidence
+
+[COR disposition](COR_DISPOSITION.md) · [Release gate](RELEASE_GATE.md). Client passphrase wrap/lock/unlock integrated with `sealed-platform`. SBOM stub generator `native/tools/sbom_stub.py`. Keep [V2-14](https://github.com/sathvikgajula/hybrid_messaging_system/issues/82), [V2-10](https://github.com/sathvikgajula/hybrid_messaging_system/issues/78) and [V2-11](https://github.com/sathvikgajula/hybrid_messaging_system/issues/79) open.
 
 **Issue hygiene.** PRs #93–#95 used negated closing keywords that still auto-closed #75/#78/#79; those issues were reopened. Prefer `Related issue: #N. Acceptance remains outstanding.`
 

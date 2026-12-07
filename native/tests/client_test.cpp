@@ -1,5 +1,6 @@
 #include "sealed/client.hpp"
 
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
@@ -60,6 +61,26 @@ int main(int argc, char** argv) {
   const fs::path backup = root / "history-backup";
   core.backup_history(backup);
   expect(fs::exists(backup), "history backup directory");
+
+  // Passphrase-wrapped path with lock/unlock via sealed-platform.
+  const fs::path pw_root = root / "passphrase-account";
+  const sealed::crypto::Byte pass[] = {'p', 'a', 's', 's'};
+  setenv("SEALED_PLATFORM_FAST_KDF", "1", 1);
+  auto pw = sealed::client::Core::create_with_passphrase(pw_root, pass, "pw-alice");
+  expect(pw.unlocked(), "passphrase unlocked");
+  pw.lock();
+  expect(!pw.unlocked(), "passphrase locked");
+  bool locked_ops = false;
+  try {
+    (void)pw.pending_outgoing();
+  } catch (const std::exception&) {
+    locked_ops = true;
+  }
+  expect(locked_ops, "locked vault denied");
+  pw.unlock(pass);
+  expect(pw.unlocked() && pw.account().label == "pw-alice", "unlock restores");
+  auto again = sealed::client::Core::open_with_passphrase(pw_root, pass);
+  expect(again.account().label == "pw-alice", "reopen with passphrase");
 
   std::cout << "client-core-ok\n";
   return 0;

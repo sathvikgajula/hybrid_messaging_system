@@ -4,6 +4,7 @@
 // Does not establish messaging sessions, contact the network, or fabricate success.
 
 #include "sealed/crypto.hpp"
+#include "sealed/platform.hpp"
 #include "sealed/vault.hpp"
 
 #include <array>
@@ -39,11 +40,17 @@ struct ProtocolStatus {
   Availability mailbox = Availability::development_only;
   Availability files = Availability::research_only;
   Availability vault = Availability::development_only;
+  Availability media = Availability::research_only;
+  Availability network = Availability::development_only;
+  Availability platform = Availability::development_only;
   std::string direct_reason = "gate D blocked: no reviewed pure-PQ asynchronous AKE";
   std::string group_reason = "gate G open: research OpenMLS harness only";
   std::string transport_reason = "pure-PQ TLS context factory; H2/H3 app framing outstanding";
   std::string mailbox_reason = "development harness; not permissionless admission";
   std::string files_reason = "Tink streaming AEAD not pinned; research profile only";
+  std::string media_reason = "SFrame research harness; no PQ session-derived call keys";
+  std::string network_reason = "controlled provisioned directory; permissionless blocked";
+  std::string platform_reason = "passphrase wrap integrated; mobile shells outstanding";
 };
 
 enum class Trust : std::uint8_t { unverified = 0, locally_marked = 1 };
@@ -85,8 +92,13 @@ private:
 
 class Core {
 public:
+  // Development-file key material (legacy local path). Prefer passphrase create/open.
   static Core create(const std::filesystem::path& root, std::string_view label = "local");
   static Core open(const std::filesystem::path& root);
+  // Argon2id-wrapped vault keys via sealed-platform; lock clears in-memory keys.
+  static Core create_with_passphrase(const std::filesystem::path& root, View passphrase,
+                                     std::string_view label = "local");
+  static Core open_with_passphrase(const std::filesystem::path& root, View passphrase);
   ~Core();
   Core(Core&&) noexcept;
   Core& operator=(Core&&) noexcept;
@@ -95,6 +107,10 @@ public:
   Account account() const;
   void set_account_label(std::string_view label);
   ProtocolStatus status() const;
+
+  bool unlocked() const noexcept;
+  void lock() noexcept;
+  void unlock(View passphrase);
 
   void upsert_contact(const PeerId& peer, std::string_view label, Trust trust);
   std::vector<Contact> contacts() const;
