@@ -62,9 +62,13 @@ Direct-session feasibility integrated in [PR 88](https://github.com/sathvikgajul
 
 ## Media research evidence
 
-[V2-12 gate notes](MEDIA_GATE.md). Research harness for RFC 9605 `AES_256_GCM_SHA512_128`: HKDF-SHA512 key/salt derivation, compact headers, persist-before-use CTR, receiver replay window, sender ratchet, synthetic opaque SFU forwarder. `research-media-sframe` CTest. cisco/sframe (BSD-2-Clause) is the preferred maintained pin candidate; not yet FetchContent-integrated. No PQ session/MLS-derived keys, codecs, or multi-party call matrix. Keep [V2-12](https://github.com/sathvikgajula/hybrid_messaging_system/issues/80) and [COR-47](https://github.com/sathvikgajula/hybrid_messaging_system/issues/47) open.
+[V2-12 gate notes](MEDIA_GATE.md). Integrated in [PR 96](https://github.com/sathvikgajula/hybrid_messaging_system/pull/96), main `bb38885e8b62202b7051b848663be0e19ff4d0f5` ([candidate CI](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/47908088916); macOS job cancelled after other profiles passed). Research harness for RFC 9605 `AES_256_GCM_SHA512_128`. cisco/sframe remains the preferred pin candidate. Keep [V2-12](https://github.com/sathvikgajula/hybrid_messaging_system/issues/80) and [COR-47](https://github.com/sathvikgajula/hybrid_messaging_system/issues/47) open.
 
-**Issue hygiene.** PRs #93–#95 used `Do not close #N` in test plans; GitHub still treated `#N` as a closing keyword and closed #75/#78/#79. Those issues were reopened. Future PR text must avoid closing keywords unless acceptance is complete (prefer `Related issue: #N. Acceptance remains outstanding.`).
+## Controlled network evidence
+
+[Admission gate](ADMISSION_GATE.md). `sealed-network` provisioned ML-DSA-65 node descriptors with roles, TTL, quotas, revocation and fail-closed permissionless policy. `controlled-network` CTest. Outfox/OHTTP/MASQUE remain evaluation-only; PQ blind signatures / PQ-RLN stay release blockers. Keep [V2-13](https://github.com/sathvikgajula/hybrid_messaging_system/issues/81) open.
+
+**Issue hygiene.** PRs #93–#95 used negated closing keywords that still auto-closed #75/#78/#79; those issues were reopened. Prefer `Related issue: #N. Acceptance remains outstanding.`
 
 ## Sequential work packages
 
