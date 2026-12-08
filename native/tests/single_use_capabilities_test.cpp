@@ -246,7 +246,7 @@ int main(int argc, char** argv) {
 
       bool expired_refused = false;
       try {
-        primary2.approve_device_link_request(other_req_path, work / "exp.slcr1", 600,
+        primary2.approve_device_link_request(other_req_path, work / "exp.slcr1", 600, 64,
                                              2000000000000LL);
       } catch (...) {
         expired_refused = true;
