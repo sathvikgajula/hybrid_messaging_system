@@ -54,7 +54,7 @@ Direct-session feasibility integrated in [PR 88](https://github.com/sathvikgajul
 
 ## Shared client core evidence
 
-[Client core notes](../../native/CLIENT.md). Integrated in [PR 94](https://github.com/sathvikgajula/hybrid_messaging_system/pull/94), candidate `88d0eadcc1dfd00352309709269d55dd32b7cb26`, main `46dfcf63209e410b7d8030da1f08598e9413f42c` ([candidate CI](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/47815803089)). `sealed-client` application service shared by `sealed-cli` and optional Qt 6 `sealed-desktop` (`SEALED_DESKTOP`). Local account/device identifiers, development file key markers, contact trust markers, opaque vault outbox/inbox, honest protocol availability (direct/group unavailable). `shared-client-core` CTest; no fabricated sessions or network sends. Offline history import with fresh trust/sessions and full CLI/desktop parity acceptance remain open. Keep [V2-10](https://github.com/sathvikgajula/hybrid_messaging_system/issues/78) open.
+[Client core notes](../../native/CLIENT.md). Integrated in [PR 94](https://github.com/sathvikgajula/hybrid_messaging_system/pull/94); passphrase wrap/lock via platform in [PR 98](https://github.com/sathvikgajula/hybrid_messaging_system/pull/98). CLI passphrase smoke CTest and macOS offscreen `sealed-desktop --smoke` (Qt 6) exercise shared-core parity without fabricated sessions. Offline history import with fresh trust/sessions and full feature parity remain open. Keep [V2-10](https://github.com/sathvikgajula/hybrid_messaging_system/issues/78) open.
 
 ## Platform vault evidence
 
