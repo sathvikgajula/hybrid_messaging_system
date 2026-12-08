@@ -249,6 +249,11 @@ if(SEALED_SQLCIPHER_DIR)
     target_link_libraries(sealed-mailbox-test PRIVATE sealed-mailbox sealed-framing)
     add_test(NAME mailbox-harness COMMAND sealed-mailbox-test
              "${CMAKE_BINARY_DIR}/mailbox-harness-run")
+    add_executable(sealed-single-use-cap-test tests/single_use_capabilities_test.cpp)
+    target_link_libraries(sealed-single-use-cap-test PRIVATE sealed-mailbox sealed-client Threads::Threads)
+    add_test(NAME single-use-capabilities COMMAND sealed-single-use-cap-test
+             "${CMAKE_BINARY_DIR}/single-use-cap-run")
+    set_tests_properties(single-use-capabilities PROPERTIES TIMEOUT 90)
     add_executable(sealed-controlled-e2e-test tests/controlled_e2e_test.cpp)
     target_link_libraries(sealed-controlled-e2e-test PRIVATE sealed-mailbox sealed-network sealed-transport)
     if(SEALED_HAVE_NGHTTP2)
