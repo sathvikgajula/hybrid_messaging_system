@@ -1,0 +1,5 @@
+participants,frames_sent,frame_bytes,wall_ms,fanout_deliveries,p50_ms,p95_ms,drop_pct,note
+2,50,1200,10.0928,50,0.13125,0.504083,0,loopback_udp_sfu_sframe_aes256gcm
+6,50,1200,7.54138,250,0.135708,0.261291,0,loopback_udp_sfu_sframe_aes256gcm
+25,50,1200,7.83338,1200,0.15425,0.171458,0,loopback_udp_sfu_sframe_aes256gcm
+50,50,1200,20.3028,2450,0.356,0.777334,0,loopback_udp_sfu_sframe_aes256gcm
