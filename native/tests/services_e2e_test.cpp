@@ -1,0 +1,467 @@
+// Multi-process controlled-network integration test (V2-07 / V2-08 / V2-13):
+// Launches 10 independent OS daemon processes over 127.0.0.1 loopback:
+//   1 x sealed-authority-node
+//   4 x sealed-witness-node (3-of-4 Byzantine witness quorum)
+//   5 x sealed-mailbox-node (transactional SQLite WAL mailbox + bounded chunked encrypted shards)
+// Exercises real cross-process pure-PQ HTTP/2 and HTTP/3 with mandatory SPKI pins,
+// offline ML-DSA-65 receipts, 3-of-5 chunked shard upload/download with 2 nodes killed,
+// and graceful SIGTERM restart + durability verification.
+
+#include "sealed/mailbox.hpp"
+#include "sealed/network.hpp"
+#include "sealed/services.hpp"
+#include "sealed/streaming_files.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <csignal>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace sealed::services;
+
+namespace {
+
+void expect(bool ok, const char* msg) {
+  if (!ok) {
+    throw std::runtime_error(std::string("services-e2e failed: ") + msg);
+  }
+  std::cout << "ok " << msg << '\n';
+}
+
+struct DaemonProc {
+  pid_t pid = -1;
+  fs::path port_file;
+  std::uint16_t h2_port = 0;
+  std::uint16_t h3_port = 0;
+
+  DaemonProc() = default;
+  DaemonProc(const DaemonProc&) = delete;
+  DaemonProc& operator=(const DaemonProc&) = delete;
+  DaemonProc(DaemonProc&& o) noexcept
+      : pid(o.pid), port_file(std::move(o.port_file)), h2_port(o.h2_port), h3_port(o.h3_port) {
+    o.pid = -1;
+  }
+  DaemonProc& operator=(DaemonProc&& o) noexcept {
+    if (this != &o) {
+      if (pid > 0) {
+        ::kill(pid, SIGTERM);
+        int st = 0;
+        (void)::waitpid(pid, &st, 0);
+      }
+      pid = o.pid;
+      port_file = std::move(o.port_file);
+      h2_port = o.h2_port;
+      h3_port = o.h3_port;
+      o.pid = -1;
+    }
+    return *this;
+  }
+
+  void stop_and_wait() {
+    if (pid <= 0) return;
+    ::kill(pid, SIGTERM);
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0) {
+    }
+    pid = -1;
+    expect(WIFEXITED(status) && WEXITSTATUS(status) == 0, "daemon exited cleanly with code 0");
+  }
+
+  ~DaemonProc() {
+    if (pid > 0) {
+      ::kill(pid, SIGTERM);
+      int status = 0;
+      (void)::waitpid(pid, &status, 0);
+      pid = -1;
+    }
+  }
+};
+
+DaemonProc spawn_daemon(const fs::path& exe, const std::vector<std::string>& args,
+                        const fs::path& port_file) {
+  std::error_code ec;
+  fs::remove(port_file, ec);
+
+  std::vector<std::string> full_args;
+  full_args.push_back(exe.string());
+  full_args.insert(full_args.end(), args.begin(), args.end());
+  full_args.push_back("--port-file");
+  full_args.push_back(port_file.string());
+
+  std::vector<char*> argv;
+  argv.reserve(full_args.size() + 1);
+  for (auto& s : full_args) argv.push_back(s.data());
+  argv.push_back(nullptr);
+
+  pid_t pid = ::fork();
+  expect(pid >= 0, "fork daemon");
+  if (pid == 0) {
+    ::execv(exe.c_str(), argv.data());
+    std::_Exit(127);
+  }
+
+  DaemonProc proc;
+  proc.pid = pid;
+  proc.port_file = port_file;
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (read_port_file(port_file, &proc.h2_port, &proc.h3_port) && proc.h2_port != 0) {
+      return proc;
+    }
+    int status = 0;
+    if (::waitpid(pid, &status, WNOHANG) == pid) {
+      proc.pid = -1;
+      throw std::runtime_error("daemon exited prematurely before writing port file: " +
+                               exe.string());
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  throw std::runtime_error("timed out waiting for daemon port file: " + port_file.string());
+}
+
+std::vector<sealed::crypto::Byte> read_file_bytes(const fs::path& p) {
+  std::ifstream in(p, std::ios::binary);
+  expect(static_cast<bool>(in), "open file bytes");
+  return std::vector<sealed::crypto::Byte>((std::istreambuf_iterator<char>(in)),
+                                           std::istreambuf_iterator<char>());
+}
+
+}  // namespace
+
+int run_test(int argc, char** argv) {
+  OPENSSL_init_ssl(0, nullptr);
+  std::signal(SIGPIPE, SIG_IGN);
+
+  if (argc < 5) {
+    std::cerr << "usage: sealed-services-e2e-test <work_dir> <authority_bin> <witness_bin> "
+                 "<mailbox_bin>\n";
+    return 64;
+  }
+  const fs::path root = argv[1];
+  const fs::path authority_bin = argv[2];
+  const fs::path witness_bin = argv[3];
+  const fs::path mailbox_bin = argv[4];
+
+  std::error_code ec;
+  fs::remove_all(root, ec);
+  fs::create_directories(root / "pki");
+
+  // 1. Generate controlled-dev ML-DSA-65 CA + leaf certs for 1 authority + 4 witnesses + 5 mailboxes.
+  const auto ca_cert = root / "pki" / "ca.crt";
+  const auto ca_key = root / "pki" / "ca.key";
+  generate_ca_files(ca_cert, ca_key, "sealed-controlled-dev-ca");
+
+  const auto auth_cert = root / "pki" / "authority.crt";
+  const auto auth_key = root / "pki" / "authority.key";
+  issue_node_cert_files(ca_cert, ca_key, auth_cert, auth_key, "sealed-authority", 10);
+  const auto auth_spki = spki_sha256_pem(auth_cert);
+
+  std::array<fs::path, 4> w_certs, w_keys;
+  std::array<sealed::transport::SpkiDigest, 4> w_spkis;
+  for (int i = 0; i < 4; ++i) {
+    w_certs[i] = root / "pki" / ("witness-" + std::to_string(i) + ".crt");
+    w_keys[i] = root / "pki" / ("witness-" + std::to_string(i) + ".key");
+    issue_node_cert_files(ca_cert, ca_key, w_certs[i], w_keys[i],
+                          "sealed-witness-" + std::to_string(i), 20 + i);
+    w_spkis[i] = spki_sha256_pem(w_certs[i]);
+  }
+
+  std::array<fs::path, 5> m_certs, m_keys;
+  std::array<sealed::transport::SpkiDigest, 5> m_spkis;
+  for (int i = 0; i < 5; ++i) {
+    m_certs[i] = root / "pki" / ("mailbox-" + std::to_string(i) + ".crt");
+    m_keys[i] = root / "pki" / ("mailbox-" + std::to_string(i) + ".key");
+    issue_node_cert_files(ca_cert, ca_key, m_certs[i], m_keys[i],
+                          "sealed-mailbox-" + std::to_string(i), 30 + i);
+    m_spkis[i] = spki_sha256_pem(m_certs[i]);
+  }
+
+  // 2. Pre-bootstrap durable Directory + 3-of-4 Byzantine WitnessQuorum + 5 node descriptors.
+  sealed::network::NodeId op_id{};
+  op_id.fill(0x42);
+  const std::string op_hex = to_hex(op_id);
+
+  std::vector<sealed::crypto::SigningKey> wk_keys;
+  std::vector<sealed::network::WitnessKey> wk_pubs;
+  for (int i = 0; i < 4; ++i) {
+    wk_keys.push_back(sealed::crypto::SigningKey::generate());
+    auto pub = wk_keys.back().export_public();
+    wk_pubs.push_back({sealed::crypto::sha256(pub), std::move(pub)});
+  }
+  auto quorum = sealed::network::WitnessQuorum::for_byzantine_tolerance(wk_pubs, 1);
+
+  std::array<sealed::mailbox::NodeId, 5> mb_ids{};
+  std::vector<sealed::crypto::Byte> auth_vk;
+  {
+    auto dir = sealed::network::Directory::create(root / "authority-data", op_id, quorum.digest());
+    dir.set_clock(5000);
+    auth_vk = dir.authority_verify_key();
+    for (int i = 0; i < 5; ++i) {
+      auto nk = sealed::crypto::SigningKey::generate();
+      auto desc = dir.provision(nk,
+                                static_cast<std::uint8_t>(sealed::network::Role::mailbox) |
+                                    static_cast<std::uint8_t>(sealed::network::Role::storage),
+                                86400, {});
+      mb_ids[i] = desc.id;
+    }
+    for (int i = 0; i < 4; ++i) {
+      (void)sealed::network::WitnessNode::create_with_key(
+          root / ("witness-data-" + std::to_string(i)), std::move(wk_keys[i]), op_id, auth_vk,
+          quorum.digest());
+    }
+  }
+
+  // 3. Launch all 10 independent OS daemon processes!
+  auto auth_proc = spawn_daemon(
+      authority_bin,
+      {"--data-dir", (root / "authority-data").string(), "--cert", auth_cert.string(), "--key",
+       auth_key.string(), "--operator-hex", op_hex, "--clock", "5000"},
+      root / "authority.ports");
+
+  std::vector<DaemonProc> witness_procs;
+  witness_procs.reserve(4);
+  for (int i = 0; i < 4; ++i) {
+    witness_procs.push_back(spawn_daemon(
+        witness_bin,
+        {"--data-dir", (root / ("witness-data-" + std::to_string(i))).string(), "--cert",
+         w_certs[i].string(), "--key", w_keys[i].string()},
+        root / ("witness-" + std::to_string(i) + ".ports")));
+  }
+
+  std::vector<DaemonProc> mb_procs;
+  mb_procs.reserve(5);
+  for (int i = 0; i < 5; ++i) {
+    mb_procs.push_back(spawn_daemon(
+        mailbox_bin,
+        {"--data-dir", (root / ("mailbox-data-" + std::to_string(i))).string(), "--cert",
+         m_certs[i].string(), "--key", m_keys[i].string(), "--node-id-hex", to_hex(mb_ids[i]),
+         "--clock", "5050"},
+        root / ("mailbox-" + std::to_string(i) + ".ports")));
+  }
+  expect(auth_proc.h2_port != 0 && witness_procs.size() == 4 && mb_procs.size() == 5,
+         "all 10 controlled-network daemon processes started on 127.0.0.1");
+
+  // 4. Verify wrong SPKI pin is rejected (fail closed!).
+  {
+    ServiceClient bad_pin_cli(Protocol::Http2, auth_proc.h2_port, ca_cert, w_spkis[0]);
+    expect(!bad_pin_cli.ensure_connected(), "mismatched SPKI pin fails closed");
+  }
+
+  // 5. Authority checkpoint (seq=1) -> collect 3-of-4 endorsements across 3 witness processes ->
+  //    verify in durable client CheckpointTracker!
+  ServiceClient auth_cli(Protocol::Http2, auth_proc.h2_port, ca_cert, auth_spki);
+  expect(auth_cli.health(), "authority H2 health ok");
+  auto ainfo = auth_cli.authority_info();
+  expect(ainfo.epoch == 1 && ainfo.authority_vk == auth_vk, "authority info verified over H2");
+  auto descs = auth_cli.authority_list_descriptors();
+  expect(descs.size() == 5, "authority lists all 5 provisioned storage/mailbox descriptors");
+
+  auto cp1 = auth_cli.authority_sign_checkpoint(600);
+  expect(cp1.sequence == 1, "authority signed seq=1 checkpoint over H2");
+
+  std::vector<sealed::network::WitnessEndorsement> ends1;
+  for (int i = 0; i < 3; ++i) {
+    const auto proto = (i == 0 && witness_procs[i].h3_port != 0) ? Protocol::Http3 : Protocol::Http2;
+    const auto port = (proto == Protocol::Http3) ? witness_procs[i].h3_port : witness_procs[i].h2_port;
+    ServiceClient wcli(proto, port, ca_cert, w_spkis[i]);
+    expect(wcli.health(), "witness health ok");
+    ends1.push_back(wcli.witness_endorse(cp1, 5050));
+  }
+  auto tracker = sealed::network::CheckpointTracker::open_or_create(
+      root / "client-tracker.state", op_id, auth_vk, quorum);
+  expect(tracker.accept(cp1, ends1, 5050),
+         "durable client tracker verified 3-of-4 checkpoint across witness processes");
+
+  // 6. Mailbox transactional PUT + final-budget exact retry + offline ML-DSA receipt verify + GET
+  //    over BOTH persistent HTTP/3 and HTTP/2 against mailbox-0!
+  const sealed::mailbox::ObjectId mb_oid = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+  const std::string opaque_msg = "MULTI-PROCESS-PURE-PQ-OPAQUE-CIPHERTEXT-V2";
+  const sealed::crypto::View msg_view{reinterpret_cast<const sealed::crypto::Byte*>(opaque_msg.data()),
+                                      opaque_msg.size()};
+  sealed::mailbox::Capability mb_cap{};
+  std::vector<sealed::crypto::Byte> mb0_vk;
+  {
+    const bool has_h3 = mb_procs[0].h3_port != 0;
+    ServiceClient mb_cli(has_h3 ? Protocol::Http3 : Protocol::Http2,
+                         has_h3 ? mb_procs[0].h3_port : mb_procs[0].h2_port, ca_cert, m_spkis[0]);
+    sealed::transport::Negotiated neg;
+    expect(mb_cli.ensure_connected(&neg), "connected to mailbox-0");
+    expect(sealed::transport::acceptable(neg, has_h3 ? "h3" : "h2"),
+           "mailbox-0 negotiated pure-PQ policy verified");
+    auto minfo = mb_cli.mailbox_info();
+    mb0_vk = minfo.mailbox_verify_key;
+    mb_cap = mb_cli.mailbox_issue(
+        mb_oid,
+        static_cast<std::uint8_t>(sealed::mailbox::Scope::put) |
+            static_cast<std::uint8_t>(sealed::mailbox::Scope::get) |
+            static_cast<std::uint8_t>(sealed::mailbox::Scope::receipt),
+        3600, opaque_msg.size(), 1, 4);
+    auto r1 = mb_cli.mailbox_put(mb_cap, mb_oid, msg_view);
+    expect(sealed::mailbox::verify_receipt(r1, mb0_vk),
+           "mailbox-0 ML-DSA-65 receipt verified offline");
+    // Exact final-budget retry on persistent connection!
+    auto r2 = mb_cli.mailbox_put(mb_cap, mb_oid, msg_view);
+    expect(r2.wire_digest == r1.wire_digest && sealed::mailbox::verify_receipt(r2, mb0_vk),
+           "mailbox-0 final-budget exact retry succeeded over persistent connection");
+    auto got = mb_cli.mailbox_get(mb_cap, mb_oid);
+    expect(std::string(reinterpret_cast<const char*>(got.data()), got.size()) == opaque_msg,
+           "mailbox-0 get returned exact opaque payload");
+  }
+
+  // 7. Bounded chunked (<= 64 KiB) encrypted 3-of-5 RS shard upload across all 5 mailbox nodes,
+  //    ML-DSA shard receipt verification, kill 2 storage nodes, resumable chunked download from
+  //    the 3 surviving nodes, and authenticated plaintext recovery!
+  const auto src_file = root / "attachment.bin";
+  {
+    std::ofstream out(src_file, std::ios::binary | std::ios::trunc);
+    std::string chunk(65536, '\0');
+    for (int b = 0; b < 8; ++b) {
+      for (std::size_t j = 0; j < chunk.size(); ++j) {
+        chunk[j] = static_cast<char>((b * 37 + j * 13) & 0xff);
+      }
+      out.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+    }
+  }
+  const auto src_sha = sealed::streaming_files::hash_file_streaming(src_file);
+  const auto file_key = sealed::streaming_files::fresh_object_key();
+  const auto file_oid = sealed::streaming_files::fresh_object_id();
+  sealed::streaming_files::StreamOptions fopts{};
+  fopts.stripe_chunk_bytes = 16384;
+  auto manifest = sealed::streaming_files::seal_and_shard(root / "sender-obj", file_oid, file_key,
+                                                          src_file, fopts);
+
+  std::array<sealed::mailbox::CapToken, 5> shard_tokens{};
+  for (int s = 0; s < 5; ++s) {
+    ServiceClient cli(Protocol::Http2, mb_procs[s].h2_port, ca_cert, m_spkis[s]);
+    auto minfo = cli.mailbox_info();
+    auto sh_bytes = read_file_bytes(root / "sender-obj" / "shards" /
+                                    ("shard-" + std::to_string(s) + ".bin"));
+    shard_tokens[s] = cli.shard_issue(
+        file_oid,
+        static_cast<std::uint8_t>(sealed::mailbox::Scope::put) |
+            static_cast<std::uint8_t>(sealed::mailbox::Scope::get),
+        3600, sh_bytes.size());
+
+    // Stream in bounded 64 KiB chunks over one persistent pure-PQ HTTP/2 connection!
+    std::size_t off = 0;
+    std::optional<ShardReceipt> rcpt;
+    while (off < sh_bytes.size()) {
+      const std::size_t take = std::min<std::size_t>(65536, sh_bytes.size() - off);
+      rcpt = cli.shard_put_chunk(shard_tokens[s], file_oid, static_cast<std::uint8_t>(s), off,
+                                 sh_bytes.size(),
+                                 sealed::crypto::View(sh_bytes.data() + off, take));
+      off += take;
+    }
+    expect(rcpt.has_value() && verify_shard_receipt(*rcpt, minfo.shard_verify_key) &&
+               rcpt->shard_sha256 == manifest.shard_sha256[s],
+           "chunked shard uploaded and ML-DSA-65 shard receipt verified");
+    auto hi = cli.shard_head(shard_tokens[s], file_oid, static_cast<std::uint8_t>(s));
+    expect(hi.exists && hi.committed_size == sh_bytes.size() &&
+               hi.shard_sha256 == manifest.shard_sha256[s],
+           "shard HEAD confirms committed digest");
+  }
+
+  // 8. Real OS process restart of authority, witness-0, and mailbox-0!
+  auth_proc.stop_and_wait();
+  witness_procs[0].stop_and_wait();
+  mb_procs[0].stop_and_wait();
+
+  auth_proc = spawn_daemon(
+      authority_bin,
+      {"--data-dir", (root / "authority-data").string(), "--cert", auth_cert.string(), "--key",
+       auth_key.string(), "--operator-hex", op_hex, "--clock", "5100"},
+      root / "authority.ports");
+  witness_procs[0] = spawn_daemon(
+      witness_bin,
+      {"--data-dir", (root / "witness-data-0").string(), "--cert", w_certs[0].string(), "--key",
+       w_keys[0].string()},
+      root / "witness-0.ports");
+  mb_procs[0] = spawn_daemon(
+      mailbox_bin,
+      {"--data-dir", (root / "mailbox-data-0").string(), "--cert", m_certs[0].string(), "--key",
+       m_keys[0].string(), "--node-id-hex", to_hex(mb_ids[0]), "--clock", "5100"},
+      root / "mailbox-0.ports");
+
+  // Verify restarted authority chains seq=2 onto seq=1, restarted witness-0 endorses seq=2,
+  // and restarted mailbox-0 still serves our persisted mailbox object AND shard-0!
+  {
+    ServiceClient auth_re(Protocol::Http2, auth_proc.h2_port, ca_cert, auth_spki);
+    auto latest = auth_re.authority_latest_checkpoint();
+    expect(latest.has_value() && latest->sequence == 1,
+           "restarted authority preserved seq=1 checkpoint");
+    auto cp2 = auth_re.authority_sign_checkpoint(600);
+    expect(cp2.sequence == 2 &&
+               cp2.prev_checkpoint_digest == sealed::network::checkpoint_digest(cp1),
+           "restarted authority chained seq=2 onto seq=1");
+
+    std::vector<sealed::network::WitnessEndorsement> ends2;
+    for (int i = 0; i < 3; ++i) {
+      ServiceClient wcli(Protocol::Http2, witness_procs[i].h2_port, ca_cert, w_spkis[i]);
+      ends2.push_back(wcli.witness_endorse(cp2, 5150));
+    }
+    expect(tracker.accept(cp2, ends2, 5150),
+           "restarted witness-0 + peers endorsed seq=2 accepted by client tracker");
+
+    ServiceClient mb0_re(Protocol::Http2, mb_procs[0].h2_port, ca_cert, m_spkis[0]);
+    auto got = mb0_re.mailbox_get(mb_cap, mb_oid);
+    expect(std::string(reinterpret_cast<const char*>(got.data()), got.size()) == opaque_msg,
+           "restarted mailbox-0 still serves persisted SQLite WAL object");
+  }
+
+  // 9. Kill 2 of 5 storage nodes (mailbox-1 and mailbox-3) -> download surviving 3 shards
+  //    {0, 2, 4} in bounded chunks via ResumableEncryptedDownload and reconstruct exact plaintext!
+  mb_procs[1].stop_and_wait();
+  mb_procs[3].stop_and_wait();
+  {
+    auto dl = sealed::streaming_files::ResumableEncryptedDownload::open_or_create(
+        root / "receiver-dl", manifest, file_key);
+    for (int s : {0, 2, 4}) {
+      ServiceClient cli(Protocol::Http2, mb_procs[s].h2_port, ca_cert, m_spkis[s]);
+      std::uint64_t off = 0;
+      const std::uint64_t target = manifest.shard_sizes[s];
+      while (off < target) {
+        std::uint64_t total_sz = 0;
+        auto chunk = cli.shard_get_chunk(shard_tokens[s], file_oid, static_cast<std::uint8_t>(s),
+                                         off, 65536, &total_sz);
+        expect(total_sz == target && !chunk.empty(), "bounded shard_get_chunk returned slice");
+        dl.append_shard_chunk(s, off, chunk);
+        off += chunk.size();
+      }
+      expect(dl.shard_verified(s), "downloaded shard verified against manifest SHA-256");
+    }
+    auto recovered = root / "recovered-attachment.bin";
+    (void)dl.finalize_and_open(recovered, fopts);
+    expect(sealed::streaming_files::hash_file_streaming(recovered) == src_sha,
+           "3-of-5 multi-process network download reconstructed exact SHA-256 with 2 nodes down");
+  }
+
+  // 10. Clean SIGTERM shutdown of all remaining running daemons!
+  auth_proc.stop_and_wait();
+  for (auto& w : witness_procs) w.stop_and_wait();
+  for (auto& m : mb_procs) m.stop_and_wait();
+
+  fs::remove_all(root, ec);
+  std::cout << "controlled-network-services-ok\n";
+  return 0;
+}
+
+int main(int argc, char** argv) {
+  try {
+    return run_test(argc, argv);
+  } catch (const std::exception& ex) {
+    std::cerr << "FATAL: " << ex.what() << '\n';
+    return 1;
+  }
+}

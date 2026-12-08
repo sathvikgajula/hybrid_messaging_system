@@ -73,6 +73,8 @@ struct H3Peer {
   nghttp3_conn* h3 = nullptr;
   bool is_server = false;
   bool fatal = false;
+  bool auto_prune_closed = false;
+  std::size_t body_limit = max_body_bytes;
   std::size_t bytes_written = 0;
   std::unordered_map<int64_t, QuicStreamEntry> quic_streams;
   std::unordered_map<int64_t, StreamState> app_streams;
@@ -148,7 +150,7 @@ int cb_recv_data(nghttp3_conn*, int64_t stream_id, const uint8_t* data, size_t d
       return NGHTTP3_ERR_CALLBACK_FAILURE;
     }
     auto& st = it->second;
-    if (datalen > max_body_bytes || st.body.size() > max_body_bytes - datalen) {
+    if (datalen > peer->body_limit || st.body.size() > peer->body_limit - datalen) {
       peer->fatal = true;
       return NGHTTP3_ERR_CALLBACK_FAILURE;
     }
@@ -267,7 +269,7 @@ ConnHandle init_h3_peer(H3Peer* peer) {
     return nullptr;
   }
   if (peer->is_server) {
-    nghttp3_conn_set_max_client_streams_bidi(conn.get(), max_concurrent_streams);
+    nghttp3_conn_set_max_client_streams_bidi(conn.get(), 100000);
   }
 
   int64_t ctrl_id = -1;
@@ -298,7 +300,7 @@ bool accept_incoming_streams(H3Peer* peer, bool* progressed) {
     if (raw_id == UINT64_MAX) {
       return false;
     }
-    if (peer->quic_streams.size() >= max_concurrent_streams + 16) {
+    if (peer->quic_streams.size() >= max_concurrent_streams + 64) {
       peer->fatal = true;
       return false;
     }
@@ -420,6 +422,25 @@ bool flush_h3_writes(H3Peer* peer, bool* progressed) {
     }
     if (blocked) {
       break;
+    }
+  }
+  if (peer->auto_prune_closed) {
+    for (auto it = peer->quic_streams.begin(); it != peer->quic_streams.end();) {
+      const int64_t sid = it->first;
+      // Only prune bidirectional request streams ((sid & 2) == 0) AFTER the peer has ACKed FIN
+      // (SSL_STREAM_STATE_FINISHED), so SSL_free never aborts unacknowledged response bytes.
+      if ((sid & 2) == 0 && it->second.read_eof && it->second.write_concluded &&
+          SSL_get_stream_write_state(it->second.ssl.get()) == SSL_STREAM_STATE_FINISHED) {
+        auto ait = peer->app_streams.find(sid);
+        if (ait == peer->app_streams.end() || (ait->second.complete && ait->second.responded)) {
+          if (ait != peer->app_streams.end()) {
+            peer->app_streams.erase(ait);
+          }
+          it = peer->quic_streams.erase(it);
+          continue;
+        }
+      }
+      ++it;
     }
   }
   return true;
@@ -738,6 +759,430 @@ bool udp_loopback_exchange(SSL_CTX* client_ctx, SSL_CTX* server_ctx,
       std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now());
   return remaining.count() > 0 &&
          exchange_batch(client.get(), server.get(), requests, handler, out, remaining);
+}
+
+// ---------------------------------------------------------------------------
+// Persistent HTTP/3 Server (strictly 127.0.0.1 loopback UDP ONLY)
+// ---------------------------------------------------------------------------
+
+struct Server::Impl {
+  SocketFd udp_fd;
+  SslHandle listener;
+  std::uint16_t bound_port = 0;
+  Handler handler;
+  ServerConfig config{};
+
+  struct Conn {
+    SslHandle quic;
+    std::unique_ptr<H3Peer> peer;
+    ConnHandle h3;
+    bool handshake_done = false;
+    Clock::time_point last_active = Clock::now();
+  };
+  std::vector<std::unique_ptr<Conn>> conns;
+};
+
+Server::Server(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+Server::~Server() = default;
+Server::Server(Server&&) noexcept = default;
+Server& Server::operator=(Server&&) noexcept = default;
+
+Server Server::bind_loopback(SSL_CTX* server_ctx, std::uint16_t port, Handler handler,
+                             ServerConfig config) {
+  if (!server_ctx || !handler) {
+    throw std::runtime_error("http3::Server requires valid SSL_CTX and Handler");
+  }
+  if (config.max_body == 0 || config.max_body > max_configurable_body_bytes) {
+    throw std::runtime_error("http3::Server max_body out of bounds");
+  }
+  SocketFd sfd(::socket(AF_INET, SOCK_DGRAM, 0));
+  if (sfd.fd < 0 || !set_nonblocking(sfd.fd)) {
+    throw std::runtime_error("http3::Server UDP socket failed");
+  }
+  sockaddr_in saddr{};
+  saddr.sin_family = AF_INET;
+  saddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);  // 127.0.0.1 ONLY
+  saddr.sin_port = htons(port);
+  if (::bind(sfd.fd, reinterpret_cast<sockaddr*>(&saddr), sizeof(saddr)) != 0) {
+    throw std::runtime_error("http3::Server bind on 127.0.0.1 failed");
+  }
+  socklen_t slen = sizeof(saddr);
+  if (::getsockname(sfd.fd, reinterpret_cast<sockaddr*>(&saddr), &slen) != 0) {
+    throw std::runtime_error("http3::Server getsockname failed");
+  }
+
+  // Real UDP QUIC listener with FULL address validation (flags = 0).
+  SslHandle listener(SSL_new_listener(server_ctx, 0));
+  if (!listener) {
+    throw std::runtime_error("http3::Server SSL_new_listener failed");
+  }
+  BIO* sbio = BIO_new_dgram(sfd.fd, BIO_NOCLOSE);
+  if (!sbio) {
+    throw std::runtime_error("http3::Server BIO_new_dgram failed");
+  }
+  SSL_set_bio(listener.get(), sbio, sbio);
+  if (SSL_set_blocking_mode(listener.get(), 0) != 1 || SSL_listen(listener.get()) != 1) {
+    throw std::runtime_error("http3::Server SSL_listen failed");
+  }
+
+  auto impl = std::make_unique<Impl>();
+  impl->udp_fd = std::move(sfd);
+  impl->listener = std::move(listener);
+  impl->bound_port = ntohs(saddr.sin_port);
+  impl->handler = std::move(handler);
+  impl->config = config;
+  return Server{std::move(impl)};
+}
+
+std::uint16_t Server::port() const noexcept { return impl_->bound_port; }
+
+void Server::serve_until(const std::atomic<bool>& stop_flag) {
+  while (!stop_flag.load(std::memory_order_relaxed)) {
+    SSL_handle_events(impl_->listener.get());
+
+    // 1. Accept new QUIC connections up to max_connections cap.
+    while (impl_->conns.size() < impl_->config.max_connections) {
+      SslHandle q(SSL_accept_connection(impl_->listener.get(), SSL_ACCEPT_CONNECTION_NO_BLOCK));
+      if (!q) {
+        break;
+      }
+      if (SSL_set_blocking_mode(q.get(), 0) != 1) {
+        continue;
+      }
+      auto c = std::make_unique<Impl::Conn>();
+      c->quic = std::move(q);
+      c->last_active = Clock::now();
+      impl_->conns.push_back(std::move(c));
+    }
+
+    const auto now = Clock::now();
+    bool any_progressed = false;
+    int wait_ms = compute_poll_ms(impl_->listener.get(), nullptr);
+
+    // 2. Drive each active QUIC/HTTP3 connection.
+    for (std::size_t i = 0; i < impl_->conns.size();) {
+      auto& c = impl_->conns[i];
+      bool alive = true;
+      bool progressed = false;
+
+      SSL_handle_events(c->quic.get());
+      if (!c->handshake_done) {
+        const int src = SSL_accept(c->quic.get());
+        SSL_handle_events(c->quic.get());
+        SSL_handle_events(impl_->listener.get());
+        if (src == 1 || SSL_is_init_finished(c->quic.get())) {
+          if (SSL_set_incoming_stream_policy(c->quic.get(), SSL_INCOMING_STREAM_POLICY_ACCEPT,
+                                             0) != 1) {
+            alive = false;
+          } else {
+            c->peer = std::make_unique<H3Peer>();
+            c->peer->quic_conn = c->quic.get();
+            c->peer->is_server = true;
+            c->peer->auto_prune_closed = true;
+            c->peer->body_limit = impl_->config.max_body;
+            c->h3 = init_h3_peer(c->peer.get());
+            if (!c->h3) {
+              alive = false;
+            } else {
+              c->handshake_done = true;
+              progressed = true;
+            }
+          }
+        } else if (!is_retryable(c->quic.get(), src)) {
+          alive = false;
+        }
+      }
+
+      if (alive && c->handshake_done) {
+        if (!accept_incoming_streams(c->peer.get(), &progressed) ||
+            !read_quic_streams(c->peer.get(), &progressed)) {
+          alive = false;
+        }
+        if (alive && !c->peer->ready_requests.empty()) {
+          for (int64_t sid : c->peer->ready_requests) {
+            auto it = c->peer->app_streams.find(sid);
+            if (it == c->peer->app_streams.end() || it->second.responded) {
+              continue;
+            }
+            auto& st = it->second;
+            Request incoming{.method = st.method, .path = st.path, .body = std::move(st.body)};
+            st.body.clear();
+            Response resp = impl_->handler(incoming);
+            if (resp.status.empty() || resp.status.size() > 16 ||
+                resp.body.size() > impl_->config.max_body) {
+              resp = Response{.status = "500", .body = "response-bounds"};
+            }
+            st.response_storage = std::move(resp.body);
+            st.cursor = ReadCursor{st.response_storage, 0};
+            nghttp3_data_reader dr{};
+            dr.read_data = cb_read_data;
+            const nghttp3_nv resp_nva[] = {make_nv(":status", resp.status)};
+            if (nghttp3_conn_submit_response(c->peer->h3, sid, resp_nva, 1,
+                                             st.response_storage.empty() ? nullptr : &dr) != 0 ||
+                nghttp3_conn_set_stream_user_data(c->peer->h3, sid, &st.cursor) != 0) {
+              alive = false;
+              break;
+            }
+            st.responded = true;
+            progressed = true;
+          }
+          c->peer->ready_requests.clear();
+        }
+        if (alive && !flush_h3_writes(c->peer.get(), &progressed)) {
+          alive = false;
+        }
+        SSL_handle_events(c->quic.get());
+        SSL_handle_events(impl_->listener.get());
+        if (c->peer->fatal) {
+          alive = false;
+        }
+      }
+
+      if (progressed) {
+        c->last_active = now;
+        any_progressed = true;
+      } else if (now - c->last_active > impl_->config.idle_timeout) {
+        alive = false;
+      }
+
+      if (!alive) {
+        if (c->quic) {
+          SSL_shutdown(c->quic.get());
+        }
+        impl_->conns.erase(impl_->conns.begin() + static_cast<std::ptrdiff_t>(i));
+      } else {
+        wait_ms = std::min(wait_ms, compute_poll_ms(c->quic.get(), nullptr));
+        ++i;
+      }
+    }
+
+    if (!any_progressed) {
+      struct pollfd pfd{impl_->udp_fd.fd, POLLIN, 0};
+      ::poll(&pfd, 1, std::max(1, std::min(wait_ms, 20)));
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Persistent HTTP/3 Client (strictly 127.0.0.1 loopback UDP ONLY)
+// ---------------------------------------------------------------------------
+
+struct Client::Impl {
+  SocketFd udp_fd;
+  SslHandle quic;
+  std::unique_ptr<H3Peer> peer;
+  ConnHandle h3;
+  ClientConfig config{};
+  bool open = false;
+};
+
+Client::Client(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+Client::~Client() {
+  if (impl_ && impl_->quic && impl_->open) {
+    SSL_shutdown(impl_->quic.get());
+    SSL_handle_events(impl_->quic.get());
+  }
+}
+Client::Client(Client&&) noexcept = default;
+Client& Client::operator=(Client&&) noexcept = default;
+
+std::optional<Client> Client::connect_loopback(SSL_CTX* client_ctx, std::uint16_t port,
+                                               ClientConfig config,
+                                               transport::Negotiated* negotiated_out) {
+  if (!client_ctx || port == 0 || config.max_body == 0 ||
+      config.max_body > max_configurable_body_bytes || config.connect_timeout.count() <= 0) {
+    return std::nullopt;
+  }
+  SocketFd cfd(::socket(AF_INET, SOCK_DGRAM, 0));
+  if (cfd.fd < 0 || !set_nonblocking(cfd.fd)) {
+    return std::nullopt;
+  }
+  sockaddr_in caddr{};
+  caddr.sin_family = AF_INET;
+  caddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  caddr.sin_port = 0;
+  if (::bind(cfd.fd, reinterpret_cast<sockaddr*>(&caddr), sizeof(caddr)) != 0) {
+    return std::nullopt;
+  }
+
+  BioAddrHandle peer_addr(BIO_ADDR_new());
+  const unsigned char lo[4] = {127, 0, 0, 1};
+  if (!peer_addr ||
+      BIO_ADDR_rawmake(peer_addr.get(), AF_INET, lo, sizeof(lo), htons(port)) != 1) {
+    return std::nullopt;
+  }
+
+  SslHandle quic(SSL_new(client_ctx));
+  if (!quic) {
+    return std::nullopt;
+  }
+  BIO* cbio = BIO_new_dgram(cfd.fd, BIO_NOCLOSE);
+  if (!cbio) {
+    return std::nullopt;
+  }
+  SSL_set_bio(quic.get(), cbio, cbio);
+  if (SSL_set_blocking_mode(quic.get(), 0) != 1 ||
+      SSL_set1_initial_peer_addr(quic.get(), peer_addr.get()) != 1) {
+    return std::nullopt;
+  }
+
+  const auto deadline = Clock::now() + config.connect_timeout;
+  while (Clock::now() < deadline) {
+    const int crc = SSL_connect(quic.get());
+    const int err = SSL_get_error(quic.get(), crc);
+    SSL_handle_events(quic.get());
+    if (crc == 1 && SSL_is_init_finished(quic.get())) {
+      break;
+    }
+    if (crc <= 0 && err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
+      return std::nullopt;
+    }
+    struct pollfd pfd{cfd.fd, POLLIN, 0};
+    ::poll(&pfd, 1, std::max(1, compute_poll_ms(quic.get(), nullptr)));
+  }
+  if (!SSL_is_init_finished(quic.get())) {
+    return std::nullopt;
+  }
+  if (SSL_set_incoming_stream_policy(quic.get(), SSL_INCOMING_STREAM_POLICY_ACCEPT, 0) != 1) {
+    return std::nullopt;
+  }
+
+  const auto neg = transport::inspect(quic.get(), client_ctx);
+  if (negotiated_out) {
+    *negotiated_out = neg;
+  }
+  if (!transport::acceptable(neg, "h3")) {
+    return std::nullopt;
+  }
+
+  auto impl = std::make_unique<Impl>();
+  impl->udp_fd = std::move(cfd);
+  impl->quic = std::move(quic);
+  impl->config = config;
+  impl->peer = std::make_unique<H3Peer>();
+  impl->peer->quic_conn = impl->quic.get();
+  impl->peer->is_server = false;
+  impl->peer->body_limit = config.max_body;
+  impl->h3 = init_h3_peer(impl->peer.get());
+  if (!impl->h3) {
+    return std::nullopt;
+  }
+  impl->open = true;
+  return Client{std::move(impl)};
+}
+
+bool Client::is_open() const noexcept {
+  return impl_ && impl_->open && impl_->peer && !impl_->peer->fatal;
+}
+
+bool Client::exchange(const std::vector<Request>& requests, BatchResult* out,
+                      std::chrono::milliseconds timeout) {
+  if (!is_open() || !out || requests.empty() || requests.size() > max_concurrent_streams ||
+      timeout.count() <= 0) {
+    return false;
+  }
+  for (const auto& req : requests) {
+    if (req.method.empty() || req.method.size() > 16 || req.path.empty() || req.path.size() > 256 ||
+        req.body.size() > impl_->config.max_body) {
+      return false;
+    }
+  }
+
+  *out = {};
+  const std::size_t bytes_before = impl_->peer->bytes_written;
+  std::vector<ReadCursor> req_cursors(requests.size());
+  std::vector<int64_t> sids;
+  sids.reserve(requests.size());
+  const std::string scheme = "https";
+  const std::string authority = "sealed.local";
+
+  for (std::size_t idx = 0; idx < requests.size(); ++idx) {
+    SslHandle bidi(SSL_new_stream(impl_->quic.get(), 0));
+    if (!bidi || SSL_set_blocking_mode(bidi.get(), 0) != 1) {
+      impl_->open = false;
+      return false;
+    }
+    const uint64_t raw_id = SSL_get_stream_id(bidi.get());
+    if (raw_id == UINT64_MAX) {
+      impl_->open = false;
+      return false;
+    }
+    const auto sid = static_cast<int64_t>(raw_id);
+    impl_->peer->quic_streams.emplace(sid, QuicStreamEntry{std::move(bidi), false, false});
+    impl_->peer->app_streams[sid].request_index = idx;
+    sids.push_back(sid);
+
+    const auto& req = requests[idx];
+    req_cursors[idx] = ReadCursor{req.body, 0};
+    nghttp3_data_reader dr{};
+    dr.read_data = cb_read_data;
+    const nghttp3_nv nva[] = {make_nv(":method", req.method), make_nv(":scheme", scheme),
+                              make_nv(":authority", authority), make_nv(":path", req.path)};
+    if (nghttp3_conn_submit_request(impl_->peer->h3, sid, nva, 4,
+                                    req.body.empty() ? nullptr : &dr, &req_cursors[idx]) != 0) {
+      impl_->open = false;
+      return false;
+    }
+  }
+
+  const auto deadline = Clock::now() + timeout;
+  std::size_t done = 0;
+  while (Clock::now() < deadline) {
+    bool progressed = false;
+    if (!flush_h3_writes(impl_->peer.get(), &progressed)) {
+      impl_->open = false;
+      return false;
+    }
+    SSL_handle_events(impl_->quic.get());
+    if (!accept_incoming_streams(impl_->peer.get(), &progressed) ||
+        !read_quic_streams(impl_->peer.get(), &progressed)) {
+      impl_->open = false;
+      return false;
+    }
+    if (impl_->peer->fatal) {
+      impl_->open = false;
+      return false;
+    }
+    done = 0;
+    for (int64_t sid : sids) {
+      auto it = impl_->peer->app_streams.find(sid);
+      if (it != impl_->peer->app_streams.end() && it->second.complete) {
+        ++done;
+      }
+    }
+    if (done == requests.size()) {
+      break;
+    }
+    if (!progressed) {
+      struct pollfd pfd{impl_->udp_fd.fd, POLLIN, 0};
+      ::poll(&pfd, 1, std::max(1, compute_poll_ms(impl_->quic.get(), nullptr)));
+    }
+  }
+  if (done != requests.size()) {
+    impl_->open = false;
+    return false;
+  }
+
+  out->responses.resize(requests.size());
+  for (int64_t sid : sids) {
+    auto ait = impl_->peer->app_streams.find(sid);
+    out->responses[ait->second.request_index] =
+        Response{.status = std::move(ait->second.status), .body = std::move(ait->second.body)};
+    impl_->peer->app_streams.erase(ait);
+    impl_->peer->quic_streams.erase(sid);
+  }
+  out->client_bytes_written = impl_->peer->bytes_written - bytes_before;
+  return true;
+}
+
+bool Client::request(const Request& req, Response* out, std::chrono::milliseconds timeout) {
+  if (!out) return false;
+  BatchResult br;
+  if (!exchange({req}, &br, timeout) || br.responses.size() != 1) {
+    return false;
+  }
+  *out = std::move(br.responses[0]);
+  return true;
 }
 #endif
 
