@@ -14,7 +14,7 @@ Reviewed 2026-12-07 against main. V2 successors do **not** auto-close COR issues
 | #45 | Forward secrecy | Blocked | Gate D (#73). |
 | #46 | PCS | Blocked | Gate D (#73). |
 | #47 | PQ media | Partial | SFrame research (#80); no session-derived keys. |
-| #48 | Hybrid TLS | Partial | Pure-PQ TLS + nghttp2 H2 loopback on POSIX; H3 app framing outstanding (#75). |
+| #48 | Hybrid TLS | Partial | Pure-PQ TLS + nghttp2 H2 + OpenSSL QUIC loopback/stream bytes; H3 framing (nghttp3) outstanding (#75). |
 | #49 | E2E benchmarks | Open | V2-14 workloads. |
 | #50 | Capacity | Partial | Mailbox quotas; system capacity matrix open. |
 | #51 | Review / fuzzing | Partial | Framing fuzz + sanitizers; independent review outstanding. |

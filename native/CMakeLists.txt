@@ -16,6 +16,12 @@ target_include_directories(sealed-transport PUBLIC include)
 target_compile_features(sealed-transport PUBLIC cxx_std_23)
 target_link_libraries(sealed-transport PUBLIC sealed-crypto OpenSSL::SSL OpenSSL::Crypto)
 
+# In-process OpenSSL QUIC loopback (ALPN h3). Not a public listener.
+add_library(sealed-quic STATIC src/quic.cpp)
+target_include_directories(sealed-quic PUBLIC include)
+target_compile_features(sealed-quic PUBLIC cxx_std_23)
+target_link_libraries(sealed-quic PUBLIC sealed-transport)
+
 # Optional HTTP/2 application framing (nghttp2) over pure-PQ TLS. Not required for Windows CI.
 option(SEALED_HTTP2 "Build nghttp2 HTTP/2 loopback exchange when libnghttp2 is available" ON)
 set(SEALED_HAVE_NGHTTP2 OFF)
@@ -210,7 +216,7 @@ if(BUILD_TESTING)
   set_tests_properties(provider-refusal PROPERTIES ENVIRONMENT "OPENSSL_CONF=${CMAKE_CURRENT_SOURCE_DIR}/tests/missing-provider.cnf")
   add_test(NAME provider-inventory COMMAND sealed-provider-check)
   add_executable(sealed-transport-test tests/transport_test.cpp)
-  target_link_libraries(sealed-transport-test PRIVATE sealed-transport)
+  target_link_libraries(sealed-transport-test PRIVATE sealed-transport sealed-quic)
   if(SEALED_HAVE_NGHTTP2)
     target_link_libraries(sealed-transport-test PRIVATE sealed-http2)
     target_compile_definitions(sealed-transport-test PRIVATE SEALED_HAVE_NGHTTP2=1)

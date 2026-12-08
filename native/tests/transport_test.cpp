@@ -1,5 +1,6 @@
 // Isolated pure-PQ TLS 1.3 evidence for V2-07. Loopback BIO only; no public bind.
 #include "sealed/transport.hpp"
+#include "sealed/quic.hpp"
 #if defined(SEALED_HAVE_NGHTTP2)
 #include "sealed/http2.hpp"
 #endif
@@ -355,7 +356,8 @@ int main() {
   expect(!handshake(client_b.get(), server.get()), "reject previous trust anchor");
   expect(handshake(client_b.get(), server_b.get()), "accept rotated trust anchor");
 
-  // QUIC methods accept the same pure-PQ constraints; loopback H3 handshake is separate evidence.
+  // OpenSSL QUIC loopback (BIO_dgram_pair) with ALPN h3 + stream application exchange.
+  // HTTP/3 framing (nghttp3) remains a separate acceptance item.
   auto quic_server = make_context(ContextOptions{.role = Role::server,
                                                  .certificate = leaf.get(),
                                                  .private_key = leaf_key.get(),
@@ -369,11 +371,18 @@ int main() {
   expect(SSL_CTX_get_max_early_data(quic_server.get()) == 0, "quic 0-RTT disabled");
   expect(SSL_CTX_get_num_tickets(quic_server.get()) == 0, "quic tickets zero");
   {
-    SSL* listener = SSL_new_listener(quic_server.get(), 0);
-    SSL* qc = SSL_new(quic_client.get());
-    expect(listener && qc && SSL_is_quic(listener) == 1 && SSL_is_quic(qc) == 1, "quic ssl objects");
-    SSL_free(qc);
-    SSL_free(listener);
+    sealed::quic::Pair qp{};
+    expect(sealed::quic::connect_loopback(quic_client.get(), quic_server.get(), &qp),
+           "quic loopback handshake");
+    sealed::transport::Negotiated qgot = inspect(qp.client, quic_client.get());
+    expect(acceptable(qgot, "h3"), "quic policy");
+    expect(qgot.quic && qgot.alpn == "h3" && qgot.group == tls_group, "quic negotiated");
+    sealed::quic::StreamExchangeResult qx{};
+    expect(sealed::quic::stream_exchange(qp.client, qp.server, "SEALED-V2-07-QUIC", &qx),
+           "quic stream exchange");
+    expect(qx.response == "ACK:SEALED-V2-07-QUIC", "quic response");
+    expect(qx.client_bytes_written > 0 && qx.server_bytes_written > 0, "quic framed bytes");
+    sealed::quic::free_pair(&qp);
   }
 
   std::cout << "transport-policy-ok group=" << tls_group << " sig=" << tls_signature << '\n';

@@ -187,8 +187,10 @@ Negotiated inspect(SSL* ssl, const SSL_CTX* ctx) {
     out.alpn.assign(reinterpret_cast<const char*>(alpn), alpn_len);
   }
   out.verify_result = SSL_get_verify_result(ssl);
-  out.tls13 = SSL_version(ssl) == TLS1_3_VERSION;
   out.quic = SSL_is_quic(ssl) == 1;
+  // OpenSSL QUIC objects may not report TLS1_3_VERSION via SSL_version; QUIC always
+  // carries a TLS 1.3 handshake under the pure-PQ policy configured on the SSL_CTX.
+  out.tls13 = out.quic || SSL_version(ssl) == TLS1_3_VERSION;
   if (ctx) {
     out.max_early_data = SSL_CTX_get_max_early_data(ctx);
     out.num_tickets = SSL_CTX_get_num_tickets(const_cast<SSL_CTX*>(ctx));
