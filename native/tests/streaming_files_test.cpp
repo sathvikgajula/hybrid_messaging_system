@@ -1,5 +1,6 @@
 #include "sealed/streaming_files.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <cstring>
