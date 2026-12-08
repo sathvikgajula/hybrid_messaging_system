@@ -454,6 +454,49 @@ int main(int argc, char** argv) {
     expect(lgid == gid && linfo.epoch == 4 && linfo.epoch_authenticator == add_laptop.epoch_authenticator,
            "Alice linked laptop joined epoch 4 via Welcome");
 
+    // -------------------------------------------------------------------------
+    // 4b. Malicious Delivery Service (DS) Ordering Attacks:
+    //     - Out-of-order Commit delivery must fail closed without mutating state
+    //     - Duplicate / replayed Commit delivery must fail closed without mutating state
+    //     - Late joiner (alice_laptop at epoch 4) must NOT decrypt epoch 1 prior-epoch history!
+    // -------------------------------------------------------------------------
+    {
+      bool prior_history_refused = false;
+      try {
+        (void)alice_laptop.unprotect_app(gid, app1, policy);
+      } catch (...) {
+        prior_history_refused = true;
+      }
+      expect(prior_history_refused,
+             "new joiner at epoch 4 cannot decrypt epoch 1 prior-epoch history");
+
+      // Re-deliver epoch 2 Commit out-of-order (replay) to Bob (who is at epoch 4).
+      const auto bob_before = bob.group_info(gid, policy);
+      bool dup_commit_refused = false;
+      try {
+        (void)bob.process_commit(gid, upd_a.commit_wire, policy);
+      } catch (...) {
+        dup_commit_refused = true;
+      }
+      const auto bob_after_dup = bob.group_info(gid, policy);
+      expect(dup_commit_refused && bob_after_dup.epoch == bob_before.epoch &&
+                 bob_after_dup.epoch_authenticator == bob_before.epoch_authenticator,
+             "replayed past Commit rejected without mutating persisted state");
+
+      // Deliver epoch 4 Commit to offline Carol (at epoch 1) BEFORE epochs 2 and 3!
+      const auto carol_before = carol.group_info(gid, policy);
+      bool ooo_commit_refused = false;
+      try {
+        (void)carol.process_commit(gid, add_laptop.commit_wire, policy);
+      } catch (...) {
+        ooo_commit_refused = true;
+      }
+      const auto carol_after_ooo = carol.group_info(gid, policy);
+      expect(ooo_commit_refused && carol_after_ooo.epoch == carol_before.epoch &&
+                 carol_after_ooo.epoch_authenticator == carol_before.epoch_authenticator,
+             "out-of-order future Commit (epoch 4 before 2/3) rejected transactionally");
+    }
+
     // Now Carol comes back online in a fresh subprocess and catches up across epochs 2 -> 3 -> 4!
     write_bin(work_dir / "carol.key", carol_id.storage_key);
     write_bin(work_dir / "c2.bin", upd_a.commit_wire);
@@ -512,19 +555,95 @@ int main(int argc, char** argv) {
     expect(bob_excluded, "removed Bob cannot decrypt post-removal epoch 5 message");
 
     // -------------------------------------------------------------------------
-    // 6. Concurrent Commits -> Divergent Epoch Detection -> Refusal -> Authorized Recovery
+    // 5b. Member Re-Add Confidentiality Boundary (Removed -> Re-Added at Epoch 6)
+    //     Re-added Bob can decrypt Epoch 6+ ONLY, never Epoch 5 missed while removed!
     // -------------------------------------------------------------------------
-    auto alice_fork_commit = alice.self_update(gid);  // canonical epoch 6
-    auto carol_fork_commit = carol.self_update(gid);  // competing epoch 6!
+    {
+      const Bytes gid_readd = {'s', 'e', 'a', 'l', 'e', 'd', '-', 'r', 'e', 'a', 'd', 'd'};
+      (void)alice.create_group(gid_readd, policy);
+      auto b_kp1 = bob.create_key_package();
+      auto c_kp1 = carol.create_key_package();
+      auto ra_add1 = alice.add_members(gid_readd, {b_kp1, c_kp1}, policy);
+      (void)bob.join_welcome(ra_add1.welcome_wire, policy);
+      (void)carol.join_welcome(ra_add1.welcome_wire, policy);
+
+      std::uint32_t b_leaf = 0;
+      for (const auto& m : alice.group_info(gid_readd, policy).members) {
+        if (m.device_cred.device == bob_id.device_id) b_leaf = m.leaf_index;
+      }
+      auto ra_rm = alice.remove_member(gid_readd, b_leaf);
+      (void)carol.process_commit(gid_readd, ra_rm.commit_wire, policy);
+      (void)bob.process_commit(gid_readd, ra_rm.commit_wire, policy);
+
+      const Bytes secret_while_out = {'w', 'h', 'i', 'l', 'e', '-', 'b', 'o', 'b', '-', 'o', 'u', 't'};
+      auto out_wire = alice.protect_app(gid_readd, secret_while_out);
+      expect(carol.unprotect_app(gid_readd, out_wire, policy).plaintext == secret_while_out,
+             "Carol decrypts message sent while Bob was removed");
+
+      // Verify active member Carol cannot purge an active group, while removed Bob can purge
+      // his inactive state before accepting a fresh admin-authorized Welcome to rejoin gid_readd!
+      bool active_purge_refused = false;
+      try {
+        carol.purge_inactive_group(gid_readd);
+      } catch (...) {
+        active_purge_refused = true;
+      }
+      expect(active_purge_refused, "active member refused purge_inactive_group");
+      bob.purge_inactive_group(gid_readd);
+
+      // Re-add Bob with a fresh KeyPackage at epoch 3.
+      auto b_kp2 = bob.create_key_package();
+      auto ra_add2 = alice.add_members(gid_readd, {b_kp2}, policy);
+      (void)carol.process_commit(gid_readd, ra_add2.commit_wire, policy);
+      auto [re_gid, re_info] = bob.join_welcome(ra_add2.welcome_wire, policy);
+      expect(re_gid == gid_readd && re_info.epoch == ra_add2.epoch &&
+                 re_info.epoch_authenticator == ra_add2.epoch_authenticator,
+             "removed Bob re-added with fresh KeyPackage at new epoch");
+
+      bool missed_still_blocked = false;
+      try {
+        (void)bob.unprotect_app(gid_readd, out_wire, policy);
+      } catch (...) {
+        missed_still_blocked = true;
+      }
+      expect(missed_still_blocked,
+             "re-added Bob cannot decrypt message from epoch while removed");
+
+      const Bytes post_readd = {'w', 'e', 'l', 'c', 'o', 'm', 'e', '-', 'b', 'a', 'c', 'k'};
+      auto back_wire = alice.protect_app(gid_readd, post_readd);
+      expect(bob.unprotect_app(gid_readd, back_wire, policy).plaintext == post_readd,
+             "re-added Bob decrypts new-epoch message after re-add");
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Malicious DS Equivocation (Split-Brain) -> Divergent Epoch Detection ->
+    //    App & Commit Refusal -> Authorized Recovery
+    // -------------------------------------------------------------------------
+    auto alice_fork_commit = alice.self_update(gid);  // canonical epoch 6 (DS delivers to Alice-laptop)
+    auto carol_fork_commit = carol.self_update(gid);  // competing epoch 6 (malicious DS splits group)
     expect(alice_fork_commit.epoch == 6 && carol_fork_commit.epoch == 6 &&
                alice_fork_commit.epoch_authenticator != carol_fork_commit.epoch_authenticator,
            "concurrent commits produced divergent epoch 6 authenticators");
+    auto laptop_p6 = alice_laptop.process_commit(gid, alice_fork_commit.commit_wire, policy);
+    expect(laptop_p6.epoch_authenticator == alice_fork_commit.epoch_authenticator,
+           "Alice-laptop applied canonical epoch 6A while Carol forked onto epoch 6B");
+
+    // Cross-partition message from Alice-laptop (6A) must be rejected by Carol (6B).
+    auto partition_a_msg = alice_laptop.protect_app(gid, hello);
+    bool cross_partition_refused = false;
+    try {
+      (void)carol.unprotect_app(gid, partition_a_msg, policy);
+    } catch (...) {
+      cross_partition_refused = true;
+    }
+    expect(cross_partition_refused,
+           "malicious DS split-brain cross-partition app message rejected");
 
     const bool detected =
         carol.check_and_mark_fork(gid, alice_fork_commit.epoch, alice_fork_commit.epoch_authenticator);
     expect(detected && carol.is_forked(), "Carol detected divergent epoch and persisted forked flag");
 
-    // Reopen Carol from disk to confirm forked state persists across restart and blocks app messages!
+    // Reopen Carol from disk to confirm forked state persists across restart and blocks app & commits!
     carol = DurableMlsDevice::reopen(carol_st, carol_id.storage_key);
     bool blocked_while_forked = false;
     try {
@@ -533,6 +652,15 @@ int main(int argc, char** argv) {
       blocked_while_forked = true;
     }
     expect(blocked_while_forked, "forked device withholds application messaging across restart");
+
+    bool commit_blocked_while_forked = false;
+    try {
+      (void)carol.process_commit(gid, alice_fork_commit.commit_wire, policy);
+    } catch (...) {
+      commit_blocked_while_forked = true;
+    }
+    expect(commit_blocked_while_forked,
+           "forked device withholds commit processing until explicit authorized recovery");
 
     // Authorized recovery: Alice creates a fresh canonical group re-onboarding Carol with a new KP
     // (preserving Carol's exact verified identity without silent reset!).

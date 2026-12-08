@@ -143,6 +143,11 @@ public:
   bool check_and_mark_fork(View group_id, std::uint64_t expected_epoch,
                            View expected_epoch_authenticator);
 
+  // Purges an inactive (removed) group entry from local encrypted storage so this device can
+  // cleanly accept a fresh admin-authorized Welcome if re-added to the same GroupId.
+  // Fails closed if the group is still active.
+  void purge_inactive_group(View group_id);
+
   // Explicit authorized fork recovery: joins a fresh admin-issued Welcome for the canonical group
   // after verifying all members' SLCR1 credentials, preserving this device's identity and clearing fork.
   std::pair<Bytes, GroupSnapshotInfo> recover_from_fork(View admin_welcome_wire,
