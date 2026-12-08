@@ -4,6 +4,9 @@
 #if defined(SEALED_HAVE_NGHTTP2)
 #include "sealed/http2.hpp"
 #endif
+#if defined(SEALED_HAVE_NGHTTP3)
+#include "sealed/http3.hpp"
+#endif
 
 #include <openssl/bio.h>
 #include <openssl/err.h>
@@ -331,6 +334,41 @@ int main() {
     expect(h2.status == "200" && h2.body == "ACK:SEALED-V2-07-H2", "http2 response");
     expect(h2.client_bytes_written > 0 && h2.server_bytes_written > 0, "http2 framed bytes");
   }
+#if !defined(_WIN32)
+  // Real OS TCP loopback (127.0.0.1 ephemeral port) multi-stream concurrent HTTP/2 over pure-PQ TLS.
+  {
+    const std::vector<sealed::http2::Request> reqs{
+        {.method = "POST", .path = "/mailbox/put/1", .body = "h2-stream-one"},
+        {.method = "POST", .path = "/mailbox/put/2", .body = "h2-stream-two"},
+        {.method = "GET", .path = "/mailbox/get/3", .body = ""},
+        {.method = "POST", .path = "/mailbox/put/4", .body = std::string(4096, 'Z')},
+    };
+    auto handler = [](const sealed::http2::Request& req) {
+      return sealed::http2::Response{
+          .status = "200", .body = req.method + ":" + req.path + ":" + req.body};
+    };
+    sealed::http2::BatchResult batch;
+    sealed::transport::Negotiated tcp_neg;
+    expect(sealed::http2::tcp_loopback_exchange(client.get(), server.get(), reqs, handler, &batch,
+                                                &tcp_neg),
+           "http2 real tcp loopback multi-stream");
+    expect(acceptable(tcp_neg, "h2") && tcp_neg.cipher == tls_ciphersuite &&
+               tcp_neg.peer_spki_matched,
+           "http2 tcp loopback policy");
+    expect(batch.responses.size() == reqs.size(), "http2 batch response count");
+    for (std::size_t i = 0; i < reqs.size(); ++i) {
+      expect(batch.responses[i].status == "200" &&
+                 batch.responses[i].body ==
+                     (reqs[i].method + ":" + reqs[i].path + ":" + reqs[i].body),
+             "http2 tcp stream payload intact");
+    }
+    // Wrong node under same CA must fail over real TCP loopback too.
+    sealed::http2::BatchResult bad_batch;
+    expect(!sealed::http2::tcp_loopback_exchange(client.get(), wrong_server.get(), reqs, handler,
+                                                 &bad_batch),
+           "http2 tcp loopback rejects wrong node same CA");
+  }
+#endif
 #else
   std::cout << "skip http2 post exchange (libnghttp2 not linked)\n";
 #endif
@@ -434,6 +472,86 @@ int main() {
     if (qsess) {
       SSL_SESSION_free(qsess);
     }
+
+#if defined(SEALED_HAVE_NGHTTP3)
+    // Real HTTP/3 (nghttp3: control stream + QPACK encoder/decoder + concurrent bidi requests)
+    // over the pure-PQ OpenSSL QUIC connection.
+    {
+      const std::vector<sealed::http3::Request> h3_reqs{
+          {.method = "POST", .path = "/sealed/h3/1", .body = "h3-stream-one"},
+          {.method = "POST", .path = "/sealed/h3/2", .body = "h3-stream-two"},
+          {.method = "GET", .path = "/sealed/h3/3", .body = ""},
+          {.method = "POST", .path = "/sealed/h3/4", .body = std::string(4096, 'Q')},
+      };
+      auto h3_handler = [](const sealed::http3::Request& req) {
+        return sealed::http3::Response{
+            .status = "200", .body = req.method + ":" + req.path + ":" + req.body};
+      };
+      sealed::http3::BatchResult h3_batch;
+      expect(sealed::http3::exchange_batch(qp.client.get(), qp.server.get(), h3_reqs, h3_handler,
+                                           &h3_batch),
+             "http3 nghttp3 multi-stream exchange");
+      expect(h3_batch.responses.size() == h3_reqs.size(), "http3 response count");
+      for (std::size_t i = 0; i < h3_reqs.size(); ++i) {
+        expect(h3_batch.responses[i].status == "200" &&
+                   h3_batch.responses[i].body ==
+                       (h3_reqs[i].method + ":" + h3_reqs[i].path + ":" + h3_reqs[i].body),
+               "http3 stream payload intact");
+      }
+      // Oversized HTTP/3 body must be rejected before framing.
+      sealed::http3::BatchResult bad_h3;
+      const std::vector<sealed::http3::Request> too_big{
+          {.method = "POST",
+           .path = "/big",
+           .body = std::string(sealed::http3::max_body_bytes + 1, 'X')}};
+      expect(!sealed::http3::exchange_batch(qp.client.get(), qp.server.get(), too_big, h3_handler,
+                                            &bad_h3),
+             "http3 rejects oversized body");
+    }
+#if !defined(_WIN32)
+    // Real OS UDP loopback (127.0.0.1 ephemeral port) pure-PQ QUIC + HTTP/3 (nghttp3)
+    // with FULL OpenSSL QUIC address validation (SSL_new_listener flags=0, no NO_VALIDATE).
+    {
+      const std::vector<sealed::http3::Request> udp_reqs{
+          {.method = "POST", .path = "/udp/1", .body = "udp-h3-alpha"},
+          {.method = "POST", .path = "/udp/2", .body = "udp-h3-beta"},
+          {.method = "GET", .path = "/udp/3", .body = ""},
+          {.method = "POST", .path = "/udp/4", .body = std::string(2048, 'U')},
+      };
+      auto udp_handler = [](const sealed::http3::Request& req) {
+        return sealed::http3::Response{
+            .status = "200", .body = req.method + ":" + req.path + ":" + req.body};
+      };
+      sealed::http3::BatchResult udp_batch;
+      sealed::transport::Negotiated udp_neg;
+      expect(sealed::http3::udp_loopback_exchange(quic_client.get(), quic_server.get(), udp_reqs,
+                                                  udp_handler, &udp_batch, &udp_neg),
+             "http3 real udp loopback multi-stream");
+      expect(acceptable(udp_neg, "h3") && udp_neg.quic && udp_neg.cipher == tls_ciphersuite &&
+                 udp_neg.peer_spki_matched && !udp_neg.session_reused,
+             "http3 udp loopback policy");
+      expect(udp_batch.responses.size() == udp_reqs.size(), "http3 udp response count");
+      for (std::size_t i = 0; i < udp_reqs.size(); ++i) {
+        expect(udp_batch.responses[i].status == "200" &&
+                   udp_batch.responses[i].body ==
+                       (udp_reqs[i].method + ":" + udp_reqs[i].path + ":" + udp_reqs[i].body),
+               "http3 udp payload intact");
+      }
+      // Wrong node under same CA must fail over real UDP QUIC too.
+      auto wrong_quic_srv = make_context(ContextOptions{.role = Role::server,
+                                                        .certificate = other_leaf.get(),
+                                                        .private_key = other_leaf_key.get(),
+                                                        .alpn = http3_alpn,
+                                                        .quic = true});
+      sealed::http3::BatchResult bad_udp;
+      expect(!sealed::http3::udp_loopback_exchange(quic_client.get(), wrong_quic_srv.get(),
+                                                   udp_reqs, udp_handler, &bad_udp),
+             "http3 udp loopback rejects wrong node same CA");
+    }
+#endif
+#else
+    std::cout << "skip http3 nghttp3 exchange (libnghttp3 not linked)\n";
+#endif
   }
 
   // QUIC negative tests: wrong expected node under same CA, classical/hybrid group, wrong cipher, wrong ALPN.
