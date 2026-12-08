@@ -23,7 +23,7 @@ void usage() {
   std::cerr << "sealed-cli <root> create [label]\n"
             << "sealed-cli <root> create-passphrase <pass> [label]\n"
             << "sealed-cli <root> open-passphrase <pass>\n"
-            << "sealed-cli <root> status\n"
+            << "sealed-cli <root> status [pass]\n"
             << "sealed-cli <root> lock <pass>\n"
             << "sealed-cli <root> unlock <pass>\n"
             << "sealed-cli <root> label <text>\n"
@@ -119,10 +119,19 @@ int main(int argc, char** argv) {
       std::cout << "unlocked\n";
       return 0;
     }
-    if (std::filesystem::exists(root / "keys" / "wrapped.bin")) {
-      throw std::runtime_error("passphrase account: use open-passphrase");
-    }
-    auto core = sealed::client::Core::open(root);
+    sealed::client::Core core = [&] {
+      if (std::filesystem::exists(root / "keys" / "wrapped.bin")) {
+        if (argc <= 3) {
+          throw std::runtime_error("passphrase account: supply <pass> after the command");
+        }
+        sealed::crypto::View pass{reinterpret_cast<const sealed::crypto::Byte*>(argv[3]),
+                                  std::strlen(argv[3])};
+        return sealed::client::Core::open_with_passphrase(root, pass);
+      }
+      return sealed::client::Core::open(root);
+    }();
+    // For passphrase accounts, argv[3] is the pass; shift remaining args for subcommands.
+    const int arg_base = std::filesystem::exists(root / "keys" / "wrapped.bin") ? 4 : 3;
     if (cmd == "status") {
       const auto st = core.status();
       const auto account = core.account();
@@ -139,18 +148,18 @@ int main(int argc, char** argv) {
       std::cout << "can_send_group=" << (core.can_send_group() ? "yes" : "no") << '\n';
       return 0;
     }
-    if (cmd == "label" && argc > 3) {
-      core.set_account_label(argv[3]);
+    if (cmd == "label" && argc > arg_base) {
+      core.set_account_label(argv[arg_base]);
       std::cout << "label-updated\n";
       return 0;
     }
-    if (cmd == "contact-add" && argc > 4) {
-      auto peer = parse_hex32(argv[3]);
+    if (cmd == "contact-add" && argc > arg_base + 1) {
+      auto peer = parse_hex32(argv[arg_base]);
       auto trust = sealed::client::Trust::unverified;
-      if (argc > 5 && std::string(argv[5]) == "local") {
+      if (argc > arg_base + 2 && std::string(argv[arg_base + 2]) == "local") {
         trust = sealed::client::Trust::locally_marked;
       }
-      core.upsert_contact(peer, argv[4], trust);
+      core.upsert_contact(peer, argv[arg_base + 1], trust);
       std::cout << "contact-stored\n";
       return 0;
     }
@@ -162,10 +171,10 @@ int main(int argc, char** argv) {
       }
       return 0;
     }
-    if (cmd == "outbox-enqueue" && argc > 5) {
-      auto op = parse_hex16(argv[3]);
-      auto stream = parse_hex16(argv[4]);
-      std::string payload = argv[5];
+    if (cmd == "outbox-enqueue" && argc > arg_base + 2) {
+      auto op = parse_hex16(argv[arg_base]);
+      auto stream = parse_hex16(argv[arg_base + 1]);
+      std::string payload = argv[arg_base + 2];
       sealed::crypto::Bytes state{1, 0};
       core.enqueue(op, stream, 0, state,
                    sealed::crypto::View{reinterpret_cast<const sealed::crypto::Byte*>(payload.data()),
