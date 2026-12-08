@@ -281,4 +281,36 @@ void Vault::backup_history(const std::filesystem::path& dest,View key) {
     exec(out.get(),"CREATE TABLE snapshot_complete(version INTEGER NOT NULL); INSERT INTO snapshot_complete VALUES(1);");
     write.commit(); snapshot.commit();
 }
+std::uint32_t Vault::import_history_backup(const std::filesystem::path& backup_directory,View backup_key) {
+    need(backup_key.size()==32,"invalid backup key");
+    need(std::filesystem::exists(backup_directory/"history-backup.db"),"history backup db missing");
+    need(!std::filesystem::exists(backup_directory/"active.db"),"active db forbidden in backup");
+    auto src=connect(backup_directory/"history-backup.db",backup_key,false);
+    need(setting(src.get(),"PRAGMA application_id")==backup_role,"backup role");
+    Query complete(src.get(),"SELECT version FROM snapshot_complete");
+    need(complete.row() && complete.number()==1 && !complete.row(),"incomplete snapshot");
+    std::lock_guard lock(db_->mutex);
+    auto* h=db_->history.get();
+    Tx write(h);
+    std::uint32_t imported=0;
+    Query rows(src.get(),"SELECT op,stream,wire_hash,payload FROM history");
+    while (rows.row()) {
+        Query existing(h,"SELECT stream,wire_hash,payload FROM history WHERE op=?");
+        existing.blob(1,rows.bytes(0));
+        if (existing.row()) {
+            need(std::ranges::equal(existing.bytes(0),rows.bytes(1)) &&
+                     std::ranges::equal(existing.bytes(1),rows.bytes(2)) &&
+                     std::ranges::equal(existing.bytes(2),rows.bytes(3)),
+                 "history import conflict");
+            need(!existing.row(),"duplicate history op");
+            continue;
+        }
+        Query add(h,"INSERT INTO history VALUES(?,?,?,?)");
+        for (int i=0;i<4;++i) add.blob(i+1,rows.bytes(i));
+        add.done();
+        ++imported;
+    }
+    write.commit();
+    return imported;
+}
 }

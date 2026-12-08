@@ -30,7 +30,9 @@ void usage() {
             << "sealed-cli <root> contact-add <peer-hex32> <label> [unverified|local]\n"
             << "sealed-cli <root> contacts\n"
             << "sealed-cli <root> outbox-enqueue <op-hex16> <stream-hex16> <payload>\n"
-            << "sealed-cli <root> outbox-pending\n";
+            << "sealed-cli <root> outbox-pending\n"
+            << "sealed-cli <root> history-backup <dest>\n"
+            << "sealed-cli <root> history-import <backup-dir>\n";
 }
 
 std::array<sealed::crypto::Byte, 32> parse_hex32(std::string_view hex) {
@@ -189,6 +191,16 @@ int main(int argc, char** argv) {
       } else {
         std::cout << "outbox-empty\n";
       }
+      return 0;
+    }
+    if (cmd == "history-backup" && argc > arg_base) {
+      core.backup_history(argv[arg_base]);
+      std::cout << "history-backup-ok\n";
+      return 0;
+    }
+    if (cmd == "history-import" && argc > arg_base) {
+      const auto n = core.import_offline_history(argv[arg_base]);
+      std::cout << "history-import-ok rows=" << n << " fresh-trust=yes sessions=none\n";
       return 0;
     }
     usage();

@@ -130,6 +130,9 @@ public:
   std::optional<crypto::Secret> history(const Id& op);
 
   void backup_history(const std::filesystem::path& destination);
+  // Offline history-only import. Requires backup.key next to history-backup.db.
+  // Fresh trust: all contacts become unverified. No sessions are restored (gates remain blocked).
+  std::uint32_t import_offline_history(const std::filesystem::path& backup_directory);
 
   // Messaging paths refuse transmission while gates remain blocked.
   bool can_send_direct() const noexcept;

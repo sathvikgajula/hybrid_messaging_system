@@ -370,7 +370,25 @@ void Core::backup_history(const std::filesystem::path& destination) {
   impl_->require_unlocked();
   auto backup_key = crypto::random_secret(32);
   impl_->vault->backup_history(destination, backup_key.view());
+  write_atomic(destination / "backup.key", backup_key.view());
   platform::assert_history_backup_only(destination);
+}
+
+std::uint32_t Core::import_offline_history(const std::filesystem::path& backup_directory) {
+  impl_->require_unlocked();
+  platform::assert_history_backup_only(backup_directory);
+  need(std::filesystem::exists(backup_directory / "backup.key"), "backup key missing");
+  auto key_bytes = read_all(backup_directory / "backup.key");
+  need(key_bytes.size() == 32, "backup key length");
+  const auto imported =
+      impl_->vault->import_history_backup(backup_directory, View{key_bytes.data(), key_bytes.size()});
+  // Fresh trust: strip local trust markers. Sessions are not restored (none exist / gates blocked).
+  for (auto& contact : contacts()) {
+    upsert_contact(contact.peer, contact.label, Trust::unverified);
+  }
+  write_atomic(impl_->root / "import-fresh-trust.marker",
+               View{reinterpret_cast<const Byte*>("offline-history-import-v1"), 26});
+  return imported;
 }
 
 bool Core::can_send_direct() const noexcept { return false; }
