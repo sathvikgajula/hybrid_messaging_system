@@ -25,6 +25,11 @@ endif()
 
 add_executable(sealed-tink-stream-helper probe.cpp)
 target_link_libraries(sealed-tink-stream-helper PRIVATE tink::static OpenSSL::Crypto)
+if(UNIX)
+  target_link_libraries(sealed-tink-stream-helper PRIVATE
+    tink::util::file_input_stream
+    tink::util::file_output_stream)
+endif()
 target_compile_features(sealed-tink-stream-helper PRIVATE cxx_std_17)
 
 if(BUILD_TESTING)
