@@ -70,7 +70,7 @@ jobs:
 
         prefix="$(cd build/provider && pwd)"
         cmake -S native -B build/product -DCMAKE_BUILD_TYPE=Release -DOPENSSL_USE_STATIC_LIBS=TRUE \
-          -DSEALED_RESEARCH_FILES=OFF -DSEALED_RESEARCH_MEDIA=OFF -DSEALED_RESEARCH_MLS=OFF \
+          -DSEALED_RESEARCH_MEDIA=OFF -DSEALED_RESEARCH_MLS=OFF \
           "-DOPENSSL_INCLUDE_DIR=$prefix/include" \
           "-DOPENSSL_CRYPTO_LIBRARY=$prefix/lib/libcrypto.a" \
           "-DOPENSSL_SSL_LIBRARY=$prefix/lib/libssl.a" \
@@ -189,7 +189,7 @@ jobs:
           prefix="$(cd build/provider && pwd)"
         fi
         cmake -S native -B build/native -DCMAKE_BUILD_TYPE=Release -DOPENSSL_USE_STATIC_LIBS=TRUE \
-          -DSEALED_RESEARCH_FILES=ON -DSEALED_RESEARCH_MEDIA=ON \
+          -DSEALED_RESEARCH_MEDIA=ON \
           "-DOPENSSL_INCLUDE_DIR=$prefix/include" \
           "-DOPENSSL_CRYPTO_LIBRARY=$prefix/lib/$crypto" \
           "-DOPENSSL_SSL_LIBRARY=$prefix/lib/$ssl" \
@@ -203,7 +203,7 @@ jobs:
         CC=clang CXX=clang++ cmake -S native -B build/san -DCMAKE_BUILD_TYPE=Debug \
           -DSEALED_FUZZ_FRAMING=ON -DOPENSSL_USE_STATIC_LIBS=TRUE \
           -DSEALED_SQLCIPHER_DIR="$PWD/build/vault-dep" \
-          -DSEALED_RESEARCH_FILES=ON -DSEALED_RESEARCH_MEDIA=ON \
+          -DSEALED_RESEARCH_MEDIA=ON \
           "-DOPENSSL_INCLUDE_DIR=$PWD/build/provider/include" \
           "-DOPENSSL_CRYPTO_LIBRARY=$PWD/build/provider/lib/libcrypto.a" \
           "-DOPENSSL_SSL_LIBRARY=$PWD/build/provider/lib/libssl.a" \

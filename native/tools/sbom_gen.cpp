@@ -11,6 +11,7 @@
 // Enforces architectural license boundary: exits non-zero if any required or optional
 // product component declares a prohibited copyleft license (AGPL / GPL-2 / GPL-3).
 
+#include "sealed/codec.hpp"
 #include "sealed/crypto.hpp"
 
 #include <algorithm>
@@ -44,22 +45,11 @@ std::string read_text(const fs::path& p) {
   return ss.str();
 }
 
-std::string hex_encode(std::span<const unsigned char> data) {
-  static constexpr char kHex[] = "0123456789abcdef";
-  std::string out;
-  out.reserve(data.size() * 2);
-  for (unsigned char b : data) {
-    out.push_back(kHex[(b >> 4) & 0xF]);
-    out.push_back(kHex[b & 0xF]);
-  }
-  return out;
-}
-
 std::string sha256_file(const fs::path& p) {
   const std::string raw = read_text(p);
   const auto digest = sealed::crypto::sha256(
       sealed::crypto::View(reinterpret_cast<const sealed::crypto::Byte*>(raw.data()), raw.size()));
-  return hex_encode(digest);
+  return sealed::codec::hex_encode(digest);
 }
 
 std::string json_escape(std::string_view s) {
