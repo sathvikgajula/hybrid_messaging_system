@@ -39,6 +39,9 @@ public:
     // Consistent encrypted history snapshot in a newly created directory;
     // never copies the active database, queue or opaque protocol state.
     void backup_history(const std::filesystem::path& new_directory, View backup_key);
+    // Import rows from a history-only backup. Conflicting ops fail closed; identical rows are
+    // idempotent. Does not restore active/outbox/received state or any session material.
+    std::uint32_t import_history_backup(const std::filesystem::path& backup_directory, View backup_key);
 private:
     struct Impl;
     explicit Vault(std::unique_ptr<Impl>);

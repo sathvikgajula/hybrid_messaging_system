@@ -58,9 +58,44 @@ int main(int argc, char** argv) {
   core.confirm_delivered(op);
   expect(!core.pending_outgoing().has_value(), "confirmed clears pending");
 
+  // Authenticated receive path produces durable history for offline import.
+  sealed::storage::Id incoming{};
+  incoming.fill(0x41);
+  sealed::storage::Id in_stream{};
+  in_stream.fill(0x42);
+  sealed::crypto::Byte hist_payload[] = {'h', 'i', 's', 't'};
+  core.stage_verified(incoming, in_stream, 0, state, wire, hist_payload);
+  core.complete_received(incoming);
+  expect(core.history(incoming).has_value(), "history row present");
+
+  sealed::client::PeerId peer2{};
+  peer2.fill(0x55);
+  core.upsert_contact(peer2, "trusted-peer", sealed::client::Trust::locally_marked);
+  expect(core.contacts().size() == 2, "trusted contact stored");
+
   const fs::path backup = root / "history-backup";
   core.backup_history(backup);
-  expect(fs::exists(backup), "history backup directory");
+  expect(fs::exists(backup) && fs::exists(backup / "backup.key"), "history backup directory");
+
+  {
+    const fs::path import_root = root / "import-account";
+    auto dest = sealed::client::Core::create(import_root, "importer");
+    sealed::client::PeerId other{};
+    other.fill(0x66);
+    dest.upsert_contact(other, "local-before-import", sealed::client::Trust::locally_marked);
+    const auto imported = dest.import_offline_history(backup);
+    expect(imported >= 1, "imported history rows");
+    expect(dest.history(incoming).has_value(), "imported history readable");
+    expect(fs::exists(import_root / "import-fresh-trust.marker"), "fresh trust marker");
+    bool all_unverified = true;
+    for (const auto& c : dest.contacts()) {
+      if (c.trust != sealed::client::Trust::unverified) {
+        all_unverified = false;
+      }
+    }
+    expect(all_unverified && !dest.contacts().empty(), "contacts reset to unverified");
+    expect(!dest.can_send_direct() && !dest.can_send_group(), "no sessions after import");
+  }
 
   // Passphrase-wrapped path with lock/unlock via sealed-platform.
   const fs::path pw_root = root / "passphrase-account";
