@@ -181,6 +181,49 @@ class VaultRestarts(unittest.TestCase):
         self.run_op("import-fresh", 0, None, root=dest)
         self.assertEqual(self.run_op("import-status", root=dest), "1,0,0,1,1")
 
+    def test_identity_link_and_rotation_crash_and_race_boundaries(self):
+        # 1. Root approval crash boundaries + idempotent retry.
+        self.run_op("seed-identity")
+        self.run_op("send")  # ensure pending outbox survives all identity transitions
+        self.assertEqual(self.run_op("identity-status"), f"1,{0xd1},0,1,0,1")
+        self.run_op("approve-a", 71, "approve-before-commit")
+        self.assertEqual(self.run_op("identity-status"), f"1,{0xd1},0,1,0,1")
+        self.run_op("approve-a", 71, "approve-after-commit")
+        self.assertEqual(self.run_op("identity-status"), f"1,{0xd1},0,2,0,1")
+        self.run_op("approve-a", 0)  # idempotent retry after crash
+        self.run_op("approve-b", 1)  # admission cap=2 refuses third active device
+
+        # 2. Concurrent multi-process approval race against admission cap=2: exactly 1 wins.
+        race_root = self.root / "approve-race"
+        self.run_op("init", root=race_root)
+        self.run_op("seed-identity", root=race_root)
+        procs = [
+            subprocess.Popen([FIXTURE, op, race_root], stderr=subprocess.PIPE)
+            for op in ("approve-a", "approve-b", "approve-c")
+        ]
+        for p in procs:
+            p.communicate(timeout=15)
+        self.assertEqual(sorted(p.returncode for p in procs), [0, 1, 1])
+        self.assertEqual(self.run_op("identity-status", root=race_root), f"1,{0xd1},0,2,0,0")
+
+        # 3. Pending device finalization crash boundaries + idempotent retry.
+        pend_root = self.root / "pend-link"
+        self.run_op("init", root=pend_root)
+        self.run_op("seed-pending-link", root=pend_root)
+        self.assertEqual(self.run_op("identity-status", root=pend_root), "0,0,1,0,0,0")
+        self.run_op("finalize-link", 71, "finalize-link-before-commit", root=pend_root)
+        self.assertEqual(self.run_op("identity-status", root=pend_root), "0,0,1,0,0,0")
+        self.run_op("finalize-link", 71, "finalize-link-after-commit", root=pend_root)
+        self.assertEqual(self.run_op("identity-status", root=pend_root), f"1,{0xe2},0,1,0,0")
+        self.run_op("finalize-link", 0, None, root=pend_root)  # idempotent retry
+
+        # 4. Atomic device rotation crash boundaries preserving pending outbox.
+        self.run_op("rotate-dev", 71, "rotate-before-commit")
+        self.assertEqual(self.run_op("identity-status"), f"1,{0xd1},0,2,0,1")
+        self.run_op("rotate-dev", 71, "rotate-after-commit")
+        self.assertEqual(self.run_op("identity-status"), f"1,{0xd2},0,2,1,1")
+        self.run_op("rotate-dev", 1)  # stale old_id refused after commit!
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

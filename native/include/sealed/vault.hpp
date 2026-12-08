@@ -61,9 +61,54 @@ struct LinkOfferRecord {
 
 struct LinkProvenanceRecord {
     std::array<crypto::Byte, 32> issuer_device_id{};
-    std::array<crypto::Byte, 32> offer_id{};
+    std::array<crypto::Byte, 32> offer_id{};  // request_id of approved SLRQ1/SLCR1
     std::int64_t issued_at_s = 0;
     std::int64_t expires_at_s = 0;
+};
+
+struct PendingLinkRecord {
+    std::array<crypto::Byte, 32> request_id{};
+    std::array<crypto::Byte, 32> device_id{};
+    crypto::Secret device_seed{32};
+    crypto::Bytes device_vk;
+    std::string label;
+    std::int64_t created_at_s = 0;
+    std::int64_t expires_at_s = 0;
+};
+
+struct PendingRotationRecord {
+    std::array<crypto::Byte, 32> request_id{};
+    std::array<crypto::Byte, 32> old_device_id{};
+    std::array<crypto::Byte, 32> new_device_id{};
+    crypto::Secret new_device_seed{32};
+    crypto::Bytes new_device_vk;
+    std::int64_t created_at_s = 0;
+    std::int64_t expires_at_s = 0;
+};
+
+struct DeviceCredentialRecord {
+    std::array<crypto::Byte, 32> device_id{};
+    std::array<crypto::Byte, 32> prev_device_id{};
+    std::uint8_t purpose = 1;  // 1 = device_link, 2 = device_rotation
+    std::int64_t expires_at_s = 0;
+    crypto::Bytes credential_blob;
+};
+
+struct LinkRequestApproval {
+    std::array<crypto::Byte, 32> request_id{};
+    std::array<crypto::Byte, 32> device_id{};
+    crypto::Bytes device_vk;
+    std::string label;
+    std::uint8_t purpose = 1;  // 1 = device_link, 2 = device_rotation
+    std::int64_t issued_at_s = 0;
+    std::int64_t expires_at_s = 0;
+    crypto::Bytes credential_blob;
+};
+
+struct DeviceRevocationRecord {
+    std::array<crypto::Byte, 32> device_id{};
+    std::int64_t revoked_at_s = 0;
+    crypto::Bytes revocation_blob;
 };
 
 struct HistoryEntry {
@@ -106,6 +151,39 @@ public:
     std::vector<LinkOfferRecord> link_offers();
     void store_link_provenance(const LinkProvenanceRecord& prov);
     std::optional<LinkProvenanceRecord> link_provenance();
+
+    // Schema v5 atomic request/approval device linking, rotation, and revocation.
+    void store_pending_link(const PendingLinkRecord& rec);
+    std::optional<PendingLinkRecord> pending_link();
+    // Single-transaction root approval: enforces max_active_devices, single-use request_id,
+    // unique device_id, and idempotent retry for identical requests. For purpose==2 (rotation),
+    // also atomically revokes cred.prev_device_id. Returns the committed credential_blob.
+    crypto::Bytes approve_link_request_atomic(const LinkRequestApproval& req,
+                                              const DeviceRecord& dev,
+                                              const DeviceCredentialRecord& cred,
+                                              std::uint32_t max_active_devices = 64);
+    // Single-transaction activation of a pending linked device from its verified root-signed credential.
+    // Idempotent when called again with the exact same (request_id, account_id, device_id).
+    void finalize_pending_device_link_atomic(const AccountMeta& meta, View root_vk,
+                                             const DeviceRecord& dev,
+                                             const DeviceCredentialRecord& cred,
+                                             const LinkProvenanceRecord& prov);
+    // Single-transaction device key rotation: revokes old_device_id, enrolls new_dev + credential,
+    // replaces identity_keys device key, updates account_meta.device_id, preserves outbox/history.
+    void atomic_rotate_device(const std::array<crypto::Byte, 32>& old_device_id,
+                              const DeviceRecord& new_dev,
+                              const DeviceCredentialRecord& new_cred,
+                              std::optional<View> root_seed, View root_vk,
+                              View new_device_seed, std::int64_t now_s,
+                              bool clear_pending_rotation = false);
+    void store_pending_rotation(const PendingRotationRecord& rec);
+    std::optional<PendingRotationRecord> pending_rotation();
+    void clear_pending_rotation();
+    void store_device_credential(const DeviceCredentialRecord& cred);
+    std::optional<DeviceCredentialRecord> device_credential(const std::array<crypto::Byte, 32>& device_id);
+    void revoke_device_with_cert(const std::array<crypto::Byte, 32>& device_id,
+                                 std::int64_t revoked_at_s, View revocation_blob);
+    std::optional<DeviceRevocationRecord> device_revocation(const std::array<crypto::Byte, 32>& device_id);
 
     // Atomically apply a compare-and-swap revision and persist exact wire bytes.
     // Retry an uncertain send using queued(), not fresh encryption.

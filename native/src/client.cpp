@@ -21,6 +21,23 @@ namespace sealed::client {
 namespace {
 
 constexpr std::size_t kMaxWrappedBytes = 4096;
+constexpr std::size_t kMlDsaVkLen = 1952;
+constexpr std::size_t kMlDsaSigLen = 3309;
+constexpr std::size_t kMaxLabelBytes = 256;
+constexpr std::int64_t kMaxRequestTtlSec = 86400;
+constexpr std::int64_t kMaxCredentialTtlSec = 365LL * 86400LL;
+
+constexpr char kReqMagic[5] = {'S', 'L', 'R', 'Q', '1'};
+constexpr char kRotReqMagic[5] = {'S', 'L', 'R', 'T', '1'};
+constexpr char kCredMagic[5] = {'S', 'L', 'C', 'R', '1'};
+constexpr char kRevMagic[5] = {'S', 'L', 'R', 'V', '1'};
+constexpr Byte kWireVersion1 = 1;
+
+const View kLinkReqCtx{reinterpret_cast<const Byte*>("sealed.v2.client.device-link-request.v1"), 39};
+const View kRotReqOldCtx{reinterpret_cast<const Byte*>("sealed.v2.client.device-rot-old.v1"), 34};
+const View kRotReqNewCtx{reinterpret_cast<const Byte*>("sealed.v2.client.device-rot-new.v1"), 34};
+const View kCredCtx{reinterpret_cast<const Byte*>("sealed.v2.client.device-credential.v1"), 37};
+const View kRevCtx{reinterpret_cast<const Byte*>("sealed.v2.client.device-revocation.v1"), 37};
 
 [[noreturn]] void fail(const char* why) { throw std::runtime_error(why); }
 void need(bool ok, const char* why) {
@@ -29,19 +46,22 @@ void need(bool ok, const char* why) {
   }
 }
 
-constexpr char kLinkMagic[5] = {'S', 'L', 'N', 'K', '2'};
-constexpr Byte kLinkVersion = 2;
-constexpr std::size_t kMlDsaVkLen = 1952;
-constexpr std::size_t kMlDsaSigLen = 3309;
-constexpr std::int64_t kMaxOfferTtlSec = 86400;
-constexpr std::size_t kLinkBodyLen = 5 + 1 + 32 + 32 + 32 + 8 + 8 + kMlDsaVkLen;
-constexpr std::size_t kLinkTotalLen = kLinkBodyLen + kMlDsaSigLen;
-
 std::int64_t current_unix_s(std::int64_t override_s) {
   if (override_s > 0) return override_s;
   return std::chrono::duration_cast<std::chrono::seconds>(
              std::chrono::system_clock::now().time_since_epoch())
       .count();
+}
+
+void put_be16(Bytes& out, std::uint16_t v) {
+  out.push_back(static_cast<Byte>((v >> 8) & 0xffU));
+  out.push_back(static_cast<Byte>(v & 0xffU));
+}
+
+std::uint16_t get_be16(View in, std::size_t off) {
+  need(off + 2 <= in.size(), "truncated uint16");
+  return static_cast<std::uint16_t>((static_cast<std::uint16_t>(in[off]) << 8) |
+                                    static_cast<std::uint16_t>(in[off + 1]));
 }
 
 void put_be64(Bytes& out, std::int64_t v) {
@@ -79,70 +99,6 @@ DeviceId device_id_from_device_vk(View device_vk) {
   return derive_tagged_id("sealed.v2.device-id.v1:", device_vk);
 }
 
-Bytes device_cert_body(const AccountId& account, const DeviceId& device, View device_vk,
-                       std::uint8_t role, std::int64_t issued_at_s) {
-  Bytes out;
-  static constexpr char kTag[] = "SLDC2";
-  out.insert(out.end(), reinterpret_cast<const Byte*>(kTag),
-             reinterpret_cast<const Byte*>(kTag) + 5);
-  out.insert(out.end(), account.begin(), account.end());
-  out.insert(out.end(), device.begin(), device.end());
-  out.push_back(role);
-  put_be64(out, issued_at_s);
-  out.insert(out.end(), device_vk.begin(), device_vk.end());
-  return out;
-}
-
-const View kLinkContext{reinterpret_cast<const Byte*>("sealed.v2.client.device-link.v2"), 31};
-const View kDeviceCertContext{reinterpret_cast<const Byte*>("sealed.v2.client.device-cert.v2"), 31};
-
-struct ParsedLinkOffer {
-  AccountId account{};
-  DeviceId issuer{};
-  std::array<Byte, 32> offer_id{};
-  std::int64_t issued_at_s = 0;
-  std::int64_t expires_at_s = 0;
-  Bytes root_vk;
-};
-
-ParsedLinkOffer parse_and_verify_offer(View wire, std::int64_t now_s) {
-  need(wire.size() == kLinkTotalLen, "invalid device-link offer length");
-  need(std::memcmp(wire.data(), kLinkMagic, 5) == 0 && wire[5] == kLinkVersion,
-       "invalid device-link offer magic or version");
-  ParsedLinkOffer p{};
-  std::size_t off = 6;
-  std::copy_n(wire.begin() + static_cast<std::ptrdiff_t>(off), 32, p.account.begin());
-  off += 32;
-  std::copy_n(wire.begin() + static_cast<std::ptrdiff_t>(off), 32, p.issuer.begin());
-  off += 32;
-  std::copy_n(wire.begin() + static_cast<std::ptrdiff_t>(off), 32, p.offer_id.begin());
-  off += 32;
-  p.issued_at_s = get_be64(wire, off);
-  off += 8;
-  p.expires_at_s = get_be64(wire, off);
-  off += 8;
-  p.root_vk.assign(wire.begin() + static_cast<std::ptrdiff_t>(off),
-                   wire.begin() + static_cast<std::ptrdiff_t>(off + kMlDsaVkLen));
-  off += kMlDsaVkLen;
-  need(off == kLinkBodyLen, "offer parse offset mismatch");
-
-  // Cryptographic account-root binding: prevents forged offers claiming another AccountId.
-  const auto bound_account = account_id_from_root_vk(p.root_vk);
-  need(CRYPTO_memcmp(bound_account.data(), p.account.data(), 32) == 0,
-       "device-link offer account_id does not match root verify key");
-  need(p.account != p.issuer, "issuer device id collides with account id");
-  need(p.issued_at_s > 0 && p.expires_at_s > p.issued_at_s &&
-           (p.expires_at_s - p.issued_at_s) <= kMaxOfferTtlSec,
-       "device-link offer validity window invalid");
-  need(now_s <= p.expires_at_s, "device-link offer expired");
-
-  View body{wire.data(), kLinkBodyLen};
-  View sig{wire.data() + kLinkBodyLen, kMlDsaSigLen};
-  auto vk = crypto::VerificationKey::import_raw(p.root_vk);
-  need(vk.verify(body, kLinkContext, sig), "device-link offer ML-DSA-65 signature invalid");
-  return p;
-}
-
 template <std::size_t N>
 std::array<Byte, N> random_id() {
   auto secret = crypto::random_secret(N);
@@ -170,6 +126,72 @@ void reject_legacy_raw_keys(const std::filesystem::path& root) {
   need(!std::filesystem::exists(root / "account.bin", ec) &&
            !std::filesystem::exists(root / "contacts", ec),
        "legacy plaintext client metadata refused");
+}
+
+void require_fresh_output_path(const std::filesystem::path& path) {
+  need(!path.empty(), "output path required");
+  platform::reject_symlink(path);
+  struct stat st{};
+  if (::lstat(path.c_str(), &st) == 0 || errno != ENOENT) {
+    fail("destination already exists");
+  }
+}
+
+void write_exclusive_artifact(const std::filesystem::path& path, View bytes) {
+  require_fresh_output_path(path);
+  if (path.has_parent_path() && !path.parent_path().empty()) {
+    platform::ensure_private_dir(path.parent_path());
+  }
+  platform::write_private_file_atomic(path, bytes);
+}
+
+Bytes build_signed_credential(const AccountId& account, const DeviceId& approver_device,
+                              const std::array<Byte, 32>& request_id, const DeviceId& device,
+                              CredentialPurpose purpose, DeviceRole role,
+                              std::int64_t issued_at_s, std::int64_t expires_at_s,
+                              const DeviceId& prev_device, View root_vk, View device_vk,
+                              crypto::SigningKey& root_sk, crypto::Signature& out_sig) {
+  constexpr std::size_t kBodyLen =
+      5 + 1 + 32 + 32 + 32 + 32 + 1 + 1 + 8 + 8 + 32 + kMlDsaVkLen + kMlDsaVkLen;
+  Bytes wire;
+  wire.reserve(kBodyLen + kMlDsaSigLen);
+  wire.insert(wire.end(), std::begin(kCredMagic), std::end(kCredMagic));
+  wire.push_back(kWireVersion1);
+  wire.insert(wire.end(), account.begin(), account.end());
+  wire.insert(wire.end(), approver_device.begin(), approver_device.end());
+  wire.insert(wire.end(), request_id.begin(), request_id.end());
+  wire.insert(wire.end(), device.begin(), device.end());
+  wire.push_back(static_cast<Byte>(purpose));
+  wire.push_back(static_cast<Byte>(role));
+  put_be64(wire, issued_at_s);
+  put_be64(wire, expires_at_s);
+  wire.insert(wire.end(), prev_device.begin(), prev_device.end());
+  wire.insert(wire.end(), root_vk.begin(), root_vk.end());
+  wire.insert(wire.end(), device_vk.begin(), device_vk.end());
+  need(wire.size() == kBodyLen, "credential body size mismatch");
+
+  out_sig = root_sk.sign(wire, kCredCtx);
+  wire.insert(wire.end(), out_sig.begin(), out_sig.end());
+  return wire;
+}
+
+Bytes build_signed_revocation(const AccountId& account, const DeviceId& revoked_device,
+                              std::int64_t revoked_at_s, View root_vk,
+                              crypto::SigningKey& root_sk) {
+  constexpr std::size_t kBodyLen = 5 + 1 + 32 + 32 + 8 + kMlDsaVkLen;
+  Bytes wire;
+  wire.reserve(kBodyLen + kMlDsaSigLen);
+  wire.insert(wire.end(), std::begin(kRevMagic), std::end(kRevMagic));
+  wire.push_back(kWireVersion1);
+  wire.insert(wire.end(), account.begin(), account.end());
+  wire.insert(wire.end(), revoked_device.begin(), revoked_device.end());
+  put_be64(wire, revoked_at_s);
+  wire.insert(wire.end(), root_vk.begin(), root_vk.end());
+  need(wire.size() == kBodyLen, "revocation body size mismatch");
+
+  auto sig = root_sk.sign(wire, kRevCtx);
+  wire.insert(wire.end(), sig.begin(), sig.end());
+  return wire;
 }
 
 void rename_dir_exclusive(const std::filesystem::path& from, const std::filesystem::path& to) {
@@ -206,10 +228,229 @@ struct StagingCleanup {
 
 }  // namespace
 
+VerifiedDeviceLinkRequest verify_device_link_request(View wire, std::int64_t now_s_override) {
+  constexpr std::size_t kMinLen = 5 + 1 + 32 + 32 + 8 + 8 + 2 + kMlDsaVkLen + kMlDsaSigLen;
+  need(wire.size() >= kMinLen && wire.size() <= kMinLen + kMaxLabelBytes,
+       "invalid device-link request length");
+  need(std::memcmp(wire.data(), kReqMagic, 5) == 0 && wire[5] == kWireVersion1,
+       "invalid device-link request magic/version");
+
+  VerifiedDeviceLinkRequest out{};
+  std::size_t off = 6;
+  std::copy_n(wire.begin() + static_cast<std::ptrdiff_t>(off), 32, out.request_id.begin());
+  off += 32;
+  std::copy_n(wire.begin() + static_cast<std::ptrdiff_t>(off), 32, out.device.begin());
+  off += 32;
+  out.created_at_s = get_be64(wire, off);
+  off += 8;
+  out.expires_at_s = get_be64(wire, off);
+  off += 8;
+  const std::uint16_t label_len = get_be16(wire, off);
+  off += 2;
+  need(label_len <= kMaxLabelBytes, "device-link request label too long");
+  const std::size_t body_len = off + label_len + kMlDsaVkLen;
+  need(wire.size() == body_len + kMlDsaSigLen, "device-link request trailing or truncated bytes");
+
+  out.label.assign(reinterpret_cast<const char*>(wire.data() + off), label_len);
+  off += label_len;
+  out.device_vk.assign(wire.begin() + static_cast<std::ptrdiff_t>(off),
+                       wire.begin() + static_cast<std::ptrdiff_t>(off + kMlDsaVkLen));
+  off += kMlDsaVkLen;
+
+  const auto bound_dev = device_id_from_device_vk(out.device_vk);
+  need(CRYPTO_memcmp(bound_dev.data(), out.device.data(), 32) == 0,
+       "device-link request device_id does not match device_vk");
+  need(out.created_at_s > 0 && out.expires_at_s > out.created_at_s &&
+           (out.expires_at_s - out.created_at_s) <= kMaxRequestTtlSec,
+       "device-link request validity window invalid");
+  const std::int64_t now_s = current_unix_s(now_s_override);
+  need(now_s <= out.expires_at_s, "device-link request expired");
+
+  View body{wire.data(), body_len};
+  View pop_sig{wire.data() + body_len, kMlDsaSigLen};
+  auto dev_vk = crypto::VerificationKey::import_raw(out.device_vk);
+  need(dev_vk.verify(body, kLinkReqCtx, pop_sig),
+       "device-link request ML-DSA-65 proof-of-possession failed");
+  return out;
+}
+
+VerifiedDeviceRotationRequest verify_device_rotation_request(View wire, View enrolled_old_device_vk,
+                                                             std::int64_t now_s_override) {
+  constexpr std::size_t kBodyLen = 5 + 1 + 32 + 32 + 32 + 32 + 8 + 8 + kMlDsaVkLen;
+  constexpr std::size_t kTotalLen = kBodyLen + kMlDsaSigLen + kMlDsaSigLen;
+  need(wire.size() == kTotalLen, "invalid device-rotation request length");
+  need(std::memcmp(wire.data(), kRotReqMagic, 5) == 0 && wire[5] == kWireVersion1,
+       "invalid device-rotation request magic/version");
+
+  VerifiedDeviceRotationRequest out{};
+  std::size_t off = 6;
+  std::copy_n(wire.begin() + static_cast<std::ptrdiff_t>(off), 32, out.account.begin());
+  off += 32;
+  std::copy_n(wire.begin() + static_cast<std::ptrdiff_t>(off), 32, out.request_id.begin());
+  off += 32;
+  std::copy_n(wire.begin() + static_cast<std::ptrdiff_t>(off), 32, out.old_device.begin());
+  off += 32;
+  std::copy_n(wire.begin() + static_cast<std::ptrdiff_t>(off), 32, out.new_device.begin());
+  off += 32;
+  out.created_at_s = get_be64(wire, off);
+  off += 8;
+  out.expires_at_s = get_be64(wire, off);
+  off += 8;
+  out.new_device_vk.assign(wire.begin() + static_cast<std::ptrdiff_t>(off),
+                           wire.begin() + static_cast<std::ptrdiff_t>(off + kMlDsaVkLen));
+  off += kMlDsaVkLen;
+  need(off == kBodyLen, "rotation request offset mismatch");
+
+  need(out.old_device != out.new_device, "rotation new device equals old device");
+  const auto bound_new = device_id_from_device_vk(out.new_device_vk);
+  need(CRYPTO_memcmp(bound_new.data(), out.new_device.data(), 32) == 0,
+       "rotation request new_device_id mismatch");
+  need(out.created_at_s > 0 && out.expires_at_s > out.created_at_s &&
+           (out.expires_at_s - out.created_at_s) <= kMaxRequestTtlSec,
+       "rotation request validity window invalid");
+  const std::int64_t now_s = current_unix_s(now_s_override);
+  need(now_s <= out.expires_at_s, "rotation request expired");
+
+  View body{wire.data(), kBodyLen};
+  View old_sig{wire.data() + kBodyLen, kMlDsaSigLen};
+  View new_sig{wire.data() + kBodyLen + kMlDsaSigLen, kMlDsaSigLen};
+
+  // Verify proof-of-possession of new device key.
+  auto new_vk = crypto::VerificationKey::import_raw(out.new_device_vk);
+  need(new_vk.verify(body, kRotReqNewCtx, new_sig),
+       "rotation request new-device ML-DSA-65 proof-of-possession failed");
+
+  // Verify authenticated continuity signature by the currently enrolled old device key.
+  need(enrolled_old_device_vk.size() == kMlDsaVkLen, "enrolled old device vk required");
+  const auto bound_old = device_id_from_device_vk(enrolled_old_device_vk);
+  need(CRYPTO_memcmp(bound_old.data(), out.old_device.data(), 32) == 0,
+       "rotation request old_device_id does not match enrolled old device key");
+  auto old_vk = crypto::VerificationKey::import_raw(enrolled_old_device_vk);
+  need(old_vk.verify(body, kRotReqOldCtx, old_sig),
+       "rotation request old-device continuity signature failed");
+
+  std::copy_n(old_sig.begin(), kMlDsaSigLen, out.old_device_sig.begin());
+  out.signable_body.assign(body.begin(), body.end());
+  return out;
+}
+
+VerifiedDeviceCredential verify_device_credential(View wire, std::int64_t now_s_override,
+                                                  std::optional<AccountId> expected_account) {
+  constexpr std::size_t kBodyLen =
+      5 + 1 + 32 + 32 + 32 + 32 + 1 + 1 + 8 + 8 + 32 + kMlDsaVkLen + kMlDsaVkLen;
+  constexpr std::size_t kTotalLen = kBodyLen + kMlDsaSigLen;
+  need(wire.size() == kTotalLen, "invalid device credential length");
+  need(std::memcmp(wire.data(), kCredMagic, 5) == 0 && wire[5] == kWireVersion1,
+       "invalid device credential magic/version");
+
+  VerifiedDeviceCredential out{};
+  std::size_t off = 6;
+  std::copy_n(wire.begin() + static_cast<std::ptrdiff_t>(off), 32, out.account.begin());
+  off += 32;
+  std::copy_n(wire.begin() + static_cast<std::ptrdiff_t>(off), 32, out.approver_device.begin());
+  off += 32;
+  std::copy_n(wire.begin() + static_cast<std::ptrdiff_t>(off), 32, out.request_id.begin());
+  off += 32;
+  std::copy_n(wire.begin() + static_cast<std::ptrdiff_t>(off), 32, out.device.begin());
+  off += 32;
+  const Byte purpose_b = wire[off++];
+  const Byte role_b = wire[off++];
+  need(purpose_b <= 2 && role_b <= 1, "invalid credential purpose or role");
+  out.purpose = static_cast<CredentialPurpose>(purpose_b);
+  out.role = static_cast<DeviceRole>(role_b);
+  out.issued_at_s = get_be64(wire, off);
+  off += 8;
+  out.expires_at_s = get_be64(wire, off);
+  off += 8;
+  std::copy_n(wire.begin() + static_cast<std::ptrdiff_t>(off), 32, out.prev_device.begin());
+  off += 32;
+  out.root_vk.assign(wire.begin() + static_cast<std::ptrdiff_t>(off),
+                     wire.begin() + static_cast<std::ptrdiff_t>(off + kMlDsaVkLen));
+  off += kMlDsaVkLen;
+  out.device_vk.assign(wire.begin() + static_cast<std::ptrdiff_t>(off),
+                       wire.begin() + static_cast<std::ptrdiff_t>(off + kMlDsaVkLen));
+  off += kMlDsaVkLen;
+  need(off == kBodyLen, "credential parse offset mismatch");
+
+  // Bind AccountId -> root_vk and DeviceId -> device_vk, and refuse root_vk == device_vk.
+  const auto bound_acct = account_id_from_root_vk(out.root_vk);
+  need(CRYPTO_memcmp(bound_acct.data(), out.account.data(), 32) == 0,
+       "credential account_id does not match root_vk");
+  if (expected_account.has_value()) {
+    need(CRYPTO_memcmp(expected_account->data(), out.account.data(), 32) == 0,
+         "credential account_id mismatch");
+  }
+  const auto bound_dev = device_id_from_device_vk(out.device_vk);
+  need(CRYPTO_memcmp(bound_dev.data(), out.device.data(), 32) == 0,
+       "credential device_id does not match device_vk");
+  need(CRYPTO_memcmp(out.root_vk.data(), out.device_vk.data(), kMlDsaVkLen) != 0,
+       "device key cannot reuse account root key");
+
+  const DeviceId zero_id{};
+  if (out.purpose == CredentialPurpose::device_rotation) {
+    need(out.prev_device != zero_id && out.prev_device != out.device,
+         "rotation credential missing valid prev_device");
+  } else {
+    need(out.prev_device == zero_id, "non-rotation credential must have zero prev_device");
+  }
+
+  need(out.issued_at_s > 0 && out.expires_at_s > out.issued_at_s &&
+           (out.expires_at_s - out.issued_at_s) <= kMaxCredentialTtlSec,
+       "credential validity window invalid");
+  const std::int64_t now_s = current_unix_s(now_s_override);
+  need(now_s <= out.expires_at_s, "device credential expired");
+
+  // Independent account-root ML-DSA-65 signature verification (never accepts self-signed).
+  View body{wire.data(), kBodyLen};
+  View sig{wire.data() + kBodyLen, kMlDsaSigLen};
+  auto root_vk = crypto::VerificationKey::import_raw(out.root_vk);
+  need(root_vk.verify(body, kCredCtx, sig), "credential root ML-DSA-65 signature invalid");
+  std::copy_n(sig.begin(), kMlDsaSigLen, out.root_signature.begin());
+  return out;
+}
+
+VerifiedDeviceRevocation verify_device_revocation(View wire,
+                                                  std::optional<AccountId> expected_account) {
+  constexpr std::size_t kBodyLen = 5 + 1 + 32 + 32 + 8 + kMlDsaVkLen;
+  constexpr std::size_t kTotalLen = kBodyLen + kMlDsaSigLen;
+  need(wire.size() == kTotalLen, "invalid device revocation length");
+  need(std::memcmp(wire.data(), kRevMagic, 5) == 0 && wire[5] == kWireVersion1,
+       "invalid device revocation magic/version");
+
+  VerifiedDeviceRevocation out{};
+  std::size_t off = 6;
+  std::copy_n(wire.begin() + static_cast<std::ptrdiff_t>(off), 32, out.account.begin());
+  off += 32;
+  std::copy_n(wire.begin() + static_cast<std::ptrdiff_t>(off), 32, out.revoked_device.begin());
+  off += 32;
+  out.revoked_at_s = get_be64(wire, off);
+  off += 8;
+  out.root_vk.assign(wire.begin() + static_cast<std::ptrdiff_t>(off),
+                     wire.begin() + static_cast<std::ptrdiff_t>(off + kMlDsaVkLen));
+  off += kMlDsaVkLen;
+  need(off == kBodyLen, "revocation offset mismatch");
+
+  const auto bound_acct = account_id_from_root_vk(out.root_vk);
+  need(CRYPTO_memcmp(bound_acct.data(), out.account.data(), 32) == 0,
+       "revocation account_id does not match root_vk");
+  if (expected_account.has_value()) {
+    need(CRYPTO_memcmp(expected_account->data(), out.account.data(), 32) == 0,
+         "revocation account_id mismatch");
+  }
+  need(out.revoked_at_s > 0, "invalid revocation timestamp");
+
+  View body{wire.data(), kBodyLen};
+  View sig{wire.data() + kBodyLen, kMlDsaSigLen};
+  auto root_vk = crypto::VerificationKey::import_raw(out.root_vk);
+  need(root_vk.verify(body, kRevCtx, sig), "revocation root ML-DSA-65 signature invalid");
+  std::copy_n(sig.begin(), kMlDsaSigLen, out.root_signature.begin());
+  return out;
+}
+
 struct Core::Impl {
   std::filesystem::path root;
   platform::Session session;
-  std::optional<storage::Vault> vault;
+  mutable std::optional<storage::Vault> vault;
 
   std::filesystem::path wrapped_path() const { return root / "keys" / "wrapped.bin"; }
 
@@ -217,6 +458,11 @@ struct Core::Impl {
     if (!vault.has_value() || !session.unlocked()) {
       throw platform::LockedError("client locked");
     }
+  }
+
+  void require_activated() const {
+    require_unlocked();
+    need(vault->account_meta().has_value(), "device is pending link approval; complete_device_link required");
   }
 };
 
@@ -229,6 +475,7 @@ Core Core::create_with_passphrase(const std::filesystem::path& root, View passph
                                   std::string_view label) {
   need(!root.empty(), "client root required");
   need(!passphrase.empty(), "passphrase required");
+  need(label.size() <= kMaxLabelBytes, "label too long");
   platform::reject_symlink(root);
   if (root.has_parent_path() && !root.parent_path().empty()) {
     platform::ensure_private_dir(root.parent_path());
@@ -261,9 +508,14 @@ Core Core::create_with_passphrase(const std::filesystem::path& root, View passph
   vault.store_identity_keys(root_seed.view(), root_vk, dev_seed.view(), dev_vk);
 
   const std::int64_t now_s = current_unix_s(0);
-  auto cert_body = device_cert_body(meta.account_id, meta.device_id, dev_vk,
-                                    static_cast<std::uint8_t>(DeviceRole::primary_root), now_s);
-  auto cert_sig = root_sk.sign(cert_body, kDeviceCertContext);
+  const std::int64_t exp_s = now_s + 365LL * 86400LL;
+  const DeviceId zero_id{};
+  const auto genesis_req = random_id<32>();
+  crypto::Signature cred_sig{};
+  auto cred_wire = build_signed_credential(meta.account_id, meta.device_id, genesis_req,
+                                           meta.device_id, CredentialPurpose::primary_genesis,
+                                           DeviceRole::primary_root, now_s, exp_s, zero_id,
+                                           root_vk, dev_vk, root_sk, cred_sig);
   storage::DeviceRecord self_dev{};
   self_dev.device_id = meta.device_id;
   self_dev.verify_key = dev_vk;
@@ -272,8 +524,91 @@ Core Core::create_with_passphrase(const std::filesystem::path& root, View passph
   self_dev.status = static_cast<std::uint8_t>(DeviceStatus::active);
   self_dev.issued_at_s = now_s;
   self_dev.revoked_at_s = 0;
-  self_dev.cert_sig.assign(cert_sig.begin(), cert_sig.end());
+  self_dev.cert_sig.assign(cred_sig.begin(), cred_sig.end());
   vault.upsert_device(self_dev);
+
+  storage::DeviceCredentialRecord cred_rec{};
+  cred_rec.device_id = meta.device_id;
+  cred_rec.prev_device_id = zero_id;
+  cred_rec.purpose = static_cast<std::uint8_t>(CredentialPurpose::primary_genesis);
+  cred_rec.expires_at_s = exp_s;
+  cred_rec.credential_blob = std::move(cred_wire);
+  vault.store_device_credential(cred_rec);
+
+  platform::fsync_dir(root);
+
+  auto impl = std::make_unique<Impl>();
+  impl->root = root;
+  impl->session.unlock(std::move(active), std::move(history));
+  impl->vault = std::move(vault);
+  rollback.active = false;
+  return Core{std::move(impl)};
+}
+
+Core Core::create_pending_device_with_passphrase(const std::filesystem::path& root, View passphrase,
+                                                 const std::filesystem::path& request_out_path,
+                                                 std::string_view label, std::int64_t ttl_seconds,
+                                                 std::int64_t now_s_override) {
+  need(!root.empty(), "client root required");
+  need(!passphrase.empty(), "passphrase required");
+  need(label.size() <= kMaxLabelBytes, "label too long");
+  need(ttl_seconds >= 1 && ttl_seconds <= kMaxRequestTtlSec, "request TTL out of bounds");
+  require_fresh_output_path(request_out_path);
+  platform::reject_symlink(root);
+  if (root.has_parent_path() && !root.parent_path().empty()) {
+    platform::ensure_private_dir(root.parent_path());
+  }
+  platform::create_exclusive_private_dir(root);
+  StagingCleanup rollback{root, true};
+
+  platform::create_exclusive_private_dir(root / "keys");
+  auto active = crypto::random_secret(32);
+  auto history = crypto::random_secret(32);
+  auto wrapped = platform::wrap_with_passphrase(passphrase, active.view(), history.view());
+  platform::write_private_file_atomic(root / "keys" / "wrapped.bin", wrapped.blob);
+  platform::write_private_file_atomic(
+      root / "keys" / "protection.txt",
+      View{reinterpret_cast<const Byte*>("passphrase-wrap-v2"), 18});
+
+  auto vault = storage::Vault::create(root / "vault", active.view(), history.view());
+
+  // New device generates independent ML-DSA-65 keypair locally BEFORE root approval.
+  auto dev_sk = crypto::SigningKey::generate();
+  auto dev_seed = dev_sk.export_seed();
+  auto dev_vk = dev_sk.export_public();
+  const auto dev_id = device_id_from_device_vk(dev_vk);
+  const auto req_id = random_id<32>();
+  const std::int64_t now_s = current_unix_s(now_s_override);
+  const std::int64_t exp_s = now_s + ttl_seconds;
+
+  storage::PendingLinkRecord pend{};
+  pend.request_id = req_id;
+  pend.device_id = dev_id;
+  std::copy_n(dev_seed.view().begin(), 32, pend.device_seed.writable().begin());
+  pend.device_vk = dev_vk;
+  pend.label = std::string(label);
+  pend.created_at_s = now_s;
+  pend.expires_at_s = exp_s;
+  vault.store_pending_link(pend);
+
+  // Build PoP-signed SLRQ1 wire request.
+  Bytes wire;
+  wire.reserve(5 + 1 + 32 + 32 + 8 + 8 + 2 + label.size() + kMlDsaVkLen + kMlDsaSigLen);
+  wire.insert(wire.end(), std::begin(kReqMagic), std::end(kReqMagic));
+  wire.push_back(kWireVersion1);
+  wire.insert(wire.end(), req_id.begin(), req_id.end());
+  wire.insert(wire.end(), dev_id.begin(), dev_id.end());
+  put_be64(wire, now_s);
+  put_be64(wire, exp_s);
+  put_be16(wire, static_cast<std::uint16_t>(label.size()));
+  wire.insert(wire.end(), reinterpret_cast<const Byte*>(label.data()),
+              reinterpret_cast<const Byte*>(label.data()) + label.size());
+  wire.insert(wire.end(), dev_vk.begin(), dev_vk.end());
+
+  auto pop_sig = dev_sk.sign(wire, kLinkReqCtx);
+  wire.insert(wire.end(), pop_sig.begin(), pop_sig.end());
+
+  write_exclusive_artifact(request_out_path, wire);
   platform::fsync_dir(root);
 
   auto impl = std::make_unique<Impl>();
@@ -303,7 +638,8 @@ Core Core::open_with_passphrase(const std::filesystem::path& root, View passphra
   crypto::Secret history(32);
   platform::unwrap_with_passphrase(passphrase, wrapped, active, history);
   auto vault = storage::Vault::reopen(root / "vault", active.view(), history.view());
-  need(vault.account_meta().has_value(), "encrypted account metadata missing");
+  need(vault.account_meta().has_value() || vault.pending_link().has_value(),
+       "encrypted account metadata missing");
 
   auto impl = std::make_unique<Impl>();
   impl->root = root;
@@ -343,25 +679,31 @@ void Core::unlock(View passphrase) {
   crypto::Secret history(32);
   platform::unwrap_with_passphrase(passphrase, wrapped, active, history);
   auto vault = storage::Vault::reopen(impl_->root / "vault", active.view(), history.view());
-  need(vault.account_meta().has_value(), "encrypted account metadata missing");
+  need(vault.account_meta().has_value() || vault.pending_link().has_value(),
+       "encrypted account metadata missing");
   impl_->vault = std::move(vault);
   impl_->session.unlock(std::move(active), std::move(history));
 }
 
-Account Core::account() const {
+bool Core::is_pending_link() const {
   impl_->require_unlocked();
+  return impl_->vault->pending_link().has_value() && !impl_->vault->account_meta().has_value();
+}
+
+Account Core::account() const {
+  impl_->require_activated();
   auto meta = impl_->vault->account_meta();
   need(meta.has_value(), "account metadata missing");
   return Account{.account = meta->account_id, .device = meta->device_id, .label = meta->label};
 }
 
 void Core::set_account_label(std::string_view label) {
-  impl_->require_unlocked();
+  impl_->require_activated();
   impl_->vault->set_account_label(label);
 }
 
 void Core::upsert_contact(const PeerId& peer, std::string_view label, Trust trust) {
-  impl_->require_unlocked();
+  impl_->require_activated();
   storage::ContactRecord rec{};
   rec.peer = peer;
   rec.label = std::string(label);
@@ -370,12 +712,12 @@ void Core::upsert_contact(const PeerId& peer, std::string_view label, Trust trus
 }
 
 void Core::remove_contact(const PeerId& peer) {
-  impl_->require_unlocked();
+  impl_->require_activated();
   impl_->vault->remove_contact(peer);
 }
 
 std::vector<Contact> Core::contacts() const {
-  impl_->require_unlocked();
+  impl_->require_activated();
   auto recs = impl_->vault->contacts();
   std::vector<Contact> out;
   out.reserve(recs.size());
@@ -391,45 +733,45 @@ std::vector<Contact> Core::contacts() const {
 
 void Core::enqueue(const Id& op, const Id& stream, std::int64_t expected_revision, View next_state,
                    View wire) {
-  impl_->require_unlocked();
+  impl_->require_activated();
   need(!can_send_direct() && !can_send_group(), "messaging gates unexpectedly open");
   impl_->vault->enqueue(op, stream, expected_revision, next_state, wire);
 }
 
 std::optional<Bytes> Core::queued(const Id& op) {
-  impl_->require_unlocked();
+  impl_->require_activated();
   return impl_->vault->queued(op);
 }
 std::optional<Id> Core::pending_outgoing() {
-  impl_->require_unlocked();
+  impl_->require_activated();
   return impl_->vault->pending_outgoing();
 }
 void Core::confirm_delivered(const Id& op) {
-  impl_->require_unlocked();
+  impl_->require_activated();
   impl_->vault->confirm_delivered(op);
 }
 
 void Core::stage_verified(const Id& op, const Id& stream, std::int64_t expected_revision,
                           View next_state, View authenticated_wire, View history_record) {
-  impl_->require_unlocked();
+  impl_->require_activated();
   impl_->vault->stage_verified(op, stream, expected_revision, next_state, authenticated_wire,
                                history_record);
 }
 void Core::complete_received(const Id& op) {
-  impl_->require_unlocked();
+  impl_->require_activated();
   impl_->vault->complete_received(op);
 }
 std::optional<Id> Core::pending_received() {
-  impl_->require_unlocked();
+  impl_->require_activated();
   return impl_->vault->pending_received();
 }
 std::optional<crypto::Secret> Core::history(const Id& op) {
-  impl_->require_unlocked();
+  impl_->require_activated();
   return impl_->vault->history(op);
 }
 
 std::vector<HistoryItem> Core::list_history(std::size_t limit) const {
-  impl_->require_unlocked();
+  impl_->require_activated();
   auto rows = impl_->vault->list_history(limit);
   std::vector<HistoryItem> out;
   out.reserve(rows.size());
@@ -440,7 +782,7 @@ std::vector<HistoryItem> Core::list_history(std::size_t limit) const {
 }
 
 std::vector<HistoryItem> Core::search_history(std::string_view needle, std::size_t limit) const {
-  impl_->require_unlocked();
+  impl_->require_activated();
   auto rows = impl_->vault->search_history(needle, limit);
   std::vector<HistoryItem> out;
   out.reserve(rows.size());
@@ -451,178 +793,137 @@ std::vector<HistoryItem> Core::search_history(std::string_view needle, std::size
 }
 
 bool Core::has_root_authority() const {
-  impl_->require_unlocked();
+  impl_->require_activated();
   auto keys = impl_->vault->identity_keys();
   return keys.has_value() && keys->root_seed.has_value();
 }
 
-bool Core::linked_from_offer() const {
-  impl_->require_unlocked();
+bool Core::linked_from_credential() const {
+  impl_->require_activated();
   return impl_->vault->link_provenance().has_value();
 }
 
-std::array<Byte, 32> Core::export_device_link_offer(const std::filesystem::path& offer_path,
-                                                    std::int64_t ttl_seconds,
-                                                    std::int64_t now_s_override) {
-  impl_->require_unlocked();
-  need(!offer_path.empty(), "offer path required");
-  need(ttl_seconds >= 1 && ttl_seconds <= kMaxOfferTtlSec, "offer TTL out of bounds");
-  platform::reject_symlink(offer_path);
-  struct stat st{};
-  if (::lstat(offer_path.c_str(), &st) == 0 || errno != ENOENT) {
-    fail("offer destination already exists");
-  }
+DeviceId Core::approve_device_link_request(const std::filesystem::path& request_path,
+                                           const std::filesystem::path& credential_out_path,
+                                           std::int64_t credential_ttl_seconds,
+                                           std::uint32_t max_active_devices,
+                                           std::int64_t now_s_override) {
+  impl_->require_activated();
+  need(credential_ttl_seconds >= 1 && credential_ttl_seconds <= kMaxCredentialTtlSec,
+       "credential TTL out of bounds");
+  require_fresh_output_path(credential_out_path);
+  platform::reject_symlink(request_path);
 
   auto meta = impl_->vault->account_meta();
   auto keys = impl_->vault->identity_keys();
-  need(meta.has_value() && keys.has_value(), "encrypted identity keys missing");
-  need(keys->root_seed.has_value(), "only root-authorized devices may issue device-link offers");
+  need(meta.has_value() && keys.has_value(), "encrypted identity missing");
+  need(keys->root_seed.has_value(), "only root-authorized devices may approve device linking");
+
+  const std::int64_t now_s = current_unix_s(now_s_override);
+  auto req_wire = platform::read_private_file_bounded(request_path, 16384);
+  const auto req = verify_device_link_request(req_wire, now_s);
+  need(req.device != meta->device_id && req.device != meta->account_id,
+       "requested device_id collides with approver or account");
 
   auto root_sk = crypto::SigningKey::import_seed(keys->root_seed->view());
-  const auto offer_id = random_id<32>();
-  const std::int64_t now_s = current_unix_s(now_s_override);
-  const std::int64_t exp_s = now_s + ttl_seconds;
+  const std::int64_t exp_s = now_s + credential_ttl_seconds;
+  const DeviceId zero_id{};
+  crypto::Signature cred_sig{};
+  auto cred_wire = build_signed_credential(meta->account_id, meta->device_id, req.request_id,
+                                           req.device, CredentialPurpose::device_link,
+                                           DeviceRole::linked, now_s, exp_s, zero_id,
+                                           keys->root_vk, req.device_vk, root_sk, cred_sig);
 
-  Bytes wire;
-  wire.reserve(kLinkTotalLen);
-  wire.insert(wire.end(), std::begin(kLinkMagic), std::end(kLinkMagic));
-  wire.push_back(kLinkVersion);
-  wire.insert(wire.end(), meta->account_id.begin(), meta->account_id.end());
-  wire.insert(wire.end(), meta->device_id.begin(), meta->device_id.end());
-  wire.insert(wire.end(), offer_id.begin(), offer_id.end());
-  put_be64(wire, now_s);
-  put_be64(wire, exp_s);
-  wire.insert(wire.end(), keys->root_vk.begin(), keys->root_vk.end());
-  need(wire.size() == kLinkBodyLen, "offer body length mismatch");
+  storage::LinkRequestApproval approval{};
+  approval.request_id = req.request_id;
+  approval.device_id = req.device;
+  approval.device_vk = req.device_vk;
+  approval.label = req.label;
+  approval.purpose = static_cast<std::uint8_t>(CredentialPurpose::device_link);
+  approval.issued_at_s = now_s;
+  approval.expires_at_s = exp_s;
+  approval.credential_blob = cred_wire;
 
-  auto sig = root_sk.sign(wire, kLinkContext);
-  wire.insert(wire.end(), sig.begin(), sig.end());
-  need(wire.size() == kLinkTotalLen, "offer total length mismatch");
+  storage::DeviceRecord dev{};
+  dev.device_id = req.device;
+  dev.verify_key = req.device_vk;
+  dev.label = req.label;
+  dev.role = static_cast<std::uint8_t>(DeviceRole::linked);
+  dev.status = static_cast<std::uint8_t>(DeviceStatus::active);
+  dev.issued_at_s = now_s;
+  dev.revoked_at_s = 0;
+  dev.cert_sig.assign(cred_sig.begin(), cred_sig.end());
 
-  storage::LinkOfferRecord rec{};
-  rec.offer_id = offer_id;
-  rec.issuer_device_id = meta->device_id;
-  rec.issued_at_s = now_s;
-  rec.expires_at_s = exp_s;
-  rec.status = 0;  // issued
-  impl_->vault->record_link_offer(rec);
+  storage::DeviceCredentialRecord cred_rec{};
+  cred_rec.device_id = req.device;
+  cred_rec.prev_device_id = zero_id;
+  cred_rec.purpose = static_cast<std::uint8_t>(CredentialPurpose::device_link);
+  cred_rec.expires_at_s = exp_s;
+  cred_rec.credential_blob = cred_wire;
 
-  if (offer_path.has_parent_path() && !offer_path.parent_path().empty()) {
-    platform::ensure_private_dir(offer_path.parent_path());
-  }
-  platform::write_private_file_atomic(offer_path, wire);
-  return offer_id;
+  auto committed_wire = impl_->vault->approve_link_request_atomic(
+      approval, dev, cred_rec, max_active_devices);
+  write_exclusive_artifact(credential_out_path, committed_wire);
+  return req.device;
 }
 
-void Core::revoke_device_link_offer(const std::array<Byte, 32>& offer_id) {
+void Core::complete_device_link(const std::filesystem::path& credential_path,
+                                std::int64_t now_s_override) {
   impl_->require_unlocked();
-  auto existing = impl_->vault->link_offer(offer_id);
-  need(existing.has_value(), "unknown device-link offer");
-  impl_->vault->set_link_offer_status(offer_id, 2);  // revoked
-}
+  platform::reject_symlink(credential_path);
 
-std::vector<LinkOfferInfo> Core::link_offers() const {
-  impl_->require_unlocked();
-  auto rows = impl_->vault->link_offers();
-  std::vector<LinkOfferInfo> out;
-  out.reserve(rows.size());
-  for (const auto& r : rows) {
-    out.push_back(LinkOfferInfo{
-        .offer_id = r.offer_id,
-        .issuer = r.issuer_device_id,
-        .issued_at_s = r.issued_at_s,
-        .expires_at_s = r.expires_at_s,
-        .status = r.status,
-    });
-  }
-  return out;
-}
-
-Core Core::create_from_device_link_offer_with_passphrase(
-    const std::filesystem::path& root, const std::filesystem::path& offer_path,
-    View passphrase, std::string_view label, std::int64_t now_s_override) {
-  need(!root.empty(), "client root required");
-  need(!passphrase.empty(), "passphrase required");
-  platform::reject_symlink(root);
-  platform::reject_symlink(offer_path);
-
-  auto wire = platform::read_private_file_bounded(offer_path, kLinkTotalLen + 1);
   const std::int64_t now_s = current_unix_s(now_s_override);
-  const auto parsed = parse_and_verify_offer(wire, now_s);
+  auto cred_wire = platform::read_private_file_bounded(credential_path, 16384);
+  const auto cred = verify_device_credential(cred_wire, now_s);
+  need(cred.purpose == CredentialPurpose::device_link && cred.role == DeviceRole::linked,
+       "credential is not a linked-device authorization");
 
-  if (root.has_parent_path() && !root.parent_path().empty()) {
-    platform::ensure_private_dir(root.parent_path());
+  // Determine label from pending_link (or already activated account_meta on idempotent retry).
+  std::string label;
+  if (auto pend = impl_->vault->pending_link()) {
+    need(pend->request_id == cred.request_id && pend->device_id == cred.device &&
+             pend->device_vk == cred.device_vk,
+         "credential does not match this device's pending link request and key");
+    label = pend->label;
+  } else if (auto meta = impl_->vault->account_meta()) {
+    label = meta->label;
+  } else {
+    fail("no pending device-link state");
   }
-  platform::create_exclusive_private_dir(root);
-  StagingCleanup rollback{root, true};
-
-  platform::create_exclusive_private_dir(root / "keys");
-  auto active = crypto::random_secret(32);
-  auto history = crypto::random_secret(32);
-  auto wrapped = platform::wrap_with_passphrase(passphrase, active.view(), history.view());
-  platform::write_private_file_atomic(root / "keys" / "wrapped.bin", wrapped.blob);
-  platform::write_private_file_atomic(
-      root / "keys" / "protection.txt",
-      View{reinterpret_cast<const Byte*>("passphrase-wrap-v2"), 18});
-
-  auto vault = storage::Vault::create(root / "vault", active.view(), history.view());
-  auto dev_sk = crypto::SigningKey::generate();
-  auto dev_seed = dev_sk.export_seed();
-  auto dev_vk = dev_sk.export_public();
-  const auto dev_id = device_id_from_device_vk(dev_vk);
-  need(dev_id != parsed.issuer && dev_id != parsed.account, "linked device id collision");
 
   storage::AccountMeta meta{};
-  meta.account_id = parsed.account;
-  meta.device_id = dev_id;
-  meta.label = std::string(label);
-  vault.init_account_meta(meta);
-  // Least privilege: linked device holds root_vk (for verification) and its own ML-DSA-65 device key,
-  // never the root signing seed.
-  vault.store_identity_keys(std::nullopt, parsed.root_vk, dev_seed.view(), dev_vk);
+  meta.account_id = cred.account;
+  meta.device_id = cred.device;
+  meta.label = label;
 
-  // Self-attest the linked device record (signed by own device key, referencing the root-signed offer).
-  auto cert_body = device_cert_body(meta.account_id, dev_id, dev_vk,
-                                    static_cast<std::uint8_t>(DeviceRole::linked), now_s);
-  auto cert_sig = dev_sk.sign(cert_body, kDeviceCertContext);
   storage::DeviceRecord self_dev{};
-  self_dev.device_id = dev_id;
-  self_dev.verify_key = dev_vk;
-  self_dev.label = meta.label;
+  self_dev.device_id = cred.device;
+  self_dev.verify_key = cred.device_vk;
+  self_dev.label = label;
   self_dev.role = static_cast<std::uint8_t>(DeviceRole::linked);
   self_dev.status = static_cast<std::uint8_t>(DeviceStatus::active);
-  self_dev.issued_at_s = now_s;
+  self_dev.issued_at_s = cred.issued_at_s;
   self_dev.revoked_at_s = 0;
-  self_dev.cert_sig.assign(cert_sig.begin(), cert_sig.end());
-  vault.upsert_device(self_dev);
+  self_dev.cert_sig.assign(cred.root_signature.begin(), cred.root_signature.end());
+
+  storage::DeviceCredentialRecord cred_rec{};
+  cred_rec.device_id = cred.device;
+  cred_rec.prev_device_id = cred.prev_device;
+  cred_rec.purpose = static_cast<std::uint8_t>(cred.purpose);
+  cred_rec.expires_at_s = cred.expires_at_s;
+  cred_rec.credential_blob = std::move(cred_wire);
 
   storage::LinkProvenanceRecord prov{};
-  prov.issuer_device_id = parsed.issuer;
-  prov.offer_id = parsed.offer_id;
-  prov.issued_at_s = parsed.issued_at_s;
-  prov.expires_at_s = parsed.expires_at_s;
-  vault.store_link_provenance(prov);
+  prov.issuer_device_id = cred.approver_device;
+  prov.offer_id = cred.request_id;
+  prov.issued_at_s = cred.issued_at_s;
+  prov.expires_at_s = cred.expires_at_s;
 
-  storage::LinkOfferRecord consumed{};
-  consumed.offer_id = parsed.offer_id;
-  consumed.issuer_device_id = parsed.issuer;
-  consumed.issued_at_s = parsed.issued_at_s;
-  consumed.expires_at_s = parsed.expires_at_s;
-  consumed.status = 1;  // accepted
-  vault.record_link_offer(consumed);
-
-  platform::fsync_dir(root);
-
-  auto impl = std::make_unique<Impl>();
-  impl->root = root;
-  impl->session.unlock(std::move(active), std::move(history));
-  impl->vault = std::move(vault);
-  rollback.active = false;
-  return Core{std::move(impl)};
+  impl_->vault->finalize_pending_device_link_atomic(meta, cred.root_vk, self_dev, cred_rec, prov);
 }
 
 std::vector<DeviceInfo> Core::devices() const {
-  impl_->require_unlocked();
+  impl_->require_activated();
   auto meta = impl_->vault->account_meta();
   need(meta.has_value(), "account metadata missing");
   auto rows = impl_->vault->devices();
@@ -642,13 +943,25 @@ std::vector<DeviceInfo> Core::devices() const {
   return out;
 }
 
-DeviceId Core::rotate_device_key(std::int64_t now_s_override) {
-  impl_->require_unlocked();
+std::optional<Bytes> Core::device_credential_wire(const DeviceId& device_id) const {
+  impl_->require_activated();
+  auto rec = impl_->vault->device_credential(device_id);
+  if (!rec.has_value()) return std::nullopt;
+  return rec->credential_blob;
+}
+
+DeviceId Core::rotate_device_key(std::int64_t credential_ttl_seconds, std::int64_t now_s_override) {
+  impl_->require_activated();
+  need(credential_ttl_seconds >= 1 && credential_ttl_seconds <= kMaxCredentialTtlSec,
+       "credential TTL out of bounds");
   auto meta = impl_->vault->account_meta();
   auto keys = impl_->vault->identity_keys();
   need(meta.has_value() && keys.has_value(), "encrypted identity missing");
+  need(keys->root_seed.has_value(),
+       "linked devices cannot self-sign key rotation; use export/approve/complete_device_rotation");
 
   const std::int64_t now_s = current_unix_s(now_s_override);
+  const std::int64_t exp_s = now_s + credential_ttl_seconds;
   const auto old_dev_id = meta->device_id;
 
   auto new_sk = crypto::SigningKey::generate();
@@ -657,48 +970,235 @@ DeviceId Core::rotate_device_key(std::int64_t now_s_override) {
   const auto new_dev_id = device_id_from_device_vk(new_vk);
   need(new_dev_id != old_dev_id, "rotated device id collision");
 
-  const auto role = keys->root_seed.has_value() ? DeviceRole::primary_root : DeviceRole::linked;
-  auto cert_body =
-      device_cert_body(meta->account_id, new_dev_id, new_vk, static_cast<std::uint8_t>(role), now_s);
-  crypto::Signature sig{};
-  if (keys->root_seed.has_value()) {
-    auto root_sk = crypto::SigningKey::import_seed(keys->root_seed->view());
-    sig = root_sk.sign(cert_body, kDeviceCertContext);
-  } else {
-    sig = new_sk.sign(cert_body, kDeviceCertContext);
-  }
+  auto root_sk = crypto::SigningKey::import_seed(keys->root_seed->view());
+  const auto req_id = random_id<32>();
+  crypto::Signature cred_sig{};
+  auto cred_wire = build_signed_credential(meta->account_id, old_dev_id, req_id, new_dev_id,
+                                           CredentialPurpose::device_rotation,
+                                           DeviceRole::primary_root, now_s, exp_s, old_dev_id,
+                                           keys->root_vk, new_vk, root_sk, cred_sig);
 
-  // Mark old device revoked, enroll new device key, update identity_keys & account_meta.
-  impl_->vault->revoke_device(old_dev_id, now_s);
-  storage::DeviceRecord rec{};
-  rec.device_id = new_dev_id;
-  rec.verify_key = new_vk;
-  rec.label = meta->label;
-  rec.role = static_cast<std::uint8_t>(role);
-  rec.status = static_cast<std::uint8_t>(DeviceStatus::active);
-  rec.issued_at_s = now_s;
-  rec.revoked_at_s = 0;
-  rec.cert_sig.assign(sig.begin(), sig.end());
-  impl_->vault->upsert_device(rec);
-  impl_->vault->store_identity_keys(
-      keys->root_seed.has_value() ? std::optional<View>(keys->root_seed->view()) : std::nullopt,
-      keys->root_vk, new_seed.view(), new_vk);
-  impl_->vault->set_account_device_id(new_dev_id);
+  storage::DeviceRecord new_dev{};
+  new_dev.device_id = new_dev_id;
+  new_dev.verify_key = new_vk;
+  new_dev.label = meta->label;
+  new_dev.role = static_cast<std::uint8_t>(DeviceRole::primary_root);
+  new_dev.status = static_cast<std::uint8_t>(DeviceStatus::active);
+  new_dev.issued_at_s = now_s;
+  new_dev.revoked_at_s = 0;
+  new_dev.cert_sig.assign(cred_sig.begin(), cred_sig.end());
+
+  storage::DeviceCredentialRecord cred_rec{};
+  cred_rec.device_id = new_dev_id;
+  cred_rec.prev_device_id = old_dev_id;
+  cred_rec.purpose = static_cast<std::uint8_t>(CredentialPurpose::device_rotation);
+  cred_rec.expires_at_s = exp_s;
+  cred_rec.credential_blob = std::move(cred_wire);
+
+  impl_->vault->atomic_rotate_device(old_dev_id, new_dev, cred_rec, keys->root_seed->view(),
+                                     keys->root_vk, new_seed.view(), now_s, false);
   return new_dev_id;
 }
 
-void Core::revoke_device(const DeviceId& device_id, std::int64_t now_s_override) {
-  impl_->require_unlocked();
+DeviceId Core::export_device_rotation_request(const std::filesystem::path& request_out_path,
+                                              std::int64_t ttl_seconds,
+                                              std::int64_t now_s_override) {
+  impl_->require_activated();
+  need(ttl_seconds >= 1 && ttl_seconds <= kMaxRequestTtlSec, "rotation request TTL out of bounds");
+  require_fresh_output_path(request_out_path);
+
+  auto meta = impl_->vault->account_meta();
+  auto keys = impl_->vault->identity_keys();
+  need(meta.has_value() && keys.has_value(), "encrypted identity missing");
+
+  auto old_sk = crypto::SigningKey::import_seed(keys->device_seed.view());
+  auto new_sk = crypto::SigningKey::generate();
+  auto new_seed = new_sk.export_seed();
+  auto new_vk = new_sk.export_public();
+  const auto new_dev_id = device_id_from_device_vk(new_vk);
+  need(new_dev_id != meta->device_id, "rotated device id collision");
+
+  const auto req_id = random_id<32>();
+  const std::int64_t now_s = current_unix_s(now_s_override);
+  const std::int64_t exp_s = now_s + ttl_seconds;
+
+  storage::PendingRotationRecord pend{};
+  pend.request_id = req_id;
+  pend.old_device_id = meta->device_id;
+  pend.new_device_id = new_dev_id;
+  std::copy_n(new_seed.view().begin(), 32, pend.new_device_seed.writable().begin());
+  pend.new_device_vk = new_vk;
+  pend.created_at_s = now_s;
+  pend.expires_at_s = exp_s;
+  impl_->vault->store_pending_rotation(pend);
+
+  Bytes wire;
+  wire.reserve(5 + 1 + 32 * 4 + 16 + kMlDsaVkLen + 2 * kMlDsaSigLen);
+  wire.insert(wire.end(), std::begin(kRotReqMagic), std::end(kRotReqMagic));
+  wire.push_back(kWireVersion1);
+  wire.insert(wire.end(), meta->account_id.begin(), meta->account_id.end());
+  wire.insert(wire.end(), req_id.begin(), req_id.end());
+  wire.insert(wire.end(), meta->device_id.begin(), meta->device_id.end());
+  wire.insert(wire.end(), new_dev_id.begin(), new_dev_id.end());
+  put_be64(wire, now_s);
+  put_be64(wire, exp_s);
+  wire.insert(wire.end(), new_vk.begin(), new_vk.end());
+
+  // Dual signatures: old device continuity signature + new device proof-of-possession.
+  auto old_sig = old_sk.sign(wire, kRotReqOldCtx);
+  auto new_sig = new_sk.sign(wire, kRotReqNewCtx);
+  wire.insert(wire.end(), old_sig.begin(), old_sig.end());
+  wire.insert(wire.end(), new_sig.begin(), new_sig.end());
+
+  write_exclusive_artifact(request_out_path, wire);
+  return new_dev_id;
+}
+
+DeviceId Core::approve_device_rotation_request(const std::filesystem::path& request_path,
+                                               const std::filesystem::path& credential_out_path,
+                                               std::int64_t credential_ttl_seconds,
+                                               std::int64_t now_s_override) {
+  impl_->require_activated();
+  need(credential_ttl_seconds >= 1 && credential_ttl_seconds <= kMaxCredentialTtlSec,
+       "credential TTL out of bounds");
+  require_fresh_output_path(credential_out_path);
+  platform::reject_symlink(request_path);
+
+  auto meta = impl_->vault->account_meta();
+  auto keys = impl_->vault->identity_keys();
+  need(meta.has_value() && keys.has_value(), "encrypted identity missing");
+  need(keys->root_seed.has_value(), "only root-authorized devices may approve device rotation");
+
+  const std::int64_t now_s = current_unix_s(now_s_override);
+  auto req_wire = platform::read_private_file_bounded(request_path, 16384);
+  need(req_wire.size() >= 6 + 32 * 4, "truncated rotation request");
+  DeviceId claimed_old_id{};
+  std::copy_n(req_wire.begin() + 6 + 64, 32, claimed_old_id.begin());
+
+  // Find enrolled active old device key in root's encrypted roster.
+  std::optional<storage::DeviceRecord> enrolled_old;
+  for (const auto& d : impl_->vault->devices()) {
+    if (d.device_id == claimed_old_id) {
+      enrolled_old = d;
+      break;
+    }
+  }
+  need(enrolled_old.has_value(), "rotation old device not enrolled");
+  // Allow idempotent retry if request_id was already approved (old device is already revoked in that case).
+  const auto req = verify_device_rotation_request(req_wire, enrolled_old->verify_key, now_s);
+  need(req.account == meta->account_id, "rotation request account mismatch");
+
+  auto root_sk = crypto::SigningKey::import_seed(keys->root_seed->view());
+  const std::int64_t exp_s = now_s + credential_ttl_seconds;
+  crypto::Signature cred_sig{};
+  auto cred_wire = build_signed_credential(meta->account_id, meta->device_id, req.request_id,
+                                           req.new_device, CredentialPurpose::device_rotation,
+                                           static_cast<DeviceRole>(enrolled_old->role), now_s,
+                                           exp_s, req.old_device, keys->root_vk,
+                                           req.new_device_vk, root_sk, cred_sig);
+
+  storage::LinkRequestApproval approval{};
+  approval.request_id = req.request_id;
+  approval.device_id = req.new_device;
+  approval.device_vk = req.new_device_vk;
+  approval.label = enrolled_old->label;
+  approval.purpose = static_cast<std::uint8_t>(CredentialPurpose::device_rotation);
+  approval.issued_at_s = now_s;
+  approval.expires_at_s = exp_s;
+  approval.credential_blob = cred_wire;
+
+  storage::DeviceRecord new_dev{};
+  new_dev.device_id = req.new_device;
+  new_dev.verify_key = req.new_device_vk;
+  new_dev.label = enrolled_old->label;
+  new_dev.role = enrolled_old->role;
+  new_dev.status = static_cast<std::uint8_t>(DeviceStatus::active);
+  new_dev.issued_at_s = now_s;
+  new_dev.revoked_at_s = 0;
+  new_dev.cert_sig.assign(cred_sig.begin(), cred_sig.end());
+
+  storage::DeviceCredentialRecord cred_rec{};
+  cred_rec.device_id = req.new_device;
+  cred_rec.prev_device_id = req.old_device;
+  cred_rec.purpose = static_cast<std::uint8_t>(CredentialPurpose::device_rotation);
+  cred_rec.expires_at_s = exp_s;
+  cred_rec.credential_blob = cred_wire;
+
+  auto committed_wire = impl_->vault->approve_link_request_atomic(approval, new_dev, cred_rec, 64);
+  write_exclusive_artifact(credential_out_path, committed_wire);
+  return req.new_device;
+}
+
+void Core::complete_device_rotation(const std::filesystem::path& credential_path,
+                                    std::int64_t now_s_override) {
+  impl_->require_activated();
+  platform::reject_symlink(credential_path);
+
+  auto meta = impl_->vault->account_meta();
+  auto keys = impl_->vault->identity_keys();
+  auto pend = impl_->vault->pending_rotation();
+  need(meta.has_value() && keys.has_value(), "encrypted identity missing");
+  need(pend.has_value(), "no pending device rotation");
+
+  const std::int64_t now_s = current_unix_s(now_s_override);
+  auto cred_wire = platform::read_private_file_bounded(credential_path, 16384);
+  const auto cred = verify_device_credential(cred_wire, now_s, meta->account_id);
+  need(cred.purpose == CredentialPurpose::device_rotation, "credential is not a device rotation");
+  need(cred.root_vk == keys->root_vk, "credential root_vk does not match pinned account root");
+  need(cred.request_id == pend->request_id && cred.prev_device == meta->device_id &&
+           cred.prev_device == pend->old_device_id && cred.device == pend->new_device_id &&
+           cred.device_vk == pend->new_device_vk,
+       "rotation credential does not match staged pending rotation");
+
+  storage::DeviceRecord new_dev{};
+  new_dev.device_id = cred.device;
+  new_dev.verify_key = cred.device_vk;
+  new_dev.label = meta->label;
+  new_dev.role = static_cast<std::uint8_t>(cred.role);
+  new_dev.status = static_cast<std::uint8_t>(DeviceStatus::active);
+  new_dev.issued_at_s = cred.issued_at_s;
+  new_dev.revoked_at_s = 0;
+  new_dev.cert_sig.assign(cred.root_signature.begin(), cred.root_signature.end());
+
+  storage::DeviceCredentialRecord cred_rec{};
+  cred_rec.device_id = cred.device;
+  cred_rec.prev_device_id = cred.prev_device;
+  cred_rec.purpose = static_cast<std::uint8_t>(cred.purpose);
+  cred_rec.expires_at_s = cred.expires_at_s;
+  cred_rec.credential_blob = std::move(cred_wire);
+
+  impl_->vault->atomic_rotate_device(
+      meta->device_id, new_dev, cred_rec,
+      keys->root_seed.has_value() ? std::optional<View>(keys->root_seed->view()) : std::nullopt,
+      keys->root_vk, pend->new_device_seed.view(), now_s, true);
+}
+
+Bytes Core::revoke_device(const DeviceId& device_id,
+                          const std::filesystem::path& revocation_out_path,
+                          std::int64_t now_s_override) {
+  impl_->require_activated();
   auto meta = impl_->vault->account_meta();
   auto keys = impl_->vault->identity_keys();
   need(meta.has_value() && keys.has_value(), "encrypted identity missing");
   need(keys->root_seed.has_value(), "only root-authorized devices may revoke other devices");
   need(device_id != meta->device_id, "use rotate_device_key() instead of revoking active self");
-  impl_->vault->revoke_device(device_id, current_unix_s(now_s_override));
+  if (!revocation_out_path.empty()) {
+    require_fresh_output_path(revocation_out_path);
+  }
+
+  const std::int64_t now_s = current_unix_s(now_s_override);
+  auto root_sk = crypto::SigningKey::import_seed(keys->root_seed->view());
+  auto rev_wire =
+      build_signed_revocation(meta->account_id, device_id, now_s, keys->root_vk, root_sk);
+  impl_->vault->revoke_device_with_cert(device_id, now_s, rev_wire);
+  if (!revocation_out_path.empty()) {
+    write_exclusive_artifact(revocation_out_path, rev_wire);
+  }
+  return rev_wire;
 }
 
 void Core::backup_history(const std::filesystem::path& destination, View backup_passphrase) {
-  impl_->require_unlocked();
+  impl_->require_activated();
   need(!destination.empty(), "backup destination required");
   need(!backup_passphrase.empty(), "backup passphrase required");
   platform::reject_symlink(destination);
@@ -732,7 +1232,7 @@ void Core::backup_history(const std::filesystem::path& destination, View backup_
 
 std::uint32_t Core::import_offline_history(const std::filesystem::path& backup_directory,
                                            View backup_passphrase) {
-  impl_->require_unlocked();
+  impl_->require_activated();
   need(!backup_passphrase.empty(), "backup passphrase required");
   platform::assert_history_backup_only(backup_directory);
 
@@ -749,7 +1249,7 @@ std::uint32_t Core::import_offline_history(const std::filesystem::path& backup_d
 }
 
 std::vector<ImportProvenance> Core::import_provenance() const {
-  impl_->require_unlocked();
+  impl_->require_activated();
   auto recs = impl_->vault->import_provenance();
   std::vector<ImportProvenance> out;
   out.reserve(recs.size());
@@ -765,7 +1265,7 @@ std::vector<ImportProvenance> Core::import_provenance() const {
 }
 
 bool Core::has_incomplete_import() const {
-  impl_->require_unlocked();
+  impl_->require_activated();
   return impl_->vault->has_incomplete_import();
 }
 

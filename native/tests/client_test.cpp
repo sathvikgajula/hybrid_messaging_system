@@ -262,103 +262,205 @@ int main(int argc, char** argv) {
     expect(dest.search_history("no-such-phrase", 50).empty(), "search_history miss");
   }
 
-  // ML-DSA-65 authorized offline device linking, expiry/tamper refusal, rotation, and revocation.
+  // ML-DSA-65 request/approval device linking (SLRQ1 -> SLCR1), copied-credential refusal,
+  // idempotent retry, admission cap, authenticated two-step linked rotation (SLRT1 -> SLCR1),
+  // atomic primary rotation, and root-signed revocation (SLRV1).
   {
     auto alice = sealed::client::Core::open_with_passphrase(alice_root, pass);
     expect(alice.has_root_authority(), "primary device has root authority");
-    expect(!alice.linked_from_offer(), "primary device not linked from offer");
+    expect(!alice.linked_from_credential(), "primary device not linked from credential");
     expect(alice.devices().size() == 1 && alice.devices()[0].is_self, "primary device roster");
+    auto genesis_wire = alice.device_credential_wire(alice.account().device);
+    expect(genesis_wire.has_value(), "primary genesis credential stored");
+    auto verified_genesis =
+        sealed::client::verify_device_credential(*genesis_wire, 0, alice.account().account);
+    expect(verified_genesis.purpose == sealed::client::CredentialPurpose::primary_genesis &&
+               verified_genesis.device == alice.account().device,
+           "standalone verifier validates primary genesis credential");
 
-    const std::int64_t t_issue = 1700000000;
-    const fs::path offer_path = root / "alice-link.offer";
-    const auto offer_id = alice.export_device_link_offer(offer_path, 600, t_issue);
-    expect(fs::exists(offer_path), "offer file written");
-    expect(!fs::exists(alice_root / "links"), "no plaintext links directory inside client root");
-    expect(!fs::exists(alice_root / "keys" / "link.sealed"), "no separate link key file on disk");
-    expect(alice.link_offers().size() == 1 && alice.link_offers()[0].offer_id == offer_id,
-           "offer recorded in encrypted vault");
-
-    // Reject expired offer (t_issue + 601 > t_issue + 600).
+    const std::int64_t t0 = 1700000000;
     const std::string linked_pass_s = "linked-device-pass-2026";
     const sealed::crypto::View linked_pass{
         reinterpret_cast<const sealed::crypto::Byte*>(linked_pass_s.data()), linked_pass_s.size()};
+
+    // Step 1: Pending new device generates independent keys locally and exports PoP-signed SLRQ1.
+    const fs::path tablet_root = root / "alice-tablet";
+    const fs::path tablet_req = root / "tablet.slrq1";
+    auto tablet = sealed::client::Core::create_pending_device_with_passphrase(
+        tablet_root, linked_pass, tablet_req, "Alice Tablet", 600, t0);
+    expect(tablet.is_pending_link(), "new device starts in pending_link state");
+    expect(throws_any([&] { (void)tablet.account(); }), "pending device refuses account() before link");
+    expect(throws_any([&] { (void)tablet.contacts(); }), "pending device refuses contacts() before link");
+
+    // Step 1b: A second unrelated pending device also generates its own keys locally.
+    const fs::path bystander_root = root / "bystander-dev";
+    const fs::path bystander_req = root / "bystander.slrq1";
+    auto bystander = sealed::client::Core::create_pending_device_with_passphrase(
+        bystander_root, linked_pass, bystander_req, "Bystander", 600, t0);
+
+    // Negative SLRQ1 tests: expired request, tampered PoP sig, trailing bytes, admission cap=1.
     expect(throws_any([&] {
-             (void)sealed::client::Core::create_from_device_link_offer_with_passphrase(
-                 root / "expired-dev", offer_path, linked_pass, "expired", t_issue + 601);
+             (void)alice.approve_device_link_request(tablet_req, root / "exp.slcr1", 86400, 64, t0 + 601);
            }),
-           "expired device-link offer rejected");
-
-    // Reject tampered signature and tampered account_id binding.
+           "expired SLRQ1 rejected");
+    expect(throws_any([&] {
+             (void)alice.approve_device_link_request(tablet_req, root / "cap.slcr1", 86400, 1, t0 + 10);
+           }),
+           "admission cap=1 rejects second active device");
     {
-      std::ifstream in(offer_path, std::ios::binary);
+      std::ifstream in(tablet_req, std::ios::binary);
       std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-      auto bad_sig = root / "bad-sig.offer";
-      auto raw_sig = raw;
-      raw_sig.back() ^= 0x01;
-      std::ofstream(bad_sig, std::ios::binary).write(raw_sig.data(), static_cast<std::streamsize>(raw_sig.size()));
+      auto bad_pop = root / "bad-pop.slrq1";
+      auto raw_pop = raw;
+      raw_pop.back() ^= 0x01;
+      std::ofstream(bad_pop, std::ios::binary)
+          .write(raw_pop.data(), static_cast<std::streamsize>(raw_pop.size()));
       expect(throws_any([&] {
-               (void)sealed::client::Core::create_from_device_link_offer_with_passphrase(
-                   root / "bad-sig-dev", bad_sig, linked_pass, "bad", t_issue + 10);
+               (void)alice.approve_device_link_request(bad_pop, root / "bad1.slcr1", 86400, 64, t0 + 10);
              }),
-             "tampered signature offer rejected");
+             "tampered SLRQ1 PoP rejected");
 
-      auto bad_acct = root / "bad-acct.offer";
-      auto raw_acct = raw;
-      raw_acct[6] ^= 0x01;  // tamper account_id byte
-      std::ofstream(bad_acct, std::ios::binary).write(raw_acct.data(), static_cast<std::streamsize>(raw_acct.size()));
-      expect(throws_any([&] {
-               (void)sealed::client::Core::create_from_device_link_offer_with_passphrase(
-                   root / "bad-acct-dev", bad_acct, linked_pass, "bad", t_issue + 10);
-             }),
-             "tampered account_id binding rejected");
-
-      auto bad_trail = root / "bad-trail.offer";
+      auto bad_trail = root / "bad-trail.slrq1";
       auto raw_trail = raw + "X";
-      std::ofstream(bad_trail, std::ios::binary).write(raw_trail.data(), static_cast<std::streamsize>(raw_trail.size()));
+      std::ofstream(bad_trail, std::ios::binary)
+          .write(raw_trail.data(), static_cast<std::streamsize>(raw_trail.size()));
       expect(throws_any([&] {
-               (void)sealed::client::Core::create_from_device_link_offer_with_passphrase(
-                   root / "bad-trail-dev", bad_trail, linked_pass, "bad", t_issue + 10);
+               (void)alice.approve_device_link_request(bad_trail, root / "bad2.slcr1", 86400, 64, t0 + 10);
              }),
-             "trailing bytes in offer rejected");
+             "trailing bytes in SLRQ1 rejected");
     }
 
-    // Valid accept creates a distinct linked device sharing account_id, with no root seed/contacts/history.
-    const fs::path linked_root = root / "alice-tablet";
-    auto linked = sealed::client::Core::create_from_device_link_offer_with_passphrase(
-        linked_root, offer_path, linked_pass, "Alice Tablet", t_issue + 60);
-    expect(linked.account().account == alice.account().account, "linked shares account_id");
-    expect(linked.account().device != alice.account().device, "linked has distinct device_id");
-    expect(linked.linked_from_offer(), "linked_from_offer true inside encrypted vault");
-    expect(!linked.has_root_authority(), "linked device does not hold root seed");
-    expect(linked.contacts().empty() && linked.list_history().empty() && !linked.pending_outgoing(),
+    // Step 2: Root approves exact requested device -> outputs root-signed SLCR1.
+    const fs::path tablet_cred = root / "tablet.slcr1";
+    const auto approved_dev_id =
+        alice.approve_device_link_request(tablet_req, tablet_cred, 86400, 64, t0 + 20);
+    expect(alice.devices().size() == 2, "root enrolled linked device");
+
+    // Idempotent retry on exact same SLRQ1 returns byte-identical SLCR1.
+    const fs::path tablet_cred_retry = root / "tablet-retry.slcr1";
+    const auto retry_dev_id =
+        alice.approve_device_link_request(tablet_req, tablet_cred_retry, 86400, 64, t0 + 25);
+    expect(retry_dev_id == approved_dev_id, "idempotent approval retry returns same device");
+    {
+      std::ifstream f1(tablet_cred, std::ios::binary), f2(tablet_cred_retry, std::ios::binary);
+      std::string b1((std::istreambuf_iterator<char>(f1)), {});
+      std::string b2((std::istreambuf_iterator<char>(f2)), {});
+      expect(b1 == b2, "idempotent approval retry returns byte-identical SLCR1");
+    }
+
+    // CRITICAL §4 CHECK: Copying tablet's valid SLCR1 to an unrelated pending device MUST FAIL!
+    expect(throws_any([&] { bystander.complete_device_link(tablet_cred, t0 + 30); }),
+           "copied SLCR1 refused by unrelated pending device");
+    expect(bystander.is_pending_link(), "bystander remains unactivated after refused credential");
+
+    // Expired credential refused.
+    expect(throws_any([&] { tablet.complete_device_link(tablet_cred, t0 + 20 + 86401); }),
+           "expired SLCR1 refused");
+
+    // Tampered SLCR1 signature refused.
+    {
+      std::ifstream in(tablet_cred, std::ios::binary);
+      std::string raw((std::istreambuf_iterator<char>(in)), {});
+      raw.back() ^= 0x01;
+      auto bad_cred = root / "bad-sig.slcr1";
+      std::ofstream(bad_cred, std::ios::binary)
+          .write(raw.data(), static_cast<std::streamsize>(raw.size()));
+      expect(throws_any([&] { tablet.complete_device_link(bad_cred, t0 + 30); }),
+             "tampered SLCR1 signature refused");
+    }
+
+    // Step 3: Tablet completes linking with its own root-signed SLCR1.
+    tablet.complete_device_link(tablet_cred, t0 + 30);
+    expect(!tablet.is_pending_link(), "tablet activated after complete_device_link");
+    expect(tablet.account().account == alice.account().account, "linked shares account_id");
+    expect(tablet.account().device == approved_dev_id, "linked uses its own locally generated device_id");
+    expect(tablet.linked_from_credential(), "linked_from_credential true inside encrypted vault");
+    expect(!tablet.has_root_authority(), "linked device does not hold root seed");
+    expect(tablet.contacts().empty() && tablet.list_history().empty() && !tablet.pending_outgoing(),
            "no contacts/history/outbox copied on link");
-    expect(!fs::exists(linked_root / "linked-from.offer") && !fs::exists(linked_root / "keys" / "link.verify"),
+    expect(!fs::exists(tablet_root / "linked-from.offer") && !fs::exists(tablet_root / "keys" / "link.verify"),
            "zero plaintext link provenance files on disk");
-    expect(throws_any([&] { (void)linked.export_device_link_offer(root / "unauth.offer", 300, t_issue + 70); }),
-           "secondary linked device refused from minting root link offers");
 
-    // Reopen linked device across fresh handle + test lock gating.
-    linked.lock();
-    expect(throws_locked([&] { (void)linked.linked_from_offer(); }), "locked linked_from_offer refused");
-    expect(throws_locked([&] { (void)linked.devices(); }), "locked devices refused");
-    expect(throws_locked([&] { (void)linked.search_history("x"); }), "locked search_history refused");
-    linked.unlock(linked_pass);
-    expect(linked.linked_from_offer(), "linked_from_offer persists after unlock");
+    // Idempotent retry of complete_device_link with exact same SLCR1 succeeds cleanly.
+    tablet.complete_device_link(tablet_cred, t0 + 35);
 
-    // Offer revocation + local device key rotation.
-    alice.revoke_device_link_offer(offer_id);
-    expect(alice.link_offers()[0].status == 2, "offer revoked in encrypted journal");
-    const auto old_dev = alice.account().device;
-    const auto new_dev = alice.rotate_device_key(t_issue + 120);
-    expect(new_dev != old_dev && alice.account().device == new_dev, "device rotated");
-    const auto devs = alice.devices();
-    expect(devs.size() == 2, "old revoked + new active in roster");
-    int active_cnt = 0, revoked_cnt = 0;
-    for (const auto& d : devs) {
-      if (d.status == sealed::client::DeviceStatus::active) ++active_cnt;
-      if (d.status == sealed::client::DeviceStatus::revoked) ++revoked_cnt;
+    // Secondary linked device CANNOT approve new links and CANNOT self-sign rotate_device_key()!
+    expect(throws_any([&] {
+             (void)tablet.approve_device_link_request(bystander_req, root / "unauth.slcr1", 86400, 64, t0 + 40);
+           }),
+           "linked device refused from approving new links");
+    expect(throws_any([&] { (void)tablet.rotate_device_key(86400, t0 + 40); }),
+           "linked device refused from self-signed rotate_device_key()");
+
+    // Two-step root-authorized rotation for linked device (SLRT1 -> SLCR1), preserving pending outbox!
+    sealed::storage::Id tab_op{}, tab_stream{};
+    tab_op.fill(0x61);
+    tab_stream.fill(0x62);
+    const std::string tab_wire_s = "pending-before-linked-rotation";
+    const sealed::crypto::View tab_wire{
+        reinterpret_cast<const sealed::crypto::Byte*>(tab_wire_s.data()), tab_wire_s.size()};
+    const sealed::crypto::Bytes tab_state{0x01, 0x02};
+    tablet.enqueue(tab_op, tab_stream, 0, tab_state, tab_wire);
+
+    const auto tablet_old_id = tablet.account().device;
+    const fs::path rot_req = root / "tablet-rot.slrt1";
+    const auto staged_new_id = tablet.export_device_rotation_request(rot_req, 600, t0 + 50);
+
+    // Tampered old-device continuity signature in SLRT1 must fail!
+    {
+      std::ifstream in(rot_req, std::ios::binary);
+      std::string raw((std::istreambuf_iterator<char>(in)), {});
+      raw[raw.size() - 3309 - 10] ^= 0x01;  // flip byte inside old_device_sig
+      auto bad_rot = root / "bad-rot-old.slrt1";
+      std::ofstream(bad_rot, std::ios::binary)
+          .write(raw.data(), static_cast<std::streamsize>(raw.size()));
+      expect(throws_any([&] {
+               (void)alice.approve_device_rotation_request(bad_rot, root / "bad-rot.slcr1", 86400, t0 + 55);
+             }),
+             "tampered old-device continuity sig in SLRT1 refused");
     }
-    expect(active_cnt == 1 && revoked_cnt == 1, "1 active 1 revoked after rotation");
+
+    const fs::path rot_cred = root / "tablet-rot.slcr1";
+    const auto approved_rot_id =
+        alice.approve_device_rotation_request(rot_req, rot_cred, 86400, t0 + 60);
+    expect(approved_rot_id == staged_new_id, "root approved exact rotated linked device");
+    tablet.complete_device_rotation(rot_cred, t0 + 65);
+    expect(tablet.account().device == staged_new_id && tablet.account().device != tablet_old_id,
+           "linked device rotated atomically with root-signed credential");
+    expect(tablet.pending_outgoing() == tab_op && tablet.queued(tab_op).has_value(),
+           "pending outbox preserved across linked device rotation");
+
+    // Verify rotated credential independently via standalone verifier.
+    auto rot_wire = tablet.device_credential_wire(staged_new_id);
+    expect(rot_wire.has_value(), "rotated credential stored");
+    auto verified_rot =
+        sealed::client::verify_device_credential(*rot_wire, t0 + 70, alice.account().account);
+    expect(verified_rot.purpose == sealed::client::CredentialPurpose::device_rotation &&
+               verified_rot.prev_device == tablet_old_id &&
+               verified_rot.device == staged_new_id,
+           "standalone verifier validates rotation chain prev_device -> new_device");
+
+    // Lock gating check on linked device.
+    tablet.lock();
+    expect(throws_locked([&] { (void)tablet.linked_from_credential(); }), "locked linked_from_credential refused");
+    expect(throws_locked([&] { (void)tablet.devices(); }), "locked devices refused");
+    expect(throws_locked([&] { (void)tablet.search_history("x"); }), "locked search_history refused");
+    tablet.unlock(linked_pass);
+    expect(tablet.account().device == staged_new_id, "rotated device persists across unlock");
+
+    // Root-authorized revocation emits independently verifiable SLRV1 certificate.
+    const fs::path rev_path = root / "tablet-rev.slrv1";
+    auto rev_wire = alice.revoke_device(staged_new_id, rev_path, t0 + 80);
+    auto verified_rev =
+        sealed::client::verify_device_revocation(rev_wire, alice.account().account);
+    expect(verified_rev.revoked_device == staged_new_id && verified_rev.revoked_at_s == t0 + 80,
+           "standalone verifier validates root-signed SLRV1 revocation");
+
+    // Primary root atomic rotation works and updates roster cleanly.
+    const auto old_root_dev = alice.account().device;
+    const auto new_root_dev = alice.rotate_device_key(86400, t0 + 120);
+    expect(new_root_dev != old_root_dev && alice.account().device == new_root_dev,
+           "primary root device rotated atomically");
   }
 
   // Planting legacy raw active.key in a client dir must cause open_with_passphrase to fail closed.

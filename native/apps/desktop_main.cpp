@@ -157,18 +157,30 @@ int main(int argc, char** argv) {
     const auto status = core->status();
 
     if (smoke) {
-      // Exercise contacts, history search, device rotation/linking, and lock/unlock boundaries.
+      // Exercise contacts, authenticated device-link request/approval, and lock/unlock boundaries.
       sealed::client::PeerId peer{};
       peer.fill(0x2a);
       core->upsert_contact(peer, "Smoke Peer", sealed::client::Trust::locally_marked);
       if (core->contacts().size() != 1) {
         throw std::runtime_error("desktop smoke contact check failed");
       }
-      const auto offer_path = root.parent_path() / (root.filename().string() + "-smoke.offer");
+      const auto req_path = root.parent_path() / (root.filename().string() + "-smoke.slrq1");
+      const auto cred_path = root.parent_path() / (root.filename().string() + "-smoke.slcr1");
+      const auto pend_root = root.parent_path() / (root.filename().string() + "-smoke-linked");
       std::error_code ec;
-      std::filesystem::remove(offer_path, ec);
-      (void)core->export_device_link_offer(offer_path, 300);
-      std::filesystem::remove(offer_path, ec);
+      std::filesystem::remove(req_path, ec);
+      std::filesystem::remove(cred_path, ec);
+      std::filesystem::remove_all(pend_root, ec);
+      auto pending = sealed::client::Core::create_pending_device_with_passphrase(
+          pend_root, pass.view(), req_path, "smoke-linked", 300);
+      (void)core->approve_device_link_request(req_path, cred_path);
+      pending.complete_device_link(cred_path);
+      if (!pending.linked_from_credential() || pending.has_root_authority()) {
+        throw std::runtime_error("desktop smoke linked device check failed");
+      }
+      std::filesystem::remove(req_path, ec);
+      std::filesystem::remove(cred_path, ec);
+      std::filesystem::remove_all(pend_root, ec);
 
       core->lock();
       bool locked_refused = false;
@@ -256,9 +268,9 @@ int main(int argc, char** argv) {
     auto* devices_layout = new QVBoxLayout(devices_tab);
     auto* devices_list = new QListWidget();
     auto* dev_btns = new QHBoxLayout();
-    auto* export_link_btn = new QPushButton(QStringLiteral("Export Device-Link Offer"));
-    auto* rotate_dev_btn = new QPushButton(QStringLiteral("Rotate Local Device Key"));
-    dev_btns->addWidget(export_link_btn);
+    auto* approve_link_btn = new QPushButton(QStringLiteral("Approve Device-Link Request"));
+    auto* rotate_dev_btn = new QPushButton(QStringLiteral("Rotate Device Key"));
+    dev_btns->addWidget(approve_link_btn);
     dev_btns->addWidget(rotate_dev_btn);
     devices_layout->addWidget(devices_list);
     devices_layout->addLayout(dev_btns);
@@ -321,7 +333,7 @@ int main(int argc, char** argv) {
         contacts_list->addItem(QStringLiteral("(unlock vault to view encrypted contacts)"));
         devices_list->clear();
         devices_list->addItem(QStringLiteral("(unlock vault to view devices)"));
-        export_link_btn->setEnabled(false);
+        approve_link_btn->setEnabled(false);
         rotate_dev_btn->setEnabled(false);
         outbox_label->setText(QStringLiteral("Opaque outbox: locked"));
         refresh_history();
@@ -354,8 +366,8 @@ int main(int argc, char** argv) {
             (d.status == sealed::client::DeviceStatus::active ? "active" : "revoked") + "]" +
             (d.is_self ? " (this device)" : "") + " — " + d.label));
       }
-      export_link_btn->setEnabled(is_root);
-      rotate_dev_btn->setEnabled(true);
+      approve_link_btn->setEnabled(is_root);
+      rotate_dev_btn->setEnabled(is_root);
 
       const auto pending = core->pending_outgoing();
       outbox_label->setText(QString::fromStdString(
@@ -479,16 +491,21 @@ int main(int argc, char** argv) {
       }
     });
 
-    QObject::connect(export_link_btn, &QPushButton::clicked, &window, [&]() {
+    QObject::connect(approve_link_btn, &QPushButton::clicked, &window, [&]() {
       try {
         if (!core->unlocked()) throw std::runtime_error("Unlock vault first");
-        QString dest = QFileDialog::getSaveFileName(&window, QStringLiteral("Save Device-Link Offer"));
-        if (dest.isEmpty()) return;
-        const auto oid = core->export_device_link_offer(std::filesystem::path{dest.toStdString()}, 600);
+        QString req_path = QFileDialog::getOpenFileName(&window, QStringLiteral("Select Device-Link Request (SLRQ1)"));
+        if (req_path.isEmpty()) return;
+        QString cred_path = QFileDialog::getSaveFileName(&window, QStringLiteral("Save Signed Device Credential (SLCR1)"));
+        if (cred_path.isEmpty()) return;
+        const auto did = core->approve_device_link_request(
+            std::filesystem::path{req_path.toStdString()},
+            std::filesystem::path{cred_path.toStdString()});
+        refresh();
         QMessageBox::information(
-            &window, QStringLiteral("Device-Link Offer Created"),
-            QString::fromStdString("Signed ML-DSA-65 offer " + short_hex(oid) +
-                                   " exported (expires in 600s). Transfer physically to link a new device."));
+            &window, QStringLiteral("Device Approved"),
+            QString::fromStdString("Signed ML-DSA-65 credential for device " + short_hex(did) +
+                                   " exported. Return it to the pending device to complete linking."));
       } catch (const std::exception& ex) {
         QMessageBox::warning(&window, QStringLiteral("Linking Error"), QString::fromUtf8(ex.what()));
       }

@@ -102,11 +102,15 @@ void usage() {
             << "  history-search [query]\n"
             << "  history-backup <dest>    (reads account pass line 1, backup pass line 2)\n"
             << "  history-import <dir>     (reads account pass line 1, backup pass line 2)\n"
-            << "  link-export <offer-path> [ttl-sec]\n"
-            << "  link-accept <offer-path> [label]\n"
+            << "  link-request <req-out> [label] [ttl-sec]\n"
+            << "  link-approve <req-in> <cred-out> [ttl-sec]\n"
+            << "  link-complete <cred-in>\n"
             << "  devices\n"
             << "  device-rotate\n"
-            << "  device-revoke <device-hex32>\n";
+            << "  device-rotate-request <req-out> [ttl-sec]\n"
+            << "  device-rotate-approve <req-in> <cred-out> [ttl-sec]\n"
+            << "  device-rotate-complete <cred-in>\n"
+            << "  device-revoke <device-hex32> [rev-out]\n";
 }
 
 std::array<sealed::crypto::Byte, 32> parse_hex32(std::string_view hex) {
@@ -180,16 +184,16 @@ int main(int argc, char** argv) {
                 << " label=" << account.label << '\n';
       return 0;
     }
-    if (cmd == "link-accept" && pos.size() > 2) {
-      const std::filesystem::path offer_path{pos[2]};
+    if (cmd == "link-request" && pos.size() > 2) {
+      const std::filesystem::path req_path{pos[2]};
       const std::string label = pos.size() > 3 ? std::string(pos[3]) : "linked";
-      auto pass = read_passphrase("New linked-device passphrase: ", pass_stdin, pass_fd);
-      auto core = sealed::client::Core::create_from_device_link_offer_with_passphrase(
-          root, offer_path, pass.view(), label);
-      const auto account = core.account();
-      std::cout << "linked account=" << hex32(account.account) << " device=" << hex32(account.device)
-                << " label=" << account.label << " root_authority="
-                << (core.has_root_authority() ? "yes" : "no") << '\n';
+      std::int64_t ttl = 600;
+      if (pos.size() > 4) ttl = std::stoll(std::string(pos[4]));
+      auto pass = read_passphrase("New pending-device passphrase: ", pass_stdin, pass_fd);
+      auto core = sealed::client::Core::create_pending_device_with_passphrase(
+          root, pass.view(), req_path, label, ttl);
+      std::cout << "link-request-created pending=" << (core.is_pending_link() ? "yes" : "no")
+                << " ttl=" << ttl << '\n';
       return 0;
     }
 
@@ -293,13 +297,20 @@ int main(int argc, char** argv) {
       std::cout << "history-import-ok rows=" << n << " fresh-trust=yes sessions=none\n";
       return 0;
     }
-    if (cmd == "link-export" && pos.size() > 2) {
-      std::int64_t ttl = 600;
-      if (pos.size() > 3) {
-        ttl = std::stoll(std::string(pos[3]));
-      }
-      const auto oid = core.export_device_link_offer(std::filesystem::path{pos[2]}, ttl);
-      std::cout << "link-offer-exported id=" << hex32(oid) << " ttl=" << ttl << '\n';
+    if (cmd == "link-approve" && pos.size() > 3) {
+      std::int64_t ttl = 30 * 86400;
+      if (pos.size() > 4) ttl = std::stoll(std::string(pos[4]));
+      const auto did = core.approve_device_link_request(std::filesystem::path{pos[2]},
+                                                        std::filesystem::path{pos[3]}, ttl);
+      std::cout << "link-approved device=" << hex32(did) << '\n';
+      return 0;
+    }
+    if (cmd == "link-complete" && pos.size() > 2) {
+      core.complete_device_link(std::filesystem::path{pos[2]});
+      const auto account = core.account();
+      std::cout << "link-completed account=" << hex32(account.account)
+                << " device=" << hex32(account.device)
+                << " root_authority=" << (core.has_root_authority() ? "yes" : "no") << '\n';
       return 0;
     }
     if (cmd == "devices") {
@@ -316,8 +327,29 @@ int main(int argc, char** argv) {
       std::cout << "device-rotated new_device=" << hex32(next) << '\n';
       return 0;
     }
+    if (cmd == "device-rotate-request" && pos.size() > 2) {
+      std::int64_t ttl = 600;
+      if (pos.size() > 3) ttl = std::stoll(std::string(pos[3]));
+      const auto next = core.export_device_rotation_request(std::filesystem::path{pos[2]}, ttl);
+      std::cout << "device-rotate-requested new_device=" << hex32(next) << '\n';
+      return 0;
+    }
+    if (cmd == "device-rotate-approve" && pos.size() > 3) {
+      std::int64_t ttl = 30 * 86400;
+      if (pos.size() > 4) ttl = std::stoll(std::string(pos[4]));
+      const auto next = core.approve_device_rotation_request(std::filesystem::path{pos[2]},
+                                                             std::filesystem::path{pos[3]}, ttl);
+      std::cout << "device-rotate-approved new_device=" << hex32(next) << '\n';
+      return 0;
+    }
+    if (cmd == "device-rotate-complete" && pos.size() > 2) {
+      core.complete_device_rotation(std::filesystem::path{pos[2]});
+      std::cout << "device-rotate-completed new_device=" << hex32(core.account().device) << '\n';
+      return 0;
+    }
     if (cmd == "device-revoke" && pos.size() > 2) {
-      core.revoke_device(parse_hex32(pos[2]));
+      const std::filesystem::path rev_out = pos.size() > 3 ? std::filesystem::path{pos[3]} : std::filesystem::path{};
+      (void)core.revoke_device(parse_hex32(pos[2]), rev_out);
       std::cout << "device-revoked\n";
       return 0;
     }
