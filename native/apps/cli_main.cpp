@@ -1,4 +1,5 @@
 #include "sealed/client.hpp"
+#include "sealed/recovery.hpp"
 #include "sealed/streaming_files.hpp"
 #if defined(SEALED_HAVE_SERVICES)
 #include "sealed/services.hpp"
@@ -128,7 +129,9 @@ void usage() {
             << "  net-health <role>\n"
             << "  file-seal <in-file> <object-dir> <key-out>\n"
             << "  file-repair <shards-dir> <manifest-bin> <key-in>\n"
-            << "  file-open <shards-dir> <manifest-bin> <key-in> <out-file> [--overwrite]\n";
+            << "  file-open <shards-dir> <manifest-bin> <key-in> <out-file> [--overwrite]\n"
+            << "  handle-check <raw-handle>\n"
+            << "  recovery-anchor-verify <slra1-file>\n";
 }
 
 std::string full_hex(sealed::crypto::View v) {
@@ -255,6 +258,24 @@ int main(int argc, char** argv) {
   const std::filesystem::path root{pos[0]};
   const std::string cmd{pos[1]};
   try {
+    if (cmd == "handle-check" && pos.size() > 2) {
+      const std::string canonical = sealed::recovery::normalize_handle(pos[2]);
+      std::cout << "handle-ok canonical=" << canonical << '\n';
+      return 0;
+    }
+    if (cmd == "recovery-anchor-verify" && pos.size() > 2) {
+      std::ifstream in(std::filesystem::path{pos[2]}, std::ios::binary);
+      if (!in) throw std::runtime_error("cannot open recovery anchor file");
+      sealed::crypto::Bytes wire((std::istreambuf_iterator<char>(in)),
+                                 std::istreambuf_iterator<char>());
+      const auto anchor = sealed::recovery::decode_recovery_anchor_wire(wire);
+      if (!sealed::recovery::verify_recovery_anchor(anchor)) {
+        throw std::runtime_error("recovery anchor signature verification failed");
+      }
+      std::cout << "recovery-anchor-ok account=" << hex32(anchor.account_id)
+                << " created_at=" << anchor.created_at << '\n';
+      return 0;
+    }
     if (cmd == "create" || cmd == "create-passphrase") {
       const std::string label = pos.size() > 2 ? std::string(pos[2]) : "local";
       auto pass = read_passphrase("New account passphrase: ", pass_stdin, pass_fd);

@@ -63,4 +63,11 @@ if printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" file-open "$ro
 fi
 printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" file-open "$root/fobj/shards" "$root/fobj/manifest.bin" "$root/fkey.hex" "$root/out.bin" --overwrite | grep -q 'file-opened bytes=65536'
 
+# Anti-confusable handle normalization (ASCII accepted, Cyrillic homoglyph rejected fail-closed)
+"$cli" "$root/acct" handle-check 'Alice_01.Dev' | grep -q 'handle-ok canonical=alice_01.dev'
+if "$cli" "$root/acct" handle-check "$(printf '\xd0\xb0lice')" 2>/dev/null; then
+  echo 'FAIL: handle-check accepted Cyrillic homoglyph' >&2
+  exit 1
+fi
+
 echo 'cli-smoke-ok'

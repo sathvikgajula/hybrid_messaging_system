@@ -1,5 +1,7 @@
 #include "sealed_mobile_abi.h"
 
+#include "sealed/recovery.hpp"
+
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -168,6 +170,48 @@ int main(int argc, char** argv) {
                                  (root / "out.bin").string().c_str(), 1) != SEALED_MOBILE_OK,
          "mobile file open NoClobber refuses existing destination");
   sealed_mobile_vault_destroy(vault);
+
+  // Identity handle normalization, symmetric safety numbers, and SLRA1 recovery anchor C ABI.
+  char* norm_handle = nullptr;
+  expect(sealed_mobile_normalize_handle("Alice_01.Dev", &norm_handle) == SEALED_MOBILE_OK &&
+             norm_handle != nullptr && std::string(norm_handle) == "alice_01.dev",
+         "mobile normalize handle valid");
+  sealed_mobile_free_string(norm_handle);
+  char* bad_handle = nullptr;
+  expect(sealed_mobile_normalize_handle("\xD0\xB0" "lice", &bad_handle) == SEALED_MOBILE_ERR_ARGS &&
+             bad_handle == nullptr,
+         "mobile normalize handle rejects Cyrillic homoglyph");
+
+  const std::string acct_a(64, '1');
+  const std::string acct_b(64, '2');
+  const auto rk_a = sealed::crypto::SigningKey::generate();
+  const auto rk_b = sealed::crypto::SigningKey::generate();
+  const auto rvk_a = rk_a.export_public();
+  const auto rvk_b = rk_b.export_public();
+  char* sn1 = nullptr;
+  char* sn2 = nullptr;
+  expect(sealed_mobile_safety_number(acct_a.c_str(), rvk_a.data(), rvk_a.size(), acct_b.c_str(),
+                                     rvk_b.data(), rvk_b.size(), &sn1) == SEALED_MOBILE_OK &&
+             sealed_mobile_safety_number(acct_b.c_str(), rvk_b.data(), rvk_b.size(), acct_a.c_str(),
+                                         rvk_a.data(), rvk_a.size(), &sn2) == SEALED_MOBILE_OK &&
+             sn1 != nullptr && sn2 != nullptr && std::string(sn1) == std::string(sn2) &&
+             std::strlen(sn1) == 71,
+         "mobile safety number symmetric 60-digit roundtrip");
+  sealed_mobile_free_string(sn1);
+  sealed_mobile_free_string(sn2);
+
+  sealed::recovery::AccountId aid_a{};
+  aid_a.fill(0x11);
+  const auto rec_sk = sealed::crypto::RecoverySigningKey::generate();
+  const auto anchor = sealed::recovery::create_recovery_anchor(aid_a, rk_a, rec_sk, 1000);
+  auto anchor_wire = sealed::recovery::encode_recovery_anchor_wire(anchor);
+  expect(sealed_mobile_verify_recovery_anchor(anchor_wire.data(), anchor_wire.size()) ==
+             SEALED_MOBILE_OK,
+         "mobile verify SLH-DSA-SHAKE-192s recovery anchor");
+  anchor_wire.back() ^= 0x01;
+  expect(sealed_mobile_verify_recovery_anchor(anchor_wire.data(), anchor_wire.size()) ==
+             SEALED_MOBILE_ERR_AUTH,
+         "mobile verify recovery anchor rejects tampered signature");
 
   std::cout << "mobile-abi-ok\n";
   return 0;

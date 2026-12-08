@@ -112,6 +112,17 @@ int sealed_mobile_file_repair(const char* shards_dir_utf8, const char* manifest_
 int sealed_mobile_file_open(const char* shards_dir_utf8, const char* manifest_utf8,
                             const char* key_in_utf8, const char* out_file_utf8, int no_clobber);
 
+/* --- Identity hygiene, safety numbers, and SLH-DSA-SHAKE-192s recovery anchor verification --- */
+
+int sealed_mobile_normalize_handle(const char* raw_utf8, char** out_canonical);
+
+int sealed_mobile_safety_number(const char* acct_a_hex64, const uint8_t* root_vk_a,
+                                size_t root_vk_a_len, const char* acct_b_hex64,
+                                const uint8_t* root_vk_b, size_t root_vk_b_len,
+                                char** out_digits60);
+
+int sealed_mobile_verify_recovery_anchor(const uint8_t* slra1_wire, size_t slra1_len);
+
 #ifdef __cplusplus
 }
 #endif

@@ -2,6 +2,7 @@
 
 #include "sealed/client.hpp"
 #include "sealed/platform.hpp"
+#include "sealed/recovery.hpp"
 #include "sealed/streaming_files.hpp"
 
 #include <openssl/crypto.h>
@@ -659,6 +660,62 @@ int sealed_mobile_file_open(const char* shards_dir_utf8, const char* manifest_ut
         std::filesystem::path{shards_dir_utf8}, std::filesystem::path{manifest_utf8}, okey, surv,
         std::filesystem::path{out_file_utf8}, opts);
     return SEALED_MOBILE_OK;
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  } catch (...) {
+    return SEALED_MOBILE_ERR_INTERNAL;
+  }
+}
+
+int sealed_mobile_normalize_handle(const char* raw_utf8, char** out_canonical) {
+  if (!raw_utf8 || !out_canonical) return SEALED_MOBILE_ERR_ARGS;
+  *out_canonical = nullptr;
+  try {
+    const std::string norm = sealed::recovery::normalize_handle(raw_utf8);
+    *out_canonical = dup_heap_string(norm);
+    return *out_canonical ? SEALED_MOBILE_OK : SEALED_MOBILE_ERR_INTERNAL;
+  } catch (const sealed::recovery::Error&) {
+    return SEALED_MOBILE_ERR_ARGS;
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  } catch (...) {
+    return SEALED_MOBILE_ERR_INTERNAL;
+  }
+}
+
+int sealed_mobile_safety_number(const char* acct_a_hex64, const uint8_t* root_vk_a,
+                                size_t root_vk_a_len, const char* acct_b_hex64,
+                                const uint8_t* root_vk_b, size_t root_vk_b_len,
+                                char** out_digits60) {
+  if (!acct_a_hex64 || !root_vk_a || !root_vk_a_len || !acct_b_hex64 || !root_vk_b ||
+      !root_vk_b_len || !out_digits60) {
+    return SEALED_MOBILE_ERR_ARGS;
+  }
+  *out_digits60 = nullptr;
+  try {
+    const auto id_a = parse_hex32(acct_a_hex64);
+    const auto id_b = parse_hex32(acct_b_hex64);
+    const std::string sn = sealed::recovery::compute_safety_number(
+        id_a, sealed::crypto::View{root_vk_a, root_vk_a_len}, id_b,
+        sealed::crypto::View{root_vk_b, root_vk_b_len});
+    *out_digits60 = dup_heap_string(sn);
+    return *out_digits60 ? SEALED_MOBILE_OK : SEALED_MOBILE_ERR_INTERNAL;
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  } catch (...) {
+    return SEALED_MOBILE_ERR_INTERNAL;
+  }
+}
+
+int sealed_mobile_verify_recovery_anchor(const uint8_t* slra1_wire, size_t slra1_len) {
+  if (!slra1_wire || slra1_len == 0) return SEALED_MOBILE_ERR_ARGS;
+  try {
+    const auto anchor = sealed::recovery::decode_recovery_anchor_wire(
+        sealed::crypto::View{slra1_wire, slra1_len});
+    return sealed::recovery::verify_recovery_anchor(anchor) ? SEALED_MOBILE_OK
+                                                            : SEALED_MOBILE_ERR_AUTH;
+  } catch (const sealed::recovery::Error&) {
+    return SEALED_MOBILE_ERR_AUTH;
   } catch (const std::exception& ex) {
     return map_exception(ex);
   } catch (...) {

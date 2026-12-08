@@ -2,8 +2,11 @@
 // anti-confusable handle normalization, symmetric safety numbers, and Byzantine
 // witness operator-diversity quorum verification (V2-04 / V2.1 P04).
 
+#include "sealed/fs_atomic.hpp"
 #include "sealed/network.hpp"
 #include "sealed/recovery.hpp"
+
+#include <fstream>
 
 #include <algorithm>
 #include <cstdint>
@@ -178,6 +181,19 @@ int main(int argc, char** argv) {
     const auto sybil_quorum = network::WitnessQuorum::for_byzantine_tolerance(sybil_keys, 1);
     expect(!sybil_quorum.verify_operator_diversity(sybil_descs, 1500),
            "single-operator Sybil witness quorum rejected");
+
+    // 7. Cross-platform POSIX/Win32 fs_atomic atomic replace verification.
+    {
+      const fs::path target = work / "atomic" / "state.bin";
+      const crypto::Bytes v1 = {'v', '1', '-', 'i', 'n', 'i', 't'};
+      const crypto::Bytes v2 = {'v', '2', '-', 'r', 'e', 'p', 'l', 'a', 'c', 'e', 'd'};
+      sealed::fs_atomic::write_file_atomic(target, v1);
+      sealed::fs_atomic::write_file_atomic(target, v2);
+      std::ifstream in(target, std::ios::binary);
+      const crypto::Bytes got((std::istreambuf_iterator<char>(in)),
+                              std::istreambuf_iterator<char>());
+      expect(got == v2, "cross-platform fs_atomic write_file_atomic replaces atomically");
+    }
 
     fs::remove_all(work, ec);
     std::cout << "identity-recovery-freshness-ok\n";
