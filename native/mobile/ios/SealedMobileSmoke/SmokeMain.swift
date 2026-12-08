@@ -14,8 +14,8 @@ struct SealedMobileSmokeMain {
         do {
             let fm = FileManager.default
             let baseDir = CommandLine.arguments.count > 1
-                ? URL(fileURLWithPath: CommandLine.arguments[1])
-                : URL(fileURLWithPath: "/tmp")
+                ? URL(fileURLWithPath: CommandLine.arguments[1]).resolvingSymlinksInPath()
+                : fm.temporaryDirectory.resolvingSymlinksInPath()
             let root = baseDir.appendingPathComponent("sealed-swift-smoke-\(UUID().uuidString)")
             try fm.createDirectory(at: root, withIntermediateDirectories: true)
             defer { try? fm.removeItem(at: root) }

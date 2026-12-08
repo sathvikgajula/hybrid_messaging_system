@@ -18,7 +18,7 @@ cmake --build build/mobile-rel --target sealed-mobile -j8
 swift build --package-path native/mobile/ios \
   -Xlinker -L"$PWD/build/mobile-rel" \
   -Xlinker -lsealed-mobile -Xlinker -lsealed-client -Xlinker -lsealed-vault \
-  -Xlinker -lsealed-platform -Xlinker -lsealed-streaming-files \
+  -Xlinker -lsealed-platform -Xlinker -lsealed-recovery -Xlinker -lsealed-streaming-files \
   -Xlinker -lsealed-crypto -Xlinker -lsealed-sqlcipher \
   -Xlinker -L"$(brew --prefix openssl@3)/lib" -Xlinker -lcrypto -Xlinker -lc++ \
   -Xlinker -framework -Xlinker Security -Xlinker -framework -Xlinker CoreFoundation
