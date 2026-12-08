@@ -111,6 +111,64 @@ int main(int argc, char** argv) {
              SEALED_MOBILE_OK,
          "active db refused");
 
+  // Full encrypted SQLCipher v6 mobile vault + streaming file C ABI verification.
+  sealed_mobile_vault* vault = nullptr;
+  expect(sealed_mobile_vault_create((root / "mvault").string().c_str(),
+                                    reinterpret_cast<const uint8_t*>(pass.data()), pass.size(),
+                                    "mobile-root", &vault) == SEALED_MOBILE_OK &&
+             vault != nullptr,
+         "mobile vault create");
+  expect(sealed_mobile_vault_unlocked(vault) == 1, "mobile vault unlocked");
+  char* status_json = nullptr;
+  expect(sealed_mobile_vault_status_json(vault, &status_json) == SEALED_MOBILE_OK &&
+             status_json != nullptr &&
+             std::string(status_json).find("\"direct\":\"unavailable\"") != std::string::npos &&
+             std::string(status_json).find("\"can_send_direct\":false") != std::string::npos,
+         "mobile vault honest status json");
+  sealed_mobile_free_string(status_json);
+
+  const std::string peer(64, 'b');
+  expect(sealed_mobile_vault_upsert_contact(vault, peer.c_str(), "Alice Mobile", 1) ==
+             SEALED_MOBILE_OK,
+         "mobile vault upsert contact");
+  expect(sealed_mobile_vault_set_privacy(vault, 21, 5, 1, 1) == SEALED_MOBILE_OK,
+         "mobile vault set privacy");
+  sealed_mobile_vault_lock(vault);
+  char* locked_json = nullptr;
+  expect(sealed_mobile_vault_status_json(vault, &locked_json) == SEALED_MOBILE_ERR_LOCKED,
+         "mobile vault fails closed when locked");
+  expect(sealed_mobile_vault_unlock(vault, reinterpret_cast<const uint8_t*>(pass.data()),
+                                    pass.size()) == SEALED_MOBILE_OK,
+         "mobile vault unlock");
+
+  // Streaming file seal -> drop 2 shards -> repair -> open -> NoClobber refusal.
+  const fs::path in_f = root / "in.bin";
+  {
+    std::ofstream f(in_f, std::ios::binary);
+    std::string data(32768, 'M');
+    f.write(data.data(), static_cast<std::streamsize>(data.size()));
+  }
+  expect(sealed_mobile_file_seal(in_f.string().c_str(), (root / "fobj").string().c_str(),
+                                 (root / "fkey.hex").string().c_str()) == SEALED_MOBILE_OK,
+         "mobile file seal");
+  fs::remove(root / "fobj" / "shards" / "shard-0.bin");
+  fs::remove(root / "fobj" / "shards" / "shard-2.bin");
+  expect(sealed_mobile_file_repair((root / "fobj" / "shards").string().c_str(),
+                                   (root / "fobj" / "manifest.bin").string().c_str(),
+                                   (root / "fkey.hex").string().c_str()) == SEALED_MOBILE_OK,
+         "mobile file repair");
+  expect(sealed_mobile_file_open((root / "fobj" / "shards").string().c_str(),
+                                 (root / "fobj" / "manifest.bin").string().c_str(),
+                                 (root / "fkey.hex").string().c_str(),
+                                 (root / "out.bin").string().c_str(), 1) == SEALED_MOBILE_OK,
+         "mobile file open");
+  expect(sealed_mobile_file_open((root / "fobj" / "shards").string().c_str(),
+                                 (root / "fobj" / "manifest.bin").string().c_str(),
+                                 (root / "fkey.hex").string().c_str(),
+                                 (root / "out.bin").string().c_str(), 1) != SEALED_MOBILE_OK,
+         "mobile file open NoClobber refuses existing destination");
+  sealed_mobile_vault_destroy(vault);
+
   std::cout << "mobile-abi-ok\n";
   return 0;
 }
