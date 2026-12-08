@@ -723,6 +723,33 @@ std::optional<ShardReceipt> ShardStore::put_chunk(const mailbox::CapToken& token
     if (existing.total_size != total_size) {
       throw mailbox::Denied("conflicting shard total_size for already-committed shard");
     }
+    if (!chunk.empty()) {
+      int fd = ::open(fin.c_str(), O_RDONLY | O_NOFOLLOW);
+      need(fd >= 0, "open committed shard for retry verification");
+      if (::lseek(fd, static_cast<off_t>(offset), SEEK_SET) != static_cast<off_t>(offset)) {
+        ::close(fd);
+        fail("lseek committed shard failed");
+      }
+      Bytes stored(chunk.size());
+      std::size_t got = 0;
+      while (got < stored.size()) {
+        ssize_t n = ::read(fd, stored.data() + got, stored.size() - got);
+        if (n < 0) {
+          if (errno == EINTR) continue;
+          ::close(fd);
+          fail("read committed shard failed");
+        }
+        if (n == 0) {
+          ::close(fd);
+          throw mailbox::Denied("committed shard truncated");
+        }
+        got += static_cast<std::size_t>(n);
+      }
+      ::close(fd);
+      if (CRYPTO_memcmp(stored.data(), chunk.data(), chunk.size()) != 0) {
+        throw mailbox::Denied("conflicting shard chunk bytes on already-committed shard");
+      }
+    }
     if (offset + chunk.size() == total_size) {
       return existing;
     }

@@ -24,7 +24,7 @@ namespace sealed::mailbox {
 namespace {
 
 constexpr int kAppId = 0x534d4232;  // "SMB2"
-constexpr int kSchemaVersion = 1;
+constexpr int kSchemaVersion = 2;
 constexpr int kStateStaged = 0;
 constexpr int kStateCommitted = 1;
 constexpr int kStateDeleting = 2;
@@ -361,8 +361,8 @@ DbHandle open_mailbox_db(const std::filesystem::path& path, bool create) {
   exec_sql(raw, "PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA synchronous=FULL;");
   Query wal(raw, "PRAGMA journal_mode=WAL");
   need(wal.row() && wal.text() == "wal" && !wal.row(), "mailbox WAL required");
-  Query cap(raw, "PRAGMA max_page_count=65536");
-  need(cap.row() && cap.number() == 65536, "mailbox db page cap");
+  Query cap(raw, "PRAGMA max_page_count=524288");
+  need(cap.row() && cap.number() == 524288, "mailbox db page cap");
   return db;
 }
 
@@ -384,7 +384,12 @@ void init_schema(sqlite3* db, const NodeId& id, View verify_key) {
            " gets_served INTEGER NOT NULL DEFAULT 0,"
            " rejects INTEGER NOT NULL DEFAULT 0,"
            " retries INTEGER NOT NULL DEFAULT 0,"
-           " gc_removed INTEGER NOT NULL DEFAULT 0);"
+           " gc_removed INTEGER NOT NULL DEFAULT 0,"
+           " active_objects INTEGER NOT NULL DEFAULT 0,"
+           " active_bytes INTEGER NOT NULL DEFAULT 0,"
+           " committed_objects INTEGER NOT NULL DEFAULT 0,"
+           " committed_bytes INTEGER NOT NULL DEFAULT 0,"
+           " capability_count INTEGER NOT NULL DEFAULT 0);"
            "CREATE TABLE capabilities("
            " commitment BLOB PRIMARY KEY CHECK(length(commitment)=32),"
            " issuer BLOB NOT NULL CHECK(length(issuer)=32),"
@@ -412,7 +417,32 @@ void init_schema(sqlite3* db, const NodeId& id, View verify_key) {
   ins.blob(1, id);
   ins.blob(2, verify_key);
   ins.done();
-  exec_sql(db, "PRAGMA user_version=1;");
+  exec_sql(db, "PRAGMA user_version=2;");
+  tx.commit();
+}
+
+void reconcile_meta_counters_in_tx(sqlite3* db) {
+  exec_sql(
+      db,
+      "UPDATE node_meta SET "
+      " active_objects = (SELECT count(*) FROM objects WHERE state IN (0, 1)),"
+      " active_bytes = (SELECT coalesce(sum(size), 0) FROM objects WHERE state IN (0, 1)),"
+      " committed_objects = (SELECT count(*) FROM objects WHERE state = 1),"
+      " committed_bytes = (SELECT coalesce(sum(size), 0) FROM objects WHERE state = 1),"
+      " capability_count = (SELECT count(*) FROM capabilities) "
+      "WHERE singleton = 1;");
+}
+
+void migrate_v1_to_v2(sqlite3* db) {
+  Tx tx(db);
+  exec_sql(db,
+           "ALTER TABLE node_meta ADD COLUMN active_objects INTEGER NOT NULL DEFAULT 0;"
+           "ALTER TABLE node_meta ADD COLUMN active_bytes INTEGER NOT NULL DEFAULT 0;"
+           "ALTER TABLE node_meta ADD COLUMN committed_objects INTEGER NOT NULL DEFAULT 0;"
+           "ALTER TABLE node_meta ADD COLUMN committed_bytes INTEGER NOT NULL DEFAULT 0;"
+           "ALTER TABLE node_meta ADD COLUMN capability_count INTEGER NOT NULL DEFAULT 0;");
+  reconcile_meta_counters_in_tx(db);
+  exec_sql(db, "PRAGMA user_version=2;");
   tx.commit();
 }
 
@@ -487,16 +517,19 @@ struct Node::Impl {
     std::uint32_t get_budget = 0;
   };
 
-  // Authenticates capability commitment, issuer, resource, revocation, expiry, and scope
-  // inside an active DB transaction. Does NOT check admission budgets so exact-retry
-  // recovery succeeds even at zero remaining budget.
-  StoredCap authenticate_cap_in_tx(Tx& tx, const Capability& presented, Scope required_scope,
-                                   const ObjectId& object) {
+  // Read-only capability check (no write-lock needed). Sets *deny_reason on failure.
+  std::optional<StoredCap> authenticate_cap_readonly(const Capability& presented,
+                                                     Scope required_scope, const ObjectId& object,
+                                                     const char** deny_reason) const {
+    auto reject = [&](const char* why) -> std::optional<StoredCap> {
+      if (deny_reason) *deny_reason = why;
+      return std::nullopt;
+    };
     if (CRYPTO_memcmp(presented.issuer.data(), id.data(), id.size()) != 0) {
-      deny_in_tx(tx, "foreign capability issuer");
+      return reject("foreign capability issuer");
     }
     if (!same_resource(presented.resource, object)) {
-      deny_in_tx(tx, "capability resource mismatch");
+      return reject("capability resource mismatch");
     }
     const Digest commitment = commit_token(presented.token);
     Query q(db.get(),
@@ -504,7 +537,7 @@ struct Node::Impl {
             "FROM capabilities WHERE commitment=?");
     q.blob(1, commitment);
     if (!q.row()) {
-      deny_in_tx(tx, "unknown capability");
+      return reject("unknown capability");
     }
     const auto issuer_b = q.bytes(0);
     const auto res_b = q.bytes(1);
@@ -516,24 +549,37 @@ struct Node::Impl {
     const bool revoked = q.number(7) != 0;
 
     if (issuer_b.size() != 32 || CRYPTO_memcmp(issuer_b.data(), id.data(), 32) != 0) {
-      deny_in_tx(tx, "capability issuer mismatch");
+      return reject("capability issuer mismatch");
     }
     if (res_b.size() != 16 || CRYPTO_memcmp(res_b.data(), presented.resource.data(), 16) != 0) {
-      deny_in_tx(tx, "capability resource mismatch");
+      return reject("capability resource mismatch");
     }
     if (scopes != presented.scopes || expires_at != presented.expires_at) {
-      deny_in_tx(tx, "capability metadata mismatch");
+      return reject("capability metadata mismatch");
     }
     if (revoked) {
-      deny_in_tx(tx, "capability revoked");
+      return reject("capability revoked");
     }
     if (now >= expires_at) {
-      deny_in_tx(tx, "capability expired");
+      return reject("capability expired");
     }
     if (!has_scope(scopes, required_scope)) {
-      deny_in_tx(tx, "capability scope denied");
+      return reject("capability scope denied");
     }
     return StoredCap{commitment, scopes, expires_at, byte_budget, put_budget, get_budget};
+  }
+
+  // Authenticates capability commitment, issuer, resource, revocation, expiry, and scope
+  // inside an active DB transaction. Does NOT check admission budgets so exact-retry
+  // recovery succeeds even at zero remaining budget.
+  StoredCap authenticate_cap_in_tx(Tx& tx, const Capability& presented, Scope required_scope,
+                                   const ObjectId& object) {
+    const char* why = nullptr;
+    auto cap = authenticate_cap_readonly(presented, required_scope, object, &why);
+    if (!cap.has_value()) {
+      deny_in_tx(tx, why ? why : "capability denied");
+    }
+    return *cap;
   }
 
   Receipt row_to_receipt(const ObjectId& object, const Query& q) const {
@@ -625,6 +671,7 @@ struct Node::Impl {
           del.done();
         }
       }
+      reconcile_meta_counters_in_tx(db.get());
       tx.commit();
     }
 
@@ -724,9 +771,13 @@ Node Node::reopen(const std::filesystem::path& root, NodeId id, Limits limits) {
   auto vk = signing_key.export_public();
 
   auto db = open_mailbox_db(root / "mailbox.db", false);
-  need(pragma_int(db.get(), "PRAGMA application_id") == kAppId &&
-           pragma_int(db.get(), "PRAGMA user_version") == kSchemaVersion,
-       "mailbox db schema mismatch");
+  need(pragma_int(db.get(), "PRAGMA application_id") == kAppId, "mailbox db app id mismatch");
+  const int uv = pragma_int(db.get(), "PRAGMA user_version");
+  if (uv == 1) {
+    migrate_v1_to_v2(db.get());
+  } else {
+    need(uv == kSchemaVersion, "mailbox db schema mismatch");
+  }
 
   {
     Query meta(db.get(), "SELECT node_id,verify_key FROM node_meta WHERE singleton=1");
@@ -781,7 +832,7 @@ Capability Node::issue(ResourceId resource, std::uint8_t scopes, std::uint64_t t
   const Digest commitment = commit_token(cap.token);
 
   Tx tx(impl_->db.get());
-  Query cnt(impl_->db.get(), "SELECT count(*) FROM capabilities");
+  Query cnt(impl_->db.get(), "SELECT capability_count FROM node_meta WHERE singleton=1");
   need(cnt.row(), "cap count");
   if (static_cast<std::uint64_t>(cnt.number(0)) >= impl_->limits.max_capabilities) {
     impl_->deny_in_tx(tx, "capability quota");
@@ -799,6 +850,8 @@ Capability Node::issue(ResourceId resource, std::uint8_t scopes, std::uint64_t t
   ins.integer(7, cap.put_budget);
   ins.integer(8, cap.get_budget);
   ins.done();
+  exec_sql(impl_->db.get(),
+           "UPDATE node_meta SET capability_count = capability_count + 1 WHERE singleton=1");
   tx.commit();
   return cap;
 }
@@ -827,7 +880,8 @@ Receipt Node::put(const Capability& cap, const ObjectId& object, View wire) {
   const std::uint64_t obj_expires_at = impl_->now + retention_ttl;
 
   // Phase 1: Authenticate capability; recover accepted exact-byte retry without spending
-  // admission budget; otherwise atomically reserve quotas + budget and insert staged row.
+  // admission budget; otherwise atomically reserve O(1) quotas + budget and insert staged row.
+  std::optional<Receipt> retry_candidate;
   {
     Tx tx(impl_->db.get());
     const auto live = impl_->authenticate_cap_in_tx(tx, cap, Scope::put, object);
@@ -853,60 +907,75 @@ Receipt Node::put(const Capability& cap, const ObjectId& object, View wire) {
       if (impl_->now >= stored_exp) {
         impl_->deny_in_tx(tx, "object expired");
       }
-      // Never return a successful retry receipt for a missing or corrupt durable object!
-      Receipt r = impl_->row_to_receipt(object, existing);
-      if (!verify_object_file_integrity(impl_->object_path(object), stored_size, digest)) {
-        throw std::runtime_error("durable object missing or corrupt on retry");
+      retry_candidate = impl_->row_to_receipt(object, existing);
+      tx.commit();  // Release write lock before disk integrity verification.
+    } else {
+      // New admission: check capability budgets + O(1) global node store quotas.
+      if (live.put_budget == 0) {
+        impl_->deny_in_tx(tx, "put budget exhausted");
       }
-      exec_sql(impl_->db.get(), "UPDATE node_meta SET retries = retries + 1 WHERE singleton=1");
+      if (wire.size() > live.byte_budget) {
+        impl_->deny_in_tx(tx, "byte budget exhausted");
+      }
+      Query quota(impl_->db.get(),
+                  "SELECT active_objects, active_bytes FROM node_meta WHERE singleton=1");
+      need(quota.row(), "quota query");
+      const auto cur_objects = static_cast<std::uint64_t>(quota.number(0));
+      const auto cur_bytes = static_cast<std::uint64_t>(quota.number(1));
+      if (cur_objects >= impl_->limits.max_objects) {
+        impl_->deny_in_tx(tx, "object quota");
+      }
+      if (cur_bytes > impl_->limits.max_store_bytes ||
+          wire.size() > impl_->limits.max_store_bytes - cur_bytes) {
+        impl_->deny_in_tx(tx, "store quota");
+      }
+
+      Query deduct(impl_->db.get(),
+                   "UPDATE capabilities SET put_budget = put_budget - 1, "
+                   "byte_budget = byte_budget - ? "
+                   "WHERE commitment = ? AND put_budget >= 1 AND byte_budget >= ?");
+      deduct.integer(1, static_cast<std::int64_t>(wire.size()));
+      deduct.blob(2, cap_commitment);
+      deduct.integer(3, static_cast<std::int64_t>(wire.size()));
+      deduct.done();
+      need(sqlite3_changes(impl_->db.get()) == 1, "budget deduction race");
+
+      stage_name = hex(object) + "-" + hex(random_bytes<8>()) + ".obj";
+      Query ins(impl_->db.get(),
+                "INSERT INTO objects"
+                "(object_id,cap_commitment,wire_digest,size,accepted_at,expires_at,state,stage_name) "
+                "VALUES(?,?,?,?,?,?,0,?)");
+      ins.blob(1, object);
+      ins.blob(2, cap_commitment);
+      ins.blob(3, digest);
+      ins.integer(4, static_cast<std::int64_t>(wire.size()));
+      ins.integer(5, static_cast<std::int64_t>(accepted_at));
+      ins.integer(6, static_cast<std::int64_t>(obj_expires_at));
+      ins.text_arg(7, stage_name);
+      ins.done();
+
+      Query reserve(impl_->db.get(),
+                    "UPDATE node_meta SET active_objects = active_objects + 1, "
+                    "active_bytes = active_bytes + ? WHERE singleton=1");
+      reserve.integer(1, static_cast<std::int64_t>(wire.size()));
+      reserve.done();
       tx.commit();
-      return r;
     }
-
-    // New admission: check capability budgets + global node store quotas.
-    if (live.put_budget == 0) {
-      impl_->deny_in_tx(tx, "put budget exhausted");
+  }
+  if (retry_candidate.has_value()) {
+    // Verify on-disk integrity outside the SQLite write lock.
+    if (!verify_object_file_integrity(impl_->object_path(object), retry_candidate->size, digest)) {
+      throw std::runtime_error("durable object missing or corrupt on retry");
     }
-    if (wire.size() > live.byte_budget) {
-      impl_->deny_in_tx(tx, "byte budget exhausted");
+    Tx tx(impl_->db.get());
+    Query chk(impl_->db.get(), "SELECT state FROM objects WHERE object_id=?");
+    chk.blob(1, object);
+    if (!chk.row() || chk.number(0) != kStateCommitted) {
+      impl_->deny_in_tx(tx, "object deleted during retry");
     }
-    Query quota(impl_->db.get(),
-                "SELECT count(*), coalesce(sum(size), 0) FROM objects WHERE state IN (0, 1)");
-    need(quota.row(), "quota query");
-    const auto cur_objects = static_cast<std::uint64_t>(quota.number(0));
-    const auto cur_bytes = static_cast<std::uint64_t>(quota.number(1));
-    if (cur_objects >= impl_->limits.max_objects) {
-      impl_->deny_in_tx(tx, "object quota");
-    }
-    if (cur_bytes > impl_->limits.max_store_bytes ||
-        wire.size() > impl_->limits.max_store_bytes - cur_bytes) {
-      impl_->deny_in_tx(tx, "store quota");
-    }
-
-    Query deduct(impl_->db.get(),
-                 "UPDATE capabilities SET put_budget = put_budget - 1, "
-                 "byte_budget = byte_budget - ? "
-                 "WHERE commitment = ? AND put_budget >= 1 AND byte_budget >= ?");
-    deduct.integer(1, static_cast<std::int64_t>(wire.size()));
-    deduct.blob(2, cap_commitment);
-    deduct.integer(3, static_cast<std::int64_t>(wire.size()));
-    deduct.done();
-    need(sqlite3_changes(impl_->db.get()) == 1, "budget deduction race");
-
-    stage_name = hex(object) + "-" + hex(random_bytes<8>()) + ".obj";
-    Query ins(impl_->db.get(),
-              "INSERT INTO objects"
-              "(object_id,cap_commitment,wire_digest,size,accepted_at,expires_at,state,stage_name) "
-              "VALUES(?,?,?,?,?,?,0,?)");
-    ins.blob(1, object);
-    ins.blob(2, cap_commitment);
-    ins.blob(3, digest);
-    ins.integer(4, static_cast<std::int64_t>(wire.size()));
-    ins.integer(5, static_cast<std::int64_t>(accepted_at));
-    ins.integer(6, static_cast<std::int64_t>(obj_expires_at));
-    ins.text_arg(7, stage_name);
-    ins.done();
+    exec_sql(impl_->db.get(), "UPDATE node_meta SET retries = retries + 1 WHERE singleton=1");
     tx.commit();
+    return *retry_candidate;
   }
   fault("mailbox-after-stage-db");
 
@@ -932,6 +1001,11 @@ Receipt Node::put(const Capability& cap, const ObjectId& object, View wire) {
         refund.integer(1, static_cast<std::int64_t>(wire.size()));
         refund.blob(2, cap_commitment);
         refund.done();
+        Query unres(impl_->db.get(),
+                    "UPDATE node_meta SET active_objects = active_objects - 1, "
+                    "active_bytes = active_bytes - ? WHERE singleton=1");
+        unres.integer(1, static_cast<std::int64_t>(wire.size()));
+        unres.done();
       }
       rtx.commit();
     } catch (...) {
@@ -962,8 +1036,12 @@ Receipt Node::put(const Capability& cap, const ObjectId& object, View wire) {
     upd.blob(3, object);
     upd.done();
     need(sqlite3_changes(impl_->db.get()) == 1, "commit receipt transition");
-    exec_sql(impl_->db.get(),
-             "UPDATE node_meta SET puts_accepted = puts_accepted + 1 WHERE singleton=1");
+    Query meta_commit(impl_->db.get(),
+                      "UPDATE node_meta SET puts_accepted = puts_accepted + 1, "
+                      "committed_objects = committed_objects + 1, "
+                      "committed_bytes = committed_bytes + ? WHERE singleton=1");
+    meta_commit.integer(1, static_cast<std::int64_t>(wire.size()));
+    meta_commit.done();
     tx.commit();
   }
   fault("mailbox-after-commit");
@@ -974,25 +1052,38 @@ Bytes Node::get(const Capability& cap, const ObjectId& object) {
   Digest expected_digest{};
   std::uint64_t expected_size = 0;
 
-  Tx tx(impl_->db.get());
-  const auto live = impl_->authenticate_cap_in_tx(tx, cap, Scope::get, object);
-  if (live.get_budget == 0) {
-    impl_->deny_in_tx(tx, "get budget exhausted");
+  // Phase 1: Read-only lookup (never holds SQLite write lock across disk I/O + SHA-256).
+  {
+    Tx rtx(impl_->db.get(), false);
+    const char* deny_why = nullptr;
+    const auto live = impl_->authenticate_cap_readonly(cap, Scope::get, object, &deny_why);
+    if (!live.has_value()) {
+      rtx.commit();
+      impl_->deny(deny_why ? deny_why : "capability denied");
+    }
+    if (live->get_budget == 0) {
+      rtx.commit();
+      impl_->deny("get budget exhausted");
+    }
+    Query q(impl_->db.get(),
+            "SELECT cap_commitment,wire_digest,size,accepted_at,expires_at,auth_tag,"
+            "node_signature,state FROM objects WHERE object_id=?");
+    q.blob(1, object);
+    if (!q.row() || q.number(7) != kStateCommitted) {
+      rtx.commit();
+      impl_->deny("missing object");
+    }
+    const Receipt r = impl_->row_to_receipt(object, q);
+    if (impl_->now >= r.expires_at) {
+      rtx.commit();
+      impl_->deny("object expired");
+    }
+    expected_digest = r.wire_digest;
+    expected_size = r.size;
+    rtx.commit();
   }
-  Query q(impl_->db.get(),
-          "SELECT cap_commitment,wire_digest,size,accepted_at,expires_at,auth_tag,"
-          "node_signature,state FROM objects WHERE object_id=?");
-  q.blob(1, object);
-  if (!q.row() || q.number(7) != kStateCommitted) {
-    impl_->deny_in_tx(tx, "missing object");
-  }
-  const Receipt r = impl_->row_to_receipt(object, q);
-  if (impl_->now >= r.expires_at) {
-    impl_->deny_in_tx(tx, "object expired");
-  }
-  expected_digest = r.wire_digest;
-  expected_size = r.size;
 
+  // Phase 2: Read and integrity-verify immutable ciphertext file outside SQLite write lock.
   const auto path = impl_->object_path(object);
   if (!std::filesystem::exists(path)) {
     throw std::runtime_error("durable object file missing");
@@ -1002,14 +1093,32 @@ Bytes Node::get(const Capability& cap, const ObjectId& object) {
   const auto actual = crypto::sha256(wire);
   need(CRYPTO_memcmp(actual.data(), expected_digest.data(), 32) == 0, "durable digest mismatch");
 
-  Query deduct(impl_->db.get(),
-               "UPDATE capabilities SET get_budget = get_budget - 1 "
-               "WHERE commitment = ? AND get_budget >= 1");
-  deduct.blob(1, live.commitment);
-  deduct.done();
-  need(sqlite3_changes(impl_->db.get()) == 1, "get budget deduction race");
-  exec_sql(impl_->db.get(), "UPDATE node_meta SET gets_served = gets_served + 1 WHERE singleton=1");
-  tx.commit();
+  // Phase 3: Linearizable atomic budget deduction & revocation/state re-check.
+  {
+    Tx tx(impl_->db.get());
+    const auto live = impl_->authenticate_cap_in_tx(tx, cap, Scope::get, object);
+    if (live.get_budget == 0) {
+      impl_->deny_in_tx(tx, "get budget exhausted");
+    }
+    Query chk(impl_->db.get(), "SELECT state, expires_at FROM objects WHERE object_id=?");
+    chk.blob(1, object);
+    if (!chk.row() || chk.number(0) != kStateCommitted) {
+      impl_->deny_in_tx(tx, "missing object");
+    }
+    if (impl_->now >= static_cast<std::uint64_t>(chk.number(1))) {
+      impl_->deny_in_tx(tx, "object expired");
+    }
+    Query deduct(impl_->db.get(),
+                 "UPDATE capabilities SET get_budget = get_budget - 1 "
+                 "WHERE commitment = ? AND get_budget >= 1");
+    deduct.blob(1, live.commitment);
+    deduct.done();
+    if (sqlite3_changes(impl_->db.get()) != 1) {
+      impl_->deny_in_tx(tx, "get budget exhausted");
+    }
+    exec_sql(impl_->db.get(), "UPDATE node_meta SET gets_served = gets_served + 1 WHERE singleton=1");
+    tx.commit();
+  }
   return wire;
 }
 
@@ -1018,6 +1127,12 @@ void Node::remove(const Capability& cap, const ObjectId& object) {
   {
     Tx tx(impl_->db.get());
     (void)impl_->authenticate_cap_in_tx(tx, cap, Scope::remove, object);
+    Query qsz(impl_->db.get(), "SELECT size FROM objects WHERE object_id=? AND state=1");
+    qsz.blob(1, object);
+    if (!qsz.row()) {
+      impl_->deny_in_tx(tx, "missing object");
+    }
+    const auto obj_size = qsz.number(0);
     Query mark(impl_->db.get(),
                "UPDATE objects SET state=2 WHERE object_id=? AND state=1");
     mark.blob(1, object);
@@ -1025,6 +1140,13 @@ void Node::remove(const Capability& cap, const ObjectId& object) {
     if (sqlite3_changes(impl_->db.get()) != 1) {
       impl_->deny_in_tx(tx, "missing object");
     }
+    Query dec(impl_->db.get(),
+              "UPDATE node_meta SET active_objects = active_objects - 1, "
+              "active_bytes = active_bytes - ?, committed_objects = committed_objects - 1, "
+              "committed_bytes = committed_bytes - ? WHERE singleton=1");
+    dec.integer(1, obj_size);
+    dec.integer(2, obj_size);
+    dec.done();
     tx.commit();
   }
   fault("mailbox-after-delete-mark");
@@ -1049,26 +1171,34 @@ void Node::remove(const Capability& cap, const ObjectId& object) {
 
 std::optional<Receipt> Node::receipt(const Capability& cap, const ObjectId& object) {
   const auto scope = has_scope(cap.scopes, Scope::receipt) ? Scope::receipt : Scope::get;
-  Tx tx(impl_->db.get());
-  (void)impl_->authenticate_cap_in_tx(tx, cap, scope, object);
-  Query q(impl_->db.get(),
-          "SELECT cap_commitment,wire_digest,size,accepted_at,expires_at,auth_tag,"
-          "node_signature,state FROM objects WHERE object_id=?");
-  q.blob(1, object);
-  if (!q.row() || q.number(7) != kStateCommitted) {
-    tx.commit();
-    return std::nullopt;
-  }
-  Receipt r = impl_->row_to_receipt(object, q);
-  if (impl_->now >= r.expires_at) {
-    tx.commit();
-    return std::nullopt;
+  std::optional<Receipt> found;
+  {
+    Tx rtx(impl_->db.get(), false);
+    const char* deny_why = nullptr;
+    if (!impl_->authenticate_cap_readonly(cap, scope, object, &deny_why).has_value()) {
+      rtx.commit();
+      impl_->deny(deny_why ? deny_why : "capability denied");
+    }
+    Query q(impl_->db.get(),
+            "SELECT cap_commitment,wire_digest,size,accepted_at,expires_at,auth_tag,"
+            "node_signature,state FROM objects WHERE object_id=?");
+    q.blob(1, object);
+    if (!q.row() || q.number(7) != kStateCommitted) {
+      rtx.commit();
+      return std::nullopt;
+    }
+    Receipt r = impl_->row_to_receipt(object, q);
+    if (impl_->now >= r.expires_at) {
+      rtx.commit();
+      return std::nullopt;
+    }
+    found = std::move(r);
+    rtx.commit();
   }
   // Never return a valid receipt if the underlying durable object is missing or tampered!
-  need(verify_object_file_integrity(impl_->object_path(object), r.size, r.wire_digest),
+  need(verify_object_file_integrity(impl_->object_path(object), found->size, found->wire_digest),
        "durable object missing or corrupt");
-  tx.commit();
-  return r;
+  return found;
 }
 
 std::uint32_t Node::gc_expired() {
@@ -1081,23 +1211,45 @@ std::uint32_t Node::gc_expired() {
     Query del_caps(impl_->db.get(), "DELETE FROM capabilities WHERE expires_at <= ?");
     del_caps.integer(1, static_cast<std::int64_t>(impl_->now));
     del_caps.done();
-    removed += static_cast<std::uint32_t>(sqlite3_changes(impl_->db.get()));
+    const auto caps_deleted = static_cast<std::uint32_t>(sqlite3_changes(impl_->db.get()));
+    removed += caps_deleted;
+    if (caps_deleted > 0) {
+      Query dc(impl_->db.get(),
+               "UPDATE node_meta SET capability_count = capability_count - ? WHERE singleton=1");
+      dc.integer(1, static_cast<std::int64_t>(caps_deleted));
+      dc.done();
+    }
 
     Query find_objs(impl_->db.get(),
-                    "SELECT object_id FROM objects WHERE state=1 AND expires_at <= ?");
+                    "SELECT object_id, size FROM objects WHERE state=1 AND expires_at <= ?");
     find_objs.integer(1, static_cast<std::int64_t>(impl_->now));
+    std::int64_t exp_count = 0;
+    std::int64_t exp_bytes = 0;
     while (find_objs.row()) {
       ObjectId oid{};
       auto ob = find_objs.bytes(0);
       if (ob.size() == 16) {
         std::copy_n(ob.begin(), 16, oid.begin());
         expired_objs.push_back(oid);
+        exp_bytes += find_objs.number(1);
       }
     }
     for (const auto& oid : expired_objs) {
       Query mark(impl_->db.get(), "UPDATE objects SET state=2 WHERE object_id=? AND state=1");
       mark.blob(1, oid);
       mark.done();
+      exp_count += sqlite3_changes(impl_->db.get());
+    }
+    if (exp_count > 0) {
+      Query dec(impl_->db.get(),
+                "UPDATE node_meta SET active_objects = active_objects - ?, "
+                "active_bytes = active_bytes - ?, committed_objects = committed_objects - ?, "
+                "committed_bytes = committed_bytes - ? WHERE singleton=1");
+      dec.integer(1, exp_count);
+      dec.integer(2, exp_bytes);
+      dec.integer(3, exp_count);
+      dec.integer(4, exp_bytes);
+      dec.done();
     }
     tx.commit();
   }
@@ -1135,7 +1287,8 @@ OperatorView Node::visibility() const {
   out.node = impl_->id;
   Tx tx(impl_->db.get(), false);
   Query meta(impl_->db.get(),
-             "SELECT puts_accepted,gets_served,rejects,retries,gc_removed "
+             "SELECT puts_accepted,gets_served,rejects,retries,gc_removed,"
+             "committed_objects,committed_bytes "
              "FROM node_meta WHERE singleton=1");
   if (meta.row()) {
     out.puts_accepted = static_cast<std::uint32_t>(meta.number(0));
@@ -1143,12 +1296,8 @@ OperatorView Node::visibility() const {
     out.rejects = static_cast<std::uint32_t>(meta.number(2));
     out.retries = static_cast<std::uint32_t>(meta.number(3));
     out.gc_removed = static_cast<std::uint32_t>(meta.number(4));
-  }
-  Query objs(impl_->db.get(),
-             "SELECT count(*), coalesce(sum(size), 0) FROM objects WHERE state=1");
-  if (objs.row()) {
-    out.objects = static_cast<std::uint32_t>(objs.number(0));
-    out.stored_bytes = static_cast<std::uint64_t>(objs.number(1));
+    out.objects = static_cast<std::uint32_t>(meta.number(5));
+    out.stored_bytes = static_cast<std::uint64_t>(meta.number(6));
   }
   tx.commit();
   return out;

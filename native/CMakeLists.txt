@@ -211,6 +211,8 @@ if(SEALED_SQLCIPHER_DIR)
   if(SEALED_BENCHMARK)
     add_executable(sealed-system-bench bench/system_bench.cpp)
     target_link_libraries(sealed-system-bench PRIVATE sealed-vault sealed-mailbox sealed-transport sealed-streaming-files)
+    add_executable(sealed-mailbox-capacity-bench bench/mailbox_capacity_bench.cpp)
+    target_link_libraries(sealed-mailbox-capacity-bench PRIVATE sealed-mailbox)
     if(SEALED_HAVE_NGHTTP2)
       target_link_libraries(sealed-system-bench PRIVATE sealed-http2)
       target_compile_definitions(sealed-system-bench PRIVATE SEALED_HAVE_NGHTTP2=1)
@@ -253,6 +255,13 @@ if(SEALED_SQLCIPHER_DIR)
                "$<TARGET_FILE:sealed-witness-node>"
                "$<TARGET_FILE:sealed-mailbox-node>")
       set_tests_properties(controlled-network-services PROPERTIES TIMEOUT 120)
+      add_executable(sealed-network-4gib-soak tests/network_4gib_soak.cpp)
+      target_link_libraries(sealed-network-4gib-soak PRIVATE sealed-services sealed-streaming-files)
+      add_test(NAME controlled-network-soak-smoke COMMAND sealed-network-4gib-soak
+               --work-dir "${CMAKE_BINARY_DIR}/network-soak-smoke-run"
+               --mailbox-bin "$<TARGET_FILE:sealed-mailbox-node>"
+               --bytes 4194304)
+      set_tests_properties(controlled-network-soak-smoke PROPERTIES TIMEOUT 120)
     endif()
     add_executable(sealed-client-test tests/client_test.cpp)
     target_link_libraries(sealed-client-test PRIVATE sealed-client)

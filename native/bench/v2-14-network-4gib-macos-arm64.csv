@@ -1,0 +1,6 @@
+stage,target_bytes,transferred_bytes,wall_sec,mib_per_s,rss_mib,note
+generate,4294967296,4294967296,7.18934,569.733,9.625,non-sparse-xoshiro256
+seal_and_shard,4294967296,7159152640,40.4314,101.307,9.625,tink_3of5_rs_amp=1.666870
+network_upload_5nodes_sigkill_resume,4294967296,7159152640,21.119314,323.282281,29.56,ordinary_ok=322;ord_p50_ms=7.58;ord_p95_ms=23.24;max_daemon_rss_mib=9.78
+network_download_3of5_sigkill_resume,4294967296,4295491584,15.55,263.36,39.22,2_of_5_daemons_killed
+reconstruct_and_tink_decrypt,4294967296,4294967296,28.52,143.63,41.53,sha256_match=true
