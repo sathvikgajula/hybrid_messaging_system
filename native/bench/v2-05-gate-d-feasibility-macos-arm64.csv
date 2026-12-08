@@ -1,0 +1,7 @@
+stage,wire_overhead_bytes,samples,p50_us,p95_us,p99_us,note
+d2b_initiator_setup_0rtt,6749,200,829.875,2435.167,3653.375,gate_d_research_feasibility_only
+d2b_responder_accept_pcs,2352,200,262.875,326.500,783.875,gate_d_research_feasibility_only
+d2a_initiator_setup_kem_only,4512,200,234.709,366.292,617.916,gate_d_research_feasibility_only
+d2a_responder_challenge_1rtt,2256,200,166.166,173.625,500.667,gate_d_research_feasibility_only
+ordinary_dm_symmetric_1kib,40,800,3.917,4.292,20.667,gate_d_research_feasibility_only
+pcs_kem_ratchet_turn,2296,200,101.292,108.125,179.708,gate_d_research_feasibility_only

@@ -2,6 +2,8 @@
 
 **Gate D status: CLOSED (blocked pending owner requirement decision and independent protocol/composition review).**
 
+> **V2.1 P03 Owner Decision Dossier:** See [GATE_D_OWNER_DOSSIER.md](GATE_D_OWNER_DOSSIER.md) for the exact candidate protocol specifications (D2b & D2a), complete 15-dimension security/failure analysis, unexecuted ProVerif/Tamarin symbolic models (`native/research/formal/gate_d_d2b.pv`, `gate_d_d2b.spthy`, `gate_d_d2a.pv`), and measured primitive/wire-overhead feasibility benchmarks (`native/bench/v2-05-gate-d-feasibility-macos-arm64.csv`). Package **P05** remains explicitly blocked until owner approval and independent review complete.
+
 Direct messaging activation remains disabled across `sealed-client`, `sealed-cli`, `sealed-desktop`, and `sealed-mobile`. No custom handshake protocol, unreviewed AKE-to-ratchet composition, stateless signed DM envelope, two-party MLS substitute, or classical/hybrid fallback has been implemented.
 
 ---
