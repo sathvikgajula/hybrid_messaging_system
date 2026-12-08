@@ -344,6 +344,10 @@ if(BUILD_TESTING)
   target_link_libraries(sealed-network-test PRIVATE sealed-network)
   add_test(NAME controlled-network COMMAND sealed-network-test
            "${CMAKE_BINARY_DIR}/network-harness-run")
+  add_executable(sealed-privacy-routing-bench research/privacy_routing/privacy_routing_bench.cpp)
+  target_link_libraries(sealed-privacy-routing-bench PRIVATE sealed-network sealed-crypto)
+  add_test(NAME research-privacy-routing-overhead COMMAND sealed-privacy-routing-bench
+           --work-dir "${CMAKE_BINARY_DIR}/privacy-routing-run" --samples 20)
   add_executable(sealed-streaming-files-test tests/streaming_files_test.cpp)
   target_link_libraries(sealed-streaming-files-test PRIVATE sealed-streaming-files)
   add_test(NAME streaming-files-engine COMMAND sealed-streaming-files-test
