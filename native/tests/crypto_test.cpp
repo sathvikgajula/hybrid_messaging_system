@@ -1,3 +1,4 @@
+#include "sealed/codec.hpp"
 #include "sealed/crypto.hpp"
 #include <algorithm>
 #include <iostream>
@@ -65,6 +66,19 @@ void check_keys() {
 void check_symmetric() {
     expect(std::ranges::equal(sha256({}),hex("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")), "SHA-256");
     expect(std::ranges::equal(sha384({}),hex("38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b")), "SHA-384");
+    // RFC 4231 Test Case 2 (key="Jefe", data="what do ya want for nothing?")
+    const auto jefe = hex("4a656665");
+    const auto msg = hex("7768617420646f2079612077616e7420666f72206e6f7468696e673f");
+    expect(std::ranges::equal(hmac_sha256(jefe, msg),
+        hex("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")), "RFC 4231 HMAC-SHA256");
+    expect(std::ranges::equal(hmac_sha384(jefe, msg),
+        hex("af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47e42ec3736322445e8e2240ca5e69e2c78b3239ecfab21649")),
+        "RFC 4231 HMAC-SHA384");
+    rejects([&] { (void)hmac_sha256({}, msg); });
+    expect(ct_equal(jefe, jefe) && !ct_equal(jefe, msg) && ct_equal({}, {}), "ct_equal");
+    expect(sealed::codec::hex_encode(jefe) == "4a656665" && sealed::codec::hex_decode("4A656665") == jefe, "codec hex");
+    rejects([] { (void)sealed::codec::hex_decode("abc"); });
+    rejects([] { (void)sealed::codec::hex_decode("zz"); });
     Bytes key(32), nonce(12), data(16);
     auto ct = seal(key,nonce,{},data);
     expect(ct.ciphertext == hex("cea7403d4d606b6e074ec5d3baf39d18") &&

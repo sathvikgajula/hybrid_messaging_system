@@ -1,4 +1,5 @@
 #include "sealed/network.hpp"
+#include "sealed/codec.hpp"
 
 #include <openssl/crypto.h>
 
@@ -56,17 +57,8 @@ const View kTransitionNewPopContext{
 const View kTransitionWitnessContext{
     reinterpret_cast<const Byte*>("sealed.v2.network.transition.witness.v1"), 39};
 
-void append_u64(Bytes& out, std::uint64_t v) {
-  for (int i = 56; i >= 0; i -= 8) {
-    out.push_back(static_cast<Byte>((v >> i) & 0xff));
-  }
-}
-
-void append_u32(Bytes& out, std::uint32_t v) {
-  for (int i = 24; i >= 0; i -= 8) {
-    out.push_back(static_cast<Byte>((v >> i) & 0xff));
-  }
-}
+void append_u64(Bytes& out, std::uint64_t v) { codec::append_u64(out, v); }
+void append_u32(Bytes& out, std::uint32_t v) { codec::append_u32(out, v); }
 
 void append_bytes(Bytes& out, const char* s, std::size_t n) {
   out.insert(out.end(), reinterpret_cast<const Byte*>(s), reinterpret_cast<const Byte*>(s) + n);
@@ -74,22 +66,12 @@ void append_bytes(Bytes& out, const char* s, std::size_t n) {
 
 std::uint64_t read_u64(View in, std::size_t& off) {
   need(off + 8 <= in.size(), "u64 bounds");
-  std::uint64_t v = 0;
-  for (int i = 0; i < 8; ++i) {
-    v = (v << 8) | in[off + i];
-  }
-  off += 8;
-  return v;
+  return codec::read_u64(in, off);
 }
 
 std::uint32_t read_u32(View in, std::size_t& off) {
   need(off + 4 <= in.size(), "u32 bounds");
-  std::uint32_t v = 0;
-  for (int i = 0; i < 4; ++i) {
-    v = (v << 8) | in[off + i];
-  }
-  off += 4;
-  return v;
+  return codec::read_u32(in, off);
 }
 
 Byte read_u8(View in, std::size_t& off) {

@@ -1,5 +1,6 @@
 #include "sealed/services.hpp"
 
+#include "sealed/codec.hpp"
 #include "sealed/http2.hpp"
 #if defined(SEALED_HAVE_NGHTTP3)
 #include "sealed/http3.hpp"
@@ -16,10 +17,12 @@
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <iostream>
 #include <map>
 #include <sstream>
 #include <stdexcept>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 
 namespace sealed::services {
@@ -42,13 +45,8 @@ constexpr std::size_t kOperatorViewWireLen = 5 + 32 + 4 + 8 + 4 + 4 + 4 + 4 + 4;
 const View kShardReceiptContext{
     reinterpret_cast<const Byte*>("sealed.v2.shards.receipt.v1"), 27};
 
-void put_u32(Bytes& out, std::uint32_t v) {
-  for (int i = 24; i >= 0; i -= 8) out.push_back(static_cast<Byte>((v >> i) & 0xffU));
-}
-
-void put_u64(Bytes& out, std::uint64_t v) {
-  for (int i = 56; i >= 0; i -= 8) out.push_back(static_cast<Byte>((v >> i) & 0xffU));
-}
+void put_u32(Bytes& out, std::uint32_t v) { codec::append_u32(out, v); }
+void put_u64(Bytes& out, std::uint64_t v) { codec::append_u64(out, v); }
 
 void put_bytes(Bytes& out, const char* p, std::size_t n) {
   out.insert(out.end(), reinterpret_cast<const Byte*>(p), reinterpret_cast<const Byte*>(p) + n);
@@ -56,18 +54,12 @@ void put_bytes(Bytes& out, const char* p, std::size_t n) {
 
 std::uint32_t get_u32(View in, std::size_t& off) {
   need(off + 4 <= in.size(), "u32 bounds");
-  std::uint32_t v = 0;
-  for (int i = 0; i < 4; ++i) v = (v << 8) | in[off + i];
-  off += 4;
-  return v;
+  return codec::read_u32(in, off);
 }
 
 std::uint64_t get_u64(View in, std::size_t& off) {
   need(off + 8 <= in.size(), "u64 bounds");
-  std::uint64_t v = 0;
-  for (int i = 0; i < 8; ++i) v = (v << 8) | in[off + i];
-  off += 8;
-  return v;
+  return codec::read_u64(in, off);
 }
 
 Byte get_u8(View in, std::size_t& off) {
@@ -1479,6 +1471,60 @@ Bytes ServiceClient::shard_get_chunk(const mailbox::CapToken& token, const mailb
   const auto total_sz = get_u64(in, off);
   if (total_size_out) *total_size_out = total_sz;
   return Bytes(in.begin() + static_cast<std::ptrdiff_t>(off), in.end());
+}
+
+void serve_loopback_rpc(const LoopbackServiceConfig& cfg, RpcHandler rpc, std::atomic<bool>& stop) {
+  auto cert = load_x509_pem(cfg.cert_pem);
+  auto key = load_pkey_pem(cfg.key_pem);
+
+  auto h2_ctx = transport::make_context({
+      .role = transport::Role::server,
+      .certificate = cert.get(),
+      .private_key = key.get(),
+      .alpn = transport::http2_alpn,
+      .quic = false,
+  });
+
+  auto h2_srv = http2::Server::bind_loopback(
+      h2_ctx.get(), cfg.h2_port,
+      [&rpc](const http2::Request& r) {
+        auto resp = rpc({r.method, r.path, r.body});
+        return http2::Response{std::move(resp.status), std::move(resp.body)};
+      },
+      {.max_body = cfg.max_body});
+
+  std::uint16_t bound_h3 = 0;
+#if defined(SEALED_HAVE_NGHTTP3)
+  auto h3_ctx = transport::make_context({
+      .role = transport::Role::server,
+      .certificate = cert.get(),
+      .private_key = key.get(),
+      .alpn = transport::http3_alpn,
+      .quic = true,
+  });
+  auto h3_srv = http3::Server::bind_loopback(
+      h3_ctx.get(), cfg.h3_port,
+      [&rpc](const http3::Request& r) {
+        auto resp = rpc({r.method, r.path, r.body});
+        return http3::Response{std::move(resp.status), std::move(resp.body)};
+      },
+      {.max_body = cfg.max_body});
+  bound_h3 = h3_srv.port();
+#endif
+
+  if (!cfg.port_file.empty()) {
+    write_port_file(cfg.port_file, h2_srv.port(), bound_h3);
+  }
+  std::cerr << cfg.service_name << " listening loopback h2=" << h2_srv.port()
+            << " h3=" << bound_h3 << '\n';
+
+#if defined(SEALED_HAVE_NGHTTP3)
+  std::thread h3_thread([&] { h3_srv.serve_until(stop); });
+  h2_srv.serve_until(stop);
+  h3_thread.join();
+#else
+  h2_srv.serve_until(stop);
+#endif
 }
 
 }  // namespace sealed::services

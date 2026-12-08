@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <climits>
 #include <openssl/core_names.h>
+#include <openssl/crypto.h>
+#include <openssl/hmac.h>
 #include <openssl/rand.h>
 
 namespace sealed::crypto {
@@ -166,6 +168,33 @@ Secret random_secret(std::size_t n) {
 }
 std::array<Byte, 32> sha256(View in) { return hash<32>("SHA256", in); }
 std::array<Byte, 48> sha384(View in) { return hash<48>("SHA384", in); }
+namespace {
+template<std::size_t N>
+std::array<Byte, N> hmac_digest(const EVP_MD* md, View key, View message) {
+    bounded(key);
+    bounded(message);
+    require(!key.empty(), "empty HMAC key");
+    static const Byte kEmpty{};
+    std::array<Byte, N> out{};
+    unsigned int out_len = 0;
+    check(HMAC(md, key.data(), static_cast<int>(key.size()),
+               message.empty() ? &kEmpty : message.data(), message.size(),
+               out.data(), &out_len) != nullptr && out_len == out.size(),
+          "HMAC failure");
+    return out;
+}
+}  // namespace
+std::array<Byte, 32> hmac_sha256(View key, View message) {
+    return hmac_digest<32>(EVP_sha256(), key, message);
+}
+std::array<Byte, 48> hmac_sha384(View key, View message) {
+    return hmac_digest<48>(EVP_sha384(), key, message);
+}
+bool ct_equal(View a, View b) noexcept {
+    if (a.size() != b.size()) return false;
+    if (a.empty()) return true;
+    return CRYPTO_memcmp(a.data(), b.data(), a.size()) == 0;
+}
 Secret hkdf_sha384(View ikm, View salt, View info, std::size_t length) {
     bounded(ikm); bounded(salt);
     require(!ikm.empty() && !info.empty() && info.size() <= 1024 && length && length <= 255 * 48, "HKDF bounds");

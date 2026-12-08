@@ -3,7 +3,7 @@
   "specVersion": "1.5",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-08T14:38:39Z",
+    "timestamp": "2026-12-08T14:58:55Z",
     "tools": [
       {"vendor": "Sealed", "name": "native/tools/sbom_gen.cpp", "version": "2.1.0"}
     ],
@@ -14,8 +14,8 @@
       "description": "Sealed V2 pure-post-quantum native C++23 core (zero Python runtime/build; Gates D/G closed)"
     },
     "properties": [
-      {"name": "sealed:manifest_sha256:.github/workflows/test.yml", "value": "73e543b580643ed828b0e39fa24476236ecd88ed29afe2938a1fda1fea1dee55"},
-      {"name": "sealed:manifest_sha256:native/CMakeLists.txt", "value": "499e2df087bdeee18506feea1b0b30093a1d31c4f5c15fc06c82c7a9ff09c2de"},
+      {"name": "sealed:manifest_sha256:.github/workflows/test.yml", "value": "3cab63f05255b5a5c92b69e4a25167191e8cdeb94bef84b06c87db6a6fd0ff31"},
+      {"name": "sealed:manifest_sha256:native/CMakeLists.txt", "value": "8274bcd3eea2482ee554624b1fad4c7901c7e98d662ad7ea190e8aaa21006976"},
       {"name": "sealed:manifest_sha256:native/research/openmls/Cargo.lock", "value": "cb9aab097c0c028a0605dcce2753788a825ac5a8c0141d9c1b3582ab5126b541"},
       {"name": "sealed:manifest_sha256:native/research/tink_helper/CMakeLists.txt", "value": "ed6fa3b78809041bfd3d8344ec98abaf5e218720ac3bf86aec2491f24d9192aa"},
       {"name": "sealed:product_component_count", "value": "6"},

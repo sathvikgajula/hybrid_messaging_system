@@ -14,6 +14,7 @@
 #include "sealed/transport.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -242,5 +243,19 @@ private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
+
+struct LoopbackServiceConfig {
+  std::string service_name;
+  std::filesystem::path cert_pem;
+  std::filesystem::path key_pem;
+  std::filesystem::path port_file;
+  std::uint16_t h2_port = 0;
+  std::uint16_t h3_port = 0;
+  std::size_t max_body = 512U * 1024U;
+};
+
+// Shared pure-PQ loopback HTTP/2 + HTTP/3 daemon server lifecycle (used by Authority,
+// Witness, and Mailbox nodes so TLS/QUIC context setup and shutdown never diverge).
+void serve_loopback_rpc(const LoopbackServiceConfig& cfg, RpcHandler rpc, std::atomic<bool>& stop);
 
 }  // namespace sealed::services

@@ -65,6 +65,9 @@ using VerificationKey = PublicKey<Role::signature>;
 Secret random_secret(std::size_t);
 std::array<Byte, 32> sha256(View);
 std::array<Byte, 48> sha384(View);
+std::array<Byte, 32> hmac_sha256(View key, View message);
+std::array<Byte, 48> hmac_sha384(View key, View message);
+bool ct_equal(View a, View b) noexcept;
 Secret hkdf_sha384(View ikm, View salt, View info, std::size_t length);
 
 struct Sealed { Bytes ciphertext; std::array<Byte, 16> tag; };

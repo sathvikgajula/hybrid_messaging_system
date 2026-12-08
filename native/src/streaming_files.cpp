@@ -1,8 +1,8 @@
 #include "sealed/streaming_files.hpp"
+#include "sealed/codec.hpp"
 
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
-#include <openssl/hmac.h>
 #include <openssl/kdf.h>
 #include <openssl/rand.h>
 
@@ -54,46 +54,14 @@ void need(bool cond, const std::string& msg) {
   if (!cond) fail(msg);
 }
 
-void put_u32(Bytes& out, std::uint32_t v) {
-  out.push_back(static_cast<Byte>((v >> 24) & 0xffU));
-  out.push_back(static_cast<Byte>((v >> 16) & 0xffU));
-  out.push_back(static_cast<Byte>((v >> 8) & 0xffU));
-  out.push_back(static_cast<Byte>(v & 0xffU));
-}
-
-void put_u64(Bytes& out, std::uint64_t v) {
-  for (int i = 7; i >= 0; --i) {
-    out.push_back(static_cast<Byte>((v >> (i * 8)) & 0xffU));
-  }
-}
-
-std::uint32_t get_u32(View in, std::size_t off) {
-  need(off + 4 <= in.size(), "truncated u32");
-  return (static_cast<std::uint32_t>(in[off]) << 24) |
-         (static_cast<std::uint32_t>(in[off + 1]) << 16) |
-         (static_cast<std::uint32_t>(in[off + 2]) << 8) |
-         static_cast<std::uint32_t>(in[off + 3]);
-}
-
-std::uint64_t get_u64(View in, std::size_t off) {
-  need(off + 8 <= in.size(), "truncated u64");
-  std::uint64_t v = 0;
-  for (int i = 0; i < 8; ++i) {
-    v = (v << 8) | static_cast<std::uint64_t>(in[off + static_cast<std::size_t>(i)]);
-  }
-  return v;
-}
+void put_u32(Bytes& out, std::uint32_t v) { codec::append_u32(out, v); }
+void put_u64(Bytes& out, std::uint64_t v) { codec::append_u64(out, v); }
+std::uint32_t get_u32(View in, std::size_t off) { return codec::peek_u32(in, off); }
+std::uint64_t get_u64(View in, std::size_t off) { return codec::peek_u64(in, off); }
 
 std::string random_hex(std::size_t bytes) {
   auto sec = crypto::random_secret(bytes);
-  static constexpr char kHex[] = "0123456789abcdef";
-  std::string out;
-  out.reserve(bytes * 2);
-  for (Byte b : sec.view()) {
-    out.push_back(kHex[(b >> 4) & 0x0f]);
-    out.push_back(kHex[b & 0x0f]);
-  }
-  return out;
+  return codec::hex_encode(sec.view());
 }
 
 struct MdCtxDeleter {
@@ -858,19 +826,18 @@ Bytes serialize_manifest_body(const ObjectManifest& m) {
   return out;
 }
 
-ManifestMac compute_manifest_mac(const ObjectManifest& m, View object_key) {
+ManifestMac compute_domain_mac(View body, View object_key, const char* domain,
+                               std::size_t domain_len) {
   need(object_key.size() == 32, "object_key must be 32 bytes");
-  static constexpr char kDomain[] = "sealed-stream-manifest-mac-v1";
-  const View info(reinterpret_cast<const Byte*>(kDomain), sizeof(kDomain) - 1);
+  const View info(reinterpret_cast<const Byte*>(domain), domain_len);
   auto mac_key = crypto::hkdf_sha384(object_key, View{}, info, 48);
+  return crypto::hmac_sha384(mac_key.view(), body);
+}
+
+ManifestMac compute_manifest_mac(const ObjectManifest& m, View object_key) {
+  static constexpr char kDomain[] = "sealed-stream-manifest-mac-v1";
   auto body = serialize_manifest_body(m);
-  ManifestMac mac{};
-  unsigned int mac_len = 0;
-  need(HMAC(EVP_sha384(), mac_key.view().data(), static_cast<int>(mac_key.view().size()),
-            body.data(), body.size(), mac.data(), &mac_len) != nullptr &&
-           mac_len == mac.size(),
-       "manifest HMAC-SHA384 failed");
-  return mac;
+  return compute_domain_mac(body, object_key, kDomain, sizeof(kDomain) - 1);
 }
 
 std::filesystem::path shard_file_path(const std::filesystem::path& shard_dir, int index) {
@@ -892,20 +859,6 @@ Bytes serialize_checkpoint_body(const TransferCheckpoint& cp) {
   put_u64(out, cp.completed_stripes);
   out.push_back(cp.shards_ready_mask);
   return out;
-}
-
-ManifestMac compute_domain_mac(View body, View object_key, const char* domain,
-                               std::size_t domain_len) {
-  need(object_key.size() == 32, "object_key must be 32 bytes");
-  const View info(reinterpret_cast<const Byte*>(domain), domain_len);
-  auto mac_key = crypto::hkdf_sha384(object_key, View{}, info, 48);
-  ManifestMac mac{};
-  unsigned int mac_len = 0;
-  need(HMAC(EVP_sha384(), mac_key.view().data(), static_cast<int>(mac_key.view().size()),
-            body.data(), body.size(), mac.data(), &mac_len) != nullptr &&
-           mac_len == mac.size(),
-       "HMAC-SHA384 failed");
-  return mac;
 }
 
 ManifestMac compute_checkpoint_mac(const TransferCheckpoint& cp, View object_key) {

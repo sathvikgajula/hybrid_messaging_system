@@ -319,18 +319,11 @@ Digest commit_token(const CapToken& token) {
 }
 
 bool same_resource(const ResourceId& resource, const ObjectId& object) {
-  return CRYPTO_memcmp(resource.data(), object.data(), resource.size()) == 0;
+  return crypto::ct_equal(View{resource.data(), resource.size()},
+                          View{object.data(), object.size()});
 }
 
-Digest hmac_sha256(View key, View msg) {
-  Digest out{};
-  unsigned int len = 0;
-  need(HMAC(EVP_sha256(), key.data(), static_cast<int>(key.size()), msg.data(), msg.size(),
-            out.data(), &len) != nullptr &&
-           len == out.size(),
-       "hmac");
-  return out;
-}
+Digest hmac_sha256(View key, View msg) { return crypto::hmac_sha256(key, msg); }
 
 Bytes receipt_transcript(const Receipt& r) {
   Bytes msg;
