@@ -117,6 +117,7 @@ jobs:
         if [[ "$RUNNER_OS" == Windows ]]; then crypto=libcrypto.lib; ssl=libssl.lib; vault=(); fi
         prefix="$(python -c 'from pathlib import Path; print(Path("build/provider").resolve().as_posix())')"
         cmake -S native -B build/native -DCMAKE_BUILD_TYPE=Release -DOPENSSL_USE_STATIC_LIBS=TRUE \
+          -DSEALED_RESEARCH_FILES=ON -DSEALED_RESEARCH_MEDIA=ON \
           "-DOPENSSL_INCLUDE_DIR=$prefix/include" \
           "-DOPENSSL_CRYPTO_LIBRARY=$prefix/lib/$crypto" \
           "-DOPENSSL_SSL_LIBRARY=$prefix/lib/$ssl" \
@@ -130,6 +131,7 @@ jobs:
       run: |
         CXX=clang++ cmake -S native -B build/san -DCMAKE_BUILD_TYPE=Debug \
           -DSEALED_TEST_PYTHON=OFF -DSEALED_FUZZ_FRAMING=ON -DOPENSSL_USE_STATIC_LIBS=TRUE \
+          -DSEALED_RESEARCH_FILES=ON -DSEALED_RESEARCH_MEDIA=ON \
           "-DOPENSSL_INCLUDE_DIR=$PWD/build/provider/include" \
           "-DOPENSSL_CRYPTO_LIBRARY=$PWD/build/provider/lib/libcrypto.a" \
           "-DOPENSSL_SSL_LIBRARY=$PWD/build/provider/lib/libssl.a" \
