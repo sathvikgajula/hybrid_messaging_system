@@ -117,6 +117,21 @@ struct HistoryEntry {
     crypto::Secret payload{0};
 };
 
+struct PrivacySettingsRecord {
+    std::uint32_t retention_days = 14;
+    std::uint32_t auto_lock_minutes = 15;
+    bool hide_previews_when_locked = true;
+    bool no_clobber_downloads = true;
+};
+
+struct NetworkEndpointRecord {
+    std::string role;          // "authority", "witness", or "mailbox"
+    std::uint16_t h2_port = 0;
+    std::uint16_t h3_port = 0;
+    std::string ca_cert_path;
+    std::string spki_pin_hex;  // 64-hex SHA-256 SPKI pin
+};
+
 // Local development component. No session algorithm, file importer or network.
 // The caller authenticates and prepares state transitions. Supply independently
 // generated 32-byte keys, and an owner-controlled parent directory.
@@ -217,6 +232,13 @@ public:
                                                   const std::array<crypto::Byte, 32>& source_sha256);
     std::vector<ImportRecord> import_provenance();
     bool has_incomplete_import();
+
+    // Schema v6 encrypted privacy/retention settings & controlled-network loopback endpoints (active.db).
+    void set_privacy_settings(const PrivacySettingsRecord& settings);
+    PrivacySettingsRecord privacy_settings();
+    void upsert_network_endpoint(const NetworkEndpointRecord& endpoint);
+    void remove_network_endpoint(std::string_view role);
+    std::vector<NetworkEndpointRecord> network_endpoints();
 
 private:
     struct Impl;

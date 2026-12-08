@@ -1,27 +1,40 @@
 #include "sealed/client.hpp"
+#include "sealed/streaming_files.hpp"
+#if defined(SEALED_HAVE_SERVICES)
+#include "sealed/services.hpp"
+#endif
 
 #include <openssl/crypto.h>
 
 #include <QApplication>
+#include <QCheckBox>
 #include <QFileDialog>
+#include <QFormLayout>
 #include <QHBoxLayout>
 #include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMessageBox>
+#include <QProgressBar>
 #include <QPushButton>
+#include <QSpinBox>
 #include <QTabWidget>
 #include <QVBoxLayout>
 #include <QWidget>
 
+#include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -39,29 +52,25 @@ struct CleansedSecret {
   }
 };
 
-std::string short_hex(const std::array<sealed::crypto::Byte, 32>& id) {
+std::string full_hex(sealed::crypto::View v) {
   static constexpr char alphabet[] = "0123456789abcdef";
-  std::string out(8, '\0');
-  for (std::size_t i = 0; i < 4; ++i) {
-    out[2 * i] = alphabet[id[i] >> 4];
-    out[2 * i + 1] = alphabet[id[i] & 15];
+  std::string out(v.size() * 2, '\0');
+  for (std::size_t i = 0; i < v.size(); ++i) {
+    out[2 * i] = alphabet[v[i] >> 4];
+    out[2 * i + 1] = alphabet[v[i] & 15];
   }
   return out;
 }
 
-std::string short_hex16(const sealed::storage::Id& id) {
-  static constexpr char alphabet[] = "0123456789abcdef";
-  std::string out(8, '\0');
-  for (std::size_t i = 0; i < 4; ++i) {
-    out[2 * i] = alphabet[id[i] >> 4];
-    out[2 * i + 1] = alphabet[id[i] & 15];
-  }
-  return out;
+std::string short_hex(const std::array<sealed::crypto::Byte, 32>& id) {
+  return full_hex(id).substr(0, 8);
 }
+
+std::string short_hex16(const sealed::storage::Id& id) { return full_hex(id).substr(0, 8); }
 
 std::array<sealed::crypto::Byte, 32> parse_hex32(std::string_view hex) {
   if (hex.size() != 64) {
-    throw std::runtime_error("peer ID must be 64 hex characters (32 bytes)");
+    throw std::runtime_error("ID/pin must be 64 hex characters (32 bytes)");
   }
   std::array<sealed::crypto::Byte, 32> out{};
   auto nibble = [](char c) -> int {
@@ -74,6 +83,47 @@ std::array<sealed::crypto::Byte, 32> parse_hex32(std::string_view hex) {
     out[i] = static_cast<sealed::crypto::Byte>((nibble(hex[2 * i]) << 4) | nibble(hex[2 * i + 1]));
   }
   return out;
+}
+
+std::array<int, 3> find_three_shards(const std::filesystem::path& shards_dir) {
+  std::array<int, 3> found{-1, -1, -1};
+  int count = 0;
+  for (int i = 0; i < 5 && count < 3; ++i) {
+    if (std::filesystem::exists(shards_dir / ("shard-" + std::to_string(i) + ".bin"))) {
+      found[static_cast<std::size_t>(count++)] = i;
+    }
+  }
+  if (count < 3) {
+    throw std::runtime_error("fewer than 3 surviving shards found");
+  }
+  return found;
+}
+
+sealed::streaming_files::ObjectKey read_key_file(const std::filesystem::path& p) {
+  std::ifstream in(p);
+  if (!in) throw std::runtime_error("cannot read key file");
+  std::string line;
+  std::getline(in, line);
+  while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) {
+    line.pop_back();
+  }
+  auto arr = parse_hex32(line);
+  OPENSSL_cleanse(line.data(), line.size());
+  return arr;
+}
+
+void write_key_file(const std::filesystem::path& p, const sealed::streaming_files::ObjectKey& k) {
+  int fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+  if (fd < 0) throw std::runtime_error("cannot create exclusive key file");
+  std::string s = full_hex(k) + "\n";
+  const ssize_t n = ::write(fd, s.data(), s.size());
+  ::fsync(fd);
+  ::close(fd);
+  OPENSSL_cleanse(s.data(), s.size());
+  if (n != 65) {
+    ::unlink(p.c_str());
+    throw std::runtime_error("short write on key file");
+  }
 }
 
 bool has_flag(int argc, char** argv, const char* flag) {
@@ -157,7 +207,7 @@ int main(int argc, char** argv) {
     const auto status = core->status();
 
     if (smoke) {
-      // Exercise contacts, authenticated device-link request/approval, and lock/unlock boundaries.
+      // 1. Contacts & device-link request/approval + revocation.
       sealed::client::PeerId peer{};
       peer.fill(0x2a);
       core->upsert_contact(peer, "Smoke Peer", sealed::client::Trust::locally_marked);
@@ -173,39 +223,89 @@ int main(int argc, char** argv) {
       std::filesystem::remove_all(pend_root, ec);
       auto pending = sealed::client::Core::create_pending_device_with_passphrase(
           pend_root, pass.view(), req_path, "smoke-linked", 300);
-      (void)core->approve_device_link_request(req_path, cred_path);
+      const auto linked_did = core->approve_device_link_request(req_path, cred_path);
       pending.complete_device_link(cred_path);
       if (!pending.linked_from_credential() || pending.has_root_authority()) {
         throw std::runtime_error("desktop smoke linked device check failed");
       }
+      (void)core->revoke_device(linked_did);
+
+      // 2. Encrypted privacy settings & controlled-network endpoint config in active.db.
+      sealed::client::PrivacySettings ps{21, 10, true, true};
+      core->set_privacy_settings(ps);
+      sealed::client::NetworkEndpoint ep{
+          "mailbox", 18443, 18444, "/tmp/dev-ca.pem",
+          "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"};
+      core->upsert_network_endpoint(ep);
+
+      // 3. Streaming encrypted file seal -> drop 2 shards -> repair -> open + NoClobber check.
+      const auto fdir = root.parent_path() / (root.filename().string() + "-smoke-files");
+      std::filesystem::remove_all(fdir, ec);
+      std::filesystem::create_directories(fdir);
+      const auto in_p = fdir / "sample.bin";
+      {
+        std::ofstream f(in_p, std::ios::binary | std::ios::trunc);
+        std::string body(65536, 'Q');
+        f.write(body.data(), static_cast<std::streamsize>(body.size()));
+      }
+      const auto oid = sealed::streaming_files::fresh_object_id();
+      const auto okey = sealed::streaming_files::fresh_object_key();
+      const auto obj_dir = fdir / "obj";
+      const auto manifest = sealed::streaming_files::seal_and_shard(obj_dir, oid, okey, in_p);
+      std::filesystem::remove(obj_dir / "shards" / "shard-0.bin");
+      std::filesystem::remove(obj_dir / "shards" / "shard-3.bin");
+      const std::array<int, 3> repair_src{1, 2, 4};
+      const std::array<int, 3> open_src{0, 3, 4};
+      sealed::streaming_files::repair_missing_shards(obj_dir / "shards", obj_dir / "manifest.bin",
+                                                     okey, repair_src);
+      const auto out_p = fdir / "recovered.bin";
+      (void)sealed::streaming_files::reconstruct_and_open(
+          obj_dir / "shards", obj_dir / "manifest.bin", okey, open_src, out_p);
+      bool noclobber_blocked = false;
+      try {
+        (void)sealed::streaming_files::reconstruct_and_open(
+            obj_dir / "shards", obj_dir / "manifest.bin", okey, open_src, out_p);
+      } catch (...) {
+        noclobber_blocked = true;
+      }
+      if (!noclobber_blocked || manifest.plaintext_size != 65536) {
+        throw std::runtime_error("desktop smoke streaming-files check failed");
+      }
+
       std::filesystem::remove(req_path, ec);
       std::filesystem::remove(cred_path, ec);
       std::filesystem::remove_all(pend_root, ec);
+      std::filesystem::remove_all(fdir, ec);
 
+      // 4. Lock/unlock boundary verifies private settings & endpoints remain inaccessible while locked.
       core->lock();
       bool locked_refused = false;
       try {
-        (void)core->contacts();
+        (void)core->privacy_settings();
       } catch (const sealed::platform::LockedError&) {
         locked_refused = true;
       }
       if (!locked_refused) {
-        throw std::runtime_error("locked contacts unexpectedly succeeded");
+        throw std::runtime_error("locked privacy_settings unexpectedly succeeded");
       }
       core->unlock(pass.view());
-      if (core->devices().empty()) {
-        throw std::runtime_error("desktop smoke devices empty");
+      const auto reloaded_ps = core->privacy_settings();
+      const auto reloaded_eps = core->network_endpoints();
+      if (reloaded_ps.retention_days != 21 || reloaded_eps.size() != 1 ||
+          reloaded_eps[0].role != "mailbox") {
+        throw std::runtime_error("desktop smoke encrypted settings reload failed");
       }
       std::cout << "desktop-smoke-ok account=" << short_hex(account.account)
                 << " device=" << short_hex(account.device)
                 << " direct=" << sealed::client::availability_name(status.direct_session)
                 << " group=" << sealed::client::availability_name(status.group_mls)
+                << " retention=" << reloaded_ps.retention_days
                 << " unlocked=" << (core->unlocked() ? "yes" : "no") << '\n';
       return 0;
     }
 
     QWidget window;
-    window.setWindowTitle(QStringLiteral("Sealed V2 — Pure Post-Quantum Local Client"));
+    window.setWindowTitle(QStringLiteral("Sealed V2 — Pure Post-Quantum Native Client"));
     auto* root_layout = new QVBoxLayout(&window);
 
     // Header & lock bar
@@ -268,41 +368,107 @@ int main(int argc, char** argv) {
     auto* devices_layout = new QVBoxLayout(devices_tab);
     auto* devices_list = new QListWidget();
     auto* dev_btns = new QHBoxLayout();
-    auto* approve_link_btn = new QPushButton(QStringLiteral("Approve Device-Link Request"));
+    auto* approve_link_btn = new QPushButton(QStringLiteral("Approve Link Request"));
     auto* rotate_dev_btn = new QPushButton(QStringLiteral("Rotate Device Key"));
+    auto* revoke_dev_btn = new QPushButton(QStringLiteral("Revoke Selected Device"));
     dev_btns->addWidget(approve_link_btn);
     dev_btns->addWidget(rotate_dev_btn);
+    dev_btns->addWidget(revoke_dev_btn);
     devices_layout->addWidget(devices_list);
     devices_layout->addLayout(dev_btns);
     tabs->addTab(devices_tab, QStringLiteral("Devices & Linking"));
 
-    // --- Tab 4: Protocol Gates & Status ---
+    // --- Tab 4: Encrypted Files (Tink AES256_GCM_HKDF_1MB + 3-of-5 RS) ---
+    auto* files_tab = new QWidget();
+    auto* files_layout = new QVBoxLayout(files_tab);
+    auto* files_info = new QLabel(QStringLiteral(
+        "Bounded-memory Tink AES256_GCM_HKDF_1MB streaming encryption + 3-of-5 striped Reed-Solomon "
+        "(hard 4 GiB cap, NoClobber destination protection by default)."));
+    files_info->setWordWrap(true);
+    auto* file_progress = new QProgressBar();
+    file_progress->setRange(0, 100);
+    file_progress->setValue(0);
+    auto* file_status = new QLabel(QStringLiteral("Ready."));
+    auto* file_btns = new QHBoxLayout();
+    auto* seal_file_btn = new QPushButton(QStringLiteral("Seal & 3-of-5 Shard File..."));
+    auto* open_file_btn = new QPushButton(QStringLiteral("Open & Verify Shards..."));
+    auto* repair_file_btn = new QPushButton(QStringLiteral("Repair Missing Shards..."));
+    auto* cancel_file_btn = new QPushButton(QStringLiteral("Cancel"));
+    cancel_file_btn->setEnabled(false);
+    file_btns->addWidget(seal_file_btn);
+    file_btns->addWidget(open_file_btn);
+    file_btns->addWidget(repair_file_btn);
+    file_btns->addWidget(cancel_file_btn);
+    files_layout->addWidget(files_info);
+    files_layout->addLayout(file_btns);
+    files_layout->addWidget(file_progress);
+    files_layout->addWidget(file_status);
+    files_layout->addStretch();
+    tabs->addTab(files_tab, QStringLiteral("Encrypted Files"));
+
+    // --- Tab 5: Privacy & Controlled Network (encrypted SQLCipher active.db) ---
+    auto* privacy_tab = new QWidget();
+    auto* privacy_layout = new QVBoxLayout(privacy_tab);
+    auto* form = new QFormLayout();
+    auto* retention_spin = new QSpinBox();
+    retention_spin->setRange(1, 30);
+    auto* autolock_spin = new QSpinBox();
+    autolock_spin->setRange(1, 1440);
+    auto* hide_prev_cb = new QCheckBox(QStringLiteral("Hide previews when vault is locked"));
+    auto* noclobber_cb = new QCheckBox(QStringLiteral("Refuse overwriting existing files (NoClobber)"));
+    form->addRow(QStringLiteral("Retention (days, 1-30):"), retention_spin);
+    form->addRow(QStringLiteral("Auto-lock timeout (minutes):"), autolock_spin);
+    form->addRow(QString(), hide_prev_cb);
+    form->addRow(QString(), noclobber_cb);
+    auto* save_privacy_btn = new QPushButton(QStringLiteral("Save Encrypted Privacy Settings"));
+    privacy_layout->addLayout(form);
+    privacy_layout->addWidget(save_privacy_btn);
+
+    privacy_layout->addWidget(new QLabel(QStringLiteral(
+        "Controlled-Dev Loopback Services (127.0.0.1 + mandatory SPKI pin):")));
+    auto* net_list = new QListWidget();
+    auto* net_btns = new QHBoxLayout();
+    auto* add_net_btn = new QPushButton(QStringLiteral("Configure Endpoint..."));
+    auto* rm_net_btn = new QPushButton(QStringLiteral("Remove Endpoint"));
+    auto* health_net_btn = new QPushButton(QStringLiteral("Pure-PQ Health Check"));
+    net_btns->addWidget(add_net_btn);
+    net_btns->addWidget(rm_net_btn);
+    net_btns->addWidget(health_net_btn);
+    privacy_layout->addWidget(net_list);
+    privacy_layout->addLayout(net_btns);
+    tabs->addTab(privacy_tab, QStringLiteral("Privacy & Network"));
+
+    // --- Tab 6: Protocol Gates & Status ---
     auto* status_tab = new QWidget();
     auto* status_layout = new QVBoxLayout(status_tab);
     auto* outbox_label = new QLabel();
-    status_layout->addWidget(new QLabel(QString::fromStdString(
-        "Direct messaging: " + sealed::client::availability_name(status.direct_session) + " — " +
-        status.direct_reason)));
-    status_layout->addWidget(new QLabel(QString::fromStdString(
-        "Group MLS: " + sealed::client::availability_name(status.group_mls) + " — " +
-        status.group_reason)));
-    status_layout->addWidget(new QLabel(QString::fromStdString(
-        "Transport: " + sealed::client::availability_name(status.transport) + " — " +
-        status.transport_reason)));
-    status_layout->addWidget(new QLabel(QString::fromStdString(
-        "Mailbox: " + sealed::client::availability_name(status.mailbox) + " — " +
-        status.mailbox_reason)));
-    status_layout->addWidget(new QLabel(QString::fromStdString(
-        "Files: " + sealed::client::availability_name(status.files) + " — " +
-        status.files_reason)));
+    auto add_wrapped = [&](const std::string& text) {
+      auto* l = new QLabel(QString::fromStdString(text));
+      l->setWordWrap(true);
+      status_layout->addWidget(l);
+    };
+    add_wrapped("Direct messaging: " + sealed::client::availability_name(status.direct_session) +
+                " — " + status.direct_reason);
+    add_wrapped("Group MLS: " + sealed::client::availability_name(status.group_mls) + " — " +
+                status.group_reason);
+    add_wrapped("Transport: " + sealed::client::availability_name(status.transport) + " — " +
+                status.transport_reason);
+    add_wrapped("Mailbox: " + sealed::client::availability_name(status.mailbox) + " — " +
+                status.mailbox_reason);
+    add_wrapped("Files: " + sealed::client::availability_name(status.files) + " — " +
+                status.files_reason);
     status_layout->addWidget(outbox_label);
-    auto* send_disabled_btn = new QPushButton(QStringLiteral("Send Message (Disabled: Gates D & G Closed)"));
+    auto* send_disabled_btn =
+        new QPushButton(QStringLiteral("Send Message (Disabled: Gates D & G Closed)"));
     send_disabled_btn->setEnabled(false);
     status_layout->addWidget(send_disabled_btn);
     status_layout->addStretch();
     tabs->addTab(status_tab, QStringLiteral("Protocol Gates"));
 
     std::vector<sealed::client::Contact> cached_contacts;
+    std::vector<sealed::client::DeviceInfo> cached_devices;
+    std::vector<sealed::client::NetworkEndpoint> cached_endpoints;
+    std::atomic<bool> file_cancel{false};
 
     auto refresh_history = [&]() {
       history_list->clear();
@@ -316,8 +482,8 @@ int main(int argc, char** argv) {
         const auto v = r.payload.view();
         std::string preview(reinterpret_cast<const char*>(v.data()),
                             std::min<std::size_t>(v.size(), 96));
-        history_list->addItem(QString::fromStdString(
-            "op=" + short_hex16(r.op) + " | " + preview));
+        history_list->addItem(
+            QString::fromStdString("op=" + short_hex16(r.op) + " | " + preview));
       }
       if (rows.empty()) {
         history_list->addItem(QStringLiteral("(no matching encrypted history records)"));
@@ -326,6 +492,8 @@ int main(int argc, char** argv) {
 
     auto refresh = [&]() {
       cached_contacts.clear();
+      cached_devices.clear();
+      cached_endpoints.clear();
       if (!core->unlocked()) {
         acct_label->setText(QStringLiteral("Vault locked — metadata hidden"));
         lock_state->setText(QStringLiteral("State: LOCKED"));
@@ -333,8 +501,15 @@ int main(int argc, char** argv) {
         contacts_list->addItem(QStringLiteral("(unlock vault to view encrypted contacts)"));
         devices_list->clear();
         devices_list->addItem(QStringLiteral("(unlock vault to view devices)"));
+        net_list->clear();
+        net_list->addItem(QStringLiteral("(unlock vault to view encrypted network endpoints)"));
         approve_link_btn->setEnabled(false);
         rotate_dev_btn->setEnabled(false);
+        revoke_dev_btn->setEnabled(false);
+        save_privacy_btn->setEnabled(false);
+        add_net_btn->setEnabled(false);
+        rm_net_btn->setEnabled(false);
+        health_net_btn->setEnabled(false);
         outbox_label->setText(QStringLiteral("Opaque outbox: locked"));
         refresh_history();
         return;
@@ -344,7 +519,7 @@ int main(int argc, char** argv) {
       acct_label->setText(QString::fromStdString(
           "Account " + short_hex(a.account) + " / Device " + short_hex(a.device) + " (" +
           (is_root ? "root" : "linked") + ") — " + a.label));
-      lock_state->setText(QStringLiteral("State: UNLOCKED (SLWK v2 Argon2id + SQLCipher v4)"));
+      lock_state->setText(QStringLiteral("State: UNLOCKED (SLWK v2 Argon2id + SQLCipher v6)"));
 
       contacts_list->clear();
       cached_contacts = core->contacts();
@@ -359,7 +534,8 @@ int main(int argc, char** argv) {
       }
 
       devices_list->clear();
-      for (const auto& d : core->devices()) {
+      cached_devices = core->devices();
+      for (const auto& d : cached_devices) {
         devices_list->addItem(QString::fromStdString(
             short_hex(d.device) + " [" +
             (d.role == sealed::client::DeviceRole::primary_root ? "root" : "linked") + "/" +
@@ -368,6 +544,29 @@ int main(int argc, char** argv) {
       }
       approve_link_btn->setEnabled(is_root);
       rotate_dev_btn->setEnabled(is_root);
+      revoke_dev_btn->setEnabled(is_root);
+
+      const auto ps = core->privacy_settings();
+      retention_spin->setValue(static_cast<int>(ps.retention_days));
+      autolock_spin->setValue(static_cast<int>(ps.auto_lock_minutes));
+      hide_prev_cb->setChecked(ps.hide_previews_when_locked);
+      noclobber_cb->setChecked(ps.no_clobber_downloads);
+      save_privacy_btn->setEnabled(true);
+
+      net_list->clear();
+      cached_endpoints = core->network_endpoints();
+      for (const auto& ep : cached_endpoints) {
+        net_list->addItem(QString::fromStdString(
+            ep.role + " | 127.0.0.1 h2=" + std::to_string(ep.h2_port) +
+            " h3=" + std::to_string(ep.h3_port) + " | spki=" + ep.spki_pin_hex.substr(0, 12) +
+            "..."));
+      }
+      if (cached_endpoints.empty()) {
+        net_list->addItem(QStringLiteral("(no controlled-dev loopback endpoints configured)"));
+      }
+      add_net_btn->setEnabled(true);
+      rm_net_btn->setEnabled(!cached_endpoints.empty());
+      health_net_btn->setEnabled(!cached_endpoints.empty());
 
       const auto pending = core->pending_outgoing();
       outbox_label->setText(QString::fromStdString(
@@ -403,7 +602,8 @@ int main(int argc, char** argv) {
           refresh();
         }
       } catch (const std::exception& ex) {
-        QMessageBox::warning(&window, QStringLiteral("Account Error"), QString::fromUtf8(ex.what()));
+        QMessageBox::warning(&window, QStringLiteral("Account Error"),
+                             QString::fromUtf8(ex.what()));
       }
     });
 
@@ -423,7 +623,8 @@ int main(int argc, char** argv) {
                              sealed::client::Trust::unverified);
         refresh();
       } catch (const std::exception& ex) {
-        QMessageBox::warning(&window, QStringLiteral("Contact Error"), QString::fromUtf8(ex.what()));
+        QMessageBox::warning(&window, QStringLiteral("Contact Error"),
+                             QString::fromUtf8(ex.what()));
       }
     });
 
@@ -439,7 +640,8 @@ int main(int argc, char** argv) {
         core->upsert_contact(c.peer, c.label, next_trust);
         refresh();
       } catch (const std::exception& ex) {
-        QMessageBox::warning(&window, QStringLiteral("Contact Error"), QString::fromUtf8(ex.what()));
+        QMessageBox::warning(&window, QStringLiteral("Contact Error"),
+                             QString::fromUtf8(ex.what()));
       }
     });
 
@@ -451,23 +653,27 @@ int main(int argc, char** argv) {
         core->remove_contact(cached_contacts[static_cast<std::size_t>(row)].peer);
         refresh();
       } catch (const std::exception& ex) {
-        QMessageBox::warning(&window, QStringLiteral("Contact Error"), QString::fromUtf8(ex.what()));
+        QMessageBox::warning(&window, QStringLiteral("Contact Error"),
+                             QString::fromUtf8(ex.what()));
       }
     });
 
     QObject::connect(search_btn, &QPushButton::clicked, &window, [&]() { refresh_history(); });
-    QObject::connect(search_input, &QLineEdit::returnPressed, &window, [&]() { refresh_history(); });
+    QObject::connect(search_input, &QLineEdit::returnPressed, &window,
+                     [&]() { refresh_history(); });
 
     QObject::connect(export_backup_btn, &QPushButton::clicked, &window, [&]() {
       try {
         if (!core->unlocked()) throw std::runtime_error("Unlock vault first");
-        QString dest = QFileDialog::getSaveFileName(&window, QStringLiteral("Export Encrypted Backup Directory"));
+        QString dest =
+            QFileDialog::getSaveFileName(&window, QStringLiteral("Export Encrypted Backup Directory"));
         if (dest.isEmpty()) return;
         auto bp = prompt_gui_passphrase(&window, QStringLiteral("Backup Passphrase"),
                                         QStringLiteral("Choose a strong backup recovery passphrase:"));
         core->backup_history(std::filesystem::path{dest.toStdString()}, bp.view());
-        QMessageBox::information(&window, QStringLiteral("Backup Exported"),
-                                 QStringLiteral("History-only encrypted backup created (no active keys/sessions included)."));
+        QMessageBox::information(
+            &window, QStringLiteral("Backup Exported"),
+            QStringLiteral("History-only encrypted backup created (no active keys/sessions included)."));
       } catch (const std::exception& ex) {
         QMessageBox::warning(&window, QStringLiteral("Backup Error"), QString::fromUtf8(ex.what()));
       }
@@ -476,16 +682,18 @@ int main(int argc, char** argv) {
     QObject::connect(import_backup_btn, &QPushButton::clicked, &window, [&]() {
       try {
         if (!core->unlocked()) throw std::runtime_error("Unlock vault first");
-        QString src = QFileDialog::getExistingDirectory(&window, QStringLiteral("Select Encrypted Backup Directory"));
+        QString src = QFileDialog::getExistingDirectory(
+            &window, QStringLiteral("Select Encrypted Backup Directory"));
         if (src.isEmpty()) return;
         auto bp = prompt_gui_passphrase(&window, QStringLiteral("Import Backup"),
                                         QStringLiteral("Enter backup recovery passphrase:"));
-        const auto n = core->import_offline_history(std::filesystem::path{src.toStdString()}, bp.view());
+        const auto n =
+            core->import_offline_history(std::filesystem::path{src.toStdString()}, bp.view());
         refresh();
         QMessageBox::information(
             &window, QStringLiteral("History Imported"),
             QString::fromStdString("Imported " + std::to_string(n) +
-                                   " encrypted history records. All contact trust was reset to unverified."));
+                                   " encrypted history records. All contact trust reset to unverified."));
       } catch (const std::exception& ex) {
         QMessageBox::warning(&window, QStringLiteral("Import Error"), QString::fromUtf8(ex.what()));
       }
@@ -494,9 +702,11 @@ int main(int argc, char** argv) {
     QObject::connect(approve_link_btn, &QPushButton::clicked, &window, [&]() {
       try {
         if (!core->unlocked()) throw std::runtime_error("Unlock vault first");
-        QString req_path = QFileDialog::getOpenFileName(&window, QStringLiteral("Select Device-Link Request (SLRQ1)"));
+        QString req_path = QFileDialog::getOpenFileName(
+            &window, QStringLiteral("Select Device-Link Request (SLRQ1)"));
         if (req_path.isEmpty()) return;
-        QString cred_path = QFileDialog::getSaveFileName(&window, QStringLiteral("Save Signed Device Credential (SLCR1)"));
+        QString cred_path = QFileDialog::getSaveFileName(
+            &window, QStringLiteral("Save Signed Device Credential (SLCR1)"));
         if (cred_path.isEmpty()) return;
         const auto did = core->approve_device_link_request(
             std::filesystem::path{req_path.toStdString()},
@@ -505,9 +715,10 @@ int main(int argc, char** argv) {
         QMessageBox::information(
             &window, QStringLiteral("Device Approved"),
             QString::fromStdString("Signed ML-DSA-65 credential for device " + short_hex(did) +
-                                   " exported. Return it to the pending device to complete linking."));
+                                   " exported."));
       } catch (const std::exception& ex) {
-        QMessageBox::warning(&window, QStringLiteral("Linking Error"), QString::fromUtf8(ex.what()));
+        QMessageBox::warning(&window, QStringLiteral("Linking Error"),
+                             QString::fromUtf8(ex.what()));
       }
     });
 
@@ -519,14 +730,240 @@ int main(int argc, char** argv) {
         QMessageBox::information(
             &window, QStringLiteral("Device Key Rotated"),
             QString::fromStdString("Rotated local ML-DSA-65 device key to " + short_hex(next) +
-                                   " and revoked previous device entry."));
+                                   " and revoked previous entry."));
       } catch (const std::exception& ex) {
-        QMessageBox::warning(&window, QStringLiteral("Rotation Error"), QString::fromUtf8(ex.what()));
+        QMessageBox::warning(&window, QStringLiteral("Rotation Error"),
+                             QString::fromUtf8(ex.what()));
+      }
+    });
+
+    QObject::connect(revoke_dev_btn, &QPushButton::clicked, &window, [&]() {
+      try {
+        if (!core->unlocked()) throw std::runtime_error("Unlock vault first");
+        const int row = devices_list->currentRow();
+        if (row < 0 || static_cast<std::size_t>(row) >= cached_devices.size()) return;
+        const auto& d = cached_devices[static_cast<std::size_t>(row)];
+        QString rev_out = QFileDialog::getSaveFileName(
+            &window, QStringLiteral("Optional: Export SLRV1 Revocation Certificate"));
+        (void)core->revoke_device(
+            d.device, rev_out.isEmpty() ? std::filesystem::path{} : std::filesystem::path{rev_out.toStdString()});
+        refresh();
+        QMessageBox::information(
+            &window, QStringLiteral("Device Revoked"),
+            QString::fromStdString("Revoked device " + short_hex(d.device) + " with root-signed SLRV1."));
+      } catch (const std::exception& ex) {
+        QMessageBox::warning(&window, QStringLiteral("Revocation Error"),
+                             QString::fromUtf8(ex.what()));
+      }
+    });
+
+    // Encrypted Files actions
+    QObject::connect(cancel_file_btn, &QPushButton::clicked, &window,
+                     [&]() { file_cancel.store(true); });
+
+    QObject::connect(seal_file_btn, &QPushButton::clicked, &window, [&]() {
+      try {
+        QString in_file =
+            QFileDialog::getOpenFileName(&window, QStringLiteral("Select File to Seal (<= 4 GiB)"));
+        if (in_file.isEmpty()) return;
+        QString out_dir =
+            QFileDialog::getSaveFileName(&window, QStringLiteral("Output Encrypted Object Directory"));
+        if (out_dir.isEmpty()) return;
+        QString key_out =
+            QFileDialog::getSaveFileName(&window, QStringLiteral("Save 256-bit Object Key (0600)"));
+        if (key_out.isEmpty()) return;
+
+        file_cancel.store(false);
+        cancel_file_btn->setEnabled(true);
+        file_progress->setValue(15);
+        file_status->setText(QStringLiteral("Sealing & sharding (Tink AES256_GCM_HKDF_1MB + 3-of-5 RS)..."));
+        QApplication::processEvents();
+        if (file_cancel.load()) {
+          file_status->setText(QStringLiteral("Cancelled before encryption."));
+          cancel_file_btn->setEnabled(false);
+          return;
+        }
+        const auto oid = sealed::streaming_files::fresh_object_id();
+        const auto okey = sealed::streaming_files::fresh_object_key();
+        const auto m = sealed::streaming_files::seal_and_shard(
+            std::filesystem::path{out_dir.toStdString()}, oid, okey,
+            std::filesystem::path{in_file.toStdString()});
+        write_key_file(std::filesystem::path{key_out.toStdString()}, okey);
+        const auto amp = sealed::streaming_files::compute_amplification(m);
+        file_progress->setValue(100);
+        cancel_file_btn->setEnabled(false);
+        file_status->setText(QString::fromStdString(
+            "Sealed " + std::to_string(m.plaintext_size) + " B into 5 shards (" +
+            std::to_string(amp.total_shard_bytes) + " B total) | SHA-256=" +
+            full_hex(m.plaintext_sha256).substr(0, 16) + "..."));
+      } catch (const std::exception& ex) {
+        cancel_file_btn->setEnabled(false);
+        file_progress->setValue(0);
+        QMessageBox::warning(&window, QStringLiteral("File Seal Error"),
+                             QString::fromUtf8(ex.what()));
+      }
+    });
+
+    QObject::connect(open_file_btn, &QPushButton::clicked, &window, [&]() {
+      try {
+        QString shards_dir =
+            QFileDialog::getExistingDirectory(&window, QStringLiteral("Select Shards Directory"));
+        if (shards_dir.isEmpty()) return;
+        QString manifest_p =
+            QFileDialog::getOpenFileName(&window, QStringLiteral("Select manifest.bin"));
+        if (manifest_p.isEmpty()) return;
+        QString key_p =
+            QFileDialog::getOpenFileName(&window, QStringLiteral("Select 256-bit Key File"));
+        if (key_p.isEmpty()) return;
+        QString dest_p =
+            QFileDialog::getSaveFileName(&window, QStringLiteral("Save Verified Plaintext File"));
+        if (dest_p.isEmpty()) return;
+
+        file_progress->setValue(25);
+        QApplication::processEvents();
+        const auto okey = read_key_file(std::filesystem::path{key_p.toStdString()});
+        const auto surv = find_three_shards(std::filesystem::path{shards_dir.toStdString()});
+        sealed::streaming_files::StreamOptions opts{};
+        const bool no_clobber = core->unlocked() ? core->privacy_settings().no_clobber_downloads : true;
+        opts.publish_policy = no_clobber
+                                  ? sealed::streaming_files::PublishPolicy::NoClobber
+                                  : sealed::streaming_files::PublishPolicy::OverwriteAuthorized;
+        const auto m = sealed::streaming_files::reconstruct_and_open(
+            std::filesystem::path{shards_dir.toStdString()},
+            std::filesystem::path{manifest_p.toStdString()}, okey, surv,
+            std::filesystem::path{dest_p.toStdString()}, opts);
+        file_progress->setValue(100);
+        file_status->setText(QString::fromStdString(
+            "Verified & opened " + std::to_string(m.plaintext_size) + " B | SHA-256=" +
+            full_hex(m.plaintext_sha256).substr(0, 16) + "..."));
+      } catch (const std::exception& ex) {
+        file_progress->setValue(0);
+        QMessageBox::warning(&window, QStringLiteral("File Open Error"),
+                             QString::fromUtf8(ex.what()));
+      }
+    });
+
+    QObject::connect(repair_file_btn, &QPushButton::clicked, &window, [&]() {
+      try {
+        QString shards_dir =
+            QFileDialog::getExistingDirectory(&window, QStringLiteral("Select Shards Directory"));
+        if (shards_dir.isEmpty()) return;
+        QString manifest_p =
+            QFileDialog::getOpenFileName(&window, QStringLiteral("Select manifest.bin"));
+        if (manifest_p.isEmpty()) return;
+        QString key_p =
+            QFileDialog::getOpenFileName(&window, QStringLiteral("Select 256-bit Key File"));
+        if (key_p.isEmpty()) return;
+
+        file_progress->setValue(30);
+        QApplication::processEvents();
+        const auto okey = read_key_file(std::filesystem::path{key_p.toStdString()});
+        const auto surv = find_three_shards(std::filesystem::path{shards_dir.toStdString()});
+        sealed::streaming_files::repair_missing_shards(
+            std::filesystem::path{shards_dir.toStdString()},
+            std::filesystem::path{manifest_p.toStdString()}, okey, surv);
+        file_progress->setValue(100);
+        file_status->setText(QStringLiteral("Repaired all missing shards and verified manifest digests."));
+      } catch (const std::exception& ex) {
+        file_progress->setValue(0);
+        QMessageBox::warning(&window, QStringLiteral("Shard Repair Error"),
+                             QString::fromUtf8(ex.what()));
+      }
+    });
+
+    // Privacy & Controlled-Network actions
+    QObject::connect(save_privacy_btn, &QPushButton::clicked, &window, [&]() {
+      try {
+        if (!core->unlocked()) throw std::runtime_error("Unlock vault first");
+        sealed::client::PrivacySettings ps{};
+        ps.retention_days = static_cast<std::uint32_t>(retention_spin->value());
+        ps.auto_lock_minutes = static_cast<std::uint32_t>(autolock_spin->value());
+        ps.hide_previews_when_locked = hide_prev_cb->isChecked();
+        ps.no_clobber_downloads = noclobber_cb->isChecked();
+        core->set_privacy_settings(ps);
+        QMessageBox::information(&window, QStringLiteral("Privacy Settings Saved"),
+                                 QStringLiteral("Settings persisted inside encrypted SQLCipher active.db."));
+      } catch (const std::exception& ex) {
+        QMessageBox::warning(&window, QStringLiteral("Privacy Error"),
+                             QString::fromUtf8(ex.what()));
+      }
+    });
+
+    QObject::connect(add_net_btn, &QPushButton::clicked, &window, [&]() {
+      try {
+        if (!core->unlocked()) throw std::runtime_error("Unlock vault first");
+        bool ok = false;
+        QString role = QInputDialog::getItem(
+            &window, QStringLiteral("Endpoint Role"), QStringLiteral("Controlled-dev daemon role:"),
+            {QStringLiteral("authority"), QStringLiteral("witness"), QStringLiteral("mailbox")}, 0,
+            false, &ok);
+        if (!ok) return;
+        int h2 = QInputDialog::getInt(&window, QStringLiteral("Loopback HTTP/2 Port"),
+                                      QStringLiteral("127.0.0.1 HTTP/2 port:"), 18443, 1, 65535, 1,
+                                      &ok);
+        if (!ok) return;
+        int h3 = QInputDialog::getInt(&window, QStringLiteral("Loopback HTTP/3 Port"),
+                                      QStringLiteral("127.0.0.1 HTTP/3 port (0 if unused):"), 0, 0,
+                                      65535, 1, &ok);
+        if (!ok) return;
+        QString ca_p =
+            QFileDialog::getOpenFileName(&window, QStringLiteral("Select Controlled-Dev CA PEM"));
+        if (ca_p.isEmpty()) return;
+        QString spki = QInputDialog::getText(&window, QStringLiteral("Mandatory SPKI Pin"),
+                                             QStringLiteral("SHA-256 SPKI pin (64 hex chars):"),
+                                             QLineEdit::Normal, QString(), &ok);
+        if (!ok || spki.isEmpty()) return;
+        core->upsert_network_endpoint(sealed::client::NetworkEndpoint{
+            role.toStdString(), static_cast<std::uint16_t>(h2), static_cast<std::uint16_t>(h3),
+            ca_p.toStdString(), spki.toStdString()});
+        refresh();
+      } catch (const std::exception& ex) {
+        QMessageBox::warning(&window, QStringLiteral("Network Config Error"),
+                             QString::fromUtf8(ex.what()));
+      }
+    });
+
+    QObject::connect(rm_net_btn, &QPushButton::clicked, &window, [&]() {
+      try {
+        if (!core->unlocked()) throw std::runtime_error("Unlock vault first");
+        const int row = net_list->currentRow();
+        if (row < 0 || static_cast<std::size_t>(row) >= cached_endpoints.size()) return;
+        core->remove_network_endpoint(cached_endpoints[static_cast<std::size_t>(row)].role);
+        refresh();
+      } catch (const std::exception& ex) {
+        QMessageBox::warning(&window, QStringLiteral("Network Config Error"),
+                             QString::fromUtf8(ex.what()));
+      }
+    });
+
+    QObject::connect(health_net_btn, &QPushButton::clicked, &window, [&]() {
+      try {
+#if defined(SEALED_HAVE_SERVICES)
+        if (!core->unlocked()) throw std::runtime_error("Unlock vault first");
+        const int row = net_list->currentRow();
+        if (row < 0 || static_cast<std::size_t>(row) >= cached_endpoints.size()) return;
+        const auto& ep = cached_endpoints[static_cast<std::size_t>(row)];
+        auto spki = parse_hex32(ep.spki_pin_hex);
+        sealed::services::ServiceClient cli(sealed::services::Protocol::Http2, ep.h2_port,
+                                            ep.ca_cert_path, spki);
+        const bool ok = cli.health();
+        QMessageBox::information(
+            &window, QStringLiteral("Pure-PQ Health Check"),
+            QString::fromStdString("Loopback 127.0.0.1:" + std::to_string(ep.h2_port) + " (" +
+                                   ep.role + ") SPKI-pinned pure-PQ H2 health: " +
+                                   (ok ? "HEALTHY" : "UNHEALTHY")));
+#else
+        QMessageBox::warning(&window, QStringLiteral("Unavailable"),
+                             QStringLiteral("Controlled-network services were not enabled in this build."));
+#endif
+      } catch (const std::exception& ex) {
+        QMessageBox::warning(&window, QStringLiteral("Health Check Failed"),
+                             QString::fromUtf8(ex.what()));
       }
     });
 
     refresh();
-    window.resize(680, 520);
+    window.resize(740, 560);
     window.show();
     return app.exec();
   } catch (const std::exception& ex) {

@@ -40,23 +40,26 @@ struct ProtocolStatus {
   Availability group_mls = Availability::unavailable;
   Availability transport = Availability::development_only;
   Availability mailbox = Availability::development_only;
-  Availability files = Availability::research_only;
+  Availability files = Availability::development_only;
   Availability vault = Availability::development_only;
   Availability media = Availability::research_only;
   Availability network = Availability::development_only;
   Availability platform = Availability::development_only;
-  std::string direct_reason = "gate D blocked: no reviewed pure-PQ asynchronous AKE";
-  std::string group_reason = "gate G open: research OpenMLS harness only";
+  std::string direct_reason =
+      "gate D closed: P1-P8 vs Owner C13 decision & independent pure-PQ AKE+ratchet review open";
+  std::string group_reason =
+      "gate G open: isolated durable OpenMLS 0x0021 research adapter only; 2nd-impl interop & review open";
   std::string transport_reason =
-      "pure-PQ TLS + nghttp2 H2 TCP + nghttp3 H3 UDP loopback; public WAN & directory trust open";
+      "pure-PQ TLS 1.3 + persistent H2 TCP + H3 UDP loopback daemons; public WAN open";
   std::string mailbox_reason =
-      "transactional SQLite WAL harness + ML-DSA receipts; permissionless admission open";
+      "SQLite WAL schema v2 O(1) counters + ML-DSA receipts + ShardStore; permissionless admission open";
   std::string files_reason =
-      "Tink AES256_GCM_HKDF_1MB + striped 3-of-5 RS + 4 GiB local soak; CI Tink pin & relay soak open";
+      "Tink AES256_GCM_HKDF_1MB (CI verified) + 3-of-5 RS + 4 GiB 5-node network soak; WAN soak open";
   std::string media_reason = "SFrame research harness; no PQ session-derived call keys";
-  std::string network_reason = "controlled provisioned directory; permissionless blocked";
+  std::string network_reason =
+      "durable 3-of-4 Byzantine witness directory & loopback daemons; permissionless blocked";
   std::string platform_reason =
-      "SLWK v2 Argon2id wrap + encrypted vault metadata; mobile hardware verification open";
+      "SLWK v2 Argon2id wrap + encrypted SQLCipher v6 metadata; mobile hardware verification open";
 };
 
 enum class Trust : std::uint8_t { unverified = 0, locally_marked = 1 };
@@ -108,6 +111,21 @@ struct HistoryItem {
   Id op{};
   Id stream{};
   crypto::Secret payload{0};
+};
+
+struct PrivacySettings {
+  std::uint32_t retention_days = 14;
+  std::uint32_t auto_lock_minutes = 15;
+  bool hide_previews_when_locked = true;
+  bool no_clobber_downloads = true;
+};
+
+struct NetworkEndpoint {
+  std::string role;          // "authority", "witness", or "mailbox" (loopback 127.0.0.1 only)
+  std::uint16_t h2_port = 0;
+  std::uint16_t h3_port = 0;
+  std::string ca_cert_path;
+  std::string spki_pin_hex;  // 64 hex chars
 };
 
 // Verified parsed wire structures for independent peer / directory validation.
@@ -269,6 +287,13 @@ public:
                                        View backup_passphrase);
   std::vector<ImportProvenance> import_provenance() const;
   bool has_incomplete_import() const;
+
+  // Encrypted privacy/retention settings and controlled-dev loopback endpoints (inside active.db).
+  PrivacySettings privacy_settings() const;
+  void set_privacy_settings(const PrivacySettings& settings);
+  void upsert_network_endpoint(const NetworkEndpoint& endpoint);
+  void remove_network_endpoint(std::string_view role);
+  std::vector<NetworkEndpoint> network_endpoints() const;
 
   // Messaging paths refuse transmission while gates remain blocked.
   bool can_send_direct() const noexcept;
