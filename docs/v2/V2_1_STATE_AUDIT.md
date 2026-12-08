@@ -82,20 +82,20 @@ Two workflows exist:
 
 Existing open issues `#72`–`#82` and `#37`–`#53` cover all V2.1 packages without creating duplicate tracker noise:
 
-| Package | Scope | Mapped Existing Issues | Gate / Dependency Status |
+| Package | Scope | Mapped Existing Issues | V2.1 Status & Integrated Evidence |
 |---|---|---|---|
-| **P00** | Repository & GitHub reconciliation | `#82`, `#53` | **Complete in this package** |
-| **P01** | Python archival tag, security-test parity, tooling replacement, removal & Python-free CI | `#82`, `#52`, `#53` | **Next dependency-ready** |
-| **P02** | Source-level architecture & dependency simplification audit + safe refactors | `#82`, `#78`, `#76`, `#72` | Ready after P01 |
-| **P03** | Direct-session Gate D formal protocol spec (D2a/D2b), symbolic modeling & owner dossier | `#73`, `#45`, `#46` | Ready after P02 |
-| **P04** | Identity recovery (`SLH-DSA`), directory freshness/rollback, witness diversity & rotation | `#72`, `#38`, `#39` | Ready after P02 |
-| **P05** | Approved direct-session implementation & verification | `#73`, `#45`, `#46` | **Blocked on owner Gate D decision + review** |
-| **P06** | PQ MLS Gate G audit, authenticated ordering, malicious DS, scale & interop check | `#74`, `#43` | Ready after P04 |
-| **P07** | Native cross-platform completion (Windows SQLCipher feasibility, CLI/Desktop/Mobile, signing) | `#78`, `#79`, `#40`, `#42`, `#52` | Ready after P04 |
-| **P08** | Transport WAN-emulated loss/jitter/reconnect, multi-host reliability & capacity verification | `#75`, `#76`, `#77`, `#44`, `#48`, `#49`, `#50` | Ready after P07 |
-| **P09** | Single-use capability consolidation, atomic prekey/offer consumption & rollback semantics | `#76`, `#72`, `#37` | Ready after P04 |
-| **P10** | Isolated zk-STARK research (Stwo/Plonky3/Winterfell/RISC Zero) vs capabilities/Merkle | `#81`, `#50`, `#51` | Ready after P09 |
-| **P11** | Private contact-discovery alternatives (PIR/PSI/OPRF/local) vs FHE | `#72`, `#81` | Ready after P04 |
-| **P12** | Verifiable FHE research (maliciously secure vFHE vs simpler discovery/compute) | `#81`, `#72` | Ready after P11 |
-| **P13** | Program obfuscation, one-time programs & distributed-trust research | `#72`, `#76`, `#81` | Ready after P09 |
-| **P14** | Release engineering, reproducible manifests, PQ update verification & independent audit dossier | `#82`, `#51`, `#52`, `#53` | Final integration package |
+| **P00** | Repository & GitHub reconciliation | `#82`, `#53` | **Integrated** (`PR #126`, `2aed3d5`, CI `48080421703`) |
+| **P01** | Complete Python retirement + archival tag `archive/v1-python-baseline` + Python-free CI | `#82`, `#52`, `#53` | **Integrated** (`PR #127`, `dcf9522`, CI `48085919598`, 0 tracked `.py`) |
+| **P02** | Native architecture & dependency simplification (`codec.hpp`, `hmac_sha256/384`, `serve_loopback_rpc`, retired legacy `files.cpp`) | `#82`, `#78`, `#76`, `#72` | **Integrated** (`PR #128`, `edb816e`, CI `48089222674`) |
+| **P03** | Direct-session Gate D owner dossier (`GATE_D_OWNER_DOSSIER.md`), symbolic `.pv`/`.spthy` models, cost CSV | `#73`, `#45`, `#46` | **Integrated** (`PR #129`, `0bd05ec`, CI `48091829528`) |
+| **P04** | FIPS 205 `SLH-DSA-SHAKE-192s` offline recovery (`SLRA1`/`SLRR1`), anti-confusable handles, safety numbers, witness diversity | `#72`, `#38`, `#39` | **Integrated** (`PR #130`, `398a382`, CI `48095869526`) |
+| **P05** | Approved direct-session implementation & verification | `#73`, `#45`, `#46` | **EXPLICITLY BLOCKED** on owner Gate D selection (`D1`/`D2a`/`D2b`/`D3`), ProVerif/Tamarin execution & independent cryptographic review |
+| **P06** | PQ MLS Gate G malicious-DS adversarial hardening, `purge_inactive_group`, 2..500-leaf scale CSV & interop audit | `#74`, `#43` | **Integrated** (`PR #131`, `676a524`, CI `48101129175`; Gate G remains OPEN) |
+| **P07** | Cross-platform native completion (`fs_atomic.hpp` POSIX/Win32, `sealed-recovery` in CLI/Mobile C ABI, SwiftPM smoke) | `#78`, `#79`, `#40`, `#42`, `#52` | **Integrated** (`PR #132`, `d1b91c0`, CI `48107852149`) |
+| **P08** | Pure-PQ HTTP/2 & HTTP/3 controlled WAN-emulation & fault-injection harness (RTT, UDP loss, TCP RST, malformed floods) | `#75`, `#76`, `#77`, `#44`, `#48`, `#49`, `#50` | **Integrated** (`PR #133`, `21e39ae`, CI `48115639399`) |
+| **P09** | Single-use capability consolidation (`SINGLE_USE_CAPABILITIES.md`, 8-way race test, rollback boundary) | `#76`, `#72`, `#37` | **Integrated** (`PR #134`, `abdff07`, CI `48123496464`) |
+| **P10** | Isolated zk-STARK research (`ZK_STARK_RESEARCH.md`, `-DSEALED_RESEARCH_STARK=OFF`, baseline CSV) | `#81`, `#50`, `#51` | **Integrated** (`PR #135`, `d218b20`; research-only, not adopted) |
+| **P11** | Private contact-discovery alternatives (`PRIVATE_CONTACT_DISCOVERY.md`, `-DSEALED_RESEARCH_DISCOVERY=OFF`, PIR CSV) | `#72`, `#81` | **Integrated** (`PR #136`, `db88c8a`; local QR/invite remains default) |
+| **P12** | Verifiable FHE research (`VERIFIABLE_FHE_RESEARCH.md`, Viand/Knabenhans/Hithnawi CCA1/reaction analysis) | `#81`, `#72` | **Integrated** (`PR #136`, `db88c8a`; rejected for normal messaging) |
+| **P13** | Program obfuscation, one-time programs & distributed-trust research (`OBFUSCATION_OTP_RESEARCH.md`) | `#72`, `#76`, `#81` | **Integrated in P13–P14** (obfuscation explicitly rejected for key protection) |
+| **P14** | PQ TUF-style release update verifier (`sealed-update-manifest`, `SLH-DSA-SHAKE-192s` + `ML-DSA-65`), SBOM refresh, full traceability sync | `#82`, `#51`, `#52`, `#53` | **Integrated in P13–P14** (external review, release keys & owner sign-off remain open) |
