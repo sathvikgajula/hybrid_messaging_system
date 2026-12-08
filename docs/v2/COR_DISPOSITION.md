@@ -1,22 +1,22 @@
 # Historical COR disposition (accountable status)
 
-Reviewed 2026-12-07 against main. V2 successors do **not** auto-close COR issues. Disposition codes: **Open** (acceptance unmet), **Partial** (V1 and/or V2 evidence exists; gaps remain), **Blocked** (external/review dependency), **Supersede-propose** (architecture changes acceptance; needs owner approval before closing).
+Reviewed against verified `main` (PRs #105–#125). V2 successors do **not** auto-close COR issues. Disposition codes: **Open** (acceptance unmet), **Partial** (V1 and/or V2 evidence exists; gaps remain), **Blocked** (external/review dependency), **Supersede-propose** (architecture changes acceptance; needs owner approval before closing).
 
 | Issue | Title theme | Disposition | Evidence / gap |
 |---|---|---|---|
-| #37 | Delivery / replay / ACK | Partial | V1 durable paths; V2 SQLCipher vault handoff + transactional SQLite WAL mailbox with ML-DSA receipts & final-budget exact retry (PR #107). Full messaging session lifecycle pending Gates D/G. |
-| #38 | Identity rotation | Partial | V1 rotation tests; V2 encrypted SQLCipher schema v4 ML-DSA root/device credentials, expiring `SLNK2` offers, device rotation & revocation (PR #111). Operational directory sync open (#72). |
-| #39 | RSA migration | Supersede-propose | V2 SLWK v2 `backup.wrap` + crash-recoverable 3-phase offline history import with atomic fresh-trust reset (PR #106); no ratchet export. Needs owner supersession before close. |
-| #40 | CLI clients | Partial | V2 shared core + interactive Qt 6 desktop + CLI parity (PRs #106/#111). Cross-client messaging soak blocked on Gates D/G. |
-| #42 | Encrypted storage | Partial | V2 SQLCipher vault + SLWK v2 Argon2id wrap (PR #106) + encrypted streaming partials (PR #110) + SwiftPM/JNI mobile ABI (PR #111). Physical mobile hardware restore/battery open. |
-| #43 | Groups | Blocked | Gate G / OpenMLS draft-08 research trial only (#74). |
-| #44 | Attachments / 4 GiB | Partial | `sealed-streaming-files` Tink `AES256_GCM_HKDF_1MB` + striped 3-of-5 RS + genuine 4 GiB local soak via pipe-isolated `tink-cc` v2.4.0 (PR #110); CI Tink pin & live relay soak open (#77). |
-| #45 | Forward secrecy | Blocked | Gate D (#73). |
-| #46 | PCS | Blocked | Gate D (#73). |
-| #47 | PQ media | Partial | Hardened SFrame research harness (PR #112); `cisco/sframe` pin & PQ call keys blocked on Gates D/G (#80). |
-| #48 | Hybrid TLS | Partial | Pure-PQ TLS + multi-stream TCP H2 (`nghttp2`) + multi-stream UDP H3 (`nghttp3` + OpenSSL QUIC with address validation, PRs #105/#108); WAN soak/interop open (#75). |
-| #49 | E2E benchmarks | Partial | Native system benchmark CSV (`v2-14-system-macos-arm64.csv`) + 4 GiB soak recorded; WAN/messaging E2E soak open. |
-| #50 | Capacity | Partial | SQLite WAL mailbox quotas/concurrency + Vault 1k/10k + 4 GiB RSS; multi-tenant WAN capacity matrix open. |
-| #51 | Review / fuzzing | Partial | Framing + network wire libFuzzer + ASan/UBSan + crash/concurrency suites; external independent security review open. |
-| #52 | Packaging | Partial | Dependency-derived CycloneDX 1.5 SBOM (`generate_sbom.py`) + SwiftPM/JNI mobile bridges; signed cross-platform installers & PQ update chain open. |
-| #53 | Release readiness | Open | Mandatory Gates D/G, permissionless admission, independent review, and owner approval remain unmet. |
+| #37 | Delivery / replay / ACK | Partial | V1 durable paths; V2 SQLCipher vault handoff + transactional SQLite WAL mailbox schema v2 + ML-DSA receipts + final-budget exact retry + standalone loopback daemons (PRs #107/#117/#118). Full messaging session lifecycle pending Gates D/G. |
+| #38 | Identity rotation | Partial | V1 rotation tests; V2 encrypted SQLCipher schema v6 ML-DSA root/device credentials, PoP `SLRQ1` → root-signed `SLCR1` linking, two-step `SLRT1` → `SLCR1` rotation, root-signed `SLRV1` revocations, CLI + Qt Desktop controls (PRs #114/#121). Operational WAN directory sync open (#72). |
+| #39 | RSA migration | Supersede-propose | V2 SLWK v2 `backup.wrap` + crash-recoverable 3-phase offline history import with atomic fresh-trust reset (PR #106); no ratchet export. Needs owner supersession approval before close. |
+| #40 | CLI clients | Partial | V2 shared `sealed-client` core + CLI + Qt 6 Desktop full parity (PR #121) + SwiftPM/SwiftUI & Android Gradle/JNI/Compose mobile apps (PR #122). Cross-client messaging soak blocked on Gates D/G. |
+| #42 | Encrypted storage | Partial | V2 SQLCipher vault + SLWK v2 Argon2id wrap (PR #106) + encrypted-only streaming `.part` & HMAC checkpoints (PR #116) + SwiftPM/Android mobile apps (PR #122). Physical Secure Enclave / StrongBox & Android APK build open. |
+| #43 | Groups | Blocked | Gate G: durable isolated OpenMLS `0x0021` adapter + non-circular `ML-KEM-768` / 3-of-5 RS bulk transport (PR #120); IETF finalization, 2nd-impl interop, authenticated ordering & independent review remain open (#74). |
+| #44 | Attachments / 4 GiB | Partial | `sealed-streaming-files` Tink `AES256_GCM_HKDF_1MB` + striped 3-of-5 RS + TOCTOU-free `tink-cc` v2.4.0 helper (cached in Ubuntu CI) + genuine 4 GiB local soak + **5-node multi-process pure-PQ H2 4 GiB network soak** with `SIGKILL` & 2-node kill recovery (PRs #116/#118). WAN soak open (#77). |
+| #45 | Forward secrecy | Blocked | Gate D (`DIRECT_GATE.md` P1–P8 reconciliation & owner options D1/D2a/D2b/D3, PR #119); awaiting owner scope decision & independent review (#73). |
+| #46 | PCS | Blocked | Gate D (`DIRECT_GATE.md`, PR #119); awaiting owner scope decision & independent review (#73). |
+| #47 | PQ media | Partial / Blocked | RFC 9605 `0x0005` SFrame + bidirectional `cisco/sframe` (`6a37f061`) interop & `MLSContext` + multi-process loopback UDP key-less SFU relay & 2/6/25/50 fan-out CSV (PR #123). Real codecs/WebRTC/RTP-over-QUIC, WAN calls & PQ call keys blocked on Gates D/G (#80). |
+| #48 | Hybrid TLS | Partial | Pure-PQ TLS 1.3 + persistent multi-stream TCP H2 (`nghttp2`) + UDP H3 (`nghttp3` + OpenSSL QUIC with address validation) + standalone loopback daemons (PRs #105/#108/#117); WAN soak & public activation open (#75). |
+| #49 | E2E benchmarks | Partial | Complete native CSV suite (`v2-01` through `v2-14`, including 5-node 4 GiB network soak, mailbox 50k WAL scaling, 50-participant SFU fan-out, and 3-hop pure-PQ privacy routing); WAN & live messaging E2E soak open. |
+| #50 | Capacity | Partial | SQLite WAL schema v2 @ 50k objects (10.14 MiB RSS, 2,442.4 ops/s @ 8 procs, PR #118) + 5-node 4 GiB soak (9.78 MiB max daemon RSS) + privacy-routing overhead CSV (PR #124); multi-tenant WAN capacity & permissionless PQ-RLN admission open. |
+| #51 | Review / fuzzing | Partial | Dual 50k libFuzzer (`sealed-framing-fuzz` + 5-decoder `sealed-network-fuzz`), 23/23 Debug ASan/UBSan CTest, 3-of-4 Byzantine witness/directory equivocation tests, external review dossier (`RELEASE_GATE.md`); external independent security review open. |
+| #52 | Packaging | Partial | `cmake --install` rules, `packaging-install-audit` CTest (zero Python/Rust/research linkage, SHA-256 manifest, clean uninstall), Python-free product build (21/21 CTest), CycloneDX 1.5 SBOM (259 components, zero copyleft), explicit CI platform matrix, SwiftPM/Android Gradle projects; signed installers, Android SDK build & PQ update chain open. |
+| #53 | Release readiness | Open | Mandatory Gates D/G, permissionless admission, physical mobile hardware verification, independent external review, and owner release approval remain unmet. |
