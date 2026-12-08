@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -91,6 +92,12 @@ int main(int argc, char** argv) {
 
   auto again = alice.put(put_get, object, wire);
   expect(again.wire_digest == receipt.wire_digest && alice.visibility().retries == 1, "exact retry");
+  // Further exact retries must succeed even though only 2 put slots remain after first acceptance.
+  alice.put(put_get, object, wire);
+  alice.put(put_get, object, wire);
+  expect(alice.visibility().retries == 3, "retries do not burn put budget");
+  expect(std::any_of(receipt.auth_tag.begin(), receipt.auth_tag.end(), [](auto b) { return b != 0; }),
+         "authenticated receipt tag");
 
   bool cross = false;
   try {
@@ -196,6 +203,56 @@ int main(int argc, char** argv) {
       oversized = true;
     }
     expect(oversized && !fs::exists(root / "bob" / "objects" / object_hex(oid)), "oversized rejected");
+  }
+
+  // Capability store filenames are commitments, not bearer tokens.
+  {
+    auto oid = object_id(11);
+    auto cap = bob.issue(as_resource(oid), static_cast<std::uint8_t>(Scope::put), 50, 100, 1, 0);
+    static constexpr char alphabet[] = "0123456789abcdef";
+    auto to_hex = [](const auto& bytes) {
+      std::string out;
+      for (auto b : bytes) {
+        out.push_back(alphabet[b >> 4]);
+        out.push_back(alphabet[b & 15]);
+      }
+      return out;
+    };
+    const auto commit_name = to_hex(sealed::crypto::sha256(cap.token)) + ".cap";
+    const auto bearer_name = to_hex(cap.token) + ".cap";
+    expect(fs::exists(root / "bob" / "caps" / commit_name), "cap filename is commitment");
+    expect(!fs::exists(root / "bob" / "caps" / bearer_name) || commit_name == bearer_name,
+           "cap filename is not bearer token");
+    expect(commit_name != bearer_name, "commitment differs from bearer");
+  }
+
+  // Expired capability GC.
+  {
+    auto oid = object_id(12);
+    bob.set_clock(5000);
+    auto cap = bob.issue(as_resource(oid), static_cast<std::uint8_t>(Scope::put), 5, 100, 1, 0);
+    bob.set_clock(5010);
+    expect(bob.gc_expired() >= 1, "gc expired capabilities");
+    bool gone = false;
+    try {
+      bob.put(cap, oid, framed(12));
+    } catch (const Denied&) {
+      gone = true;
+    }
+    expect(gone, "gc'd capability denied");
+  }
+
+  // Unpublished object (no receipt) is reclaimed on reopen.
+  {
+    auto oid = object_id(13);
+    auto path = root / "bob" / "objects" / object_hex(oid);
+    {
+      std::ofstream out(path, std::ios::binary);
+      out << "orphan";
+    }
+    expect(fs::exists(path), "plant orphan object");
+    auto reopened = Node::reopen(root / "bob", bob_id, limits);
+    expect(!fs::exists(path), "orphan object reclaimed");
   }
 
   std::cout << "mailbox-harness-ok\n";

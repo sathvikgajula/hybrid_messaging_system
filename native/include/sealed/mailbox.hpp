@@ -35,6 +35,7 @@ struct Limits {
   std::uint64_t max_object_bytes = 1024 * 1024;
   std::uint64_t max_store_bytes = 16 * 1024 * 1024;
   std::uint32_t max_objects = 1024;
+  std::uint32_t max_capabilities = 4096;
 };
 
 struct Capability {
@@ -55,6 +56,7 @@ struct Receipt {
   Digest wire_digest{};
   std::uint64_t size = 0;
   std::uint64_t accepted_at = 0;
+  Digest auth_tag{};  // HMAC-SHA256 under node-local receipt key
 };
 
 struct OperatorView {
@@ -65,6 +67,7 @@ struct OperatorView {
   std::uint32_t gets_served = 0;
   std::uint32_t rejects = 0;
   std::uint32_t retries = 0;
+  std::uint32_t gc_removed = 0;
 };
 
 class Denied : public std::runtime_error {
@@ -91,6 +94,8 @@ public:
   Bytes get(const Capability& cap, const ObjectId& object);
   void remove(const Capability& cap, const ObjectId& object);
   std::optional<Receipt> receipt(const Capability& cap, const ObjectId& object);
+  // Drop expired capability records; returns how many were removed.
+  std::uint32_t gc_expired();
   OperatorView visibility() const;
 
 private:
