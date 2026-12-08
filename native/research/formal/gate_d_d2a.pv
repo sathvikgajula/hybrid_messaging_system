@@ -1,0 +1,107 @@
+(* Sealed V2.1 P03 — Candidate D2a ProVerif Symbolic Model (RESEARCH ARTIFACT ONLY)
+ *
+ * Candidate D2a: Implicit-Auth Pure-PQ KEM-Only AKE (SLCR1-certified long-term ML-KEM-768
+ * identity keys + SPK/OPK) + 1-RTT Responder-to-Initiator KEM Key Confirmation.
+ *
+ * Notice the trade-off vs D2b:
+ * - No ML-DSA-65 signature over the peer ID in the handshake transcript -> achieves
+ *   offline handshake deniability (Bob can simulate the entire transcript using only
+ *   Alice's public ikA_pk and his own secrets).
+ * - Initiator mutual authentication completes only after Bob encapsulates to Alice's
+ *   long-term ikA_pk and Alice proves decapsulation via symmetric MAC (1-RTT, not 0-RTT).
+ *
+ * Requires execution with ProVerif >= 2.05 during independent review.
+ *)
+
+free c : channel.
+
+type sk_kem.
+type pk_kem.
+type kem_ct.
+type key.
+type tag.
+type dev_id.
+
+fun pk_of_kem(sk_kem) : pk_kem.
+fun kem_encap_ct(pk_kem, bitstring) : kem_ct.
+fun kem_encap_ss(pk_kem, bitstring) : key.
+reduc forall sk:sk_kem, r:bitstring;
+  kem_decap(kem_encap_ct(pk_of_kem(sk), r), sk) = kem_encap_ss(pk_of_kem(sk), r).
+
+fun hkdf(bitstring, bitstring) : key.
+fun hmac(key, bitstring) : tag.
+fun aead_enc(key, bitstring, bitstring) : bitstring.
+reduc forall k:key, ad:bitstring, pt:bitstring;
+  aead_dec(k, ad, aead_enc(k, ad, pt)) = pt.
+
+const INFO_PROVISIONAL : bitstring.
+const INFO_CONFIRMED   : bitstring.
+const INFO_KC_B        : bitstring.
+const INFO_KC_A        : bitstring.
+const INFO_DM          : bitstring.
+
+event AliceStart(dev_id, dev_id, key).
+event BobChallenge(dev_id, dev_id, key).
+event AliceAuthConfirmed(dev_id, dev_id, key).
+event BobAuthConfirmed(dev_id, dev_id, key).
+
+free dm_secret : bitstring [private].
+
+query attacker(dm_secret).
+query a:dev_id, b:dev_id, rk:key;
+  inj-event(BobAuthConfirmed(a, b, rk)) ==> inj-event(AliceAuthConfirmed(a, b, rk)).
+
+(* Initiator (Alice): encapsulates to Bob's certified IK + SPK + OPK (no signature!) *)
+let Alice(idA:dev_id, ikA:sk_kem, idB:dev_id, ikB_pk:pk_kem, spkB_pk:pk_kem, opkB_pk:pk_kem) =
+  new r1:bitstring; new r2:bitstring; new r3:bitstring;
+  new ekA:sk_kem;
+  let ct_ik  = kem_encap_ct(ikB_pk, r1) in
+  let ss_ik  = kem_encap_ss(ikB_pk, r1) in
+  let ct_spk = kem_encap_ct(spkB_pk, r2) in
+  let ss_spk = kem_encap_ss(spkB_pk, r2) in
+  let ct_opk = kem_encap_ct(opkB_pk, r3) in
+  let ss_opk = kem_encap_ss(opkB_pk, r3) in
+  let tr1 = (idA, idB, pk_of_kem(ikA), ikB_pk, spkB_pk, opkB_pk, ct_ik, ct_spk, ct_opk, pk_of_kem(ekA)) in
+  let rk_prov = hkdf((ss_ik, ss_spk, ss_opk), (INFO_PROVISIONAL, tr1)) in
+  event AliceStart(idA, idB, rk_prov);
+  out(c, (idA, ct_ik, ct_spk, ct_opk, pk_of_kem(ekA)));
+
+  (* Receive Bob's encapsulation to Alice's long-term ikA_pk + ephemeral ekA_pk *)
+  in(c, (ct_a_ik:kem_ct, ct_a_ek:kem_ct, mac_b:tag));
+  let ss_a_ik = kem_decap(ct_a_ik, ikA) in
+  let ss_a_ek = kem_decap(ct_a_ek, ekA) in
+  let rk_conf = hkdf((rk_prov, ss_a_ik, ss_a_ek), (INFO_CONFIRMED, tr1, ct_a_ik, ct_a_ek)) in
+  if mac_b = hmac(rk_conf, (INFO_KC_B, tr1)) then
+  event AliceAuthConfirmed(idA, idB, rk_conf);
+  let mac_a = hmac(rk_conf, (INFO_KC_A, tr1)) in
+  out(c, (mac_a, aead_enc(hkdf((rk_conf, INFO_DM), tr1), (idA, idB), dm_secret))).
+
+(* Responder (Bob): decapsulates, then challenges Alice via her long-term ikA_pk *)
+let Bob(idB:dev_id, ikB:sk_kem, spkB:sk_kem, opkB:sk_kem, idA:dev_id, ikA_pk:pk_kem) =
+  in(c, (=idA, ct_ik:kem_ct, ct_spk:kem_ct, ct_opk:kem_ct, ekA_pk:pk_kem));
+  let ss_ik  = kem_decap(ct_ik, ikB) in
+  let ss_spk = kem_decap(ct_spk, spkB) in
+  let ss_opk = kem_decap(ct_opk, opkB) in
+  let tr1 = (idA, idB, ikA_pk, pk_of_kem(ikB), pk_of_kem(spkB), pk_of_kem(opkB), ct_ik, ct_spk, ct_opk, ekA_pk) in
+  let rk_prov = hkdf((ss_ik, ss_spk, ss_opk), (INFO_PROVISIONAL, tr1)) in
+  new r4:bitstring; new r5:bitstring;
+  let ct_a_ik = kem_encap_ct(ikA_pk, r4) in
+  let ss_a_ik = kem_encap_ss(ikA_pk, r4) in
+  let ct_a_ek = kem_encap_ct(ekA_pk, r5) in
+  let ss_a_ek = kem_encap_ss(ekA_pk, r5) in
+  let rk_conf = hkdf((rk_prov, ss_a_ik, ss_a_ek), (INFO_CONFIRMED, tr1, ct_a_ik, ct_a_ek)) in
+  let mac_b = hmac(rk_conf, (INFO_KC_B, tr1)) in
+  event BobChallenge(idA, idB, rk_conf);
+  out(c, (ct_a_ik, ct_a_ek, mac_b));
+
+  in(c, (mac_a:tag, ct_dm:bitstring));
+  if mac_a = hmac(rk_conf, (INFO_KC_A, tr1)) then
+  let pt = aead_dec(hkdf((rk_conf, INFO_DM), tr1), (idA, idB), ct_dm) in
+  event BobAuthConfirmed(idA, idB, rk_conf).
+
+process
+  new idA:dev_id; new idB:dev_id;
+  new ikA:sk_kem; new ikB:sk_kem; new spkB:sk_kem; new opkB:sk_kem;
+  out(c, (idA, pk_of_kem(ikA), idB, pk_of_kem(ikB), pk_of_kem(spkB), pk_of_kem(opkB)));
+  (Alice(idA, ikA, idB, pk_of_kem(ikB), pk_of_kem(spkB), pk_of_kem(opkB)) |
+   Bob(idB, ikB, spkB, opkB, idA, pk_of_kem(ikA)))

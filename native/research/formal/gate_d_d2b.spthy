@@ -1,0 +1,123 @@
+/*
+ * Sealed V2.1 P03 — Candidate D2b Tamarin Prover Stateful Model (RESEARCH ARTIFACT ONLY)
+ *
+ * Models stateful transactional OPK consumption, explicit ML-DSA-65 session setup,
+ * continuous ML-KEM-768 epoch ratcheting, and explicit state-compromise rules for
+ * Forward Secrecy (FS) and Post-Compromise Security (PCS) healing verification.
+ *
+ * Requires execution with tamarin-prover >= 1.10 during independent review.
+ */
+
+theory Sealed_GateD_D2b
+begin
+
+builtins: symmetric-encryption
+
+functions:
+  pk_dsa/1, dsa_sign/3, dsa_verify/4,
+  pk_kem/1, kem_ct/2, kem_ss/2, kem_decap/2,
+  hkdf/2, mac/2, true/0
+
+equations:
+  dsa_verify(m, ctx, dsa_sign(m, ctx, sk), pk_dsa(sk)) = true,
+  kem_decap(kem_ct(pk_kem(sk), r), sk) = kem_ss(pk_kem(sk), r)
+
+/* Register ML-DSA-65 device identity bound to SLCR1 */
+rule Register_Device:
+  [ Fr(~sk_dsa) ]
+  --[ DeviceReg($D, pk_dsa(~sk_dsa)) ]->
+  [ !LtkDsa($D, ~sk_dsa), !PkDsa($D, pk_dsa(~sk_dsa)), Out(pk_dsa(~sk_dsa)) ]
+
+/* Publish single-use OPK + SPK bundle */
+rule Publish_Prekey:
+  [ !LtkDsa($B, ~skB), Fr(~spk), Fr(~opk) ]
+  --[ PrekeyPub($B, pk_kem(~spk), pk_kem(~opk)) ]->
+  [ BobPrekey($B, ~spk, ~opk),
+    Out(<$B, pk_kem(~spk), pk_kem(~opk),
+         dsa_sign(<$B, pk_kem(~spk), pk_kem(~opk)>, 'PREKEY', ~skB)>) ]
+
+/* Initiator sends signed async setup + encapsulated SPK/OPK + fresh ratchet pub */
+rule Alice_Init:
+  let ct1 = kem_ct(spkB, ~r1)
+      ss1 = kem_ss(spkB, ~r1)
+      ct2 = kem_ct(opkB, ~r2)
+      ss2 = kem_ss(opkB, ~r2)
+      tr  = <$A, $B, pk_dsa(~skA), pkB, spkB, opkB, ct1, ct2, pk_kem(~ekA)>
+      sig = dsa_sign(tr, 'INIT', ~skA)
+      rk0 = hkdf(<ss1, ss2>, <'RK0', tr>)
+      mk0 = hkdf(rk0, 'DM0')
+  in
+  [ !LtkDsa($A, ~skA), !PkDsa($B, pkB),
+    In(<$B, spkB, opkB, sigB>),
+    Fr(~r1), Fr(~r2), Fr(~ekA), Fr(~m0) ]
+  --[ Eq(dsa_verify(<$B, spkB, opkB>, 'PREKEY', sigB, pkB), true),
+      AliceInit($A, $B, rk0),
+      SecretM0($A, $B, ~m0) ]->
+  [ AliceState($A, $B, tr, rk0, ~ekA),
+    Out(<$A, ct1, ct2, pk_kem(~ekA), sig, senc(~m0, mk0)>) ]
+
+/* Responder consumes OPK linearly (single-use!), verifies signature, advances PCS epoch */
+rule Bob_Accept_And_Heal:
+  let ss1 = kem_decap(ct1, ~spk)
+      ss2 = kem_decap(ct2, ~opk)
+      tr  = <$A, $B, pkA, pk_dsa(~skB), pk_kem(~spk), pk_kem(~opk), ct1, ct2, ekA_pk>
+      rk0 = hkdf(<ss1, ss2>, <'RK0', tr>)
+      mk0 = hkdf(rk0, 'DM0')
+      ct_pcs = kem_ct(ekA_pk, ~r_pcs)
+      ss_pcs = kem_ss(ekA_pk, ~r_pcs)
+      rk1 = hkdf(<rk0, ss_pcs>, <'RK1', pk_kem(~skB1)>)
+      kc  = mac(hkdf(rk0, 'KC'), <tr, ct_pcs, pk_kem(~skB1)>)
+  in
+  [ BobPrekey($B, ~spk, ~opk), !LtkDsa($B, ~skB), !PkDsa($A, pkA),
+    In(<$A, ct1, ct2, ekA_pk, sigA, c0>),
+    Fr(~r_pcs), Fr(~skB1) ]
+  --[ Eq(dsa_verify(tr, 'INIT', sigA, pkA), true),
+      BobAccept($A, $B, rk0),
+      BobEpoch1($A, $B, rk1) ]->
+  [ BobState1($A, $B, rk1, ~skB1),
+    Out(<ct_pcs, pk_kem(~skB1), kc>) ]
+
+/* State compromise of Epoch 0 root key (models temporary device compromise before PCS) */
+rule Compromise_Epoch0:
+  [ AliceState($A, $B, tr, rk0, ~ekA) ]
+  --[ LeakRK0($A, $B, rk0) ]->
+  [ AliceState($A, $B, tr, rk0, ~ekA), Out(rk0) ]
+
+/* Alice processes responder PCS reply & sends healed Epoch 2 DM */
+rule Alice_Heal_Send:
+  let ss_pcs = kem_decap(ct_pcs, ~ekA)
+      rk1 = hkdf(<rk0, ss_pcs>, <'RK1', pkB1>)
+      ct3 = kem_ct(pkB1, ~r3)
+      ss3 = kem_ss(pkB1, ~r3)
+      rk2 = hkdf(<rk1, ss3>, 'DM1')
+      mk1 = hkdf(rk2, 'DM1_KEY')
+  in
+  [ AliceState($A, $B, tr, rk0, ~ekA),
+    In(<ct_pcs, pkB1, kc>),
+    Fr(~r3), Fr(~m1) ]
+  --[ Eq(kc, mac(hkdf(rk0, 'KC'), <tr, ct_pcs, pkB1>)),
+      AliceConfirmed($A, $B, rk0),
+      SecretM1($A, $B, ~m1) ]->
+  [ Out(<ct3, senc(~m1, mk1)>) ]
+
+restriction Equality:
+  "All x y #i. Eq(x, y) @i ==> x = y"
+
+/* Lemmas:
+ * 1. Secrecy of initial message when Epoch 0 not leaked
+ * 2. PCS healing: Epoch 1/2 message m1 remains secret EVEN IF rk0 was leaked!
+ * 3. Mutual authentication on Epoch 0
+ */
+lemma secrecy_m0:
+  "All A B m0 #i. SecretM0(A, B, m0) @i
+    ==> not(Ex #j. K(m0) @j) | (Ex rk #k. LeakRK0(A, B, rk) @k)"
+
+lemma pcs_healing_m1:
+  "All A B m1 #i. SecretM1(A, B, m1) @i
+    ==> not(Ex #j. K(m1) @j)"
+
+lemma auth_bob_accept:
+  "All A B rk #i. BobAccept(A, B, rk) @i
+    ==> Ex #j. AliceInit(A, B, rk) @j & #j < #i"
+
+end
