@@ -83,6 +83,10 @@ int sealed_mls_unprotect_app(const std::uint8_t* in_state_ptr, std::size_t in_st
                              SealedMlsBuf* out_state, SealedMlsBuf* out_pt,
                              SealedMlsBuf* out_sender_cred);
 
+int sealed_mls_purge_inactive_group(const std::uint8_t* in_state_ptr, std::size_t in_state_len,
+                                    const std::uint8_t* gid_ptr, std::size_t gid_len,
+                                    SealedMlsBuf* out_state);
+
 int sealed_mls_group_info(const std::uint8_t* in_state_ptr, std::size_t in_state_len,
                           const std::uint8_t* gid_ptr, std::size_t gid_len,
                           std::uint64_t* out_epoch, SealedMlsBuf* out_epoch_auth,
@@ -485,6 +489,7 @@ std::pair<Bytes, GroupSnapshotInfo> DurableMlsDevice::join_welcome(View welcome_
 
 InboundCommitInfo DurableMlsDevice::process_commit(View group_id, View commit_wire,
                                                    const MlsPolicyContext& policy) {
+  need(!forked_, "group forked: commit processing withheld until authorized recovery");
   OwnedBuf next_st, eauth, sender_cred, members_blob;
   std::uint64_t epoch = 0;
   std::uint8_t active = 0;
@@ -598,6 +603,15 @@ bool DurableMlsDevice::check_and_mark_fork(View group_id, std::uint64_t expected
   return diverged;
 }
 
+void DurableMlsDevice::purge_inactive_group(View group_id) {
+  OwnedBuf next_st;
+  need(sealed_mls_purge_inactive_group(rust_state_.data(), rust_state_.size(), group_id.data(),
+                                       group_id.size(), &next_st.b) == 0,
+       "sealed_mls_purge_inactive_group failed");
+  rust_state_ = next_st.to_bytes();
+  persist_atomic();
+}
+
 std::pair<Bytes, GroupSnapshotInfo> DurableMlsDevice::recover_from_fork(
     View admin_welcome_wire, const MlsPolicyContext& policy) {
   return join_welcome(admin_welcome_wire, policy);
@@ -687,11 +701,7 @@ Bytes open_bulk_group_artifact(const BulkRecipientEnvelope& envelope,
   const auto ss = recipient_kem_key.decapsulate(envelope.kem_ciphertext);
   const auto aad = bulk_aad(group_id, target_epoch, kind, envelope.device_id);
 
-  // Extract object_id? Wait: HKDF salt needs object_id! Let's bind object_id in the envelope
-  // or derive with empty salt + aad! Let's check: wait — in seal_bulk_group_artifact we passed
-  // salt=oid, so we should either pass oid as salt in both or put oid in BulkRecipientEnvelope!
-  // Let's keep salt = group_id (known to both!) so envelope stays minimal AND bound!
-  // (Fixing seal_bulk_group_artifact to use salt = group_id as well.)
+  // HKDF salt binds group_id (known to sender and recipient) while info binds the full AAD.
   const auto wrap_key = crypto::hkdf_sha384(ss.view(), group_id, aad, 32);
   const std::size_t ct_len = envelope.ciphertext_and_tag.size() - 16;
   const View ct{envelope.ciphertext_and_tag.data(), ct_len};

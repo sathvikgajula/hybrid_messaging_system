@@ -851,6 +851,25 @@ pub unsafe extern "C" fn sealed_mls_unprotect_app(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn sealed_mls_purge_inactive_group(
+    in_state_ptr: *const u8,
+    in_state_len: usize,
+    gid_ptr: *const u8,
+    gid_len: usize,
+    out_state: *mut SealedMlsBuf,
+) -> i32 {
+    ffi_guard(|| {
+        let snap = DeviceSnapshot::decode(in_slice(in_state_ptr, in_state_len)?)?;
+        let mut grp = load_group(&snap, in_slice(gid_ptr, gid_len)?)?;
+        require(!grp.is_active(), "cannot purge an active group")?;
+        grp.delete(snap.provider.storage())
+            .stage("delete inactive group")?;
+        write_buf(out_state, snap.encode()?)?;
+        Ok(())
+    })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn sealed_mls_group_info(
     in_state_ptr: *const u8,
     in_state_len: usize,
