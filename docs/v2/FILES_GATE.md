@@ -57,6 +57,34 @@ Measured storage amplification on exact 4 GiB (`4,294,967,296` B):
 - 5 RS shards total: `7,159,152,640` B (**1.666870x**, within 0.012% of theoretical 5/3).
 - Recovered output: `4,294,967,296` B, `sha256_match=true`.
 
+## Genuine 4 GiB multi-process pure-PQ network soak measurements (local loopback)
+
+Host: Apple M1, macOS 15.5 arm64, OpenSSL 3.6.2 Homebrew, `libnghttp2` 1.69.0, Tink C++ v2.4.0 (`TINK_USE_SYSTEM_OPENSSL=ON`).
+Raw CSV: [`native/bench/v2-14-network-4gib-macos-arm64.csv`](../../native/bench/v2-14-network-4gib-macos-arm64.csv).
+
+Launches **5 independent `sealed-mailbox-node` processes** on `127.0.0.1` (`--max-shard-bytes 2147483648`, ML-DSA-65 certs with mandatory SPKI pins), encrypts and 3-of-5 RS-shards a genuine `4,294,967,296`-byte non-sparse input, streams `1 MiB` RPC chunks over persistent pure-PQ HTTP/2 from an independent `uploader` child process (interrupted mid-upload with real **`SIGKILL`**, verified server `shard_head` exact partial offset, verified exact-byte committed shard retry & conflicting-byte refusal, relaunched to resume and collect 5 offline-verifiable ML-DSA-65 `ShardReceipt`s) while simultaneously executing **322** ordinary transactional mailbox `issue`+`put`+`get` cycles on `mailbox-0`, kills **2 of 5 storage daemons** (`mailbox-1`, `mailbox-3`), downloads 3 surviving shards `{0, 2, 4}` from an independent `downloader` child process (interrupted mid-download with real **`SIGKILL`** -> zero plaintext partials -> resumed via HMAC-SHA384 `download.ckpt`), and reconstructs + Tink-decrypts + verifies exact `4,294,967,296`-byte SHA-256 equality.
+
+Command:
+```bash
+/usr/bin/time -l build/pkg5-rel/sealed-network-4gib-soak \
+  --work-dir build/pkg5-rel/soak-net-4gib \
+  --mailbox-bin build/pkg5-rel/sealed-mailbox-node \
+  --tink-helper "$PWD/build/tink-probe/build/tink_stream_probe" \
+  --bytes 4294967296 \
+  --csv native/bench/v2-14-network-4gib-macos-arm64.csv
+```
+
+| Stage (4,294,967,296 B / 4,096.00 MiB non-sparse input) | Bytes transferred | Wall time (s) | Throughput (MiB/s) | Peak RSS (MiB) |
+|---|---:|---:|---:|---:|
+| Generate non-sparse stream + SHA-256 (`78f43ecf...c10b3`) | 4,294,967,296 | 7.19 | 569.73 | 9.62 (parent) |
+| Seal (`tink-cc` v2.4.0) + striped 3-of-5 RS shard (1.666870x) | 7,159,152,640 | 40.43 | 101.31 | 9.62 (parent) |
+| 5-node pure-PQ HTTP/2 upload (1 MiB chunks, `SIGKILL` + resume + 5 ML-DSA receipts + 322 concurrent mailbox RPCs: p50=7.58 ms, p95=23.24 ms, 0 errors) | 7,159,152,640 | 21.12 | 323.28 | 29.56 (uploader) / 9.78 (max daemon) |
+| Kill 2 of 5 daemons + 3-of-5 pure-PQ HTTP/2 download (`SIGKILL` + resume) | 4,295,491,584 | 15.55 | 263.36 | 39.22 (downloader) / 9.78 (max daemon) |
+| Reconstruct from `{0, 2, 4}` + Tink decrypt + full 4 GiB SHA-256 verify | 4,294,967,296 | 28.52 | 143.63 | 9.62 (parent) |
+| **Total end-to-end 4 GiB multi-process network soak (`/usr/bin/time -l`)** | — | **121.88** | — | **41.53 MiB OS max RSS (incl. children); 9.78 MiB max daemon RSS** |
+
+CI continuously executes the exact same multi-process `SIGKILL` upload/download resume + 2-node-loss binary at 4 MiB via CTest `controlled-network-soak-smoke`.
+
 ## Research-only legacy harness isolation
 
 `SEALED_RESEARCH_FILES` (legacy 16 MiB segmented-GCM harness `sealed-files`) now defaults to **`OFF`** in `native/CMakeLists.txt` so product builds exclude it automatically. CI explicitly passes `-DSEALED_RESEARCH_FILES=ON` only in test jobs.
@@ -65,6 +93,6 @@ Measured storage amplification on exact 4 GiB (`4,294,967,296` B):
 
 - Owner approval for CI dependency budget / reproducible packaging of `sealed-tink-stream-helper` (or pinned prebuilt artifact) if upstream Tink binary is required in default CI builds.
 - Evaluation of a maintained SIMD erasure-coding library (e.g. ISA-L / reed-solomon-simd) if higher multi-GB/s throughput is needed beyond the portable GF(2^8) table codec.
-- Live controlled-relay network 4 GiB chunked upload/download resume soak once mailbox shard transport wiring is integrated.
+- WAN packet-loss/reconnect and multi-host public-network soak (requires public-network authorization; loopback multi-process 4 GiB soak is complete above).
 
 Keep [V2-09](https://github.com/sathvikgajula/hybrid_messaging_system/issues/77), [COR-42](https://github.com/sathvikgajula/hybrid_messaging_system/issues/42) and [COR-44](https://github.com/sathvikgajula/hybrid_messaging_system/issues/44) open.
