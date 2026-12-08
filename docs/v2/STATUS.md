@@ -46,7 +46,7 @@ Direct-session feasibility integrated in [PR 88](https://github.com/sathvikgajul
 
 ## Mailbox harness evidence
 
-[V2-08 development harness](MAILBOX_HARNESS.md). First integration [PR 91](https://github.com/sathvikgajula/hybrid_messaging_system/pull/91). Foundation corrections in [PR 93](https://github.com/sathvikgajula/hybrid_messaging_system/pull/93): resource-scoped capabilities, independent put/get/remove/receipt scopes, receipt stores capability commitment (not bearer token), durable capability budgets across reopen, cross-resource and foreign-issuer denial. Power-loss single-transaction metadata and permissionless admission remain open. Keep [V2-08](https://github.com/sathvikgajula/hybrid_messaging_system/issues/76) open.
+[V2-08 development harness](MAILBOX_HARNESS.md). First integration [PR 91](https://github.com/sathvikgajula/hybrid_messaging_system/pull/91); foundation corrections in [PR 93](https://github.com/sathvikgajula/hybrid_messaging_system/pull/93). Further durability corrections: exact retries do not spend admission budget, commitment-named capability files, disk-reloaded budgets, HMAC-authenticated receipts, expired-cap GC, orphan object/receipt reclaim on reopen. Full multi-file power-loss atomicity and permissionless admission remain open. Keep [V2-08](https://github.com/sathvikgajula/hybrid_messaging_system/issues/76) open.
 
 ## Files and shards evidence
 
