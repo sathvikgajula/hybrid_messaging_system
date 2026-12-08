@@ -10,4 +10,18 @@ Target: TLS 1.3 with pure **MLKEM768** key agreement ([draft-ietf-tls-mlkem-11](
 
 **What the CTest verifies.** Memory-BIO and real `127.0.0.1` TCP/UDP socket exchanges negotiate `MLKEM768`, `TLS_AES_256_GCM_SHA384`, peer signature type `NID_ML_DSA_65`, ALPN `h2`/`h3`, verify result `X509_V_OK`, zero issued session tickets, non-resumed session, and matched expected SPKI. Negative cases verify default unpinned client refusal, `acceptable()` rejecting unpinned CA-only peers, wrong-node same-CA rejection on Memory-BIO + TCP H2 + UDP H3 + QUIC, unapproved TLS 1.3 ciphersuites (`TLS_AES_128_GCM_SHA256`, `TLS_CHACHA20_POLY1305_SHA256`), classical/hybrid groups, wrong ALPN, oversized HTTP/3 body refusal, early-data refusal, and trust-anchor rotation. Multi-stream concurrent 4-request batches succeed over both real TCP H2 (`nghttp2`) and real UDP H3 (`nghttp3`).
 
-**Outstanding.** Windows CI builds without nghttp2/nghttp3 (H2/H3 skipped at compile time). Directory-anchored trust rotation beyond SPKI pin + two synthetic CAs, mutual client certificates where needed, connection reuse/privacy trade-offs, WAN loss/interruption/reconnection soak, independent non-OpenSSL peer interop, and public-network authorization remain open. Keep [V2-07](https://github.com/sathvikgajula/hybrid_messaging_system/issues/75) and [COR-48](https://github.com/sathvikgajula/hybrid_messaging_system/issues/48) open until the full acceptance row is met.
+**Controlled WAN-emulation & fault-injection evidence (V2.1 P08, `transport-wan-fault-emulation` CTest).** Using in-process `127.0.0.1` loopback TCP/UDP fault proxies (`native/tests/transport_fault_test.cpp`, raw CSV [`native/bench/v2-07-transport-wan-emulation-macos-arm64.csv`](../../native/bench/v2-07-transport-wan-emulation-macos-arm64.csv), Apple M1 Release, peak RSS `10.66 MiB`):
+
+| Protocol | Scenario | Emulated RTT | UDP Loss / Faults | Handshake (ms) | Req p50 (ms) | Req p95/p99 (ms) |
+|---|---|---:|---:|---:|---:|---:|
+| Pure-PQ HTTP/2 (`h2`) | WAN RTT baseline | 0 ms | 0 | 2.15 | 0.22 | 0.23 |
+| Pure-PQ HTTP/2 (`h2`) | WAN RTT emulated | 50 ms | 0 | 51.43 | 50.31 | 50.35 |
+| Pure-PQ HTTP/2 (`h2`) | WAN RTT emulated | 100 ms | 0 | 101.43 | 100.35 | 100.36 |
+| Pure-PQ HTTP/2 (`h2`) | Mid-stream TCP RST + reconnect | 10 ms | 1 RST | 11.25 | 11.25 | 11.25 |
+| Pure-PQ HTTP/3 (`h3`) | WAN RTT/loss baseline | 0 ms | 0% (0 pkts) | 3.69 | 0.21 | 0.24 |
+| Pure-PQ HTTP/3 (`h3`) | WAN RTT + real UDP loss | 50 ms | 2% (3 pkts) | 216.76 | 55.02 | 158.07 |
+| Pure-PQ HTTP/3 (`h3`) | WAN RTT + real UDP loss | 100 ms | 5% (5 pkts) | 418.99 | 104.76 | 206.42 |
+
+Both live servers also survived worst-case malformed-input floods (48 malformed TCP connections against `http2::Server`, 128 random-length UDP datagrams against `http3::Server`) with bounded RSS (`10.66 MiB`) and immediate subsequent SPKI-pinned client success. **Honesty boundary:** this verifies single-host loopback WAN emulation (real OS sockets + injected delay/loss/RST/malformed input), **not** multi-host internet WAN deployment, NAT traversal, or cross-ISP congestion.
+
+**Outstanding.** Windows CI builds without nghttp2/nghttp3 (H2/H3 skipped at compile time). Directory-anchored trust rotation beyond SPKI pin + two synthetic CAs, mutual client certificates where needed, connection reuse/privacy trade-offs, multi-host public WAN deployment/soak, independent non-OpenSSL peer interop, and public-network authorization remain open. Keep [V2-07](https://github.com/sathvikgajula/hybrid_messaging_system/issues/75) and [COR-48](https://github.com/sathvikgajula/hybrid_messaging_system/issues/48) open until the full acceptance row is met.

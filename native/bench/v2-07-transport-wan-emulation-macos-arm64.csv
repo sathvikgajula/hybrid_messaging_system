@@ -1,0 +1,8 @@
+protocol,scenario,rtt_ms,loss_pct,handshake_ms,p50_ms,p95_ms,p99_ms,faults_injected,peak_rss_mib
+http2,wan_rtt,0,0,2.15,0.22,0.23,0.23,0,6.78
+http2,wan_rtt,50,0,51.43,50.31,50.35,50.35,0,7.47
+http2,wan_rtt,100,0,101.43,100.35,100.36,100.36,0,7.78
+http2,tcp_rst_reconnect,10,0,11.25,11.25,11.25,11.25,1,8.23
+http3,wan_rtt_loss,0,0,3.69,0.21,0.24,0.24,0,8.58
+http3,wan_rtt_loss,50,2,216.76,55.02,158.07,158.07,3,9.55
+http3,wan_rtt_loss,100,5,418.99,104.76,206.42,206.42,5,10.42
