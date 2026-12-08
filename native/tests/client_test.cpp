@@ -255,6 +255,110 @@ int main(int argc, char** argv) {
 
     // Idempotent replay of the same backup returns 0 new rows.
     expect(dest.import_offline_history(backup1, backup_pass) == 0, "idempotent import replay");
+
+    // Encrypted history search finds imported content and ignores non-matching queries.
+    expect(dest.list_history(50).size() == 1, "list_history returns imported row");
+    expect(dest.search_history("secret-history-message-7777", 50).size() == 1, "search_history match");
+    expect(dest.search_history("no-such-phrase", 50).empty(), "search_history miss");
+  }
+
+  // ML-DSA-65 authorized offline device linking, expiry/tamper refusal, rotation, and revocation.
+  {
+    auto alice = sealed::client::Core::open_with_passphrase(alice_root, pass);
+    expect(alice.has_root_authority(), "primary device has root authority");
+    expect(!alice.linked_from_offer(), "primary device not linked from offer");
+    expect(alice.devices().size() == 1 && alice.devices()[0].is_self, "primary device roster");
+
+    const std::int64_t t_issue = 1700000000;
+    const fs::path offer_path = root / "alice-link.offer";
+    const auto offer_id = alice.export_device_link_offer(offer_path, 600, t_issue);
+    expect(fs::exists(offer_path), "offer file written");
+    expect(!fs::exists(alice_root / "links"), "no plaintext links directory inside client root");
+    expect(!fs::exists(alice_root / "keys" / "link.sealed"), "no separate link key file on disk");
+    expect(alice.link_offers().size() == 1 && alice.link_offers()[0].offer_id == offer_id,
+           "offer recorded in encrypted vault");
+
+    // Reject expired offer (t_issue + 601 > t_issue + 600).
+    const std::string linked_pass_s = "linked-device-pass-2026";
+    const sealed::crypto::View linked_pass{
+        reinterpret_cast<const sealed::crypto::Byte*>(linked_pass_s.data()), linked_pass_s.size()};
+    expect(throws_any([&] {
+             (void)sealed::client::Core::create_from_device_link_offer_with_passphrase(
+                 root / "expired-dev", offer_path, linked_pass, "expired", t_issue + 601);
+           }),
+           "expired device-link offer rejected");
+
+    // Reject tampered signature and tampered account_id binding.
+    {
+      std::ifstream in(offer_path, std::ios::binary);
+      std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      auto bad_sig = root / "bad-sig.offer";
+      auto raw_sig = raw;
+      raw_sig.back() ^= 0x01;
+      std::ofstream(bad_sig, std::ios::binary).write(raw_sig.data(), static_cast<std::streamsize>(raw_sig.size()));
+      expect(throws_any([&] {
+               (void)sealed::client::Core::create_from_device_link_offer_with_passphrase(
+                   root / "bad-sig-dev", bad_sig, linked_pass, "bad", t_issue + 10);
+             }),
+             "tampered signature offer rejected");
+
+      auto bad_acct = root / "bad-acct.offer";
+      auto raw_acct = raw;
+      raw_acct[6] ^= 0x01;  // tamper account_id byte
+      std::ofstream(bad_acct, std::ios::binary).write(raw_acct.data(), static_cast<std::streamsize>(raw_acct.size()));
+      expect(throws_any([&] {
+               (void)sealed::client::Core::create_from_device_link_offer_with_passphrase(
+                   root / "bad-acct-dev", bad_acct, linked_pass, "bad", t_issue + 10);
+             }),
+             "tampered account_id binding rejected");
+
+      auto bad_trail = root / "bad-trail.offer";
+      auto raw_trail = raw + "X";
+      std::ofstream(bad_trail, std::ios::binary).write(raw_trail.data(), static_cast<std::streamsize>(raw_trail.size()));
+      expect(throws_any([&] {
+               (void)sealed::client::Core::create_from_device_link_offer_with_passphrase(
+                   root / "bad-trail-dev", bad_trail, linked_pass, "bad", t_issue + 10);
+             }),
+             "trailing bytes in offer rejected");
+    }
+
+    // Valid accept creates a distinct linked device sharing account_id, with no root seed/contacts/history.
+    const fs::path linked_root = root / "alice-tablet";
+    auto linked = sealed::client::Core::create_from_device_link_offer_with_passphrase(
+        linked_root, offer_path, linked_pass, "Alice Tablet", t_issue + 60);
+    expect(linked.account().account == alice.account().account, "linked shares account_id");
+    expect(linked.account().device != alice.account().device, "linked has distinct device_id");
+    expect(linked.linked_from_offer(), "linked_from_offer true inside encrypted vault");
+    expect(!linked.has_root_authority(), "linked device does not hold root seed");
+    expect(linked.contacts().empty() && linked.list_history().empty() && !linked.pending_outgoing(),
+           "no contacts/history/outbox copied on link");
+    expect(!fs::exists(linked_root / "linked-from.offer") && !fs::exists(linked_root / "keys" / "link.verify"),
+           "zero plaintext link provenance files on disk");
+    expect(throws_any([&] { (void)linked.export_device_link_offer(root / "unauth.offer", 300, t_issue + 70); }),
+           "secondary linked device refused from minting root link offers");
+
+    // Reopen linked device across fresh handle + test lock gating.
+    linked.lock();
+    expect(throws_locked([&] { (void)linked.linked_from_offer(); }), "locked linked_from_offer refused");
+    expect(throws_locked([&] { (void)linked.devices(); }), "locked devices refused");
+    expect(throws_locked([&] { (void)linked.search_history("x"); }), "locked search_history refused");
+    linked.unlock(linked_pass);
+    expect(linked.linked_from_offer(), "linked_from_offer persists after unlock");
+
+    // Offer revocation + local device key rotation.
+    alice.revoke_device_link_offer(offer_id);
+    expect(alice.link_offers()[0].status == 2, "offer revoked in encrypted journal");
+    const auto old_dev = alice.account().device;
+    const auto new_dev = alice.rotate_device_key(t_issue + 120);
+    expect(new_dev != old_dev && alice.account().device == new_dev, "device rotated");
+    const auto devs = alice.devices();
+    expect(devs.size() == 2, "old revoked + new active in roster");
+    int active_cnt = 0, revoked_cnt = 0;
+    for (const auto& d : devs) {
+      if (d.status == sealed::client::DeviceStatus::active) ++active_cnt;
+      if (d.status == sealed::client::DeviceStatus::revoked) ++revoked_cnt;
+    }
+    expect(active_cnt == 1 && revoked_cnt == 1, "1 active 1 revoked after rotation");
   }
 
   // Planting legacy raw active.key in a client dir must cause open_with_passphrase to fail closed.

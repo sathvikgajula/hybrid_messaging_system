@@ -48,9 +48,11 @@ struct ProtocolStatus {
   std::string direct_reason = "gate D blocked: no reviewed pure-PQ asynchronous AKE";
   std::string group_reason = "gate G open: research OpenMLS harness only";
   std::string transport_reason =
-      "pure-PQ TLS + nghttp2 H2 + QUIC loopback; H3 app framing outstanding";
-  std::string mailbox_reason = "development harness; not permissionless admission";
-  std::string files_reason = "Tink streaming AEAD not pinned; research profile only";
+      "pure-PQ TLS + nghttp2 H2 TCP + nghttp3 H3 UDP loopback; public WAN & directory trust open";
+  std::string mailbox_reason =
+      "transactional SQLite WAL harness + ML-DSA receipts; permissionless admission open";
+  std::string files_reason =
+      "Tink AES256_GCM_HKDF_1MB + striped 3-of-5 RS + 4 GiB local soak; CI Tink pin & relay soak open";
   std::string media_reason = "SFrame research harness; no PQ session-derived call keys";
   std::string network_reason = "controlled provisioned directory; permissionless blocked";
   std::string platform_reason =
@@ -82,6 +84,33 @@ struct OutboxEntry {
   Id op{};
   Id stream{};
   Bytes wire;
+};
+
+enum class DeviceRole : std::uint8_t { primary_root = 0, linked = 1 };
+enum class DeviceStatus : std::uint8_t { active = 0, revoked = 1 };
+
+struct DeviceInfo {
+  DeviceId device{};
+  std::string label;
+  DeviceRole role = DeviceRole::primary_root;
+  DeviceStatus status = DeviceStatus::active;
+  std::int64_t issued_at_s = 0;
+  std::int64_t revoked_at_s = 0;
+  bool is_self = false;
+};
+
+struct LinkOfferInfo {
+  std::array<Byte, 32> offer_id{};
+  DeviceId issuer{};
+  std::int64_t issued_at_s = 0;
+  std::int64_t expires_at_s = 0;
+  std::uint8_t status = 0;  // 0 = issued, 1 = accepted, 2 = revoked
+};
+
+struct HistoryItem {
+  Id op{};
+  Id stream{};
+  crypto::Secret payload{0};
 };
 
 class Core {
@@ -122,6 +151,28 @@ public:
   void complete_received(const Id& op);
   std::optional<Id> pending_received();
   std::optional<crypto::Secret> history(const Id& op);
+  std::vector<HistoryItem> list_history(std::size_t limit = 100) const;
+  std::vector<HistoryItem> search_history(std::string_view needle, std::size_t limit = 100) const;
+
+  // ML-DSA-65 authorized offline device linking, rotation, and revocation.
+  // All private seeds, device rosters, offer journals, and link provenance stay inside
+  // encrypted SQLCipher active.db (never plaintext disk files).
+  // AccountId is cryptographically bound to SHA-256("sealed.v2.account-root-id.v1" || root_vk).
+  bool has_root_authority() const;
+  bool linked_from_offer() const;
+  std::array<Byte, 32> export_device_link_offer(const std::filesystem::path& offer_path,
+                                                std::int64_t ttl_seconds = 600,
+                                                std::int64_t now_s_override = 0);
+  void revoke_device_link_offer(const std::array<Byte, 32>& offer_id);
+  std::vector<LinkOfferInfo> link_offers() const;
+  static Core create_from_device_link_offer_with_passphrase(
+      const std::filesystem::path& root, const std::filesystem::path& offer_path,
+      View passphrase, std::string_view label = "linked", std::int64_t now_s_override = 0);
+
+  // Device roster, local device key rotation, and root-authorized revocation.
+  std::vector<DeviceInfo> devices() const;
+  DeviceId rotate_device_key(std::int64_t now_s_override = 0);
+  void revoke_device(const DeviceId& device_id, std::int64_t now_s_override = 0);
 
   // Portable encrypted history-only backup. Wraps a fresh random 256-bit backup key and
   // the history-backup.db SHA-256 commitment under backup_passphrase (SLWK v2).

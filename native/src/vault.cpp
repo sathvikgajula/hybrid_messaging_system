@@ -175,7 +175,41 @@ void migrate(sqlite3* db, int role) {
         exec(db, "PRAGMA user_version=3");
         version = 3;
     }
-    need(version == 3, "unsupported vault schema");
+    if (version == 3) {
+        if (role == active_role) {
+            exec(db,
+                "CREATE TABLE IF NOT EXISTS identity_keys("
+                " singleton INTEGER PRIMARY KEY CHECK(singleton=1),"
+                " root_seed BLOB CHECK(root_seed IS NULL OR length(root_seed)=32),"
+                " root_vk BLOB NOT NULL CHECK(length(root_vk)=1952),"
+                " device_seed BLOB NOT NULL CHECK(length(device_seed)=32),"
+                " device_vk BLOB NOT NULL CHECK(length(device_vk)=1952));"
+                "CREATE TABLE IF NOT EXISTS devices("
+                " device_id BLOB PRIMARY KEY CHECK(length(device_id)=32),"
+                " verify_key BLOB NOT NULL CHECK(length(verify_key)=1952),"
+                " label TEXT NOT NULL,"
+                " role INTEGER NOT NULL CHECK(role IN(0,1)),"
+                " status INTEGER NOT NULL CHECK(status IN(0,1)),"
+                " issued_at_s INTEGER NOT NULL,"
+                " revoked_at_s INTEGER NOT NULL,"
+                " cert_sig BLOB NOT NULL CHECK(length(cert_sig)=3309)) WITHOUT ROWID;"
+                "CREATE TABLE IF NOT EXISTS link_offers("
+                " offer_id BLOB PRIMARY KEY CHECK(length(offer_id)=32),"
+                " issuer_device_id BLOB NOT NULL CHECK(length(issuer_device_id)=32),"
+                " issued_at_s INTEGER NOT NULL,"
+                " expires_at_s INTEGER NOT NULL,"
+                " status INTEGER NOT NULL CHECK(status IN(0,1,2))) WITHOUT ROWID;"
+                "CREATE TABLE IF NOT EXISTS link_provenance("
+                " singleton INTEGER PRIMARY KEY CHECK(singleton=1),"
+                " issuer_device_id BLOB NOT NULL CHECK(length(issuer_device_id)=32),"
+                " offer_id BLOB NOT NULL CHECK(length(offer_id)=32),"
+                " issued_at_s INTEGER NOT NULL,"
+                " expires_at_s INTEGER NOT NULL);");
+        }
+        exec(db, "PRAGMA user_version=4");
+        version = 4;
+    }
+    need(version == 4, "unsupported vault schema");
     tx.commit();
 }
 crypto::Bytes pair_id(sqlite3* db) {
@@ -303,6 +337,220 @@ void Vault::set_account_label(std::string_view label) {
     tx.commit();
 }
 
+void Vault::set_account_device_id(const std::array<crypto::Byte, 32>& device_id) {
+    std::lock_guard lock(db_->mutex);
+    auto* a = db_->active.get();
+    Tx tx(a);
+    Query q(a, "UPDATE account_meta SET device_id=? WHERE singleton=1");
+    q.blob(1, device_id);
+    q.done();
+    need(sqlite3_changes(a) == 1, "account meta missing");
+    tx.commit();
+}
+
+void Vault::store_identity_keys(std::optional<View> root_seed, View root_vk,
+                                View device_seed, View device_vk) {
+    need(!root_seed.has_value() || root_seed->size() == 32, "invalid root seed length");
+    need(root_vk.size() == 1952 && device_seed.size() == 32 && device_vk.size() == 1952,
+         "invalid ML-DSA-65 identity key lengths");
+    std::lock_guard lock(db_->mutex);
+    auto* a = db_->active.get();
+    Tx tx(a);
+    Query q(a, "INSERT INTO identity_keys(singleton,root_seed,root_vk,device_seed,device_vk) VALUES(1,?,?,?,?) "
+               "ON CONFLICT(singleton) DO UPDATE SET root_seed=excluded.root_seed, root_vk=excluded.root_vk,"
+               " device_seed=excluded.device_seed, device_vk=excluded.device_vk");
+    if (root_seed.has_value()) {
+        q.blob(1, *root_seed);
+    } else {
+        ok(sqlite3_bind_null(q.stmt.get(), 1));
+    }
+    q.blob(2, root_vk);
+    q.blob(3, device_seed);
+    q.blob(4, device_vk);
+    q.done();
+    tx.commit();
+}
+
+std::optional<IdentityKeys> Vault::identity_keys() {
+    std::lock_guard lock(db_->mutex);
+    Query q(db_->active.get(),
+            "SELECT root_seed,root_vk,device_seed,device_vk FROM identity_keys WHERE singleton=1");
+    if (!q.row()) return std::nullopt;
+    IdentityKeys out{};
+    if (sqlite3_column_type(q.stmt.get(), 0) != SQLITE_NULL) {
+        auto rs = q.bytes(0);
+        need(rs.size() == 32, "invalid stored root seed");
+        out.root_seed = copy_secret(rs);
+    }
+    auto rvk = q.bytes(1);
+    auto ds = q.bytes(2);
+    auto dvk = q.bytes(3);
+    need(rvk.size() == 1952 && ds.size() == 32 && dvk.size() == 1952, "invalid stored identity keys");
+    out.root_vk.assign(rvk.begin(), rvk.end());
+    out.device_seed = copy_secret(ds);
+    out.device_vk.assign(dvk.begin(), dvk.end());
+    need(!q.row(), "ambiguous identity keys");
+    return out;
+}
+
+void Vault::upsert_device(const DeviceRecord& device) {
+    bounded_label(device.label);
+    need(device.verify_key.size() == 1952 && device.cert_sig.size() == 3309, "invalid device record lengths");
+    need(device.role <= 1 && device.status <= 1, "invalid device role/status");
+    std::lock_guard lock(db_->mutex);
+    auto* a = db_->active.get();
+    Tx tx(a);
+    Query q(a, "INSERT INTO devices(device_id,verify_key,label,role,status,issued_at_s,revoked_at_s,cert_sig) "
+               "VALUES(?,?,?,?,?,?,?,?) "
+               "ON CONFLICT(device_id) DO UPDATE SET verify_key=excluded.verify_key, label=excluded.label,"
+               " role=excluded.role, status=excluded.status, issued_at_s=excluded.issued_at_s,"
+               " revoked_at_s=excluded.revoked_at_s, cert_sig=excluded.cert_sig");
+    q.blob(1, device.device_id);
+    q.blob(2, device.verify_key);
+    q.text_arg(3, device.label);
+    q.integer(4, device.role);
+    q.integer(5, device.status);
+    q.integer(6, device.issued_at_s);
+    q.integer(7, device.revoked_at_s);
+    q.blob(8, device.cert_sig);
+    q.done();
+    tx.commit();
+}
+
+void Vault::revoke_device(const std::array<crypto::Byte, 32>& device_id, std::int64_t revoked_at_s) {
+    std::lock_guard lock(db_->mutex);
+    auto* a = db_->active.get();
+    Tx tx(a);
+    Query q(a, "UPDATE devices SET status=1, revoked_at_s=? WHERE device_id=? AND status=0");
+    q.integer(1, revoked_at_s);
+    q.blob(2, device_id);
+    q.done();
+    need(sqlite3_changes(a) == 1, "device not found or already revoked");
+    tx.commit();
+}
+
+std::vector<DeviceRecord> Vault::devices() {
+    std::lock_guard lock(db_->mutex);
+    Query q(db_->active.get(),
+            "SELECT device_id,verify_key,label,role,status,issued_at_s,revoked_at_s,cert_sig "
+            "FROM devices ORDER BY issued_at_s ASC, device_id ASC");
+    std::vector<DeviceRecord> out;
+    while (q.row()) {
+        DeviceRecord d{};
+        auto id = q.bytes(0);
+        auto vk = q.bytes(1);
+        auto sig = q.bytes(7);
+        need(id.size() == 32 && vk.size() == 1952 && sig.size() == 3309, "invalid stored device");
+        std::ranges::copy(id, d.device_id.begin());
+        d.verify_key.assign(vk.begin(), vk.end());
+        d.label = std::string(q.text(2));
+        d.role = static_cast<std::uint8_t>(q.number(3));
+        d.status = static_cast<std::uint8_t>(q.number(4));
+        d.issued_at_s = q.number(5);
+        d.revoked_at_s = q.number(6);
+        d.cert_sig.assign(sig.begin(), sig.end());
+        out.push_back(std::move(d));
+    }
+    return out;
+}
+
+void Vault::record_link_offer(const LinkOfferRecord& offer) {
+    need(offer.status <= 2, "invalid offer status");
+    std::lock_guard lock(db_->mutex);
+    auto* a = db_->active.get();
+    Tx tx(a);
+    Query q(a, "INSERT INTO link_offers(offer_id,issuer_device_id,issued_at_s,expires_at_s,status) VALUES(?,?,?,?,?)");
+    q.blob(1, offer.offer_id);
+    q.blob(2, offer.issuer_device_id);
+    q.integer(3, offer.issued_at_s);
+    q.integer(4, offer.expires_at_s);
+    q.integer(5, offer.status);
+    q.done();
+    tx.commit();
+}
+
+void Vault::set_link_offer_status(const std::array<crypto::Byte, 32>& offer_id, std::uint8_t status) {
+    need(status <= 2, "invalid offer status");
+    std::lock_guard lock(db_->mutex);
+    auto* a = db_->active.get();
+    Tx tx(a);
+    Query q(a, "UPDATE link_offers SET status=? WHERE offer_id=?");
+    q.integer(1, status);
+    q.blob(2, offer_id);
+    q.done();
+    need(sqlite3_changes(a) == 1, "link offer not found");
+    tx.commit();
+}
+
+std::optional<LinkOfferRecord> Vault::link_offer(const std::array<crypto::Byte, 32>& offer_id) {
+    std::lock_guard lock(db_->mutex);
+    Query q(db_->active.get(),
+            "SELECT offer_id,issuer_device_id,issued_at_s,expires_at_s,status FROM link_offers WHERE offer_id=?");
+    q.blob(1, offer_id);
+    if (!q.row()) return std::nullopt;
+    LinkOfferRecord r{};
+    auto oid = q.bytes(0);
+    auto iid = q.bytes(1);
+    need(oid.size() == 32 && iid.size() == 32, "invalid stored link offer");
+    std::ranges::copy(oid, r.offer_id.begin());
+    std::ranges::copy(iid, r.issuer_device_id.begin());
+    r.issued_at_s = q.number(2);
+    r.expires_at_s = q.number(3);
+    r.status = static_cast<std::uint8_t>(q.number(4));
+    return r;
+}
+
+std::vector<LinkOfferRecord> Vault::link_offers() {
+    std::lock_guard lock(db_->mutex);
+    Query q(db_->active.get(),
+            "SELECT offer_id,issuer_device_id,issued_at_s,expires_at_s,status "
+            "FROM link_offers ORDER BY issued_at_s ASC, offer_id ASC");
+    std::vector<LinkOfferRecord> out;
+    while (q.row()) {
+        LinkOfferRecord r{};
+        auto oid = q.bytes(0);
+        auto iid = q.bytes(1);
+        need(oid.size() == 32 && iid.size() == 32, "invalid stored link offer");
+        std::ranges::copy(oid, r.offer_id.begin());
+        std::ranges::copy(iid, r.issuer_device_id.begin());
+        r.issued_at_s = q.number(2);
+        r.expires_at_s = q.number(3);
+        r.status = static_cast<std::uint8_t>(q.number(4));
+        out.push_back(r);
+    }
+    return out;
+}
+
+void Vault::store_link_provenance(const LinkProvenanceRecord& prov) {
+    std::lock_guard lock(db_->mutex);
+    auto* a = db_->active.get();
+    Tx tx(a);
+    Query q(a, "INSERT INTO link_provenance(singleton,issuer_device_id,offer_id,issued_at_s,expires_at_s) "
+               "VALUES(1,?,?,?,?)");
+    q.blob(1, prov.issuer_device_id);
+    q.blob(2, prov.offer_id);
+    q.integer(3, prov.issued_at_s);
+    q.integer(4, prov.expires_at_s);
+    q.done();
+    tx.commit();
+}
+
+std::optional<LinkProvenanceRecord> Vault::link_provenance() {
+    std::lock_guard lock(db_->mutex);
+    Query q(db_->active.get(),
+            "SELECT issuer_device_id,offer_id,issued_at_s,expires_at_s FROM link_provenance WHERE singleton=1");
+    if (!q.row()) return std::nullopt;
+    LinkProvenanceRecord p{};
+    auto iid = q.bytes(0);
+    auto oid = q.bytes(1);
+    need(iid.size() == 32 && oid.size() == 32, "invalid stored link provenance");
+    std::ranges::copy(iid, p.issuer_device_id.begin());
+    std::ranges::copy(oid, p.offer_id.begin());
+    p.issued_at_s = q.number(2);
+    p.expires_at_s = q.number(3);
+    return p;
+}
+
 void Vault::upsert_contact(const ContactRecord& contact) {
     bounded_label(contact.label);
     need(contact.trust == 0 || contact.trust == 1, "invalid trust value");
@@ -427,6 +675,47 @@ std::optional<Secret> Vault::history(const Id& op) {
     std::lock_guard lock(db_->mutex); Query q(db_->history.get(), "SELECT payload FROM history WHERE op=?"); q.blob(1, op);
     if (!q.row()) return {};
     return copy_secret(q.bytes());
+}
+
+std::vector<HistoryEntry> Vault::list_history(std::size_t limit) {
+    const std::size_t capped = std::min<std::size_t>(limit, 1000);
+    std::lock_guard lock(db_->mutex);
+    Query q(db_->history.get(), "SELECT op,stream,payload FROM history ORDER BY op ASC LIMIT ?");
+    q.integer(1, static_cast<std::int64_t>(capped));
+    std::vector<HistoryEntry> out;
+    while (q.row()) {
+        auto op_b = q.bytes(0);
+        auto st_b = q.bytes(1);
+        need(op_b.size() == 16 && st_b.size() == 16, "invalid history id length");
+        HistoryEntry e{};
+        std::ranges::copy(op_b, e.op.begin());
+        std::ranges::copy(st_b, e.stream.begin());
+        e.payload = copy_secret(q.bytes(2));
+        out.push_back(std::move(e));
+    }
+    return out;
+}
+
+std::vector<HistoryEntry> Vault::search_history(std::string_view needle, std::size_t limit) {
+    const std::size_t capped = std::min<std::size_t>(limit, 1000);
+    std::lock_guard lock(db_->mutex);
+    Query q(db_->history.get(), "SELECT op,stream,payload FROM history ORDER BY op ASC");
+    std::vector<HistoryEntry> out;
+    while (q.row() && out.size() < capped) {
+        auto payload_b = q.bytes(2);
+        std::string_view sv(reinterpret_cast<const char*>(payload_b.data()), payload_b.size());
+        if (needle.empty() || sv.find(needle) != std::string_view::npos) {
+            auto op_b = q.bytes(0);
+            auto st_b = q.bytes(1);
+            need(op_b.size() == 16 && st_b.size() == 16, "invalid history id length");
+            HistoryEntry e{};
+            std::ranges::copy(op_b, e.op.begin());
+            std::ranges::copy(st_b, e.stream.begin());
+            e.payload = copy_secret(payload_b);
+            out.push_back(std::move(e));
+        }
+    }
+    return out;
 }
 
 void Vault::backup_history(const std::filesystem::path& dest, View key) {

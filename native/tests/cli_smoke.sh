@@ -30,5 +30,12 @@ test ! -e "$root/backup/backup.key"
 
 printf '%s\n%s\n' "$pass" "$bpass" | "$cli" --passphrase-stdin "$root/acct" history-import "$root/backup" | grep -q 'fresh-trust=yes'
 printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" contacts | grep -q 'trust=unverified label=bob-cli'
+printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" history-search '' | grep -q 'history-matches='
+
+printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" link-export "$root/device.offer" 600 | grep -q 'link-offer-exported'
+printf '%s\n' 'linked-pass-production-kdf' | "$cli" --passphrase-stdin "$root/linked-acct" link-accept "$root/device.offer" 'tablet-cli' | grep -q 'root_authority=no'
+test ! -e "$root/linked-acct/linked-from.offer"
+printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" device-rotate | grep -q 'device-rotated'
+printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" devices | grep -q 'status=revoked'
 
 echo 'cli-smoke-ok'
