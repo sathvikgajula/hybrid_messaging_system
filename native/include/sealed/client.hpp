@@ -2,6 +2,8 @@
 
 // Shared native client application service. CLI and desktop call this layer only.
 // Does not establish messaging sessions, contact the network, or fabricate success.
+// Account metadata, contacts, trust state, and import provenance live inside the
+// encrypted SQLCipher vault and require an unlocked session.
 
 #include "sealed/crypto.hpp"
 #include "sealed/platform.hpp"
@@ -27,10 +29,10 @@ using DeviceId = std::array<Byte, 32>;
 using PeerId = std::array<Byte, 32>;
 
 enum class Availability : std::uint8_t {
-  unavailable = 0,      // required protocol path not authorized for use
-  research_only = 1,    // harness exists; not linked into messaging mode
-  development_only = 2, // synthetic local component; no public network
-  ready = 3,            // not claimed for any messaging protocol yet
+  unavailable = 0,       // required protocol path not authorized for use
+  research_only = 1,     // harness exists; not linked into messaging mode
+  development_only = 2,  // synthetic local component; no public network
+  ready = 3,             // not claimed for any messaging protocol yet
 };
 
 struct ProtocolStatus {
@@ -46,12 +48,13 @@ struct ProtocolStatus {
   std::string direct_reason = "gate D blocked: no reviewed pure-PQ asynchronous AKE";
   std::string group_reason = "gate G open: research OpenMLS harness only";
   std::string transport_reason =
-      "pure-PQ TLS + H2 + OpenSSL QUIC loopback; HTTP/3 framing (nghttp3) outstanding";
+      "pure-PQ TLS + nghttp2 H2 + QUIC loopback; H3 app framing outstanding";
   std::string mailbox_reason = "development harness; not permissionless admission";
   std::string files_reason = "Tink streaming AEAD not pinned; research profile only";
   std::string media_reason = "SFrame research harness; no PQ session-derived call keys";
   std::string network_reason = "controlled provisioned directory; permissionless blocked";
-  std::string platform_reason = "passphrase wrap integrated; mobile shells outstanding";
+  std::string platform_reason =
+      "SLWK v2 Argon2id wrap + encrypted vault metadata; mobile hardware verification open";
 };
 
 enum class Trust : std::uint8_t { unverified = 0, locally_marked = 1 };
@@ -68,35 +71,23 @@ struct Contact {
   Trust trust = Trust::unverified;
 };
 
+struct ImportProvenance {
+  std::array<Byte, 16> import_id{};
+  std::array<Byte, 32> source_sha256{};
+  bool complete = false;
+  std::uint32_t imported_rows = 0;
+};
+
 struct OutboxEntry {
   Id op{};
   Id stream{};
   Bytes wire;
 };
 
-// Development key material lives under the account root. Not OS keychain wrapping.
-class DevelopmentKeyMaterial {
-public:
-  static DevelopmentKeyMaterial create(const std::filesystem::path& root);
-  static DevelopmentKeyMaterial open(const std::filesystem::path& root);
-  ~DevelopmentKeyMaterial();
-  DevelopmentKeyMaterial(DevelopmentKeyMaterial&&) noexcept;
-  DevelopmentKeyMaterial& operator=(DevelopmentKeyMaterial&&) noexcept;
-  View active_key() const;
-  View history_key() const;
-
-private:
-  struct Impl;
-  explicit DevelopmentKeyMaterial(std::unique_ptr<Impl>);
-  std::unique_ptr<Impl> impl_;
-};
-
 class Core {
 public:
-  // Development-file key material (legacy local path). Prefer passphrase create/open.
-  static Core create(const std::filesystem::path& root, std::string_view label = "local");
-  static Core open(const std::filesystem::path& root);
-  // Argon2id-wrapped vault keys via sealed-platform; lock clears in-memory keys.
+  // Argon2id-wrapped vault keys via sealed-platform (SLWK v2, >=64 MiB/t=3/p=4);
+  // lock clears in-memory keys and denies all private metadata/vault operations.
   static Core create_with_passphrase(const std::filesystem::path& root, View passphrase,
                                      std::string_view label = "local");
   static Core open_with_passphrase(const std::filesystem::path& root, View passphrase);
@@ -105,15 +96,18 @@ public:
   Core& operator=(Core&&) noexcept;
 
   const std::filesystem::path& root() const noexcept;
-  Account account() const;
-  void set_account_label(std::string_view label);
   ProtocolStatus status() const;
 
   bool unlocked() const noexcept;
   void lock() noexcept;
   void unlock(View passphrase);
 
+  // All methods below require an unlocked session and read/write inside SQLCipher.
+  Account account() const;
+  void set_account_label(std::string_view label);
+
   void upsert_contact(const PeerId& peer, std::string_view label, Trust trust);
+  void remove_contact(const PeerId& peer);
   std::vector<Contact> contacts() const;
 
   // Opaque durable outbox via the vault. Callers must not treat this as a sent message.
@@ -129,23 +123,18 @@ public:
   std::optional<Id> pending_received();
   std::optional<crypto::Secret> history(const Id& op);
 
-  void backup_history(const std::filesystem::path& destination);
-  // Offline history-only import. Requires backup.key next to history-backup.db.
-  // Fresh trust: all contacts become unverified. No sessions are restored (gates remain blocked).
-  std::uint32_t import_offline_history(const std::filesystem::path& backup_directory);
+  // Portable encrypted history-only backup. Wraps a fresh random 256-bit backup key and
+  // the history-backup.db SHA-256 commitment under backup_passphrase (SLWK v2).
+  // Never writes an unwrapped backup.key, never includes active.db/sessions, never overwrites.
+  void backup_history(const std::filesystem::path& destination, View backup_passphrase);
 
-  // Offline authorized device linking (ML-DSA-65). Bearer offer; physical transfer is the
-  // authorization channel. Creates a new vault/device under the same account id. No sessions,
-  // outbox, or vault keys are copied. Gates D/G remain blocked.
-  void export_device_link_offer(const std::filesystem::path& offer_path);
-  static Core create_from_device_link_offer(const std::filesystem::path& root,
-                                           const std::filesystem::path& offer_path,
-                                           std::string_view label = "linked");
-  static Core create_from_device_link_offer_with_passphrase(const std::filesystem::path& root,
-                                                           const std::filesystem::path& offer_path,
-                                                           View passphrase,
-                                                           std::string_view label = "linked");
-  bool linked_from_offer() const;
+  // Authenticated crash-recoverable offline history-only import with atomic fresh-trust reset.
+  // Verifies backup.wrap + history-backup.db SHA-256 before opening. Refuses legacy unwrapped
+  // backup.key exports, active.db files, symlinks, and tampered/swapped archives.
+  std::uint32_t import_offline_history(const std::filesystem::path& backup_directory,
+                                       View backup_passphrase);
+  std::vector<ImportProvenance> import_provenance() const;
+  bool has_incomplete_import() const;
 
   // Messaging paths refuse transmission while gates remain blocked.
   bool can_send_direct() const noexcept;
@@ -154,9 +143,6 @@ public:
 private:
   struct Impl;
   explicit Core(std::unique_ptr<Impl>);
-  void bind_linked_account(const AccountId& account, const DeviceId& issuer,
-                           const std::array<Byte, 32>& offer_id, View verify_key,
-                           std::string_view label);
   std::unique_ptr<Impl> impl_;
 };
 

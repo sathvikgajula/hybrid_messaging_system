@@ -1,6 +1,10 @@
 #pragma once
 
-/* C ABI for future Swift/Kotlin shells. Does not expose raw vault keys. */
+/* C ABI for Swift/Kotlin mobile shells.
+ * Vault keys are generated, wrapped, unwrapped, and cleansed strictly inside the
+ * native platform layer and NEVER cross this C ABI boundary.
+ * All entry points are thread-safe per session handle and contain C++ exceptions.
+ */
 
 #include <stddef.h>
 #include <stdint.h>
@@ -15,7 +19,8 @@ enum sealed_mobile_status {
   SEALED_MOBILE_OK = 0,
   SEALED_MOBILE_ERR_LOCKED = 1,
   SEALED_MOBILE_ERR_ARGS = 2,
-  SEALED_MOBILE_ERR_INTERNAL = 3
+  SEALED_MOBILE_ERR_AUTH = 3,
+  SEALED_MOBILE_ERR_INTERNAL = 4
 };
 
 /* Opaque 16-byte wakeup token; must not encode account/device/peer/key bytes. */
@@ -26,10 +31,23 @@ typedef struct sealed_mobile_wakeup {
 sealed_mobile_session* sealed_mobile_session_create(void);
 void sealed_mobile_session_destroy(sealed_mobile_session* session);
 
+/* Provision fresh random active+history vault keys inside native code, wrap them
+ * with Argon2id SLWK v2 under passphrase, output the authenticated wrapped blob,
+ * and leave the session unlocked. Raw vault keys never cross the ABI.
+ */
+int sealed_mobile_session_provision_passphrase(sealed_mobile_session* session,
+                                               const uint8_t* passphrase, size_t passphrase_len,
+                                               uint8_t* wrapped_out, size_t wrapped_cap,
+                                               size_t* wrapped_len_out);
+
+/* Unwrap an SLWK v2 passphrase blob inside native code and unlock the session.
+ * Rejects weak/excessive KDF parameters, tampered envelopes, and wrong passphrases.
+ */
+int sealed_mobile_session_unlock_passphrase(sealed_mobile_session* session,
+                                            const uint8_t* passphrase, size_t passphrase_len,
+                                            const uint8_t* wrapped, size_t wrapped_len);
+
 int sealed_mobile_session_unlocked(const sealed_mobile_session* session);
-/* Unlock with caller-owned key material; the ABI copies then the caller must wipe. */
-int sealed_mobile_session_unlock(sealed_mobile_session* session, const uint8_t* active32,
-                                 const uint8_t* history32);
 void sealed_mobile_session_lock(sealed_mobile_session* session);
 
 /* Returns SEALED_MOBILE_ERR_LOCKED when locked; never copies key bytes out. */

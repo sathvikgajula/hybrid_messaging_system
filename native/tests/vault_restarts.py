@@ -155,6 +155,32 @@ class VaultRestarts(unittest.TestCase):
         for action, code in zip(actions, results):
             self.run_op(action, code, root=race_root)
 
+    def test_import_fresh_trust_crash_boundaries(self):
+        # Create a backup from the source vault.
+        self.run_op("receive")
+        self.run_op("finish")
+        self.run_op("backup")
+        # Create a separate destination vault with a locally trusted contact.
+        dest = self.root / "dest"
+        self.run_op("init", root=dest)
+        self.run_op("seed-contact", root=dest)
+        (dest / "snapshot").mkdir()
+        (dest / "snapshot" / "history-backup.db").write_bytes(
+            (self.root / "snapshot" / "history-backup.db").read_bytes()
+        )
+        self.assertEqual(self.run_op("import-status", root=dest), "1,1,0,0,0")
+        # Crash right after Phase 1: contact trust is ALREADY stripped (0) and import is incomplete (1).
+        self.run_op("import-fresh", 71, "import-after-phase1", root=dest)
+        self.assertEqual(self.run_op("import-status", root=dest), "1,0,1,1,0")
+        # Crash right after Phase 2: history row is durable (1), trust stays 0, import still incomplete (1).
+        self.run_op("import-fresh", 71, "import-after-phase2", root=dest)
+        self.assertEqual(self.run_op("import-status", root=dest), "1,0,1,1,1")
+        # Final recovery completes Phase 3 cleanly; subsequent replay is idempotent.
+        self.run_op("import-fresh", 0, None, root=dest)
+        self.assertEqual(self.run_op("import-status", root=dest), "1,0,0,1,1")
+        self.run_op("import-fresh", 0, None, root=dest)
+        self.assertEqual(self.run_op("import-status", root=dest), "1,0,0,1,1")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

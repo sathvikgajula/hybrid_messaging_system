@@ -67,6 +67,22 @@ int run(std::string_view action,const fs::path& dir) {
     else if(action=="collision") v.stage_verified(incoming,sender,1,state_marker,record,record);
     else if(action=="finish") v.complete_received(incoming);
     else if(action=="backup") v.backup_history(dir/"snapshot",b);
+    else if(action=="seed-contact") {
+        ContactRecord c{}; c.peer.fill(0x77); c.label="trusted-bob"; c.trust=1;
+        v.upsert_contact(c);
+    }
+    else if(action=="import-fresh") {
+        std::array<Byte,16> iid{}; iid.fill(0x91);
+        std::array<Byte,32> dig{}; dig.fill(0x92);
+        v.import_history_with_fresh_trust(dir/"snapshot",b,iid,dig);
+    }
+    else if(action=="import-status") {
+        auto cs=v.contacts();
+        int trusted=0;
+        for(const auto& c : cs) if(c.trust!=0) ++trusted;
+        std::cout << cs.size() << ',' << trusted << ',' << v.has_incomplete_import() << ','
+                  << v.import_provenance().size() << ',' << bool(v.history(incoming)) << '\n';
+    }
     else if(action=="status"){
         auto out=v.queued(op); auto send=v.state(stream),recv=v.state(sender); auto hist=v.history(incoming);
         if(out) check(std::ranges::equal(*out,wire));
