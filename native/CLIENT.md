@@ -4,7 +4,14 @@
 
 **Not messaging.** Direct-session gate D and MLS gate G remain blocked. `can_send_direct()` and `can_send_group()` always return false. The UI must not present fabricated sessions or silent V1 fallback. Outbox entries are durable opaque bytes for offline retry exercises, not authenticated protocol ciphertext.
 
-**Key protection & encrypted metadata.** Operational accounts use `Core::create_with_passphrase` / `open_with_passphrase` with SLWK v2 Argon2id key wrapping (`>=64 MiB / t=3 / p=4`, authenticated header AAD; no runtime weak-KDF env overrides). Account metadata, contact graph, trust markers, and import provenance live inside the encrypted SQLCipher `active.db` (schema v3), not in plaintext `account.bin` or `.contact` files, and require an unlocked session. Legacy raw `keys/active.key` / `keys/history.key` directories are refused on open. CLI reads passphrases from TTY (echo off), stdin, or fd (never argv); desktop prompts via masked password dialog and defaults to the native private app-data directory.
+**Key protection & encrypted metadata.** Operational accounts use `Core::create_with_passphrase` / `open_with_passphrase` with SLWK v2 Argon2id key wrapping (`>=64 MiB / t=3 / p=4`, authenticated header AAD; no runtime weak-KDF env overrides). Account metadata, contact graph, trust markers, import provenance, ML-DSA-65 device credentials/revocations, **privacy/retention settings**, and **controlled-dev loopback network endpoints** live inside the encrypted SQLCipher `active.db` (schema v6, auto-migrating v1–v5), never in plaintext config or `.contact` files, and require an unlocked session. Legacy raw `keys/active.key` / `keys/history.key` directories are refused on open. CLI reads passphrases from TTY (echo off), stdin, or fd (never argv); desktop prompts via masked password dialog and defaults to the native private app-data directory.
+
+**Integrated CLI & Qt 6 Desktop workflows.** Both `sealed-cli` and `sealed-desktop` integrate:
+- Account lock/unlock, contact CRUD + local trust markers, encrypted history search, and SLWK v2 history-only encrypted backup/import with atomic fresh-trust reset.
+- PoP-bound device linking (`SLRQ1` → root-signed `SLCR1`), dual-signed device rotation (`SLRT1` → `SLCR1`), and root-signed device revocation (`SLRV1`).
+- Bounded-memory encrypted file sealing, 3-of-5 striped RS sharding, shard repair, and authenticated opening via `sealed-streaming-files` (`file-seal` / `file-repair` / `file-open` in CLI; **Encrypted Files** tab with progress bar, cancellation, and `NoClobber` enforcement in Qt 6 Desktop).
+- Encrypted privacy/retention settings (`settings-get` / `settings-set`) and controlled-dev loopback Authority/Witness/Mailbox endpoint configuration with live SPKI-pinned pure-PQ HTTP/2 health checks (`net-set` / `net-list` / `net-remove` / `net-health` in CLI; **Privacy & Network** tab in Qt 6 Desktop).
+- Honest protocol gate banner (**Direct** and **Group** messaging send controls remain disabled while Gates D and G stay closed).
 
 **Build (POSIX vault required):**
 

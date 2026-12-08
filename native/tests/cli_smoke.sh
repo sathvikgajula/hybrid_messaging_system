@@ -42,4 +42,25 @@ printf '%s\n' 'linked-pass-production-kdf' | "$cli" --passphrase-stdin "$root/li
 printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" device-rotate | grep -q 'device-rotated'
 printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" devices | grep -q 'status=revoked'
 
+# Encrypted privacy settings & controlled-dev network endpoint config (persisted in SQLCipher active.db)
+printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" settings-set 21 10 1 1 | grep -q 'settings-updated'
+printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" settings-get | grep -q 'retention_days=21 auto_lock_minutes=10 hide_previews=1 no_clobber=1'
+spki='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" net-set mailbox 18443 18444 /tmp/dev-ca.pem "$spki" | grep -q 'net-endpoint-saved'
+printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" net-list | grep -q 'mailbox h2=18443 h3=18444'
+printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" net-remove mailbox | grep -q 'net-endpoint-removed'
+
+# Streaming encrypted file seal / drop 2 shards / repair / open / NoClobber refusal / --overwrite
+dd if=/dev/zero bs=1024 count=64 of="$root/sample.bin" 2>/dev/null
+printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" file-seal "$root/sample.bin" "$root/fobj" "$root/fkey.hex" | grep -q 'file-sealed bytes=65536'
+rm -f "$root/fobj/shards/shard-0.bin" "$root/fobj/shards/shard-3.bin"
+printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" file-repair "$root/fobj/shards" "$root/fobj/manifest.bin" "$root/fkey.hex" | grep -q 'file-repaired'
+printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" file-open "$root/fobj/shards" "$root/fobj/manifest.bin" "$root/fkey.hex" "$root/out.bin" | grep -q 'file-opened bytes=65536'
+cmp -s "$root/sample.bin" "$root/out.bin"
+if printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" file-open "$root/fobj/shards" "$root/fobj/manifest.bin" "$root/fkey.hex" "$root/out.bin" 2>/dev/null; then
+  echo 'FAIL: NoClobber did not reject existing destination' >&2
+  exit 1
+fi
+printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" file-open "$root/fobj/shards" "$root/fobj/manifest.bin" "$root/fkey.hex" "$root/out.bin" --overwrite | grep -q 'file-opened bytes=65536'
+
 echo 'cli-smoke-ok'

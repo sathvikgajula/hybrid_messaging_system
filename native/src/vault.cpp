@@ -254,7 +254,26 @@ void migrate(sqlite3* db, int role) {
         exec(db, "PRAGMA user_version=5");
         version = 5;
     }
-    need(version == 5, "unsupported vault schema");
+    if (version == 5) {
+        if (role == active_role) {
+            exec(db,
+                "CREATE TABLE IF NOT EXISTS privacy_settings("
+                " singleton INTEGER PRIMARY KEY CHECK(singleton=1),"
+                " retention_days INTEGER NOT NULL CHECK(retention_days BETWEEN 1 AND 30),"
+                " auto_lock_minutes INTEGER NOT NULL CHECK(auto_lock_minutes BETWEEN 1 AND 1440),"
+                " hide_previews INTEGER NOT NULL CHECK(hide_previews IN(0,1)),"
+                " no_clobber INTEGER NOT NULL CHECK(no_clobber IN(0,1)));"
+                "CREATE TABLE IF NOT EXISTS network_endpoints("
+                " role TEXT PRIMARY KEY CHECK(role IN('authority','witness','mailbox')),"
+                " h2_port INTEGER NOT NULL CHECK(h2_port BETWEEN 0 AND 65535),"
+                " h3_port INTEGER NOT NULL CHECK(h3_port BETWEEN 0 AND 65535),"
+                " ca_cert_path TEXT NOT NULL,"
+                " spki_pin_hex TEXT NOT NULL CHECK(length(spki_pin_hex)=64)) WITHOUT ROWID;");
+        }
+        exec(db, "PRAGMA user_version=6");
+        version = 6;
+    }
+    need(version == 6, "unsupported vault schema");
     tx.commit();
 }
 crypto::Bytes pair_id(sqlite3* db) {
@@ -1298,6 +1317,97 @@ bool Vault::has_incomplete_import() {
     std::lock_guard lock(db_->mutex);
     Query q(db_->active.get(), "SELECT count(*) FROM import_journal WHERE state=0");
     return q.row() && q.number() > 0;
+}
+
+void Vault::set_privacy_settings(const PrivacySettingsRecord& settings) {
+    need(settings.retention_days >= 1 && settings.retention_days <= 30,
+         "retention_days must be in [1, 30]");
+    need(settings.auto_lock_minutes >= 1 && settings.auto_lock_minutes <= 1440,
+         "auto_lock_minutes must be in [1, 1440]");
+    std::lock_guard lock(db_->mutex);
+    Tx tx(db_->active.get());
+    Query q(db_->active.get(),
+            "INSERT INTO privacy_settings(singleton,retention_days,auto_lock_minutes,hide_previews,no_clobber) "
+            "VALUES(1,?,?,?,?) "
+            "ON CONFLICT(singleton) DO UPDATE SET "
+            "retention_days=excluded.retention_days,"
+            "auto_lock_minutes=excluded.auto_lock_minutes,"
+            "hide_previews=excluded.hide_previews,"
+            "no_clobber=excluded.no_clobber");
+    q.integer(1, settings.retention_days);
+    q.integer(2, settings.auto_lock_minutes);
+    q.integer(3, settings.hide_previews_when_locked ? 1 : 0);
+    q.integer(4, settings.no_clobber_downloads ? 1 : 0);
+    q.done();
+    tx.commit();
+}
+
+PrivacySettingsRecord Vault::privacy_settings() {
+    std::lock_guard lock(db_->mutex);
+    Query q(db_->active.get(),
+            "SELECT retention_days,auto_lock_minutes,hide_previews,no_clobber "
+            "FROM privacy_settings WHERE singleton=1");
+    PrivacySettingsRecord out{};
+    if (q.row()) {
+        out.retention_days = static_cast<std::uint32_t>(q.number(0));
+        out.auto_lock_minutes = static_cast<std::uint32_t>(q.number(1));
+        out.hide_previews_when_locked = q.number(2) != 0;
+        out.no_clobber_downloads = q.number(3) != 0;
+    }
+    return out;
+}
+
+void Vault::upsert_network_endpoint(const NetworkEndpointRecord& endpoint) {
+    need(endpoint.role == "authority" || endpoint.role == "witness" || endpoint.role == "mailbox",
+         "network endpoint role must be authority, witness, or mailbox");
+    need(endpoint.spki_pin_hex.size() == 64, "spki_pin_hex must be 64 hex chars");
+    for (char c : endpoint.spki_pin_hex) {
+        const bool is_hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        need(is_hex, "spki_pin_hex contains non-hex character");
+    }
+    need(endpoint.ca_cert_path.size() <= 4096, "ca_cert_path too long");
+    std::lock_guard lock(db_->mutex);
+    Tx tx(db_->active.get());
+    Query q(db_->active.get(),
+            "INSERT INTO network_endpoints(role,h2_port,h3_port,ca_cert_path,spki_pin_hex) "
+            "VALUES(?,?,?,?,?) "
+            "ON CONFLICT(role) DO UPDATE SET "
+            "h2_port=excluded.h2_port,h3_port=excluded.h3_port,"
+            "ca_cert_path=excluded.ca_cert_path,spki_pin_hex=excluded.spki_pin_hex");
+    q.text_arg(1, endpoint.role);
+    q.integer(2, endpoint.h2_port);
+    q.integer(3, endpoint.h3_port);
+    q.text_arg(4, endpoint.ca_cert_path);
+    q.text_arg(5, endpoint.spki_pin_hex);
+    q.done();
+    tx.commit();
+}
+
+void Vault::remove_network_endpoint(std::string_view role) {
+    std::lock_guard lock(db_->mutex);
+    Tx tx(db_->active.get());
+    Query q(db_->active.get(), "DELETE FROM network_endpoints WHERE role=?");
+    q.text_arg(1, role);
+    q.done();
+    tx.commit();
+}
+
+std::vector<NetworkEndpointRecord> Vault::network_endpoints() {
+    std::lock_guard lock(db_->mutex);
+    Query q(db_->active.get(),
+            "SELECT role,h2_port,h3_port,ca_cert_path,spki_pin_hex "
+            "FROM network_endpoints ORDER BY role ASC");
+    std::vector<NetworkEndpointRecord> out;
+    while (q.row()) {
+        NetworkEndpointRecord rec{};
+        rec.role = std::string(q.text(0));
+        rec.h2_port = static_cast<std::uint16_t>(q.number(1));
+        rec.h3_port = static_cast<std::uint16_t>(q.number(2));
+        rec.ca_cert_path = std::string(q.text(3));
+        rec.spki_pin_hex = std::string(q.text(4));
+        out.push_back(std::move(rec));
+    }
+    return out;
 }
 
 }  // namespace sealed::storage

@@ -1,13 +1,22 @@
 #include "sealed/client.hpp"
+#include "sealed/streaming_files.hpp"
+#if defined(SEALED_HAVE_SERVICES)
+#include "sealed/services.hpp"
+#endif
 
 #include <openssl/crypto.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <sys/stat.h>
 #include <termios.h>
 #include <unistd.h>
 #include <vector>
@@ -110,7 +119,78 @@ void usage() {
             << "  device-rotate-request <req-out> [ttl-sec]\n"
             << "  device-rotate-approve <req-in> <cred-out> [ttl-sec]\n"
             << "  device-rotate-complete <cred-in>\n"
-            << "  device-revoke <device-hex32> [rev-out]\n";
+            << "  device-revoke <device-hex32> [rev-out]\n"
+            << "  settings-get\n"
+            << "  settings-set <retention-days> <auto-lock-min> <hide-previews:0|1> <no-clobber:0|1>\n"
+            << "  net-set <authority|witness|mailbox> <h2-port> <h3-port> <ca-cert-path> <spki-hex64>\n"
+            << "  net-remove <role>\n"
+            << "  net-list\n"
+            << "  net-health <role>\n"
+            << "  file-seal <in-file> <object-dir> <key-out>\n"
+            << "  file-repair <shards-dir> <manifest-bin> <key-in>\n"
+            << "  file-open <shards-dir> <manifest-bin> <key-in> <out-file> [--overwrite]\n";
+}
+
+std::string full_hex(sealed::crypto::View v) {
+  static constexpr char alphabet[] = "0123456789abcdef";
+  std::string out(v.size() * 2, '\0');
+  for (std::size_t i = 0; i < v.size(); ++i) {
+    out[2 * i] = alphabet[v[i] >> 4];
+    out[2 * i + 1] = alphabet[v[i] & 15];
+  }
+  return out;
+}
+
+std::array<int, 3> find_three_surviving_shards(const std::filesystem::path& shards_dir) {
+  std::array<int, 3> found{-1, -1, -1};
+  int count = 0;
+  for (int i = 0; i < 5 && count < 3; ++i) {
+    if (std::filesystem::exists(shards_dir / ("shard-" + std::to_string(i) + ".bin"))) {
+      found[static_cast<std::size_t>(count++)] = i;
+    }
+  }
+  if (count < 3) {
+    throw std::runtime_error("fewer than 3 surviving shards found in " + shards_dir.string());
+  }
+  return found;
+}
+
+sealed::streaming_files::ObjectKey read_key_hex_file(const std::filesystem::path& path) {
+  std::ifstream in(path);
+  if (!in) throw std::runtime_error("cannot read key file: " + path.string());
+  std::string line;
+  std::getline(in, line);
+  while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) {
+    line.pop_back();
+  }
+  if (line.size() != 64) throw std::runtime_error("expected 64-hex 256-bit object key");
+  sealed::streaming_files::ObjectKey k{};
+  auto nibble = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    throw std::runtime_error("invalid hex in key file");
+  };
+  for (std::size_t i = 0; i < 32; ++i) {
+    k[i] = static_cast<sealed::crypto::Byte>((nibble(line[2 * i]) << 4) | nibble(line[2 * i + 1]));
+  }
+  OPENSSL_cleanse(line.data(), line.size());
+  return k;
+}
+
+void write_key_hex_file(const std::filesystem::path& path,
+                        const sealed::streaming_files::ObjectKey& key) {
+  int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+  if (fd < 0) throw std::runtime_error("cannot create exclusive key file: " + path.string());
+  std::string hex = full_hex(key) + "\n";
+  const ssize_t n = ::write(fd, hex.data(), hex.size());
+  ::fsync(fd);
+  ::close(fd);
+  OPENSSL_cleanse(hex.data(), hex.size());
+  if (n != static_cast<ssize_t>(65)) {
+    ::unlink(path.c_str());
+    throw std::runtime_error("short write on key file");
+  }
 }
 
 std::array<sealed::crypto::Byte, 32> parse_hex32(std::string_view hex) {
@@ -351,6 +431,105 @@ int main(int argc, char** argv) {
       const std::filesystem::path rev_out = pos.size() > 3 ? std::filesystem::path{pos[3]} : std::filesystem::path{};
       (void)core.revoke_device(parse_hex32(pos[2]), rev_out);
       std::cout << "device-revoked\n";
+      return 0;
+    }
+    if (cmd == "settings-get") {
+      const auto s = core.privacy_settings();
+      std::cout << "retention_days=" << s.retention_days
+                << " auto_lock_minutes=" << s.auto_lock_minutes
+                << " hide_previews=" << (s.hide_previews_when_locked ? 1 : 0)
+                << " no_clobber=" << (s.no_clobber_downloads ? 1 : 0) << '\n';
+      return 0;
+    }
+    if (cmd == "settings-set" && pos.size() > 5) {
+      sealed::client::PrivacySettings s{};
+      s.retention_days = static_cast<std::uint32_t>(std::stoul(std::string(pos[2])));
+      s.auto_lock_minutes = static_cast<std::uint32_t>(std::stoul(std::string(pos[3])));
+      s.hide_previews_when_locked = (pos[4] != "0");
+      s.no_clobber_downloads = (pos[5] != "0");
+      core.set_privacy_settings(s);
+      std::cout << "settings-updated\n";
+      return 0;
+    }
+    if (cmd == "net-set" && pos.size() > 6) {
+      sealed::client::NetworkEndpoint ep{};
+      ep.role = std::string(pos[2]);
+      ep.h2_port = static_cast<std::uint16_t>(std::stoul(std::string(pos[3])));
+      ep.h3_port = static_cast<std::uint16_t>(std::stoul(std::string(pos[4])));
+      ep.ca_cert_path = std::string(pos[5]);
+      ep.spki_pin_hex = std::string(pos[6]);
+      core.upsert_network_endpoint(ep);
+      std::cout << "net-endpoint-saved role=" << ep.role << '\n';
+      return 0;
+    }
+    if (cmd == "net-remove" && pos.size() > 2) {
+      core.remove_network_endpoint(pos[2]);
+      std::cout << "net-endpoint-removed\n";
+      return 0;
+    }
+    if (cmd == "net-list") {
+      for (const auto& ep : core.network_endpoints()) {
+        std::cout << ep.role << " h2=" << ep.h2_port << " h3=" << ep.h3_port
+                  << " ca=" << ep.ca_cert_path << " spki=" << ep.spki_pin_hex.substr(0, 12)
+                  << "...\n";
+      }
+      return 0;
+    }
+    if (cmd == "net-health" && pos.size() > 2) {
+#if defined(SEALED_HAVE_SERVICES)
+      const auto eps = core.network_endpoints();
+      for (const auto& ep : eps) {
+        if (ep.role == pos[2]) {
+          auto spki = parse_hex32(ep.spki_pin_hex);
+          sealed::services::ServiceClient cli(sealed::services::Protocol::Http2, ep.h2_port,
+                                              ep.ca_cert_path, spki);
+          const bool ok = cli.health();
+          std::cout << "net-health role=" << ep.role << " h2=" << ep.h2_port
+                    << " healthy=" << (ok ? "yes" : "no") << '\n';
+          return ok ? 0 : 1;
+        }
+      }
+      throw std::runtime_error("no configured endpoint for role");
+#else
+      throw std::runtime_error("controlled-network services unavailable in this build");
+#endif
+    }
+    if (cmd == "file-seal" && pos.size() > 4) {
+      const auto oid = sealed::streaming_files::fresh_object_id();
+      const auto okey = sealed::streaming_files::fresh_object_key();
+      const auto manifest = sealed::streaming_files::seal_and_shard(
+          std::filesystem::path{pos[3]}, oid, okey, std::filesystem::path{pos[2]});
+      write_key_hex_file(std::filesystem::path{pos[4]}, okey);
+      const auto amp = sealed::streaming_files::compute_amplification(manifest);
+      std::cout << "file-sealed bytes=" << manifest.plaintext_size
+                << " shards_total=" << amp.total_shard_bytes
+                << " sha256=" << full_hex(manifest.plaintext_sha256) << '\n';
+      return 0;
+    }
+    if (cmd == "file-repair" && pos.size() > 4) {
+      const auto okey = read_key_hex_file(std::filesystem::path{pos[4]});
+      const auto survivors = find_three_surviving_shards(std::filesystem::path{pos[2]});
+      sealed::streaming_files::repair_missing_shards(std::filesystem::path{pos[2]},
+                                                     std::filesystem::path{pos[3]}, okey,
+                                                     survivors);
+      std::cout << "file-repaired\n";
+      return 0;
+    }
+    if (cmd == "file-open" && pos.size() > 5) {
+      const auto okey = read_key_hex_file(std::filesystem::path{pos[4]});
+      const auto survivors = find_three_surviving_shards(std::filesystem::path{pos[2]});
+      const auto prefs = core.privacy_settings();
+      sealed::streaming_files::StreamOptions opts{};
+      const bool force_overwrite = (pos.size() > 6 && pos[6] == "--overwrite");
+      opts.publish_policy =
+          (force_overwrite || !prefs.no_clobber_downloads)
+              ? sealed::streaming_files::PublishPolicy::OverwriteAuthorized
+              : sealed::streaming_files::PublishPolicy::NoClobber;
+      const auto manifest = sealed::streaming_files::reconstruct_and_open(
+          std::filesystem::path{pos[2]}, std::filesystem::path{pos[3]}, okey, survivors,
+          std::filesystem::path{pos[5]}, opts);
+      std::cout << "file-opened bytes=" << manifest.plaintext_size
+                << " sha256=" << full_hex(manifest.plaintext_sha256) << '\n';
       return 0;
     }
     usage();

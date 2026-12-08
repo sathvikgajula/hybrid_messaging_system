@@ -1269,6 +1269,60 @@ bool Core::has_incomplete_import() const {
   return impl_->vault->has_incomplete_import();
 }
 
+PrivacySettings Core::privacy_settings() const {
+  impl_->require_activated();
+  const auto r = impl_->vault->privacy_settings();
+  return PrivacySettings{
+      .retention_days = r.retention_days,
+      .auto_lock_minutes = r.auto_lock_minutes,
+      .hide_previews_when_locked = r.hide_previews_when_locked,
+      .no_clobber_downloads = r.no_clobber_downloads,
+  };
+}
+
+void Core::set_privacy_settings(const PrivacySettings& settings) {
+  impl_->require_activated();
+  impl_->vault->set_privacy_settings(storage::PrivacySettingsRecord{
+      .retention_days = settings.retention_days,
+      .auto_lock_minutes = settings.auto_lock_minutes,
+      .hide_previews_when_locked = settings.hide_previews_when_locked,
+      .no_clobber_downloads = settings.no_clobber_downloads,
+  });
+}
+
+void Core::upsert_network_endpoint(const NetworkEndpoint& endpoint) {
+  impl_->require_activated();
+  impl_->vault->upsert_network_endpoint(storage::NetworkEndpointRecord{
+      .role = endpoint.role,
+      .h2_port = endpoint.h2_port,
+      .h3_port = endpoint.h3_port,
+      .ca_cert_path = endpoint.ca_cert_path,
+      .spki_pin_hex = endpoint.spki_pin_hex,
+  });
+}
+
+void Core::remove_network_endpoint(std::string_view role) {
+  impl_->require_activated();
+  impl_->vault->remove_network_endpoint(role);
+}
+
+std::vector<NetworkEndpoint> Core::network_endpoints() const {
+  impl_->require_activated();
+  auto recs = impl_->vault->network_endpoints();
+  std::vector<NetworkEndpoint> out;
+  out.reserve(recs.size());
+  for (auto& r : recs) {
+    out.push_back(NetworkEndpoint{
+        .role = std::move(r.role),
+        .h2_port = r.h2_port,
+        .h3_port = r.h3_port,
+        .ca_cert_path = std::move(r.ca_cert_path),
+        .spki_pin_hex = std::move(r.spki_pin_hex),
+    });
+  }
+  return out;
+}
+
 bool Core::can_send_direct() const noexcept { return false; }
 bool Core::can_send_group() const noexcept { return false; }
 
