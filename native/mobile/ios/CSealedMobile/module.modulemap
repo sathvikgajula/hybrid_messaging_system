@@ -1,0 +1,4 @@
+module CSealedMobile {
+    header "../../include/sealed_mobile_abi.h"
+    export *
+}

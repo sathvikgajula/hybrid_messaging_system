@@ -33,6 +33,45 @@ struct ImportRecord {
     std::uint32_t imported_rows = 0;
 };
 
+struct IdentityKeys {
+    std::optional<crypto::Secret> root_seed;  // nullopt on secondary linked devices
+    crypto::Bytes root_vk;                    // 1952-byte ML-DSA-65 verification key
+    crypto::Secret device_seed{32};           // 32-byte ML-DSA-65 seed
+    crypto::Bytes device_vk;                  // 1952-byte ML-DSA-65 verification key
+};
+
+struct DeviceRecord {
+    std::array<crypto::Byte, 32> device_id{};
+    crypto::Bytes verify_key;
+    std::string label;
+    std::uint8_t role = 0;    // 0 = primary/root, 1 = linked
+    std::uint8_t status = 0;  // 0 = active, 1 = revoked
+    std::int64_t issued_at_s = 0;
+    std::int64_t revoked_at_s = 0;
+    crypto::Bytes cert_sig;   // 3309-byte ML-DSA-65 signature
+};
+
+struct LinkOfferRecord {
+    std::array<crypto::Byte, 32> offer_id{};
+    std::array<crypto::Byte, 32> issuer_device_id{};
+    std::int64_t issued_at_s = 0;
+    std::int64_t expires_at_s = 0;
+    std::uint8_t status = 0;  // 0 = issued, 1 = accepted, 2 = revoked
+};
+
+struct LinkProvenanceRecord {
+    std::array<crypto::Byte, 32> issuer_device_id{};
+    std::array<crypto::Byte, 32> offer_id{};
+    std::int64_t issued_at_s = 0;
+    std::int64_t expires_at_s = 0;
+};
+
+struct HistoryEntry {
+    Id op{};
+    Id stream{};
+    crypto::Secret payload{0};
+};
+
 // Local development component. No session algorithm, file importer or network.
 // The caller authenticates and prepares state transitions. Supply independently
 // generated 32-byte keys, and an owner-controlled parent directory.
@@ -49,9 +88,24 @@ public:
     void init_account_meta(const AccountMeta& meta);
     std::optional<AccountMeta> account_meta();
     void set_account_label(std::string_view label);
+    void set_account_device_id(const std::array<crypto::Byte, 32>& device_id);
     void upsert_contact(const ContactRecord& contact);
     void remove_contact(const std::array<crypto::Byte, 32>& peer);
     std::vector<ContactRecord> contacts();
+
+    // Encrypted ML-DSA-65 identity keys, device roster, and link-offer journal (inside active.db, schema v4).
+    void store_identity_keys(std::optional<View> root_seed, View root_vk,
+                             View device_seed, View device_vk);
+    std::optional<IdentityKeys> identity_keys();
+    void upsert_device(const DeviceRecord& device);
+    void revoke_device(const std::array<crypto::Byte, 32>& device_id, std::int64_t revoked_at_s);
+    std::vector<DeviceRecord> devices();
+    void record_link_offer(const LinkOfferRecord& offer);
+    void set_link_offer_status(const std::array<crypto::Byte, 32>& offer_id, std::uint8_t status);
+    std::optional<LinkOfferRecord> link_offer(const std::array<crypto::Byte, 32>& offer_id);
+    std::vector<LinkOfferRecord> link_offers();
+    void store_link_provenance(const LinkProvenanceRecord& prov);
+    std::optional<LinkProvenanceRecord> link_provenance();
 
     // Atomically apply a compare-and-swap revision and persist exact wire bytes.
     // Retry an uncertain send using queued(), not fresh encryption.
@@ -67,6 +121,8 @@ public:
     void complete_received(const Id& op);
     std::optional<Id> pending_received();
     std::optional<crypto::Secret> history(const Id& op);
+    std::vector<HistoryEntry> list_history(std::size_t limit = 100);
+    std::vector<HistoryEntry> search_history(std::string_view needle, std::size_t limit = 100);
 
     // Consistent encrypted history snapshot in a newly created directory;
     // never copies the active database, queue, contacts, or opaque protocol state.

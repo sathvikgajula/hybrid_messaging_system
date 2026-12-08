@@ -99,8 +99,14 @@ void usage() {
             << "  contacts\n"
             << "  outbox-enqueue <op-hex16> <stream-hex16> <payload>\n"
             << "  outbox-pending\n"
+            << "  history-search [query]\n"
             << "  history-backup <dest>    (reads account pass line 1, backup pass line 2)\n"
-            << "  history-import <dir>     (reads account pass line 1, backup pass line 2)\n";
+            << "  history-import <dir>     (reads account pass line 1, backup pass line 2)\n"
+            << "  link-export <offer-path> [ttl-sec]\n"
+            << "  link-accept <offer-path> [label]\n"
+            << "  devices\n"
+            << "  device-rotate\n"
+            << "  device-revoke <device-hex32>\n";
 }
 
 std::array<sealed::crypto::Byte, 32> parse_hex32(std::string_view hex) {
@@ -172,6 +178,18 @@ int main(int argc, char** argv) {
       const auto account = core.account();
       std::cout << "created account=" << hex32(account.account) << " device=" << hex32(account.device)
                 << " label=" << account.label << '\n';
+      return 0;
+    }
+    if (cmd == "link-accept" && pos.size() > 2) {
+      const std::filesystem::path offer_path{pos[2]};
+      const std::string label = pos.size() > 3 ? std::string(pos[3]) : "linked";
+      auto pass = read_passphrase("New linked-device passphrase: ", pass_stdin, pass_fd);
+      auto core = sealed::client::Core::create_from_device_link_offer_with_passphrase(
+          root, offer_path, pass.view(), label);
+      const auto account = core.account();
+      std::cout << "linked account=" << hex32(account.account) << " device=" << hex32(account.device)
+                << " label=" << account.label << " root_authority="
+                << (core.has_root_authority() ? "yes" : "no") << '\n';
       return 0;
     }
 
@@ -257,6 +275,12 @@ int main(int argc, char** argv) {
       }
       return 0;
     }
+    if (cmd == "history-search") {
+      const std::string_view q = pos.size() > 2 ? pos[2] : std::string_view{};
+      const auto rows = core.search_history(q, 100);
+      std::cout << "history-matches=" << rows.size() << '\n';
+      return 0;
+    }
     if (cmd == "history-backup" && pos.size() > 2) {
       auto backup_pass = read_passphrase("Backup recovery passphrase: ", pass_stdin, pass_fd);
       core.backup_history(std::filesystem::path{pos[2]}, backup_pass.view());
@@ -267,6 +291,34 @@ int main(int argc, char** argv) {
       auto backup_pass = read_passphrase("Backup recovery passphrase: ", pass_stdin, pass_fd);
       const auto n = core.import_offline_history(std::filesystem::path{pos[2]}, backup_pass.view());
       std::cout << "history-import-ok rows=" << n << " fresh-trust=yes sessions=none\n";
+      return 0;
+    }
+    if (cmd == "link-export" && pos.size() > 2) {
+      std::int64_t ttl = 600;
+      if (pos.size() > 3) {
+        ttl = std::stoll(std::string(pos[3]));
+      }
+      const auto oid = core.export_device_link_offer(std::filesystem::path{pos[2]}, ttl);
+      std::cout << "link-offer-exported id=" << hex32(oid) << " ttl=" << ttl << '\n';
+      return 0;
+    }
+    if (cmd == "devices") {
+      for (const auto& d : core.devices()) {
+        std::cout << hex32(d.device)
+                  << " role=" << (d.role == sealed::client::DeviceRole::primary_root ? "root" : "linked")
+                  << " status=" << (d.status == sealed::client::DeviceStatus::active ? "active" : "revoked")
+                  << (d.is_self ? " [self]" : "") << " label=" << d.label << '\n';
+      }
+      return 0;
+    }
+    if (cmd == "device-rotate") {
+      const auto next = core.rotate_device_key();
+      std::cout << "device-rotated new_device=" << hex32(next) << '\n';
+      return 0;
+    }
+    if (cmd == "device-revoke" && pos.size() > 2) {
+      core.revoke_device(parse_hex32(pos[2]));
+      std::cout << "device-revoked\n";
       return 0;
     }
     usage();
