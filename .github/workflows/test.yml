@@ -98,6 +98,26 @@ jobs:
           brew list libnghttp3 >/dev/null 2>&1 || brew install libnghttp3
           brew list qt >/dev/null 2>&1 || brew install qt
         fi
+    - name: Restore cached pinned Tink C++ streaming helper (Linux)
+      if: runner.os == 'Linux'
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      id: tink-cache
+      with:
+        path: build/tink-bin
+        key: tink-helper-v2.4.0-openssl-3.5.10-v1-${{ matrix.os }}-${{ runner.arch }}-${{ hashFiles('native/research/tink_helper/**') }}
+    - name: Build pinned isolated Tink C++ streaming helper (Linux)
+      if: runner.os == 'Linux' && steps.tink-cache.outputs.cache-hit != 'true'
+      run: |
+        prefix="$(python -c 'from pathlib import Path; print(Path("build/provider").resolve().as_posix())')"
+        cmake -S native/research/tink_helper -B build/tink-build -DCMAKE_BUILD_TYPE=Release \
+          -DSEALED_RESEARCH_TINK=ON -DOPENSSL_USE_STATIC_LIBS=TRUE \
+          "-DOPENSSL_INCLUDE_DIR=$prefix/include" \
+          "-DOPENSSL_CRYPTO_LIBRARY=$prefix/lib/libcrypto.a" \
+          "-DOPENSSL_SSL_LIBRARY=$prefix/lib/libssl.a"
+        cmake --build build/tink-build --target sealed-tink-stream-helper --parallel 3
+        mkdir -p build/tink-bin
+        cp build/tink-build/sealed-tink-stream-helper build/tink-bin/sealed-tink-stream-helper
+        rm -rf build/tink-build
     - name: Configure pinned library, build, and run all native tests
       shell: bash
       run: |
@@ -110,6 +130,8 @@ jobs:
           rustup toolchain install 1.96.1 --profile minimal
           export RUSTUP_TOOLCHAIN=1.96.1
           vault+=("-DSEALED_RESEARCH_MLS=ON")
+          build/tink-bin/sealed-tink-stream-helper probe
+          export SEALED_TINK_HELPER_BIN="$PWD/build/tink-bin/sealed-tink-stream-helper"
         fi
         if [[ "$RUNNER_OS" == macOS ]]; then
           desktop=("-DSEALED_DESKTOP=ON" "-DCMAKE_PREFIX_PATH=$(brew --prefix qt)")

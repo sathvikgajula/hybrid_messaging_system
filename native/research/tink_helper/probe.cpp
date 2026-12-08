@@ -15,6 +15,7 @@
 #include <iostream>
 #include <memory>
 #include <openssl/crypto.h>
+#include <openssl/evp.h>
 #include <openssl/opensslv.h>
 #include <string>
 #include <string_view>
@@ -35,6 +36,8 @@ constexpr int kStreamBufferBytes = 262144;                   // 256 KiB bounded 
 constexpr std::uint32_t kMaxAadBytes = 4096;
 constexpr char kPipeMagic[4] = {'S', 'T', 'N', 'K'};
 constexpr std::uint8_t kPipeVersion = 1;
+constexpr char kReportMagic[4] = {'S', 'T', 'N', 'R'};
+constexpr std::uint8_t kReportVersion = 1;
 
 int run_probe() {
   auto st = crypto::tink::StreamingAeadConfig::Register();
@@ -89,6 +92,32 @@ bool write_exact_fd(int fd, const void* src, std::size_t len) {
   }
   return true;
 }
+
+void put_be64(std::uint8_t* dst, std::uint64_t v) {
+  for (int i = 0; i < 8; ++i) {
+    dst[i] = static_cast<std::uint8_t>((v >> ((7 - i) * 8)) & 0xffU);
+  }
+}
+
+// Emits exact 53-byte digest report on STDOUT_FILENO so the parent verifies the EXACT bytes
+// consumed/emitted inside the single-pass stream without TOCTOU re-reads:
+//   "STNR" (4B) || version=1 (1B) || be64(plain_bytes) (8B) || plain_sha256 (32B) ||
+//   be64(ct_bytes) (8B)
+bool emit_digest_report(std::uint64_t plain_bytes, const std::uint8_t plain_sha256[32],
+                        std::uint64_t ct_bytes) {
+  std::uint8_t pkt[4 + 1 + 8 + 32 + 8]{};
+  std::memcpy(pkt, kReportMagic, 4);
+  pkt[4] = kReportVersion;
+  put_be64(pkt + 5, plain_bytes);
+  std::memcpy(pkt + 13, plain_sha256, 32);
+  put_be64(pkt + 45, ct_bytes);
+  return write_exact_fd(STDOUT_FILENO, pkt, sizeof(pkt));
+}
+
+struct MdCtxDeleter {
+  void operator()(EVP_MD_CTX* p) const { EVP_MD_CTX_free(p); }
+};
+using MdCtxPtr = std::unique_ptr<EVP_MD_CTX, MdCtxDeleter>;
 
 struct ControlPacket {
   std::uint8_t ikm[32]{};
@@ -215,13 +244,19 @@ int run_encrypt(const char* in_path, const char* out_path) {
     return code;
   };
 
+  MdCtxPtr plain_md(EVP_MD_CTX_new());
+  if (!plain_md || EVP_DigestInit_ex(plain_md.get(), EVP_sha256(), nullptr) != 1) {
+    ::close(out_fd);
+    return fail_cleanup(14, "sha256 init failed");
+  }
+
   auto streaming = make_streaming(ctrl);
   if (!streaming.ok()) {
     ::close(out_fd);
     return fail_cleanup(14, std::string(streaming.status().message()));
   }
 
-  // Keep a dup'd fd so we can fsync after FileOutputStream closes its fd.
+  // Keep a dup'd fd so we can fsync and fstat exact written size after FileOutputStream closes.
   int sync_fd = ::dup(out_fd);
   if (sync_fd < 0) {
     ::close(out_fd);
@@ -250,6 +285,10 @@ int run_encrypt(const char* in_path, const char* out_path) {
     if (total_read > kMaxPlaintextBytes) {
       ::close(sync_fd);
       return fail_cleanup(18, "input grew beyond 4 GiB ceiling during streaming");
+    }
+    if (EVP_DigestUpdate(plain_md.get(), buf.data(), static_cast<std::size_t>(n)) != 1) {
+      ::close(sync_fd);
+      return fail_cleanup(18, "sha256 update failed");
     }
     std::size_t off = 0;
     const std::size_t chunk = static_cast<std::size_t>(n);
@@ -280,8 +319,28 @@ int run_encrypt(const char* in_path, const char* out_path) {
     ::close(sync_fd);
     return fail_cleanup(21, "fsync failed");
   }
+  struct stat out_st {};
+  if (::fstat(sync_fd, &out_st) != 0) {
+    ::close(sync_fd);
+    return fail_cleanup(22, "fstat output failed");
+  }
+  const std::uint64_t ct_bytes = static_cast<std::uint64_t>(out_st.st_size);
   ::close(sync_fd);
   ::close(in_fd);
+  in_fd = -1;
+
+  std::uint8_t plain_sha[32]{};
+  unsigned int dlen = 0;
+  if (EVP_DigestFinal_ex(plain_md.get(), plain_sha, &dlen) != 1 || dlen != 32) {
+    ::unlink(out_path);
+    std::cerr << "tink-helper: sha256 final failed\n";
+    return 23;
+  }
+  if (!emit_digest_report(total_read, plain_sha, ct_bytes)) {
+    ::unlink(out_path);
+    std::cerr << "tink-helper: failed writing digest report to stdout\n";
+    return 24;
+  }
   return 0;
 }
 
@@ -308,6 +367,12 @@ int run_decrypt(const char* in_path, const char* out_path) {
     std::cerr << "tink-helper: " << msg << '\n';
     return code;
   };
+
+  MdCtxPtr plain_md(EVP_MD_CTX_new());
+  if (!plain_md || EVP_DigestInit_ex(plain_md.get(), EVP_sha256(), nullptr) != 1) {
+    ::close(in_fd);
+    return fail_cleanup(33, "sha256 init failed");
+  }
 
   auto streaming = make_streaming(ctrl);
   if (!streaming.ok()) {
@@ -342,8 +407,13 @@ int run_decrypt(const char* in_path, const char* out_path) {
     if (total_plain > kMaxPlaintextBytes) {
       return fail_cleanup(37, "decrypted plaintext exceeds 4 GiB ceiling");
     }
-    if (n > 0 && !write_exact_fd(out_fd, data, static_cast<std::size_t>(n))) {
-      return fail_cleanup(38, "plaintext write error");
+    if (n > 0) {
+      if (EVP_DigestUpdate(plain_md.get(), data, static_cast<std::size_t>(n)) != 1) {
+        return fail_cleanup(38, "sha256 update failed");
+      }
+      if (!write_exact_fd(out_fd, data, static_cast<std::size_t>(n))) {
+        return fail_cleanup(38, "plaintext write error");
+      }
     }
   }
 
@@ -358,6 +428,19 @@ int run_decrypt(const char* in_path, const char* out_path) {
   }
   ::close(out_fd);
   out_fd = -1;
+
+  std::uint8_t plain_sha[32]{};
+  unsigned int dlen = 0;
+  if (EVP_DigestFinal_ex(plain_md.get(), plain_sha, &dlen) != 1 || dlen != 32) {
+    ::unlink(out_path);
+    std::cerr << "tink-helper: sha256 final failed\n";
+    return 41;
+  }
+  if (!emit_digest_report(total_plain, plain_sha, in_size)) {
+    ::unlink(out_path);
+    std::cerr << "tink-helper: failed writing digest report to stdout\n";
+    return 42;
+  }
   return 0;
 }
 

@@ -23,6 +23,14 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #endif
 
 namespace sealed::streaming_files {
@@ -34,7 +42,11 @@ constexpr std::size_t kHashIoBufferBytes = 256U * 1024U;
 constexpr std::uint8_t kManifestMagic[4] = {'S', 'L', 'F', 'M'};
 constexpr std::uint8_t kManifestVersion = 1;
 constexpr std::uint8_t kCheckpointMagic[4] = {'S', 'L', 'C', 'P'};
-constexpr std::uint8_t kCheckpointVersion = 1;
+constexpr std::uint8_t kCheckpointVersion = 2;
+constexpr std::uint8_t kDownloadCkptMagic[4] = {'S', 'L', 'D', 'C'};
+constexpr std::uint8_t kDownloadCkptVersion = 1;
+constexpr std::uint8_t kHelperReportMagic[4] = {'S', 'T', 'N', 'R'};
+constexpr std::uint8_t kHelperReportVersion = 1;
 
 [[noreturn]] void fail(const std::string& msg) { throw Error(msg); }
 
@@ -689,10 +701,17 @@ void tink_decrypt_openssl(const std::filesystem::path& in_ct,
   if (out_plain_size) *out_plain_size = plain_total;
 }
 
-void run_tink_helper_process(const std::filesystem::path& helper_path, const char* mode,
-                             const std::filesystem::path& in_path,
-                             const std::filesystem::path& out_path, View object_key,
-                             View associated_data) {
+struct HelperDigestReport {
+  std::uint64_t plain_bytes = 0;
+  Digest plain_sha256{};
+  std::uint64_t ct_bytes = 0;
+};
+
+HelperDigestReport run_tink_helper_process(const std::filesystem::path& helper_path,
+                                           const char* mode,
+                                           const std::filesystem::path& in_path,
+                                           const std::filesystem::path& out_path, View object_key,
+                                           View associated_data) {
 #if defined(__unix__) || defined(__APPLE__)
   need(object_key.size() == 32, "object_key must be 32 bytes");
   need(associated_data.size() <= 4096, "associated_data exceeds helper bound");
@@ -717,8 +736,14 @@ void run_tink_helper_process(const std::filesystem::path& helper_path, const cha
     }
   } cleanse{control};
 
-  int pipefd[2] = {-1, -1};
-  need(::pipe(pipefd) == 0, "pipe() failed for Tink helper");
+  int in_pipe[2] = {-1, -1};
+  int out_pipe[2] = {-1, -1};
+  need(::pipe(in_pipe) == 0, "stdin pipe() failed for Tink helper");
+  if (::pipe(out_pipe) != 0) {
+    ::close(in_pipe[0]);
+    ::close(in_pipe[1]);
+    fail("stdout pipe() failed for Tink helper");
+  }
 
   const std::string helper_s = helper_path.string();
   const std::string in_s = in_path.string();
@@ -726,14 +751,19 @@ void run_tink_helper_process(const std::filesystem::path& helper_path, const cha
 
   pid_t pid = ::fork();
   if (pid < 0) {
-    ::close(pipefd[0]);
-    ::close(pipefd[1]);
+    ::close(in_pipe[0]);
+    ::close(in_pipe[1]);
+    ::close(out_pipe[0]);
+    ::close(out_pipe[1]);
     fail("fork() failed for Tink helper");
   }
   if (pid == 0) {
-    ::close(pipefd[1]);
-    if (::dup2(pipefd[0], STDIN_FILENO) < 0) _exit(120);
-    ::close(pipefd[0]);
+    ::close(in_pipe[1]);
+    ::close(out_pipe[0]);
+    if (::dup2(in_pipe[0], STDIN_FILENO) < 0) _exit(120);
+    if (::dup2(out_pipe[1], STDOUT_FILENO) < 0) _exit(121);
+    ::close(in_pipe[0]);
+    ::close(out_pipe[1]);
     char* const argv[] = {
         const_cast<char*>(helper_s.c_str()),
         const_cast<char*>(mode),
@@ -745,11 +775,12 @@ void run_tink_helper_process(const std::filesystem::path& helper_path, const cha
     _exit(127);
   }
 
-  ::close(pipefd[0]);
+  ::close(in_pipe[0]);
+  ::close(out_pipe[1]);
   std::size_t sent = 0;
   bool write_ok = true;
   while (sent < control.size()) {
-    ssize_t n = ::write(pipefd[1], control.data() + sent, control.size() - sent);
+    ssize_t n = ::write(in_pipe[1], control.data() + sent, control.size() - sent);
     if (n < 0) {
       if (errno == EINTR) continue;
       write_ok = false;
@@ -757,7 +788,22 @@ void run_tink_helper_process(const std::filesystem::path& helper_path, const cha
     }
     sent += static_cast<std::size_t>(n);
   }
-  ::close(pipefd[1]);
+  ::close(in_pipe[1]);
+
+  constexpr std::size_t kReportSize = 4 + 1 + 8 + 32 + 8;  // 53 bytes
+  std::array<Byte, kReportSize + 1> report_buf{};
+  std::size_t report_got = 0;
+  while (report_got < report_buf.size()) {
+    ssize_t n = ::read(out_pipe[0], report_buf.data() + report_got,
+                       report_buf.size() - report_got);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (n == 0) break;
+    report_got += static_cast<std::size_t>(n);
+  }
+  ::close(out_pipe[0]);
 
   int status = 0;
   while (::waitpid(pid, &status, 0) < 0) {
@@ -768,6 +814,17 @@ void run_tink_helper_process(const std::filesystem::path& helper_path, const cha
   need(WIFEXITED(status) && WEXITSTATUS(status) == 0,
        std::string("Tink helper process failed (mode=") + mode + ", exit=" +
            std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -1) + ")");
+  need(report_got == kReportSize,
+       "Tink helper digest report size invalid (expected exact 53-byte STNR packet)");
+  View rv(report_buf.data(), kReportSize);
+  need(std::memcmp(rv.data(), kHelperReportMagic, 4) == 0 && rv[4] == kHelperReportVersion,
+       "Tink helper digest report magic/version invalid");
+
+  HelperDigestReport rep{};
+  rep.plain_bytes = get_u64(rv, 5);
+  std::copy_n(rv.begin() + 13, 32, rep.plain_sha256.begin());
+  rep.ct_bytes = get_u64(rv, 45);
+  return rep;
 #else
   (void)helper_path;
   (void)mode;
@@ -820,18 +877,138 @@ std::filesystem::path shard_file_path(const std::filesystem::path& shard_dir, in
   return shard_dir / ("shard-" + std::to_string(index) + ".bin");
 }
 
-void write_checkpoint_file(const std::filesystem::path& work_dir, const TransferCheckpoint& cp) {
+Bytes serialize_checkpoint_body(const TransferCheckpoint& cp) {
   Bytes out;
-  out.reserve(4 + 1 + 16 + 8 + 32 + 1 + 8 + 1);
+  out.reserve(4 + 1 + 16 + 8 + 32 + 8 + 32 + 4 + 1 + 8 + 1);
   out.insert(out.end(), std::begin(kCheckpointMagic), std::end(kCheckpointMagic));
   out.push_back(kCheckpointVersion);
   out.insert(out.end(), cp.object_id.begin(), cp.object_id.end());
   put_u64(out, cp.source_size);
   out.insert(out.end(), cp.source_sha256.begin(), cp.source_sha256.end());
+  put_u64(out, cp.ciphertext_size);
+  out.insert(out.end(), cp.ciphertext_sha256.begin(), cp.ciphertext_sha256.end());
+  put_u32(out, cp.stripe_chunk_bytes);
   out.push_back(static_cast<Byte>(cp.phase));
   put_u64(out, cp.completed_stripes);
   out.push_back(cp.shards_ready_mask);
+  return out;
+}
+
+ManifestMac compute_domain_mac(View body, View object_key, const char* domain,
+                               std::size_t domain_len) {
+  need(object_key.size() == 32, "object_key must be 32 bytes");
+  const View info(reinterpret_cast<const Byte*>(domain), domain_len);
+  auto mac_key = crypto::hkdf_sha384(object_key, View{}, info, 48);
+  ManifestMac mac{};
+  unsigned int mac_len = 0;
+  need(HMAC(EVP_sha384(), mac_key.view().data(), static_cast<int>(mac_key.view().size()),
+            body.data(), body.size(), mac.data(), &mac_len) != nullptr &&
+           mac_len == mac.size(),
+       "HMAC-SHA384 failed");
+  return mac;
+}
+
+ManifestMac compute_checkpoint_mac(const TransferCheckpoint& cp, View object_key) {
+  static constexpr char kDomain[] = "sealed-stream-checkpoint-mac-v2";
+  auto body = serialize_checkpoint_body(cp);
+  return compute_domain_mac(body, object_key, kDomain, sizeof(kDomain) - 1);
+}
+
+void write_checkpoint_file(const std::filesystem::path& work_dir, TransferCheckpoint& cp,
+                           View object_key) {
+  cp.mac = compute_checkpoint_mac(cp, object_key);
+  auto out = serialize_checkpoint_body(cp);
+  out.insert(out.end(), cp.mac.begin(), cp.mac.end());
   write_atomic_bytes(work_dir / "checkpoint.bin", out);
+}
+
+Bytes serialize_download_ckpt_body(const DownloadCheckpoint& dcp) {
+  Bytes out;
+  out.reserve(4 + 1 + 16 + kShardTotal * 8 + 1);
+  out.insert(out.end(), std::begin(kDownloadCkptMagic), std::end(kDownloadCkptMagic));
+  out.push_back(kDownloadCkptVersion);
+  out.insert(out.end(), dcp.object_id.begin(), dcp.object_id.end());
+  for (int i = 0; i < kShardTotal; ++i) {
+    put_u64(out, dcp.shard_received_bytes[static_cast<std::size_t>(i)]);
+  }
+  out.push_back(dcp.shards_verified_mask);
+  return out;
+}
+
+ManifestMac compute_download_ckpt_mac(const DownloadCheckpoint& dcp, View object_key) {
+  static constexpr char kDomain[] = "sealed-stream-download-ckpt-mac-v1";
+  auto body = serialize_download_ckpt_body(dcp);
+  return compute_domain_mac(body, object_key, kDomain, sizeof(kDomain) - 1);
+}
+
+void write_download_ckpt_file(const std::filesystem::path& dir, DownloadCheckpoint& dcp,
+                              View object_key) {
+  dcp.mac = compute_download_ckpt_mac(dcp, object_key);
+  auto out = serialize_download_ckpt_body(dcp);
+  out.insert(out.end(), dcp.mac.begin(), dcp.mac.end());
+  write_atomic_bytes(dir / "download.ckpt", out);
+}
+
+DownloadCheckpoint read_download_ckpt_file(const std::filesystem::path& dir, View object_key) {
+  constexpr std::size_t kExpected = 4 + 1 + 16 + kShardTotal * 8 + 1 + 48;
+  auto blob = read_bounded_file(dir / "download.ckpt", kExpected + 1);
+  need(blob.size() == kExpected, "download checkpoint size mismatch");
+  need(std::memcmp(blob.data(), kDownloadCkptMagic, 4) == 0 && blob[4] == kDownloadCkptVersion,
+       "invalid download checkpoint magic or version");
+  DownloadCheckpoint dcp{};
+  std::size_t off = 5;
+  std::copy_n(blob.begin() + static_cast<std::ptrdiff_t>(off), 16, dcp.object_id.begin());
+  off += 16;
+  for (int i = 0; i < kShardTotal; ++i) {
+    dcp.shard_received_bytes[static_cast<std::size_t>(i)] = get_u64(blob, off);
+    off += 8;
+  }
+  dcp.shards_verified_mask = blob[off++];
+  need((dcp.shards_verified_mask & ~0x1fU) == 0, "invalid verified shard mask");
+  std::copy_n(blob.begin() + static_cast<std::ptrdiff_t>(off), 48, dcp.mac.begin());
+  off += 48;
+  need(off == blob.size(), "download checkpoint parse mismatch");
+  const auto expected = compute_download_ckpt_mac(dcp, object_key);
+  need(CRYPTO_memcmp(expected.data(), dcp.mac.data(), expected.size()) == 0,
+       "download checkpoint HMAC verification failed");
+  return dcp;
+}
+
+void publish_staged_file(const std::filesystem::path& staged, const std::filesystem::path& dest,
+                         PublishPolicy policy) {
+  refuse_symlink_if_exists(dest);
+  if (policy == PublishPolicy::NoClobber) {
+#if defined(__unix__) || defined(__APPLE__)
+    if (::link(staged.c_str(), dest.c_str()) != 0) {
+      if (errno == EEXIST) {
+        fail("destination file already exists (PublishPolicy::NoClobber)");
+      }
+      fail("atomic no-clobber link() failed: " + dest.string());
+    }
+    (void)::unlink(staged.c_str());
+    sync_parent_dir(dest);
+#elif defined(_WIN32)
+    if (!::MoveFileExW(staged.c_str(), dest.c_str(), MOVEFILE_WRITE_THROUGH)) {
+      if (::GetLastError() == ERROR_ALREADY_EXISTS || ::GetLastError() == ERROR_FILE_EXISTS) {
+        fail("destination file already exists (PublishPolicy::NoClobber)");
+      }
+      fail("atomic no-clobber MoveFileExW failed: " + dest.string());
+    }
+#else
+    need(!std::filesystem::exists(dest),
+         "destination file already exists (PublishPolicy::NoClobber)");
+    std::filesystem::rename(staged, dest);
+#endif
+  } else {
+#if defined(_WIN32)
+    need(::MoveFileExW(staged.c_str(), dest.c_str(),
+                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0,
+         "atomic overwrite MoveFileExW failed");
+#else
+    std::filesystem::rename(staged, dest);
+    sync_parent_dir(dest);
+#endif
+  }
 }
 
 // Stripes `ct_path` into 5 RS shards in `shard_dir` in O(1) bounded memory.
@@ -1031,6 +1208,11 @@ void decrypt_to_staged_and_publish(const std::filesystem::path& ct_path,
                                    const std::filesystem::path& dest_path,
                                    const StreamOptions& options) {
   refuse_symlink_if_exists(dest_path);
+  if (options.publish_policy == PublishPolicy::NoClobber) {
+    std::error_code ec;
+    need(!std::filesystem::exists(dest_path, ec),
+         "destination file already exists (PublishPolicy::NoClobber)");
+  }
   auto parent = dest_path.has_parent_path() ? dest_path.parent_path() : std::filesystem::path(".");
   if (!parent.empty()) {
     std::filesystem::create_directories(parent);
@@ -1059,9 +1241,11 @@ void decrypt_to_staged_and_publish(const std::filesystem::path& ct_path,
     need(ct_size_got == manifest.ciphertext_size, "ciphertext size mismatch");
     need(CRYPTO_memcmp(ct_got.data(), manifest.ciphertext_sha256.data(), ct_got.size()) == 0,
          "ciphertext SHA-256 mismatch");
-    run_tink_helper_process(options.tink_helper_path, "decrypt", ct_path, staged_plain,
-                            object_key, aad);
-    plain_got = hash_file_streaming(staged_plain, &plain_size_got);
+    const auto rep = run_tink_helper_process(options.tink_helper_path, "decrypt", ct_path,
+                                             staged_plain, object_key, aad);
+    need(rep.ct_bytes == manifest.ciphertext_size, "helper consumed ciphertext size mismatch");
+    plain_size_got = rep.plain_bytes;
+    plain_got = rep.plain_sha256;
   } else {
     tink_decrypt_openssl(ct_path, staged_plain, object_key, aad, &plain_got, &ct_got,
                          &plain_size_got);
@@ -1073,8 +1257,7 @@ void decrypt_to_staged_and_publish(const std::filesystem::path& ct_path,
   need(CRYPTO_memcmp(plain_got.data(), manifest.plaintext_sha256.data(), plain_got.size()) == 0,
        "plaintext SHA-256 mismatch");
 
-  std::filesystem::rename(staged_plain, dest_path);
-  sync_parent_dir(dest_path);
+  publish_staged_file(staged_plain, dest_path, options.publish_policy);
   published = true;
 }
 
@@ -1126,8 +1309,8 @@ void tink_encrypt_file(const std::filesystem::path& in_plain,
                        View associated_data, const StreamOptions& options) {
   validate_options(options);
   if (options.backend == StreamBackend::TinkHelperProcess) {
-    run_tink_helper_process(options.tink_helper_path, "encrypt", in_plain, out_ct, object_key,
-                            associated_data);
+    (void)run_tink_helper_process(options.tink_helper_path, "encrypt", in_plain, out_ct, object_key,
+                                  associated_data);
   } else {
     tink_encrypt_openssl(in_plain, out_ct, object_key, associated_data, nullptr, nullptr, nullptr,
                          nullptr);
@@ -1139,8 +1322,8 @@ void tink_decrypt_file(const std::filesystem::path& in_ct,
                        View associated_data, const StreamOptions& options) {
   validate_options(options);
   if (options.backend == StreamBackend::TinkHelperProcess) {
-    run_tink_helper_process(options.tink_helper_path, "decrypt", in_ct, out_plain, object_key,
-                            associated_data);
+    (void)run_tink_helper_process(options.tink_helper_path, "decrypt", in_ct, out_plain, object_key,
+                                  associated_data);
   } else {
     tink_decrypt_openssl(in_ct, out_plain, object_key, associated_data, nullptr, nullptr, nullptr);
   }
@@ -1209,8 +1392,9 @@ ObjectManifest read_manifest_file(const std::filesystem::path& path, View object
   return m;
 }
 
-TransferCheckpoint load_checkpoint(const std::filesystem::path& work_dir) {
-  constexpr std::size_t kExpectedSize = 4 + 1 + 16 + 8 + 32 + 1 + 8 + 1;
+TransferCheckpoint load_checkpoint(const std::filesystem::path& work_dir, View object_key) {
+  constexpr std::size_t kExpectedSize =
+      4 + 1 + 16 + 8 + 32 + 8 + 32 + 4 + 1 + 8 + 1 + 48;  // 163 bytes exact
   auto blob = read_bounded_file(work_dir / "checkpoint.bin", kExpectedSize + 1);
   need(blob.size() == kExpectedSize, "checkpoint size mismatch");
   need(std::memcmp(blob.data(), kCheckpointMagic, 4) == 0 && blob[4] == kCheckpointVersion,
@@ -1223,6 +1407,15 @@ TransferCheckpoint load_checkpoint(const std::filesystem::path& work_dir) {
   off += 8;
   std::copy_n(blob.begin() + static_cast<std::ptrdiff_t>(off), 32, cp.source_sha256.begin());
   off += 32;
+  cp.ciphertext_size = get_u64(blob, off);
+  off += 8;
+  std::copy_n(blob.begin() + static_cast<std::ptrdiff_t>(off), 32, cp.ciphertext_sha256.begin());
+  off += 32;
+  cp.stripe_chunk_bytes = get_u32(blob, off);
+  off += 4;
+  need(cp.stripe_chunk_bytes >= kMinStripeChunkBytes &&
+           cp.stripe_chunk_bytes <= kMaxStripeChunkBytes,
+       "invalid checkpoint stripe_chunk_bytes");
   const Byte ph = blob[off++];
   need(ph >= static_cast<Byte>(TransferPhase::Initialized) &&
            ph <= static_cast<Byte>(TransferPhase::Completed),
@@ -1231,6 +1424,14 @@ TransferCheckpoint load_checkpoint(const std::filesystem::path& work_dir) {
   cp.completed_stripes = get_u64(blob, off);
   off += 8;
   cp.shards_ready_mask = blob[off++];
+  need((cp.shards_ready_mask & ~0x1fU) == 0, "invalid checkpoint shard mask");
+  std::copy_n(blob.begin() + static_cast<std::ptrdiff_t>(off), 48, cp.mac.begin());
+  off += 48;
+  need(off == blob.size(), "checkpoint parse mismatch");
+
+  const auto expected_mac = compute_checkpoint_mac(cp, object_key);
+  need(CRYPTO_memcmp(expected_mac.data(), cp.mac.data(), expected_mac.size()) == 0,
+       "checkpoint HMAC-SHA384 verification failed");
   return cp;
 }
 
@@ -1252,13 +1453,14 @@ ObjectManifest seal_and_shard(const std::filesystem::path& object_dir,
   auto ct_path = object_dir / "object.ct";
 
   if (options.backend == StreamBackend::TinkHelperProcess) {
-    std::uint64_t plain_sz = 0;
-    manifest.plaintext_sha256 = hash_file_streaming(source_path, &plain_sz);
-    need(plain_sz <= kMaxPlaintextBytes, "plaintext exceeds 4 GiB ceiling");
-    manifest.plaintext_size = plain_sz;
-    run_tink_helper_process(options.tink_helper_path, "encrypt", source_path, ct_path, object_key,
-                            aad);
+    // Single-pass exact consumed-plaintext digest reported directly by Tink helper (zero TOCTOU).
+    const auto rep = run_tink_helper_process(options.tink_helper_path, "encrypt", source_path,
+                                             ct_path, object_key, aad);
+    need(rep.plain_bytes <= kMaxPlaintextBytes, "plaintext exceeds 4 GiB ceiling");
+    manifest.plaintext_size = rep.plain_bytes;
+    manifest.plaintext_sha256 = rep.plain_sha256;
     manifest.ciphertext_sha256 = hash_file_streaming(ct_path, &manifest.ciphertext_size);
+    need(manifest.ciphertext_size == rep.ct_bytes, "ciphertext size mismatch after Tink encrypt");
   } else {
     tink_encrypt_openssl(source_path, ct_path, object_key, aad, &manifest.plaintext_sha256,
                          &manifest.ciphertext_sha256, &manifest.plaintext_size,
@@ -1288,24 +1490,52 @@ ObjectManifest seal_and_shard_resumable(const std::filesystem::path& work_dir,
   TransferCheckpoint cp{};
   const auto cp_path = work_dir / "checkpoint.bin";
   if (std::filesystem::exists(cp_path)) {
-    cp = load_checkpoint(work_dir);
+    cp = load_checkpoint(work_dir, object_key);
     need(cp.object_id == object_id, "checkpoint object_id mismatch");
+    need(cp.stripe_chunk_bytes == options.stripe_chunk_bytes,
+         "checkpoint stripe_chunk_bytes mismatch");
     need(cp.source_size == src_size &&
              CRYPTO_memcmp(cp.source_sha256.data(), src_hash.data(), src_hash.size()) == 0,
          "source file mutated since transfer started; refusing resume (allocate fresh key/id)");
   } else {
-    std::filesystem::create_directories(work_dir);
+    if (std::filesystem::exists(work_dir)) {
+      // Refuse blind recovery if committed artifacts exist without an authenticated checkpoint.
+      need(!std::filesystem::exists(work_dir / "ready") &&
+               !std::filesystem::exists(work_dir / "manifest.bin") &&
+               !std::filesystem::exists(work_dir / "object.ct") &&
+               !std::filesystem::exists(work_dir / "shards"),
+           "missing checkpoint.bin in populated work_dir; refusing blind recovery");
+      // Sweep any orphaned temporary files from a crash prior to initial checkpoint commit.
+      for (const auto& entry : std::filesystem::directory_iterator(work_dir)) {
+        const auto name = entry.path().filename().string();
+        if (name.rfind(".tmp-", 0) == 0) {
+          std::error_code ec;
+          std::filesystem::remove(entry.path(), ec);
+        }
+      }
+    } else {
+      std::filesystem::create_directories(work_dir);
+    }
     cp.object_id = object_id;
     cp.source_size = src_size;
     cp.source_sha256 = src_hash;
+    cp.ciphertext_size = 0;
+    cp.ciphertext_sha256 = Digest{};
+    cp.stripe_chunk_bytes = options.stripe_chunk_bytes;
     cp.phase = TransferPhase::Initialized;
     cp.completed_stripes = 0;
     cp.shards_ready_mask = 0;
-    write_checkpoint_file(work_dir, cp);
+    write_checkpoint_file(work_dir, cp, object_key);
   }
 
   if (cp.phase == TransferPhase::Completed && std::filesystem::exists(work_dir / "ready")) {
-    return read_manifest_file(work_dir / "manifest.bin", object_key);
+    auto m = read_manifest_file(work_dir / "manifest.bin", object_key);
+    need(m.object_id == object_id && m.plaintext_size == src_size &&
+             CRYPTO_memcmp(m.plaintext_sha256.data(), src_hash.data(), src_hash.size()) == 0 &&
+             m.ciphertext_size == cp.ciphertext_size &&
+             CRYPTO_memcmp(m.ciphertext_sha256.data(), cp.ciphertext_sha256.data(), 32) == 0,
+         "completed manifest does not match authenticated checkpoint");
+    return m;
   }
 
   ObjectManifest manifest{};
@@ -1318,13 +1548,37 @@ ObjectManifest seal_and_shard_resumable(const std::filesystem::path& work_dir,
   auto aad = object_associated_data(object_id);
 
   if (static_cast<std::uint8_t>(cp.phase) < static_cast<std::uint8_t>(TransferPhase::Encrypted)) {
+    // Clean up any uncommitted temporary ciphertext from a prior crash.
+    for (const auto& entry : std::filesystem::directory_iterator(work_dir)) {
+      const auto name = entry.path().filename().string();
+      if (name.rfind(".tmp-object-", 0) == 0) {
+        std::error_code ec;
+        std::filesystem::remove(entry.path(), ec);
+      }
+    }
     std::error_code ec;
     std::filesystem::remove(ct_path, ec);
     auto ct_tmp = work_dir / (".tmp-object-" + random_hex(8) + ".ct");
+    bool committed_ct = false;
+    struct CleanupTmp {
+      const std::filesystem::path& p;
+      bool& ok;
+      ~CleanupTmp() {
+        if (!ok) {
+          std::error_code e;
+          std::filesystem::remove(p, e);
+        }
+      }
+    } cleanup_tmp{ct_tmp, committed_ct};
+
     if (options.backend == StreamBackend::TinkHelperProcess) {
-      run_tink_helper_process(options.tink_helper_path, "encrypt", source_path, ct_tmp,
-                              object_key, aad);
+      const auto rep = run_tink_helper_process(options.tink_helper_path, "encrypt", source_path,
+                                               ct_tmp, object_key, aad);
+      need(rep.plain_bytes == src_size &&
+               CRYPTO_memcmp(rep.plain_sha256.data(), src_hash.data(), src_hash.size()) == 0,
+           "source file mutated during Tink helper encryption (TOCTOU prevented)");
       manifest.ciphertext_sha256 = hash_file_streaming(ct_tmp, &manifest.ciphertext_size);
+      need(manifest.ciphertext_size == rep.ct_bytes, "Tink ciphertext size mismatch");
     } else {
       Digest enc_plain_hash{};
       std::uint64_t enc_plain_sz = 0;
@@ -1337,13 +1591,26 @@ ObjectManifest seal_and_shard_resumable(const std::filesystem::path& work_dir,
     }
     std::filesystem::rename(ct_tmp, ct_path);
     sync_parent_dir(ct_path);
+    committed_ct = true;
+
+    cp.ciphertext_size = manifest.ciphertext_size;
+    cp.ciphertext_sha256 = manifest.ciphertext_sha256;
     cp.phase = TransferPhase::Encrypted;
-    write_checkpoint_file(work_dir, cp);
+    write_checkpoint_file(work_dir, cp, object_key);
     if (stop_after_phase == TransferPhase::Encrypted) {
       return manifest;
     }
   } else {
-    manifest.ciphertext_sha256 = hash_file_streaming(ct_path, &manifest.ciphertext_size);
+    // Strictly authenticate existing object.ct against the HMAC-verified checkpoint before reuse!
+    need(cp.ciphertext_size >= kTinkHeaderBytes + kTinkTagBytes,
+         "checkpoint missing committed ciphertext digest");
+    std::uint64_t disk_ct_size = 0;
+    const Digest disk_ct_hash = hash_file_streaming(ct_path, &disk_ct_size);
+    need(disk_ct_size == cp.ciphertext_size &&
+             CRYPTO_memcmp(disk_ct_hash.data(), cp.ciphertext_sha256.data(), 32) == 0,
+         "committed object.ct corrupted or replaced before resume; refusing reuse");
+    manifest.ciphertext_size = disk_ct_size;
+    manifest.ciphertext_sha256 = disk_ct_hash;
   }
 
   if (static_cast<std::uint8_t>(cp.phase) < static_cast<std::uint8_t>(TransferPhase::Sharded)) {
@@ -1353,18 +1620,245 @@ ObjectManifest seal_and_shard_resumable(const std::filesystem::path& work_dir,
     cp.phase = TransferPhase::Sharded;
     cp.completed_stripes = manifest.stripe_count;
     cp.shards_ready_mask = 0x1f;
-    write_checkpoint_file(work_dir, cp);
+    write_checkpoint_file(work_dir, cp, object_key);
     if (stop_after_phase == TransferPhase::Sharded) {
       return manifest;
     }
   } else {
     manifest = read_manifest_file(work_dir / "manifest.bin", object_key);
+    need(manifest.object_id == object_id && manifest.ciphertext_size == cp.ciphertext_size &&
+             CRYPTO_memcmp(manifest.ciphertext_sha256.data(), cp.ciphertext_sha256.data(), 32) ==
+                 0,
+         "manifest does not match authenticated checkpoint");
+    for (int i = 0; i < kShardTotal; ++i) {
+      std::uint64_t sh_sz = 0;
+      const auto sh_hash = hash_file_streaming(shard_file_path(work_dir / "shards", i), &sh_sz);
+      need(sh_sz == manifest.shard_sizes[static_cast<std::size_t>(i)] &&
+               CRYPTO_memcmp(sh_hash.data(),
+                             manifest.shard_sha256[static_cast<std::size_t>(i)].data(), 32) == 0,
+           "shard verification failed during Sharded->Completed recovery");
+    }
   }
 
   write_atomic_bytes(work_dir / "ready", View{});
   cp.phase = TransferPhase::Completed;
-  write_checkpoint_file(work_dir, cp);
+  write_checkpoint_file(work_dir, cp, object_key);
   return manifest;
+}
+
+// ---------------------------------------------------------------------------
+// ResumableEncryptedDownload (encrypted-only shard partials, zero plaintext)
+// ---------------------------------------------------------------------------
+
+struct ResumableEncryptedDownload::Impl {
+  std::filesystem::path dir;
+  ObjectManifest manifest{};
+  ObjectKey key{};
+  DownloadCheckpoint ckpt{};
+
+  ~Impl() { OPENSSL_cleanse(key.data(), key.size()); }
+
+  std::filesystem::path shards_dir() const { return dir / "shards"; }
+  std::filesystem::path part_path(int idx) const {
+    return shards_dir() / ("shard-" + std::to_string(idx) + ".bin.part");
+  }
+  std::filesystem::path final_path(int idx) const { return shard_file_path(shards_dir(), idx); }
+};
+
+ResumableEncryptedDownload::ResumableEncryptedDownload(std::unique_ptr<Impl> impl)
+    : impl_(std::move(impl)) {}
+ResumableEncryptedDownload::~ResumableEncryptedDownload() = default;
+ResumableEncryptedDownload::ResumableEncryptedDownload(ResumableEncryptedDownload&&) noexcept =
+    default;
+ResumableEncryptedDownload& ResumableEncryptedDownload::operator=(
+    ResumableEncryptedDownload&&) noexcept = default;
+
+ResumableEncryptedDownload ResumableEncryptedDownload::open_or_create(
+    const std::filesystem::path& download_dir, const ObjectManifest& manifest, View object_key) {
+  need(object_key.size() == 32, "object_key must be 32 bytes");
+  verify_manifest(manifest, object_key);
+  refuse_symlink_if_exists(download_dir);
+
+  auto impl = std::make_unique<Impl>();
+  impl->dir = download_dir;
+  impl->manifest = manifest;
+  std::copy_n(object_key.begin(), 32, impl->key.begin());
+
+  const auto ckpt_path = download_dir / "download.ckpt";
+  if (std::filesystem::exists(ckpt_path)) {
+    impl->ckpt = read_download_ckpt_file(download_dir, object_key);
+    need(impl->ckpt.object_id == manifest.object_id, "download checkpoint object_id mismatch");
+    // Reconcile on-disk .part and final shard files against authenticated checkpoint.
+    for (int i = 0; i < kShardTotal; ++i) {
+      const bool verified = (impl->ckpt.shards_verified_mask & (1U << i)) != 0;
+      const auto expected_sz = manifest.shard_sizes[static_cast<std::size_t>(i)];
+      if (verified) {
+        std::uint64_t sz = 0;
+        const auto h = hash_file_streaming(impl->final_path(i), &sz);
+        need(sz == expected_sz &&
+                 CRYPTO_memcmp(h.data(), manifest.shard_sha256[static_cast<std::size_t>(i)].data(),
+                               32) == 0,
+             "verified shard on disk failed integrity check on download resume");
+      } else {
+        const auto rec = impl->ckpt.shard_received_bytes[static_cast<std::size_t>(i)];
+        need(rec <= expected_sz, "download checkpoint offset exceeds shard size");
+        auto pp = impl->part_path(i);
+        if (rec == 0) {
+          if (std::filesystem::exists(pp)) {
+            std::error_code ec;
+            std::filesystem::remove(pp, ec);
+          }
+        } else {
+          refuse_symlink_if_exists(pp);
+          need(std::filesystem::is_regular_file(pp),
+               "missing encrypted .part file for persisted download offset");
+          const auto disk_sz = std::filesystem::file_size(pp);
+          need(disk_sz >= rec, "encrypted .part file truncated below checkpoint offset");
+          if (disk_sz > rec) {
+            // Crash happened after writing bytes to .part and before checkpoint commit: trim tail!
+            std::filesystem::resize_file(pp, rec);
+          }
+        }
+      }
+    }
+  } else {
+    std::filesystem::create_directories(impl->shards_dir());
+    write_manifest_file(download_dir / "manifest.bin", manifest);
+    impl->ckpt.object_id = manifest.object_id;
+    impl->ckpt.shard_received_bytes.fill(0);
+    impl->ckpt.shards_verified_mask = 0;
+    write_download_ckpt_file(download_dir, impl->ckpt, object_key);
+  }
+  return ResumableEncryptedDownload{std::move(impl)};
+}
+
+const ObjectManifest& ResumableEncryptedDownload::manifest() const noexcept {
+  return impl_->manifest;
+}
+
+DownloadCheckpoint ResumableEncryptedDownload::checkpoint() const { return impl_->ckpt; }
+
+std::uint64_t ResumableEncryptedDownload::shard_offset(int shard_index) const {
+  need(shard_index >= 0 && shard_index < kShardTotal, "shard_index out of range");
+  return impl_->ckpt.shard_received_bytes[static_cast<std::size_t>(shard_index)];
+}
+
+bool ResumableEncryptedDownload::shard_verified(int shard_index) const {
+  need(shard_index >= 0 && shard_index < kShardTotal, "shard_index out of range");
+  return (impl_->ckpt.shards_verified_mask & (1U << shard_index)) != 0;
+}
+
+int ResumableEncryptedDownload::verified_shard_count() const {
+  int cnt = 0;
+  for (int i = 0; i < kShardTotal; ++i) {
+    if (shard_verified(i)) ++cnt;
+  }
+  return cnt;
+}
+
+void ResumableEncryptedDownload::append_shard_chunk(int shard_index, std::uint64_t offset,
+                                                    View encrypted_chunk) {
+  need(shard_index >= 0 && shard_index < kShardTotal, "shard_index out of range");
+  if (shard_verified(shard_index)) {
+    return;  // Already verified and committed; idempotent
+  }
+  const auto cur = impl_->ckpt.shard_received_bytes[static_cast<std::size_t>(shard_index)];
+  const auto target_sz = impl_->manifest.shard_sizes[static_cast<std::size_t>(shard_index)];
+  need(offset == cur, "non-contiguous encrypted shard chunk offset");
+  need(encrypted_chunk.size() <= target_sz - cur, "encrypted shard chunk overflows shard size");
+
+  auto pp = impl_->part_path(shard_index);
+  refuse_symlink_if_exists(pp);
+  if (!encrypted_chunk.empty()) {
+#if defined(__unix__) || defined(__APPLE__)
+    int flags = O_WRONLY | O_CREAT;
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    int fd = ::open(pp.c_str(), flags, 0600);
+    need(fd >= 0, "cannot open encrypted shard .part file");
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        static_cast<std::uint64_t>(st.st_size) != cur) {
+      ::close(fd);
+      fail("encrypted .part file size mismatch before append");
+    }
+    if (::lseek(fd, static_cast<off_t>(cur), SEEK_SET) != static_cast<off_t>(cur)) {
+      ::close(fd);
+      fail("lseek failed on encrypted .part file");
+    }
+    std::size_t sent = 0;
+    while (sent < encrypted_chunk.size()) {
+      ssize_t n = ::write(fd, encrypted_chunk.data() + sent, encrypted_chunk.size() - sent);
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        ::close(fd);
+        fail("write failed on encrypted .part file");
+      }
+      sent += static_cast<std::size_t>(n);
+    }
+    if (::fsync(fd) != 0) {
+      ::close(fd);
+      fail("fsync failed on encrypted .part file");
+    }
+    ::close(fd);
+#else
+    std::fstream f(pp, std::ios::in | std::ios::out | std::ios::binary);
+    if (!f.is_open()) {
+      f.open(pp, std::ios::out | std::ios::binary | std::ios::trunc);
+    }
+    need(f.is_open(), "cannot open encrypted .part file");
+    f.seekp(0, std::ios::end);
+    need(static_cast<std::uint64_t>(f.tellp()) == cur, "encrypted .part size mismatch");
+    f.write(reinterpret_cast<const char*>(encrypted_chunk.data()),
+            static_cast<std::streamsize>(encrypted_chunk.size()));
+    f.flush();
+    need(static_cast<bool>(f), "write failed on encrypted .part file");
+    f.close();
+#endif
+  }
+
+  const std::uint64_t new_off = cur + encrypted_chunk.size();
+  impl_->ckpt.shard_received_bytes[static_cast<std::size_t>(shard_index)] = new_off;
+
+  if (new_off == target_sz) {
+    std::uint64_t got_sz = 0;
+    const auto got_hash = hash_file_streaming(pp, &got_sz);
+    if (got_sz != target_sz ||
+        CRYPTO_memcmp(got_hash.data(),
+                      impl_->manifest.shard_sha256[static_cast<std::size_t>(shard_index)].data(),
+                      32) != 0) {
+      // Corrupt encrypted download: purge .part, reset offset to 0, persist checkpoint, fail closed.
+      std::error_code ec;
+      std::filesystem::remove(pp, ec);
+      impl_->ckpt.shard_received_bytes[static_cast<std::size_t>(shard_index)] = 0;
+      write_download_ckpt_file(impl_->dir, impl_->ckpt, impl_->key);
+      fail("downloaded shard SHA-256 mismatch; purged corrupt partial");
+    }
+    auto fin = impl_->final_path(shard_index);
+    refuse_symlink_if_exists(fin);
+    std::filesystem::rename(pp, fin);
+    sync_parent_dir(fin);
+    impl_->ckpt.shards_verified_mask |= static_cast<std::uint8_t>(1U << shard_index);
+  }
+  write_download_ckpt_file(impl_->dir, impl_->ckpt, impl_->key);
+}
+
+ObjectManifest ResumableEncryptedDownload::finalize_and_open(const std::filesystem::path& dest_path,
+                                                             const StreamOptions& options) {
+  std::array<int, kShardNeed> chosen{};
+  int count = 0;
+  for (int i = 0; i < kShardTotal && count < kShardNeed; ++i) {
+    if (shard_verified(i)) {
+      chosen[static_cast<std::size_t>(count++)] = i;
+    }
+  }
+  need(count == kShardNeed, "need at least 3 verified encrypted shards before reconstruction");
+  return reconstruct_and_open(impl_->shards_dir(), impl_->dir / "manifest.bin", impl_->key, chosen,
+                              dest_path, options);
 }
 
 ObjectManifest open_sealed(const std::filesystem::path& object_dir, View object_key,
