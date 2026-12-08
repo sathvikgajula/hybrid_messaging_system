@@ -138,7 +138,6 @@ if(SEALED_FUZZ_FRAMING)
   target_compile_options(sealed-network-fuzz PRIVATE -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all)
   target_link_options(sealed-network-fuzz PRIVATE -fsanitize=fuzzer,address,undefined)
 endif()
-option(SEALED_TEST_PYTHON "Run Python-assisted interoperability and subprocess tests" ON)
 option(SEALED_BENCHMARK "Build the synthetic primitive latency sampler" OFF)
 if(SEALED_BENCHMARK)
   add_executable(sealed-primitive-bench bench/primitives.cpp)
@@ -305,15 +304,15 @@ if(SEALED_SQLCIPHER_DIR)
     target_link_libraries(sealed-mobile-abi-test PRIVATE sealed-mobile)
     add_test(NAME mobile-abi COMMAND sealed-mobile-abi-test
              "${CMAKE_BINARY_DIR}/mobile-abi-run")
-    if(SEALED_TEST_PYTHON)
-      find_package(Python3 REQUIRED COMPONENTS Interpreter)
-      add_test(NAME vault-restarts COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/vault_restarts.py"
-               "$<TARGET_FILE:sealed-vault-fixture>")
-      set_tests_properties(vault-restarts PROPERTIES TIMEOUT 90)
-      add_test(NAME mailbox-restarts COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/mailbox_restarts.py"
-               "$<TARGET_FILE:sealed-mailbox-fixture>")
-      set_tests_properties(mailbox-restarts PROPERTIES TIMEOUT 90)
-    endif()
+    add_executable(sealed-vault-restarts-test tests/vault_restarts_test.cpp)
+    target_link_libraries(sealed-vault-restarts-test PRIVATE sealed-sqlcipher)
+    add_test(NAME vault-restarts COMMAND sealed-vault-restarts-test
+             "$<TARGET_FILE:sealed-vault-fixture>" "${CMAKE_BINARY_DIR}/vault-restarts-run")
+    set_tests_properties(vault-restarts PROPERTIES TIMEOUT 90)
+    add_executable(sealed-mailbox-restarts-test tests/mailbox_restarts_test.cpp)
+    add_test(NAME mailbox-restarts COMMAND sealed-mailbox-restarts-test
+             "$<TARGET_FILE:sealed-mailbox-fixture>" "${CMAKE_BINARY_DIR}/mailbox-restarts-run")
+    set_tests_properties(mailbox-restarts PROPERTIES TIMEOUT 90)
   endif()
 endif()
 if(BUILD_TESTING)
@@ -381,17 +380,20 @@ if(BUILD_TESTING)
     endif()
   endif()
 endif()
-if(BUILD_TESTING AND SEALED_TEST_PYTHON)
-  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_executable(sealed-sbom-gen tools/sbom_gen.cpp)
+target_link_libraries(sealed-sbom-gen PRIVATE sealed-crypto)
+if(BUILD_TESTING)
   add_executable(sealed-profile-fixture tests/profile_fixture.cpp)
   target_link_libraries(sealed-profile-fixture PRIVATE sealed-crypto)
-  add_test(NAME python-native-profile
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/interop.py"
-            "$<TARGET_FILE:sealed-profile-fixture>" "$<TARGET_FILE:sealed-provider-check>")
-  set_tests_properties(python-native-profile PROPERTIES TIMEOUT 60)
-  add_test(NAME sbom-generator-verify
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_sbom.py"
-            --output "${CMAKE_BINARY_DIR}/sbom-test.json" --build-dir "${CMAKE_BINARY_DIR}" --verify)
+  add_executable(sealed-profile-wire-test tests/profile_wire_test.cpp)
+  target_link_libraries(sealed-profile-wire-test PRIVATE sealed-crypto)
+  add_test(NAME native-profile-wire COMMAND sealed-profile-wire-test
+           "$<TARGET_FILE:sealed-profile-fixture>")
+  set_tests_properties(native-profile-wire PROPERTIES TIMEOUT 60)
+  add_test(NAME sbom-generator-verify COMMAND sealed-sbom-gen
+           --repo-root "${CMAKE_CURRENT_SOURCE_DIR}/.."
+           --output "${CMAKE_BINARY_DIR}/sbom-test.json"
+           --build-dir "${CMAKE_BINARY_DIR}" --verify)
   set_tests_properties(sbom-generator-verify PROPERTIES TIMEOUT 30)
 endif()
 
@@ -447,7 +449,7 @@ message(STATUS "  HTTP/2 (nghttp2) : ${SEALED_HAVE_NGHTTP2}")
 message(STATUS "  HTTP/3 (nghttp3) : ${SEALED_HAVE_NGHTTP3}")
 message(STATUS "  SQLCipher stack  : ${_sealed_vault_status}")
 message(STATUS "  Qt 6 desktop     : ${_sealed_desktop_status}")
-message(STATUS "  Python oracle    : ${SEALED_TEST_PYTHON}")
+message(STATUS "  Python deps      : NONE (retired in V2.1 P01)")
 message(STATUS "  Research files   : ${SEALED_RESEARCH_FILES}")
 message(STATUS "  Research media   : ${SEALED_RESEARCH_MEDIA}")
 message(STATUS "  Research OpenMLS : ${SEALED_RESEARCH_MLS}")

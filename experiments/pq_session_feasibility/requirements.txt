@@ -1,3 +1,0 @@
-# Isolated experimental environment only — NEVER add to operational requirements.txt
-ratchetkit==3.0.0
-cryptography==51.0.0

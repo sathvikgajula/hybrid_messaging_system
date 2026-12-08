@@ -1,82 +1,82 @@
-# Sealed — Hybrid E2EE Messenger
+# Sealed V2 — Native Pure-Post-Quantum Messaging Architecture
 
-Course project for **Practical Aspects of Modern Cryptography**, now a desktop messenger you can run locally or put on a small TLS server for friends.
+Sealed V2 is a native **C++23** pure-post-quantum communication system built on finalized NIST post-quantum standards (**FIPS 203 `ML-KEM-768`**, **FIPS 204 `ML-DSA-65`**), **OpenSSL 3.5+**, **SQLCipher 4.21.0**, **libnghttp2 / libnghttp3** (HTTP/2 & HTTP/3 over pure-PQ TLS 1.3 / QUIC), **Tink `AES256_GCM_HKDF_1MB`** streaming files with 3-of-5 striped Reed-Solomon erasure coding, **Qt 6** desktop UI, and native **iOS (SwiftUI/SwiftPM)** & **Android (Gradle/JNI/Compose)** shells over a zero-key-export C ABI.
 
-The relay never sees plaintext, private keys, group member lists, or group size. Identity is your public key; `@username` is a signed handle bound to that key.
+> **Pre-release status & activation gates:** Sealed V2 is under active engineering and is **not yet authorized for public deployment or live user messaging**. Direct messaging (**Gate D**), group messaging (**Gate G**), operational media calls (**V2-12**), and permissionless anonymous admission (**V2-13**) remain explicitly closed pending owner protocol decisions, external standardization, and independent cryptographic review. See [V2 Status](docs/v2/STATUS.md) and [Release Gate](docs/v2/RELEASE_GATE.md).
 
-## Local demo (two windows on this computer)
+> **Legacy Python V1 Archive:** Python was retired from active development in V2.1 P01 (zero Python runtime, build, test, or CI dependency). The complete verified V1 Python baseline (`300 passed, 6 subtests passed`) is preserved permanently in the immutable Git tag [`archive/v1-python-baseline`](https://github.com/sathvikgajula/hybrid_messaging_system/tree/archive/v1-python-baseline). See [Python Retirement & Parity Audit](docs/v2/PYTHON_RETIREMENT_PARITY.md).
 
-```bash
-pip install -r requirements.txt
-python3 main.py server
-```
+---
 
-Then two apps:
+## Cryptographic Baseline
 
-```bash
-python3 main.py
-```
+- **KEM:** `ML-KEM-768` (FIPS 203) — pure-PQ only, zero silent classical/hybrid fallback.
+- **Signatures:** `ML-DSA-65` (FIPS 204) with mandatory domain-separation contexts.
+- **Symmetric & KDF:** `AES-256-GCM` (128-bit tags), `HKDF-SHA-384`, `SHA-256` / `SHA-384`, `HMAC-SHA-384`.
+- **Transport:** TLS 1.3 (`MLKEM768` + `mldsa65` + `TLS_AES_256_GCM_SHA384`), mandatory leaf SPKI SHA-256 pinning, 0-RTT & session tickets disabled; HTTP/3 (`nghttp3` + OpenSSL QUIC with address validation) and HTTP/2 (`nghttp2`).
+- **Local Storage:** SQLCipher-encrypted SQLite WAL (separate active & history keys), SLWK v2 authenticated password wrapping (`Argon2id >= 64 MiB / t=3 / p=4`), crash-recoverable 3-phase offline history backup/import.
+- **Large Files (up to 4 GiB):** Tink `AES256_GCM_HKDF_1MB` streaming AEAD + O(1)-memory striped 3-of-5 GF(2⁸) Reed-Solomon sharding/repair + HMAC-SHA384 checkpoints + `PublishPolicy::NoClobber`.
+- *Note:* Using standardized NIST algorithms does **not** imply FIPS 140-3 module validation.
 
-Create accounts. Find the other username, chat, attach (32 MB in-chat, 4 GB via sealed chunks), or Call.
+---
 
-Keys live in `~/.sealed_messenger/`. Old `alice.json` / `messenger.db` files will not work.
+## Building Sealed V2 (Zero Python)
 
-**Friends:** one download per OS from [Releases](https://github.com/sathvikgajula/hybrid_messaging_system/releases) (`Sealed-windows.exe`, `Sealed-macos`, `Sealed-linux`). The URL is already baked in. See [FRIENDS.md](FRIENDS.md). There is no single file that runs on Windows, macOS, and Linux.
+### Prerequisites
 
-## Friends over the internet (your machine)
+- **C++23 compiler** (Clang 17+, GCC 13+, or MSVC 2022) and **CMake >= 3.25**
+- **OpenSSL >= 3.5** with ML-KEM / ML-DSA EVP support (e.g. `brew install openssl@3` on macOS or pinned static OpenSSL 3.5.10)
+- **POSIX full build (Linux / macOS):**
+  - Pinned SQLCipher 4.21.0 amalgamation generated without Python via `bash native/tools/sqlcipher_amalgamation.sh` (requires `sh`, `tar`, `make`, `awk`, C compiler)
+  - Optional HTTP/2 & HTTP/3: `libnghttp2`, `libnghttp3`, `pkg-config`
+  - Optional Desktop GUI: **Qt 6 Widgets** (`-DSEALED_DESKTOP=ON`)
+- **Transitive source-build tools:** Building OpenSSL from source requires **Perl**; neither OpenSSL, SQLCipher (`--disable-tcl`), nghttp2/nghttp3, Qt 6, SwiftPM, nor Cargo requires Python.
 
-The relay only answers while **your server is running** and on the internet.
-
-1. DuckDNS name: `saled-max.duckdns.org` (updater: `~/duckdns/duck.sh`, LaunchAgent every 5 minutes).
-2. Router: forward **TCP 80, 443** (and **3478** plus **UDP 3478, 49152–49300** if you want calls) to the computer running the relay.
-3. Start the relay:
-
-```bash
-chmod +x deploy/run-relay.sh
-./deploy/run-relay.sh
-```
-
-4. TLS in another terminal (install Caddy once with `brew install caddy`):
+### Configure, Build, Test & Install (POSIX)
 
 ```bash
-chmod +x deploy/run-caddy.sh
-./deploy/run-caddy.sh
+# 1. Generate pinned SQLCipher 4.21.0 amalgamation (once)
+curl --fail --location -o build/sqlcipher-4.21.0.tgz \
+  https://api.github.com/repos/sqlcipher/sqlcipher/tarball/367f8d64f4252a7c1dd478a56ebe4b31c66b1867
+bash native/tools/sqlcipher_amalgamation.sh build/sqlcipher-4.21.0.tgz build/vault-dep
+
+# 2. Configure native product (zero Python; add -DSEALED_DESKTOP=ON for Qt 6 GUI)
+cmake -S native -B build/native -DCMAKE_BUILD_TYPE=Release \
+  -DOPENSSL_ROOT_DIR=/opt/homebrew/opt/openssl@3 \
+  -DSEALED_SQLCIPHER_DIR="$PWD/build/vault-dep"
+
+# 3. Build & run full native test suite (including packaging-install-audit & sbom-generator-verify)
+cmake --build build/native -j
+ctest --test-dir build/native --output-on-failure --no-tests=error
+
+# 4. Stage installation (CLI, daemons, static libs, headers)
+cmake --install build/native --prefix build/stage
 ```
 
-5. You chatting as a user (separate from the relay):
+### Opt-In Isolated Research Targets (`OFF` by default in product builds)
 
-```bash
-chmod +x deploy/run-host-app.sh
-./deploy/run-host-app.sh
-```
+- `-DSEALED_RESEARCH_MLS=ON` — Isolated experimental OpenMLS `0x0021` Rust/C ABI adapter (requires Rust 1.96.1; never linked into product binaries).
+- `-DSEALED_RESEARCH_MEDIA=ON` — Isolated RFC 9605 `AES_256_GCM_SHA512_128` SFrame harness, multi-process loopback UDP key-less SFU relay, and optional `-DSEALED_CISCO_SFRAME_DIR=...` interop test.
+- `-DSEALED_RESEARCH_TINK=ON` — Isolated pipe-keyed `tink-cc` v2.4.0 OpenSSL helper process.
+- `-DSEALED_FUZZ_FRAMING=ON` — Clang libFuzzer targets (`sealed-framing-fuzz`, `sealed-network-fuzz`).
 
-That forces `http://127.0.0.1:8000` so your home router does not need hairpin NAT. Friends create their own usernames; you invite people into groups from the app (creator only).
+---
 
-6. Friends download the GitHub Release for their OS. The HTTPS URL is already inside the file.
+## Platform Matrix & Limitations
 
-If Let’s Encrypt fails, port 80 is not reachable from the internet (CGNAT or no port-forward).
+| Platform | Verified Components | Current Limitations |
+|---|---|---|
+| **Linux (Ubuntu 24.04 x86_64)** | Full native core, SQLCipher vault/mailbox/client/services, H2/H3, CLI, 3 loopback daemons, Tink helper, OpenMLS research, ASan/UBSan + dual 50k libFuzzer, packaging audit | WAN soak, signed release packages, and PQ update chain open. |
+| **macOS 15 (arm64)** | Full native core, SQLCipher, H2/H3, CLI, Qt 6 Desktop (`sealed-desktop`), 3 loopback daemons, SwiftPM `SealedMobile` + `SealedMobileSmoke` (Swift 6.1.2), packaging audit | Physical Secure Enclave hardware & full Xcode UI tests open. |
+| **Windows 2022 (MSVC x64)** | `sealed-crypto`, `sealed-framing`, `sealed-transport`, `sealed-quic`, `sealed-network`, `sealed-streaming-files`, `sealed-sbom-gen` | SQLCipher POSIX vault/mailbox/client/daemons, `nghttp2`/`nghttp3`, and Qt 6 desktop are currently `OFF` on Windows (explicitly printed by CMake). |
+| **iOS & Android (`native/mobile/`)** | Zero-key-export `sealed-mobile` C ABI, SwiftPM/SwiftUI iOS shell (built & tested on macOS), Android Gradle/NDK/JNI/Compose project | Android SDK/NDK APK compilation, physical Secure Enclave / StrongBox, and battery/push measurements open. |
 
-## What is encrypted where
+---
 
-- **Signup (operational):** ML-DSA-65 + ML-KEM-768 identity (`sealed-pq-v1`) on the device. The server stores only the signed public bundle. Classical RSA signup requires explicit educational allows and is not the default.
-- **Lookup:** the client verifies the identity signature. Safety numbers are TOFU.
-- **Chat / files (operational):** AES-256-GCM inside `sealed-pq-v1` (ML-KEM wrap + ML-DSA). Small files ride in the chat envelope (32 MB). Larger files use XFTP-style sealed chunks on the relay (up to 4 GB, 48 h). **Save as…** picks the folder; local copies of small files are encrypted at rest. Classical RSA messaging is educational-relay only.
-- **Groups:** no groups table. Fan-out is sealed 1:1 envelopes. Only the creator can invite more people. Membership uses epochs; removal is not instantaneous for offline members.
-- **Voice:** WebRTC DTLS-SRTP media (classical), audio only. 1:1 or a group mesh of at most 6 (the relay never hears the call; TURN only forwards ciphertext). Signaling is sealed like chat (PQ when accounts are PQ). STUN/TURN credentials come from the relay (TURN secret never ships in the app).
-- **Forward secrecy:** the current operational chat protocol is **stateless** long-term KEM — it does **not** provide FS/PCS against later compromise of the recipient’s long-term KEM key. Session research is isolated and not enabled.
-- **Keyfiles:** PBKDF2 + AES-GCM. Use 8+ characters.
+## Key Documentation
 
-The WebView is display-only. JavaScript never talks to the relay and never sees private keys as protocol objects.
-
-## Other entry points
-
-```bash
-python3 main.py local     # old in-memory CLI
-python3 main.py client    # old networked CLI
-python3 tests/test_fuzz.py
-python3 tests/test_protocol.py
-```
-
-## License
-
-README historically said “MIT,” but this tree has **no standalone LICENSE file** and GitHub reports no detected license. Treat licensing as **unclear until the owner publishes an explicit license file**. Do not assume AGPL-compatible redistribution. See `docs/LICENSING_DECISION_PACKAGE.md` for session-library AGPL implications.
+- [V2.1 Repository State Audit & Package Map](docs/v2/V2_1_STATE_AUDIT.md)
+- [Architecture](docs/v2/ARCHITECTURE.md) · [Threat Model](docs/v2/THREAT_MODEL.md) · [Security Decisions & Gates](docs/v2/DECISIONS.md)
+- [Implementation Status](docs/v2/STATUS.md) · [Release Gate & Independent Review Dossier](docs/v2/RELEASE_GATE.md)
+- [Gate D (Direct Session)](docs/v2/DIRECT_GATE.md) · [Gate G (MLS Groups)](docs/v2/GROUP_GATE.md) · [Files Gate](docs/v2/FILES_GATE.md) · [Transport Gate](docs/v2/TRANSPORT_GATE.md) · [Media Gate](docs/v2/MEDIA_GATE.md) · [Admission & Privacy Routing Gate](docs/v2/ADMISSION_GATE.md)
+- [Python Retirement & Test Parity Audit](docs/v2/PYTHON_RETIREMENT_PARITY.md) · [COR Traceability](docs/v2/TRACEABILITY.md) · [COR Disposition](docs/v2/COR_DISPOSITION.md)

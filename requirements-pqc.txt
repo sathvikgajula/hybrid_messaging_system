@@ -1,4 +1,0 @@
-# Optional PQ evaluation / upcoming M03 backend (not yet wired into the app).
-# Install: python3 -m venv .venv-pqc && .venv-pqc/bin/pip install -r requirements-pqc.txt
--r requirements.txt
-cryptography==51.0.0

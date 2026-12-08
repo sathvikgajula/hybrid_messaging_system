@@ -4,7 +4,7 @@ Authoritative persistent instructions for humans and AI agents working on this r
 
 ## Active work: native V2
 
-Start at [V2 status and work packages](docs/v2/STATUS.md), [architecture](docs/v2/ARCHITECTURE.md), [threat model](docs/v2/THREAT_MODEL.md), [decisions](docs/v2/DECISIONS.md) and [traceability](docs/v2/TRACEABILITY.md). These govern new work under `native/`; the mission, roadmap and COR priorities below document V1. Preserve the Python regression baseline; do not restart V1 migration or implement V2 wire fallback. Python is not a V2 runtime dependency.
+Start at [V2.1 state audit](docs/v2/V2_1_STATE_AUDIT.md), [V2 status and work packages](docs/v2/STATUS.md), [architecture](docs/v2/ARCHITECTURE.md), [threat model](docs/v2/THREAT_MODEL.md), [decisions](docs/v2/DECISIONS.md) and [traceability](docs/v2/TRACEABILITY.md). These govern active native work under `native/`. Legacy V1 Python was archived at immutable Git tag `archive/v1-python-baseline` (`2aed3d5170a63a21445666f528d7fee2fc51d50c`) and retired from active `main` in V2.1 P01 ([PYTHON_RETIREMENT_PARITY.md](docs/v2/PYTHON_RETIREMENT_PARITY.md)). Do not reintroduce Python into active runtime, build, test, or CI paths, and do not restart V1 migration or implement V2 wire fallback.
 
 Work sequentially in this checkout. Select the next dependency-ready V2 package, verify its exact candidate and merged main CI, and remove only its integrated branch. A primitive, synthetic harness, draft suite or green CI does not authorize messaging activation, public networking, deployment, licensing changes or live migration. Do not invent a session protocol when a review gate is blocked.
 

@@ -11,24 +11,72 @@ permissions:
   contents: read
 
 jobs:
-  build-and-test:
+  python-free-product-verify:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
     - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-    - name: Set up Python 3.12
-      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
       with:
-        python-version: "3.12"
-
-    - name: Install dependencies
+        persist-credentials: false
+    - name: Assert zero tracked Python files in active repository
       run: |
-        python -m pip install --upgrade pip
-        pip install -r requirements.txt
-
-    - name: Run tests
+        py_files="$(git ls-files '*.py')"
+        if [[ -n "$py_files" ]]; then
+          echo "FAIL: tracked Python files found in active repository:" >&2
+          echo "$py_files" >&2
+          exit 1
+        fi
+        echo "ok zero tracked .py files in repository"
+    - name: Restore pinned static OpenSSL crypto/ssl build
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      id: crypto-cache
+      with:
+        path: build/provider
+        key: native-crypto-ssl-v1-ubuntu-24.04-${{ runner.arch }}-938b2b47eb2a7c2d12fd0f23aa14b560249883ca
+    - name: Check out OpenSSL 3.5.10 release source
+      if: steps.crypto-cache.outputs.cache-hit != 'true'
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        repository: openssl/openssl
+        ref: 938b2b47eb2a7c2d12fd0f23aa14b560249883ca
+        path: build/openssl
+        persist-credentials: false
+    - name: Build pinned Unix crypto and ssl dependencies (Perl only, no Python)
+      if: steps.crypto-cache.outputs.cache-hit != 'true'
+      working-directory: build/openssl
       run: |
-        python3 -m pytest tests/ -q --tb=line
+        perl Configure no-shared no-tests no-docs
+        make -j3 build_generated
+        make -j3 libcrypto.a libssl.a
+        mkdir -p ../provider/lib ../provider/include
+        cp -RL include/openssl ../provider/include/openssl
+        cp libcrypto.a libssl.a ../provider/lib/
+    - name: Install libnghttp2 and libnghttp3 (POSIX)
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libnghttp2-dev libnghttp3-dev pkg-config
+    - name: Build and test native product with python/python3 blocked on PATH
+      run: |
+        mkdir -p build/no-python-bin
+        for p in python python3; do
+          printf '#!/usr/bin/env bash\necho "FAIL: prohibited Python invocation ($0 $*)" >&2\nexit 99\n' > "build/no-python-bin/$p"
+          chmod +x "build/no-python-bin/$p"
+        done
+        export PATH="$PWD/build/no-python-bin:$PATH"
+
+        curl --fail --location --retry 2 -o build/sqlcipher-4.21.0.tgz \
+          https://api.github.com/repos/sqlcipher/sqlcipher/tarball/367f8d64f4252a7c1dd478a56ebe4b31c66b1867
+        bash native/tools/sqlcipher_amalgamation.sh build/sqlcipher-4.21.0.tgz build/vault-dep
+
+        prefix="$(cd build/provider && pwd)"
+        cmake -S native -B build/product -DCMAKE_BUILD_TYPE=Release -DOPENSSL_USE_STATIC_LIBS=TRUE \
+          -DSEALED_RESEARCH_FILES=OFF -DSEALED_RESEARCH_MEDIA=OFF -DSEALED_RESEARCH_MLS=OFF \
+          "-DOPENSSL_INCLUDE_DIR=$prefix/include" \
+          "-DOPENSSL_CRYPTO_LIBRARY=$prefix/lib/libcrypto.a" \
+          "-DOPENSSL_SSL_LIBRARY=$prefix/lib/libssl.a" \
+          "-DSEALED_SQLCIPHER_DIR=$PWD/build/vault-dep"
+        cmake --build build/product --config Release --parallel 3
+        ctest --test-dir build/product -C Release --output-on-failure --no-tests=error
 
   native-profile:
     strategy:
@@ -38,12 +86,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
-    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       with:
         persist-credentials: false
-    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
-      with:
-        python-version: "3.12"
     - name: Restore pinned static OpenSSL crypto/ssl build
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       id: crypto-cache
@@ -81,12 +126,12 @@ jobs:
         xcopy /E /I /Q include\openssl ..\provider\include\openssl || exit /b 1
         copy libcrypto.lib ..\provider\lib\libcrypto.lib || exit /b 1
         copy libssl.lib ..\provider\lib\libssl.lib || exit /b 1
-    - name: Generate the pinned SQLCipher Community amalgamation (POSIX vault)
+    - name: Generate the pinned SQLCipher Community amalgamation (POSIX vault, zero Python)
       if: runner.os != 'Windows'
       run: |
         curl --fail --location --retry 2 -o build/sqlcipher-4.21.0.tgz \
           https://api.github.com/repos/sqlcipher/sqlcipher/tarball/367f8d64f4252a7c1dd478a56ebe4b31c66b1867
-        python native/tools/sqlcipher_amalgamation.py build/sqlcipher-4.21.0.tgz build/vault-dep
+        bash native/tools/sqlcipher_amalgamation.sh build/sqlcipher-4.21.0.tgz build/vault-dep
     - name: Install libnghttp2 and libnghttp3 for HTTP/2 and HTTP/3 (POSIX)
       if: runner.os != 'Windows'
       run: |
@@ -108,7 +153,7 @@ jobs:
     - name: Build pinned isolated Tink C++ streaming helper (Linux)
       if: runner.os == 'Linux' && steps.tink-cache.outputs.cache-hit != 'true'
       run: |
-        prefix="$(python -c 'from pathlib import Path; print(Path("build/provider").resolve().as_posix())')"
+        prefix="$(cd build/provider && pwd)"
         cmake -S native/research/tink_helper -B build/tink-build -DCMAKE_BUILD_TYPE=Release \
           -DSEALED_RESEARCH_TINK=ON -DOPENSSL_USE_STATIC_LIBS=TRUE \
           "-DOPENSSL_INCLUDE_DIR=$prefix/include" \
@@ -118,10 +163,9 @@ jobs:
         mkdir -p build/tink-bin
         cp build/tink-build/sealed-tink-stream-helper build/tink-bin/sealed-tink-stream-helper
         rm -rf build/tink-build
-    - name: Configure pinned library, build, and run all native tests
+    - name: Configure pinned library, build, and run all native tests (zero Python)
       shell: bash
       run: |
-        python -m pip install --only-binary=:all: --require-hashes -r native/tests/oracle-requirements.txt
         crypto=libcrypto.a
         ssl=libssl.a
         vault=("-DSEALED_SQLCIPHER_DIR=$PWD/build/vault-dep")
@@ -136,28 +180,35 @@ jobs:
         if [[ "$RUNNER_OS" == macOS ]]; then
           desktop=("-DSEALED_DESKTOP=ON" "-DCMAKE_PREFIX_PATH=$(brew --prefix qt)")
         fi
-        if [[ "$RUNNER_OS" == Windows ]]; then crypto=libcrypto.lib; ssl=libssl.lib; vault=(); fi
-        prefix="$(python -c 'from pathlib import Path; print(Path("build/provider").resolve().as_posix())')"
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          crypto=libcrypto.lib
+          ssl=libssl.lib
+          vault=()
+          prefix="$(cygpath -m "$PWD/build/provider")"
+        else
+          prefix="$(cd build/provider && pwd)"
+        fi
         cmake -S native -B build/native -DCMAKE_BUILD_TYPE=Release -DOPENSSL_USE_STATIC_LIBS=TRUE \
           -DSEALED_RESEARCH_FILES=ON -DSEALED_RESEARCH_MEDIA=ON \
           "-DOPENSSL_INCLUDE_DIR=$prefix/include" \
           "-DOPENSSL_CRYPTO_LIBRARY=$prefix/lib/$crypto" \
           "-DOPENSSL_SSL_LIBRARY=$prefix/lib/$ssl" \
           "${vault[@]}" \
-          "${desktop[@]}" \
-          "-DPython3_EXECUTABLE=$(python -c 'import sys; print(sys.executable)')"
+          "${desktop[@]}"
         cmake --build build/native --config Release --parallel 3
         ctest --test-dir build/native -C Release --output-on-failure --no-tests=error
-    - name: Verify native-only build with sanitizers
+    - name: Verify full native build with ASan/UBSan and dual 50k libFuzzer (Linux)
       if: runner.os == 'Linux'
       run: |
-        CXX=clang++ cmake -S native -B build/san -DCMAKE_BUILD_TYPE=Debug \
-          -DSEALED_TEST_PYTHON=OFF -DSEALED_FUZZ_FRAMING=ON -DOPENSSL_USE_STATIC_LIBS=TRUE \
+        CC=clang CXX=clang++ cmake -S native -B build/san -DCMAKE_BUILD_TYPE=Debug \
+          -DSEALED_FUZZ_FRAMING=ON -DOPENSSL_USE_STATIC_LIBS=TRUE \
+          -DSEALED_SQLCIPHER_DIR="$PWD/build/vault-dep" \
           -DSEALED_RESEARCH_FILES=ON -DSEALED_RESEARCH_MEDIA=ON \
           "-DOPENSSL_INCLUDE_DIR=$PWD/build/provider/include" \
           "-DOPENSSL_CRYPTO_LIBRARY=$PWD/build/provider/lib/libcrypto.a" \
           "-DOPENSSL_SSL_LIBRARY=$PWD/build/provider/lib/libssl.a" \
-          '-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer'
+          '-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer' \
+          '-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,undefined'
         cmake --build build/san --parallel 3
         ctest --test-dir build/san --output-on-failure --no-tests=error
         build/san/sealed-framing-fuzz -runs=50000 -max_len=8192 -seed=9420
