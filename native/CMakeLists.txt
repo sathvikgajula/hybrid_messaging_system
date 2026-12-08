@@ -195,6 +195,18 @@ if(SEALED_SQLCIPHER_DIR)
     target_link_libraries(sealed-mailbox-test PRIVATE sealed-mailbox sealed-framing)
     add_test(NAME mailbox-harness COMMAND sealed-mailbox-test
              "${CMAKE_BINARY_DIR}/mailbox-harness-run")
+    add_executable(sealed-controlled-e2e-test tests/controlled_e2e_test.cpp)
+    target_link_libraries(sealed-controlled-e2e-test PRIVATE sealed-mailbox sealed-network sealed-transport)
+    if(SEALED_HAVE_NGHTTP2)
+      target_link_libraries(sealed-controlled-e2e-test PRIVATE sealed-http2)
+      target_compile_definitions(sealed-controlled-e2e-test PRIVATE SEALED_HAVE_NGHTTP2=1)
+    endif()
+    if(SEALED_HAVE_NGHTTP3)
+      target_link_libraries(sealed-controlled-e2e-test PRIVATE sealed-http3)
+      target_compile_definitions(sealed-controlled-e2e-test PRIVATE SEALED_HAVE_NGHTTP3=1)
+    endif()
+    add_test(NAME controlled-e2e-mailbox-rpc COMMAND sealed-controlled-e2e-test
+             "${CMAKE_BINARY_DIR}/controlled-e2e-run")
     add_executable(sealed-client-test tests/client_test.cpp)
     target_link_libraries(sealed-client-test PRIVATE sealed-client)
     add_test(NAME shared-client-core COMMAND sealed-client-test

@@ -66,7 +66,7 @@ Direct-session feasibility integrated in [PR 88](https://github.com/sathvikgajul
 
 ## Controlled network evidence
 
-[Admission gate](ADMISSION_GATE.md). Integrated in [PR 97](https://github.com/sathvikgajula/hybrid_messaging_system/pull/97), main `7b8cf9bbb39f7fef1f49fc3bbd3ab216cdc33222`. `sealed-network` provisioned ML-DSA-65 node descriptors with roles, TTL, quotas, revocation and fail-closed permissionless policy. `controlled-network` CTest. Outfox/OHTTP/MASQUE remain evaluation-only; PQ blind signatures / PQ-RLN stay release blockers. Keep [V2-13](https://github.com/sathvikgajula/hybrid_messaging_system/issues/81) open.
+[Admission gate](ADMISSION_GATE.md). Integrated in [PR 97](https://github.com/sathvikgajula/hybrid_messaging_system/pull/97), main `7b8cf9bbb39f7fef1f49fc3bbd3ab216cdc33222`. Upgraded `sealed-network` to independent-issuer ML-DSA-65 authority authorization (dual node PoP + authority signature; self-signed descriptors refused), strict trailing-byte wire checks, monotonic authority-signed checkpoints with independent `k`-of-`n` witness quorum and equivocation detection (`controlled-network` CTest), plus end-to-end controlled mailbox RPC over real UDP HTTP/3 (`nghttp3`) and TCP HTTP/2 (`nghttp2`) (`controlled-e2e-mailbox-rpc` CTest). Outfox/OHTTP/MASQUE remain evaluation-only; PQ blind signatures / PQ-RLN stay release blockers. Keep [V2-13](https://github.com/sathvikgajula/hybrid_messaging_system/issues/81) open.
 
 ## Verification / backfill evidence
 
