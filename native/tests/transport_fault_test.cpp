@@ -290,9 +290,9 @@ private:
         }
 
         if (rst_after_bytes_ > 0 && p.relayed_bytes >= rst_after_bytes_) {
+          resets_injected_.fetch_add(1, std::memory_order_release);
           close_with_rst(p.cfd);
           close_with_rst(p.sfd);
-          resets_injected_.fetch_add(1);
           continue;
         }
 
