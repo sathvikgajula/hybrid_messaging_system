@@ -62,6 +62,34 @@ using KemPublic = PublicKey<Role::kem>;
 using SigningKey = PrivateKey<Role::signature>;
 using VerificationKey = PublicKey<Role::signature>;
 
+// FIPS 205 SLH-DSA-SHAKE-192s stateless hash-based offline recovery authority keys.
+// Intentionally distinct types from ML-DSA-65 SigningKey/VerificationKey so recovery
+// authority can never be conflated with online account root or device keys.
+inline constexpr std::size_t kSlhDsa192sPublicBytes = 48;
+inline constexpr std::size_t kSlhDsa192sPrivateBytes = 96;
+inline constexpr std::size_t kSlhDsa192sSignatureBytes = 16224;
+
+class RecoveryVerificationKey {
+public:
+    static RecoveryVerificationKey import_raw(View);
+    bool verify(View message, View context, View signature) const;
+private:
+    explicit RecoveryVerificationKey(detail::Handle h) : key_(std::move(h)) {}
+    detail::Handle key_;
+};
+
+class RecoverySigningKey {
+public:
+    static RecoverySigningKey generate();
+    static RecoverySigningKey import_private(View);  // 96-byte FIPS 205 SLH-DSA-SHAKE-192s sk
+    Secret export_private() const;
+    Bytes export_public() const;                     // 48-byte pk
+    Bytes sign(View message, View context) const;    // 16224-byte stateless signature
+private:
+    explicit RecoverySigningKey(detail::Handle h) : key_(std::move(h)) {}
+    detail::Handle key_;
+};
+
 Secret random_secret(std::size_t);
 std::array<Byte, 32> sha256(View);
 std::array<Byte, 48> sha384(View);

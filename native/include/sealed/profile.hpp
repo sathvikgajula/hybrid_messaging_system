@@ -10,6 +10,7 @@ namespace sealed::profile {
 // Names for provider lookup, not wire suite IDs.
 inline constexpr char kem[] = "ML-KEM-768";
 inline constexpr char signature[] = "ML-DSA-65";
+inline constexpr char recovery_signature[] = "SLH-DSA-SHAKE-192s";
 inline constexpr char cipher[] = "AES-256-GCM";
 inline constexpr char kdf[] = "HKDF";
 inline constexpr char digest[] = "SHA384";

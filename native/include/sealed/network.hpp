@@ -177,6 +177,12 @@ public:
   static bool detect_equivocation(const DirectoryCheckpoint& a, const DirectoryCheckpoint& b,
                                   View authority_verify_key);
 
+  // Verify every witness in this quorum is backed by a verified, unexpired Role::witness
+  // descriptor operated by a pairwise distinct operator_id (prevents single-operator quorum Sybils).
+  bool verify_operator_diversity(
+      const std::vector<std::pair<NodeDescriptor, Bytes>>& witness_descriptors_with_auth_vk,
+      std::uint64_t now) const;
+
 private:
   std::vector<WitnessKey> witnesses_;
   std::size_t threshold_ = 0;
