@@ -3,8 +3,10 @@
 #include <openssl/bio.h>
 #include <openssl/err.h>
 
+#include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -21,18 +23,21 @@
 namespace sealed::quic {
 namespace {
 
-[[noreturn]] void fail(const char* why) {
-  ERR_print_errors_fp(stderr);
-  throw std::runtime_error(why);
-}
+struct BioDeleter {
+  void operator()(BIO* bio) const noexcept { BIO_free(bio); }
+};
+using BioHandle = std::unique_ptr<BIO, BioDeleter>;
 
-void need(bool ok, const char* why) {
-  if (!ok) {
-    fail(why);
-  }
-}
+struct BioAddrDeleter {
+  void operator()(BIO_ADDR* addr) const noexcept { BIO_ADDR_free(addr); }
+};
+using BioAddrHandle = std::unique_ptr<BIO_ADDR, BioAddrDeleter>;
 
-void pump(SSL* a, SSL* b) {
+using Clock = std::chrono::steady_clock;
+
+constexpr std::size_t max_loopback_steps = 4096;
+
+void pump(SSL* a, SSL* b) noexcept {
   if (a) {
     SSL_handle_events(a);
   }
@@ -41,173 +46,248 @@ void pump(SSL* a, SSL* b) {
   }
 }
 
-BIO_ADDR* make_addr(uint16_t port) {
-  BIO_ADDR* addr = BIO_ADDR_new();
-  need(addr, "addr");
+bool is_retryable(SSL* ssl, int rc) noexcept {
+  const int err = SSL_get_error(ssl, rc);
+  return err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE;
+}
+
+BioAddrHandle make_addr(uint16_t port) {
+  BioAddrHandle addr(BIO_ADDR_new());
+  if (!addr) {
+    return nullptr;
+  }
   const unsigned char loopback[] = {127, 0, 0, 1};
-  need(BIO_ADDR_rawmake(addr, AF_INET, loopback, sizeof(loopback), htons(port)) == 1, "rawmake");
+  if (BIO_ADDR_rawmake(addr.get(), AF_INET, loopback, sizeof(loopback), htons(port)) != 1) {
+    return nullptr;
+  }
   return addr;
 }
 
-void bind_local(BIO* bio, BIO_ADDR* addr) {
+bool bind_local(BIO* bio, BioAddrHandle addr) {
+  if (!bio || !addr) {
+    return false;
+  }
   const int caps = BIO_DGRAM_CAP_HANDLES_DST_ADDR | BIO_DGRAM_CAP_HANDLES_SRC_ADDR;
-  need(BIO_dgram_set_caps(bio, caps) == 1, "dgram caps");
-  need(BIO_dgram_set0_local_addr(bio, addr) == 1, "local addr");
+  if (BIO_dgram_set_caps(bio, caps) != 1) {
+    return false;
+  }
+  // BIO_dgram_set0_local_addr takes ownership only on success.
+  if (BIO_dgram_set0_local_addr(bio, addr.get()) != 1) {
+    return false;
+  }
+  addr.release();
+  return true;
 }
 
 }  // namespace
 
-bool connect_loopback(SSL_CTX* client_ctx, SSL_CTX* server_ctx, Pair* out) {
-  need(client_ctx && server_ctx && out, "quic args");
-  *out = {};
+bool connect_in_memory_loopback(SSL_CTX* client_ctx, SSL_CTX* server_ctx, LoopbackPair* out,
+                                std::chrono::milliseconds timeout) {
+  if (!client_ctx || !server_ctx || !out || timeout.count() <= 0) {
+    return false;
+  }
+  out->reset();
 
-  BIO* client_net = nullptr;
-  BIO* server_net = nullptr;
+  BIO* raw_client_net = nullptr;
+  BIO* raw_server_net = nullptr;
   // Large rings so oversized ML-DSA ServerHello frames are not dropped on the pair.
-  need(BIO_new_bio_dgram_pair(&client_net, 65535, &server_net, 65535) == 1, "dgram pair");
-  bind_local(server_net, make_addr(8040));
-  bind_local(client_net, make_addr(4080));
-  BIO_ADDR* peer = make_addr(8040);
+  if (BIO_new_bio_dgram_pair(&raw_client_net, 65535, &raw_server_net, 65535) != 1) {
+    return false;
+  }
+  BioHandle client_net(raw_client_net);
+  BioHandle server_net(raw_server_net);
 
-  // In-process BIO pair only: waive address validation for large PQ certificates.
-  SSL* listener = SSL_new_listener(server_ctx, SSL_LISTENER_FLAG_NO_VALIDATE);
-  SSL* client = SSL_new(client_ctx);
-  need(listener && client, "ssl objects");
-  need(SSL_set_blocking_mode(listener, 0) == 1, "listener nonblock");
-  need(SSL_set_blocking_mode(client, 0) == 1, "client nonblock");
-  SSL_set_bio(listener, server_net, server_net);
-  SSL_set_bio(client, client_net, client_net);
-  need(SSL_set1_initial_peer_addr(client, peer) == 1, "initial peer");
-  BIO_ADDR_free(peer);
-  need(SSL_listen(listener) == 1, "listen");
-
-  SSL* server = nullptr;
-  try {
-    for (int i = 0; i < 1000; ++i) {
-      const int crc = SSL_connect(client);
-      pump(client, listener);
-      if (!server) {
-        server = SSL_accept_connection(listener, SSL_ACCEPT_CONNECTION_NO_BLOCK);
-        if (server) {
-          need(SSL_set_blocking_mode(server, 0) == 1, "server nonblock");
-        }
-      }
-      if (server) {
-        SSL_accept(server);
-        pump(client, server);
-      }
-      if (crc == 1 && server && SSL_is_init_finished(server)) {
-        break;
-      }
-      if (crc <= 0) {
-        const int err = SSL_get_error(client, crc);
-        need(err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE, "connect progress");
-      }
-    }
-    need(server && SSL_is_init_finished(client) && SSL_is_init_finished(server), "handshake");
-    need(SSL_set_incoming_stream_policy(client, SSL_INCOMING_STREAM_POLICY_ACCEPT, 0) == 1,
-         "client streams");
-    need(SSL_set_incoming_stream_policy(server, SSL_INCOMING_STREAM_POLICY_ACCEPT, 0) == 1,
-         "server streams");
-  } catch (...) {
-    SSL_free(server);
-    SSL_free(client);
-    SSL_free(listener);
-    throw;
+  if (!bind_local(server_net.get(), make_addr(8040)) ||
+      !bind_local(client_net.get(), make_addr(4080))) {
+    return false;
+  }
+  auto peer = make_addr(8040);
+  if (!peer) {
+    return false;
   }
 
-  out->listener = listener;
-  out->client = client;
-  out->server = server;
+  // Strictly scoped to this in-memory BIO_dgram_pair helper; never used on sockets.
+  SslHandle listener(SSL_new_listener(server_ctx, SSL_LISTENER_FLAG_NO_VALIDATE));
+  SslHandle client(SSL_new(client_ctx));
+  if (!listener || !client) {
+    return false;
+  }
+  if (SSL_set_blocking_mode(listener.get(), 0) != 1 ||
+      SSL_set_blocking_mode(client.get(), 0) != 1) {
+    return false;
+  }
+  // SSL_set_bio takes single ownership when rbio == wbio.
+  BIO* snet = server_net.release();
+  SSL_set_bio(listener.get(), snet, snet);
+  BIO* cnet = client_net.release();
+  SSL_set_bio(client.get(), cnet, cnet);
+
+  if (SSL_set1_initial_peer_addr(client.get(), peer.get()) != 1) {
+    return false;
+  }
+  if (SSL_listen(listener.get()) != 1) {
+    return false;
+  }
+
+  SslHandle server;
+  const auto deadline = Clock::now() + timeout;
+  for (std::size_t step = 0; step < max_loopback_steps && Clock::now() < deadline; ++step) {
+    const int crc = SSL_connect(client.get());
+    pump(client.get(), listener.get());
+    if (crc <= 0 && !is_retryable(client.get(), crc)) {
+      return false;
+    }
+    if (!server) {
+      server.reset(SSL_accept_connection(listener.get(), SSL_ACCEPT_CONNECTION_NO_BLOCK));
+      if (server && SSL_set_blocking_mode(server.get(), 0) != 1) {
+        return false;
+      }
+    }
+    if (server) {
+      const int src = SSL_accept(server.get());
+      pump(client.get(), server.get());
+      if (src <= 0 && !is_retryable(server.get(), src)) {
+        return false;
+      }
+    }
+    if (crc == 1 && server && SSL_is_init_finished(client.get()) &&
+        SSL_is_init_finished(server.get())) {
+      break;
+    }
+  }
+
+  if (!server || !SSL_is_init_finished(client.get()) || !SSL_is_init_finished(server.get())) {
+    return false;
+  }
+  if (SSL_set_incoming_stream_policy(client.get(), SSL_INCOMING_STREAM_POLICY_ACCEPT, 0) != 1 ||
+      SSL_set_incoming_stream_policy(server.get(), SSL_INCOMING_STREAM_POLICY_ACCEPT, 0) != 1) {
+    return false;
+  }
+
+  out->listener = std::move(listener);
+  out->client = std::move(client);
+  out->server = std::move(server);
   return true;
 }
 
-void free_pair(Pair* pair) {
-  if (!pair) {
-    return;
-  }
-  SSL_free(pair->server);
-  SSL_free(pair->client);
-  SSL_free(pair->listener);
-  *pair = {};
-}
-
 bool stream_exchange(SSL* client, SSL* server, std::string_view request,
-                     StreamExchangeResult* out) {
-  need(client && server && out, "stream args");
-  need(request.size() <= max_body_bytes, "body bound");
+                     StreamExchangeResult* out, std::chrono::milliseconds timeout) {
+  if (!client || !server || !out || request.size() > max_body_bytes || timeout.count() <= 0) {
+    return false;
+  }
   *out = {};
+  const auto deadline = Clock::now() + timeout;
 
-  SSL* cstream = SSL_new_stream(client, 0);
-  need(cstream, "client stream");
-  need(SSL_set_blocking_mode(cstream, 0) == 1, "cstream nonblock");
+  SslHandle cstream(SSL_new_stream(client, 0));
+  if (!cstream || SSL_set_blocking_mode(cstream.get(), 0) != 1) {
+    return false;
+  }
 
   size_t written = 0;
-  for (int i = 0; i < 500 && written < request.size(); ++i) {
+  for (std::size_t step = 0;
+       step < max_loopback_steps && written < request.size() && Clock::now() < deadline; ++step) {
     size_t n = 0;
-    if (SSL_write_ex(cstream, request.data() + written, request.size() - written, &n) == 1) {
+    const int rc =
+        SSL_write_ex(cstream.get(), request.data() + written, request.size() - written, &n);
+    if (rc == 1) {
       written += n;
+    } else if (!is_retryable(cstream.get(), rc)) {
+      return false;
     }
     pump(client, server);
   }
-  need(written == request.size(), "wrote request");
+  if (written != request.size()) {
+    return false;
+  }
   out->client_bytes_written = written;
-  need(SSL_stream_conclude(cstream, 0) == 1, "conclude");
+  if (SSL_stream_conclude(cstream.get(), 0) != 1) {
+    return false;
+  }
 
-  SSL* sstream = nullptr;
+  SslHandle sstream;
   std::string body;
-  for (int i = 0; i < 1000; ++i) {
+  bool server_eof = false;
+  for (std::size_t step = 0; step < max_loopback_steps && !server_eof && Clock::now() < deadline;
+       ++step) {
     pump(client, server);
     if (!sstream) {
-      sstream = SSL_accept_stream(server, SSL_ACCEPT_STREAM_NO_BLOCK);
-      if (sstream) {
-        need(SSL_set_blocking_mode(sstream, 0) == 1, "sstream nonblock");
+      sstream.reset(SSL_accept_stream(server, SSL_ACCEPT_STREAM_NO_BLOCK));
+      if (sstream && SSL_set_blocking_mode(sstream.get(), 0) != 1) {
+        return false;
       }
     }
     if (sstream) {
       char buf[512];
       size_t n = 0;
-      if (SSL_read_ex(sstream, buf, sizeof(buf), &n) == 1 && n > 0) {
+      const int rc = SSL_read_ex(sstream.get(), buf, sizeof(buf), &n);
+      if (rc == 1 && n > 0) {
+        if (n > max_body_bytes - body.size()) {
+          return false;
+        }
         body.append(buf, n);
-        need(body.size() <= max_body_bytes, "server body bound");
-      }
-      if (body == request) {
-        break;
+      } else if (rc != 1) {
+        const int err = SSL_get_error(sstream.get(), rc);
+        if (err == SSL_ERROR_ZERO_RETURN) {
+          server_eof = true;
+        } else if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
+          return false;
+        }
       }
     }
   }
-  need(sstream && body == request, "server read");
+  if (!sstream || !server_eof || body != request) {
+    return false;
+  }
 
   const std::string reply = std::string("ACK:") + body;
   written = 0;
-  for (int i = 0; i < 500 && written < reply.size(); ++i) {
+  for (std::size_t step = 0;
+       step < max_loopback_steps && written < reply.size() && Clock::now() < deadline; ++step) {
     size_t n = 0;
-    if (SSL_write_ex(sstream, reply.data() + written, reply.size() - written, &n) == 1) {
+    const int rc =
+        SSL_write_ex(sstream.get(), reply.data() + written, reply.size() - written, &n);
+    if (rc == 1) {
       written += n;
+    } else if (!is_retryable(sstream.get(), rc)) {
+      return false;
     }
     pump(client, server);
   }
-  need(written == reply.size(), "wrote reply");
+  if (written != reply.size()) {
+    return false;
+  }
   out->server_bytes_written = written;
-  need(SSL_stream_conclude(sstream, 0) == 1, "server conclude");
+  if (SSL_stream_conclude(sstream.get(), 0) != 1) {
+    return false;
+  }
 
   std::string got_reply;
-  for (int i = 0; i < 1000; ++i) {
+  bool client_eof = false;
+  const std::size_t max_reply_bytes = max_body_bytes + 4;
+  for (std::size_t step = 0; step < max_loopback_steps && !client_eof && Clock::now() < deadline;
+       ++step) {
     pump(client, server);
     char buf[512];
     size_t n = 0;
-    if (SSL_read_ex(cstream, buf, sizeof(buf), &n) == 1 && n > 0) {
+    const int rc = SSL_read_ex(cstream.get(), buf, sizeof(buf), &n);
+    if (rc == 1 && n > 0) {
+      if (n > max_reply_bytes - got_reply.size()) {
+        return false;
+      }
       got_reply.append(buf, n);
-      need(got_reply.size() <= max_body_bytes + 4, "client body bound");
-    }
-    if (got_reply == reply) {
-      break;
+    } else if (rc != 1) {
+      const int err = SSL_get_error(cstream.get(), rc);
+      if (err == SSL_ERROR_ZERO_RETURN) {
+        client_eof = true;
+      } else if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
+        return false;
+      }
     }
   }
-  need(got_reply == reply, "client read reply");
+  if (!client_eof || got_reply != reply) {
+    return false;
+  }
   out->response = std::move(got_reply);
-  SSL_free(cstream);
-  SSL_free(sstream);
   return true;
 }
 

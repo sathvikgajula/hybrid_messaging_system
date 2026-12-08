@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -16,6 +17,21 @@
 
 namespace sealed::http2 {
 namespace {
+
+struct SessionDeleter {
+  void operator()(nghttp2_session* s) const noexcept { nghttp2_session_del(s); }
+};
+using SessionHandle = std::unique_ptr<nghttp2_session, SessionDeleter>;
+
+struct CallbacksDeleter {
+  void operator()(nghttp2_session_callbacks* c) const noexcept { nghttp2_session_callbacks_del(c); }
+};
+using CallbacksHandle = std::unique_ptr<nghttp2_session_callbacks, CallbacksDeleter>;
+
+struct ReadCursor {
+  std::string_view data;
+  std::size_t offset = 0;
+};
 
 struct Peer {
   SSL* ssl = nullptr;
@@ -40,13 +56,16 @@ void need(bool ok, const char* why) {
   }
 }
 
-bool ssl_want(SSL* ssl, int rc) {
+bool ssl_want(SSL* ssl, int rc) noexcept {
   const int err = SSL_get_error(ssl, rc);
   return err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE;
 }
 
-ssize_t send_cb(nghttp2_session*, const uint8_t* data, size_t length, int, void* user) {
+ssize_t send_cb(nghttp2_session*, const uint8_t* data, size_t length, int, void* user) noexcept {
   auto* peer = static_cast<Peer*>(user);
+  if (!peer || !peer->ssl) {
+    return NGHTTP2_ERR_CALLBACK_FAILURE;
+  }
   size_t written = 0;
   const int rc = SSL_write_ex(peer->ssl, data, length, &written);
   if (rc != 1) {
@@ -56,8 +75,11 @@ ssize_t send_cb(nghttp2_session*, const uint8_t* data, size_t length, int, void*
   return static_cast<ssize_t>(written);
 }
 
-int on_frame_recv(nghttp2_session* session, const nghttp2_frame* frame, void* user) {
+int on_frame_recv(nghttp2_session* session, const nghttp2_frame* frame, void* user) noexcept {
   auto* peer = static_cast<Peer*>(user);
+  if (!peer || !frame) {
+    return NGHTTP2_ERR_CALLBACK_FAILURE;
+  }
   if (frame->hd.type == NGHTTP2_HEADERS) {
     if (frame->headers.cat == NGHTTP2_HCAT_REQUEST) {
       peer->request_stream = frame->hd.stream_id;
@@ -82,55 +104,83 @@ int on_frame_recv(nghttp2_session* session, const nghttp2_frame* frame, void* us
 }
 
 int on_header(nghttp2_session*, const nghttp2_frame* frame, const uint8_t* name, size_t namelen,
-              const uint8_t* value, size_t valuelen, uint8_t, void* user) {
+              const uint8_t* value, size_t valuelen, uint8_t, void* user) noexcept {
   auto* peer = static_cast<Peer*>(user);
+  if (!peer || !frame) {
+    return NGHTTP2_ERR_CALLBACK_FAILURE;
+  }
   if (frame->hd.type != NGHTTP2_HEADERS) {
     return 0;
   }
-  const std::string_view n(reinterpret_cast<const char*>(name), namelen);
-  const std::string_view v(reinterpret_cast<const char*>(value), valuelen);
-  if (n == ":status" && peer->status) {
-    peer->status->assign(v);
-  }
-  if (n == ":path") {
-    peer->request_path.assign(v);
-  }
-  return 0;
-}
-
-int on_data_chunk(nghttp2_session* session, uint8_t, int32_t, const uint8_t* data, size_t len,
-                  void* user) {
-  auto* peer = static_cast<Peer*>(user);
-  peer->body_received += len;
-  if (peer->body_received > max_body_bytes) {
+  try {
+    const std::string_view n(reinterpret_cast<const char*>(name), namelen);
+    const std::string_view v(reinterpret_cast<const char*>(value), valuelen);
+    if (n == ":status" && peer->status) {
+      if (v.size() > 16) {
+        peer->fatal = true;
+        return NGHTTP2_ERR_CALLBACK_FAILURE;
+      }
+      peer->status->assign(v);
+    }
+    if (n == ":path") {
+      if (v.size() > 256) {
+        peer->fatal = true;
+        return NGHTTP2_ERR_CALLBACK_FAILURE;
+      }
+      peer->request_path.assign(v);
+    }
+    return 0;
+  } catch (...) {
     peer->fatal = true;
     return NGHTTP2_ERR_CALLBACK_FAILURE;
   }
-  if (nghttp2_session_check_server_session(session)) {
-    peer->request_body.append(reinterpret_cast<const char*>(data), len);
-  } else if (peer->response_body) {
-    peer->response_body->append(reinterpret_cast<const char*>(data), len);
-  }
-  return 0;
 }
 
-int on_stream_close(nghttp2_session*, int32_t, uint32_t error_code, void* user) {
+int on_data_chunk(nghttp2_session* session, uint8_t, int32_t, const uint8_t* data, size_t len,
+                  void* user) noexcept {
   auto* peer = static_cast<Peer*>(user);
-  if (error_code != NGHTTP2_NO_ERROR) {
+  if (!peer) {
+    return NGHTTP2_ERR_CALLBACK_FAILURE;
+  }
+  if (len > max_body_bytes - peer->body_received) {
+    peer->fatal = true;
+    return NGHTTP2_ERR_CALLBACK_FAILURE;
+  }
+  try {
+    peer->body_received += len;
+    if (nghttp2_session_check_server_session(session)) {
+      peer->request_body.append(reinterpret_cast<const char*>(data), len);
+    } else if (peer->response_body) {
+      peer->response_body->append(reinterpret_cast<const char*>(data), len);
+    }
+    return 0;
+  } catch (...) {
+    peer->fatal = true;
+    return NGHTTP2_ERR_CALLBACK_FAILURE;
+  }
+}
+
+int on_stream_close(nghttp2_session*, int32_t, uint32_t error_code, void* user) noexcept {
+  auto* peer = static_cast<Peer*>(user);
+  if (peer && error_code != NGHTTP2_NO_ERROR) {
     peer->fatal = true;
   }
   return 0;
 }
 
 ssize_t body_read(nghttp2_session*, int32_t, uint8_t* buf, size_t length, uint32_t* data_flags,
-                  nghttp2_data_source* source, void*) {
-  auto* remaining = static_cast<std::string*>(source->ptr);
-  const size_t n = std::min(length, remaining->size());
-  if (n > 0) {
-    std::memcpy(buf, remaining->data(), n);
-    remaining->erase(0, n);
+                  nghttp2_data_source* source, void*) noexcept {
+  if (!source || !source->ptr || !data_flags) {
+    return NGHTTP2_ERR_CALLBACK_FAILURE;
   }
-  if (remaining->empty()) {
+  auto* cursor = static_cast<ReadCursor*>(source->ptr);
+  const std::size_t rem = cursor->data.size() - cursor->offset;
+  const std::size_t n = std::min(length, rem);
+  if (n > 0) {
+    std::memcpy(buf, cursor->data.data() + cursor->offset, n);
+    cursor->offset += n;
+  }
+  if (cursor->offset == cursor->data.size()) {
     *data_flags |= NGHTTP2_DATA_FLAG_EOF;
   }
   return static_cast<ssize_t>(n);
@@ -146,20 +196,21 @@ void apply_settings(nghttp2_session* session) {
   need(nghttp2_submit_settings(session, NGHTTP2_FLAG_NONE, iv.data(), iv.size()) == 0, "settings");
 }
 
-nghttp2_session* make_session(bool server, Peer* peer) {
-  nghttp2_session_callbacks* cbs = nullptr;
-  need(nghttp2_session_callbacks_new(&cbs) == 0, "callbacks");
-  nghttp2_session_callbacks_set_send_callback(cbs, send_cb);
-  nghttp2_session_callbacks_set_on_frame_recv_callback(cbs, on_frame_recv);
-  nghttp2_session_callbacks_set_on_header_callback(cbs, on_header);
-  nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cbs, on_data_chunk);
-  nghttp2_session_callbacks_set_on_stream_close_callback(cbs, on_stream_close);
-  nghttp2_session* session = nullptr;
-  const int rc = server ? nghttp2_session_server_new(&session, cbs, peer)
-                        : nghttp2_session_client_new(&session, cbs, peer);
-  nghttp2_session_callbacks_del(cbs);
+SessionHandle make_session(bool server, Peer* peer) {
+  nghttp2_session_callbacks* raw_cbs = nullptr;
+  need(nghttp2_session_callbacks_new(&raw_cbs) == 0 && raw_cbs, "callbacks");
+  CallbacksHandle cbs(raw_cbs);
+  nghttp2_session_callbacks_set_send_callback(cbs.get(), send_cb);
+  nghttp2_session_callbacks_set_on_frame_recv_callback(cbs.get(), on_frame_recv);
+  nghttp2_session_callbacks_set_on_header_callback(cbs.get(), on_header);
+  nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cbs.get(), on_data_chunk);
+  nghttp2_session_callbacks_set_on_stream_close_callback(cbs.get(), on_stream_close);
+  nghttp2_session* raw_session = nullptr;
+  const int rc = server ? nghttp2_session_server_new(&raw_session, cbs.get(), peer)
+                        : nghttp2_session_client_new(&raw_session, cbs.get(), peer);
+  SessionHandle session(raw_session);
   need(rc == 0 && session, "session new");
-  apply_settings(session);
+  apply_settings(session.get());
   return session;
 }
 
@@ -210,12 +261,14 @@ bool post_exchange(SSL* client_ssl, SSL* server_ssl, std::string_view path,
   client.status = &status;
   client.response_body = &response_body;
 
-  client.session = make_session(false, &client);
-  server.session = make_session(true, &server);
+  auto client_session = make_session(false, &client);
+  auto server_session = make_session(true, &server);
+  client.session = client_session.get();
+  server.session = server_session.get();
 
-  std::string pending_request(request_body);
+  ReadCursor req_cursor{request_body, 0};
   nghttp2_data_provider req_data{};
-  req_data.source.ptr = &pending_request;
+  req_data.source.ptr = &req_cursor;
   req_data.read_callback = body_read;
 
   const std::string method = "POST";
@@ -229,31 +282,32 @@ bool post_exchange(SSL* client_ssl, SSL* server_ssl, std::string_view path,
 
   bool responded = false;
   std::string pending_response;
+  ReadCursor resp_cursor{};
   const std::string status_code = "200";
   for (int i = 0; i < 256; ++i) {
-    need(flush(&client), "client send");
-    need(feed_ssl(&server), "server recv");
-    need(flush(&server), "server send");
-    need(feed_ssl(&client), "client recv");
+    if (!flush(&client) || !feed_ssl(&server) || !flush(&server) || !feed_ssl(&client)) {
+      return false;
+    }
 
     if (server.request_complete && !responded) {
-      need(server.request_stream > 0, "request stream");
-      need(server.request_path == path_str, "path match");
-      need(server.request_body == request_body, "request body match");
+      if (server.request_stream <= 0 || server.request_path != path_str ||
+          server.request_body != request_body) {
+        return false;
+      }
       pending_response = std::string("ACK:") + server.request_body;
+      resp_cursor = ReadCursor{pending_response, 0};
       nghttp2_data_provider resp_data{};
-      resp_data.source.ptr = &pending_response;
+      resp_data.source.ptr = &resp_cursor;
       resp_data.read_callback = body_read;
       const nghttp2_nv resp_nva[] = {nv(":status", status_code)};
-      need(nghttp2_submit_response(server.session, server.request_stream, resp_nva, 1, &resp_data) ==
-               0,
-           "submit response");
+      if (nghttp2_submit_response(server.session, server.request_stream, resp_nva, 1, &resp_data) !=
+          0) {
+        return false;
+      }
       responded = true;
     }
 
     if (client.fatal || server.fatal) {
-      nghttp2_session_del(client.session);
-      nghttp2_session_del(server.session);
       return false;
     }
     if (client.response_complete && responded) {
@@ -269,8 +323,6 @@ bool post_exchange(SSL* client_ssl, SSL* server_ssl, std::string_view path,
   out->body = std::move(response_body);
   out->client_bytes_written = client.bytes_written;
   out->server_bytes_written = server.bytes_written;
-  nghttp2_session_del(client.session);
-  nghttp2_session_del(server.session);
   return ok;
 }
 
