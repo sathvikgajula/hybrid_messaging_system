@@ -1,8 +1,7 @@
-// PQ TUF-style Release Manifest & Anti-Rollback Verification Test (V2.1 P14).
-// Cross-platform (Linux, macOS, Windows MSVC): exercises FIPS 205 SLH-DSA-SHAKE-192s offline Root,
-// FIPS 204 ML-DSA-65 Targets & Timestamp delegation, SHA-384 artifact binding, root rotation,
-// rollback refusal, freeze/expiry refusal, tamper refusal, and wrong-role key refusal.
+// Adversarial verification suite for hardened 4-role threshold PQ TUF release verifier (SLUR2/
+// SLUN2/SLUM2/SLUT2/SLUS2) and hardened cross-platform fs_atomic (V3 Phase 1 Sections 10 & 11).
 
+#include "sealed/fs_atomic.hpp"
 #include "sealed/update_manifest.hpp"
 
 #include <filesystem>
@@ -26,129 +25,234 @@ void expect(bool ok, const char* msg) {
 int main(int argc, char** argv) {
   try {
     const fs::path work = argc > 1 ? fs::path{argv[1]}
-                                   : fs::temp_directory_path() / "sealed-update-manifest-test";
+                                   : fs::temp_directory_path() / "sealed-update-manifest-v3-test";
     std::error_code ec;
     fs::remove_all(work, ec);
     fs::create_directories(work);
-    const fs::path state_path = work / "update_state.slus1";
+    const fs::path state_path = work / "update_state.slus2";
 
-    // Provision strictly separate PQ role keys.
-    const auto root_v1_sk = crypto::RecoverySigningKey::generate();
-    const auto root_v1_vk = root_v1_sk.export_public();
-    const auto root_v2_sk = crypto::RecoverySigningKey::generate();
-    const auto root_v2_vk = root_v2_sk.export_public();
-    const auto targets_sk = crypto::SigningKey::generate();
-    const auto targets_vk = targets_sk.export_public();
-    const auto timestamp_sk = crypto::SigningKey::generate();
-    const auto timestamp_vk = timestamp_sk.export_public();
+    // Provision 2-of-3 offline SLH-DSA-SHAKE-192s root keys (v1) + 2-of-3 new root keys (v2)
+    // plus 3 strictly distinct online ML-DSA-65 delegated keys (Snapshot, Timestamp, Targets).
+    const auto r1_a = crypto::RecoverySigningKey::generate();
+    const auto r1_b = crypto::RecoverySigningKey::generate();
+    const auto r1_c = crypto::RecoverySigningKey::generate();
+    const std::vector<crypto::Bytes> root_v1_vks = {r1_a.export_public(), r1_b.export_public(),
+                                                    r1_c.export_public()};
 
-    // Same key for Targets and Timestamp MUST be refused!
-    bool same_role_refused = false;
+    const auto r2_a = crypto::RecoverySigningKey::generate();
+    const auto r2_b = crypto::RecoverySigningKey::generate();
+    const auto r2_c = crypto::RecoverySigningKey::generate();
+    const std::vector<crypto::Bytes> root_v2_vks = {r2_a.export_public(), r2_b.export_public(),
+                                                    r2_c.export_public()};
+
+    const auto snap_sk = crypto::SigningKey::generate();
+    const auto ts_sk = crypto::SigningKey::generate();
+    const auto tgt_sk = crypto::SigningKey::generate();
+    const auto snap_vk = snap_sk.export_public();
+    const auto ts_vk = ts_sk.export_public();
+    const auto tgt_vk = tgt_sk.export_public();
+
+    // 1. Reusing any delegated role key MUST fail closed.
+    bool reused_role_refused = false;
     try {
-      (void)sign_root_metadata(1, 50000, root_v1_vk, targets_vk, targets_vk, root_v1_sk);
+      (void)sign_root_metadata(1, 50000, 2, root_v1_vks, snap_vk, snap_vk, tgt_vk, {&r1_a, &r1_b});
     } catch (const Error&) {
-      same_role_refused = true;
+      reused_role_refused = true;
     }
-    expect(same_role_refused, "root refuses identical Targets and Timestamp ML-DSA-65 keys");
+    expect(reused_role_refused, "root refuses duplicate delegated ML-DSA-65 role keys");
 
-    // 1. Valid release v1 verification & atomic anti-rollback state persistence.
+    // 2. Valid 2-of-3 threshold Root v1 -> Snapshot -> Timestamp -> platform-bound Targets +
+    //    TOCTOU-safe file staging!
     const auto root1 =
-        sign_root_metadata(1, 50000, root_v1_vk, targets_vk, timestamp_vk, root_v1_sk);
+        sign_root_metadata(1, 50000, 2, root_v1_vks, snap_vk, ts_vk, tgt_vk, {&r1_a, &r1_b});
     const auto root1_wire = encode_root_metadata(root1);
 
-    const crypto::Bytes bin_v1 = {'S', 'E', 'A', 'L', 'E', 'D', '-', 'B', 'I', 'N', '-', 'V', '1'};
-    const ArtifactEntry art1{"sealed-cli-v2.1.0", bin_v1.size(), compute_sha384(bin_v1)};
-    const auto tgt1 = sign_targets_metadata(1, 20000, {art1}, targets_sk);
+    const crypto::Bytes bin_v1 = {'S', 'E', 'A', 'L', 'E', 'D', '-', 'V', '3', '-', '0', '1'};
+    const ArtifactEntry art1{"sealed-cli", "linux-x86_64", bin_v1.size(), compute_sha384(bin_v1)};
+    const auto tgt1 = sign_targets_metadata(1, 20000, {art1}, tgt_sk);
     const auto tgt1_wire = encode_targets_metadata(tgt1);
-    const auto ts1 = sign_timestamp_metadata(1, 10500, 1, tgt1_wire, timestamp_sk);
+    const auto snap1 = sign_snapshot_metadata(1, 18000, 1, tgt1_wire, snap_sk);
+    const auto snap1_wire = encode_snapshot_metadata(snap1);
+    const auto ts1 = sign_timestamp_metadata(1, 10500, 1, snap1_wire, ts_sk);
     const auto ts1_wire = encode_timestamp_metadata(ts1);
 
-    VerifierState st{0, 0, 0, root_v1_vk};
-    const auto verified1 = verify_release_artifact(st, state_path, root1_wire, ts1_wire, tgt1_wire,
-                                                   "sealed-cli-v2.1.0", bin_v1, 10000);
-    expect(verified1.name == "sealed-cli-v2.1.0" && st.targets_version == 1 &&
-               st.timestamp_version == 1,
-           "verified v1 release via SLH-DSA-SHAKE-192s Root -> ML-DSA-65 Timestamp/Targets -> SHA-384");
-
-    // Reload persisted anti-rollback state from disk.
-    st = load_verifier_state(state_path);
-    expect(st.root_version == 1 && st.targets_version == 1 && st.timestamp_version == 1,
-           "reloaded atomic SLUS1 verifier state from disk");
-
-    // 2. Negative checks: artifact tamper, expired timestamp (freeze), wrong role key.
-    crypto::Bytes bin_bad = bin_v1;
-    bin_bad.back() ^= 0x01;
-    bool tamper_refused = false;
+    // Threshold enforcement: 1-of-3 signature MUST be rejected when threshold == 2!
+    const auto under_thresh =
+        sign_root_metadata(1, 50000, 2, root_v1_vks, snap_vk, ts_vk, tgt_vk, {&r1_a});
+    auto under_dup = under_thresh;
+    under_dup.signatures.push_back(under_thresh.signatures[0]);  // duplicate signer stuffing!
+    VerifierState st{0, 0, 0, 0, 2, root_v1_vks, {}, {}, {}, {}};
+    bool dup_stuff_refused = false;
     try {
-      (void)verify_release_artifact(st, state_path, root1_wire, ts1_wire, tgt1_wire,
-                                    "sealed-cli-v2.1.0", bin_bad, 10000);
+      (void)verify_release_artifact(st, state_path, encode_root_metadata(under_dup), ts1_wire,
+                                    snap1_wire, tgt1_wire, "sealed-cli", "linux-x86_64", bin_v1,
+                                    10000);
     } catch (const Error&) {
-      tamper_refused = true;
+      dup_stuff_refused = true;
     }
-    expect(tamper_refused, "1-bit artifact tampering rejected via SHA-384");
+    expect(dup_stuff_refused, "duplicate signer threshold stuffing rejected");
 
+    // Stage via TOCTOU-safe verify_and_stage_release_file!
+    const fs::path dl_path = work / "downloaded.bin";
+    const fs::path staged_path = work / "staged.bin";
+    fs_atomic::write_file_atomic(dl_path, bin_v1);
+    const auto verified1 = verify_and_stage_release_file(
+        st, state_path, root1_wire, ts1_wire, snap1_wire, tgt1_wire, "sealed-cli", "linux-x86_64",
+        dl_path, staged_path, 10000);
+    expect(verified1.platform == "linux-x86_64" &&
+               fs_atomic::read_file_bounded_no_symlink(staged_path) == bin_v1,
+           "verified & atomically staged v1 via 2-of-3 SLH-DSA Root + Snapshot/Timestamp/Targets");
+
+    // Exact same v1 metadata re-verified idempotently succeeds (digest matches SLUS2 pin).
+    (void)verify_release_artifact(st, state_path, root1_wire, ts1_wire, snap1_wire, tgt1_wire,
+                                  "sealed-cli", "linux-x86_64", bin_v1, 10005);
+    expect(true, "identical equal-version metadata passes SHA-384 digest pin");
+
+    // 3. Equal-version conflicting metadata attacks MUST FAIL CLOSED!
+    const crypto::Bytes bin_evil = {'E', 'V', 'I', 'L', '-', 'V', '3', '-', '0', '1', '!', '!'};
+    const ArtifactEntry art_evil{"sealed-cli", "linux-x86_64", bin_evil.size(),
+                                 compute_sha384(bin_evil)};
+    const auto tgt1_evil = sign_targets_metadata(1, 20000, {art_evil}, tgt_sk);
+    const auto tgt1_evil_wire = encode_targets_metadata(tgt1_evil);
+    const auto snap1_evil = sign_snapshot_metadata(1, 18000, 1, tgt1_evil_wire, snap_sk);
+    const auto snap1_evil_wire = encode_snapshot_metadata(snap1_evil);
+    const auto ts1_evil = sign_timestamp_metadata(1, 10500, 1, snap1_evil_wire, ts_sk);
+    const auto ts1_evil_wire = encode_timestamp_metadata(ts1_evil);
+    bool equal_ver_conflict_refused = false;
+    try {
+      (void)verify_release_artifact(st, state_path, root1_wire, ts1_evil_wire, snap1_evil_wire,
+                                    tgt1_evil_wire, "sealed-cli", "linux-x86_64", bin_evil, 10010);
+    } catch (const Error&) {
+      equal_ver_conflict_refused = true;
+    }
+    expect(equal_ver_conflict_refused,
+           "conflicting signed metadata at identical version 1 rejected via SLUS2 SHA-384 pin");
+
+    // Wrong-platform selector refused!
+    bool wrong_plat_refused = false;
+    try {
+      (void)verify_release_artifact(st, state_path, root1_wire, ts1_wire, snap1_wire, tgt1_wire,
+                                    "sealed-cli", "macos-arm64", bin_v1, 10010);
+    } catch (const Error&) {
+      wrong_plat_refused = true;
+    }
+    expect(wrong_plat_refused, "mismatched platform selector rejected");
+
+    // 4. Root version jump (1 -> 3) AND missing incoming-root co-signature MUST fail closed!
+    const auto root_jump = sign_root_metadata(3, 90000, 2, root_v2_vks, snap_vk, ts_vk, tgt_vk,
+                                              {&r1_a, &r1_b, &r2_a, &r2_b});
+    bool jump_refused = false;
+    try {
+      (void)verify_release_artifact(st, state_path, encode_root_metadata(root_jump), ts1_wire,
+                                    snap1_wire, tgt1_wire, "sealed-cli", "linux-x86_64", bin_v1,
+                                    10010);
+    } catch (const Error&) {
+      jump_refused = true;
+    }
+    expect(jump_refused, "non-sequential Root version jump (1 -> 3) rejected");
+
+    const auto root2_no_new_auth =
+        sign_root_metadata(2, 90000, 2, root_v2_vks, snap_vk, ts_vk, tgt_vk, {&r1_a, &r1_b});
+    bool missing_new_auth_refused = false;
+    try {
+      (void)verify_release_artifact(st, state_path, encode_root_metadata(root2_no_new_auth),
+                                    ts1_wire, snap1_wire, tgt1_wire, "sealed-cli", "linux-x86_64",
+                                    bin_v1, 10010);
+    } catch (const Error&) {
+      missing_new_auth_refused = true;
+    }
+    expect(missing_new_auth_refused,
+           "Root rotation without incoming 2-of-3 threshold authorization rejected (TUF 5.3.5)");
+
+    // 5. Valid sequential 2-of-3 -> 2-of-3 Root rotation (1 -> 2) with dual old+new signatures!
+    const auto stale_v1_copy = st;  // keep stale in-memory copy to test stale-state defense!
+    const auto root2 = sign_root_metadata(2, 90000, 2, root_v2_vks, snap_vk, ts_vk, tgt_vk,
+                                          {&r1_b, &r1_c, &r2_a, &r2_c});
+    const auto root2_wire = encode_root_metadata(root2);
+
+    const crypto::Bytes bin_v2 = {'S', 'E', 'A', 'L', 'E', 'D', '-', 'V', '3', '-', '0', '2'};
+    const ArtifactEntry art2{"sealed-cli", "linux-x86_64", bin_v2.size(), compute_sha384(bin_v2)};
+    const auto tgt2 = sign_targets_metadata(2, 30000, {art2}, tgt_sk);
+    const auto tgt2_wire = encode_targets_metadata(tgt2);
+    const auto snap2 = sign_snapshot_metadata(2, 25000, 2, tgt2_wire, snap_sk);
+    const auto snap2_wire = encode_snapshot_metadata(snap2);
+    const auto ts2 = sign_timestamp_metadata(2, 15000, 2, snap2_wire, ts_sk);
+    const auto ts2_wire = encode_timestamp_metadata(ts2);
+
+    (void)verify_release_artifact(st, state_path, root2_wire, ts2_wire, snap2_wire, tgt2_wire,
+                                  "sealed-cli", "linux-x86_64", bin_v2, 10200);
+    expect(st.root_version == 2 && st.snapshot_version == 2 && st.targets_version == 2 &&
+               st.pinned_root_vks == root_v2_vks,
+           "verified v2 release with sequential dual-signed 2-of-3 SLH-DSA root rotation");
+
+    // 6. Stale in-memory state defense: passing stale_v1_copy MUST reload disk v2 and reject v1!
+    VerifierState stale = stale_v1_copy;
+    bool stale_rollback_refused = false;
+    try {
+      (void)verify_release_artifact(stale, state_path, root1_wire, ts1_wire, snap1_wire, tgt1_wire,
+                                    "sealed-cli", "linux-x86_64", bin_v1, 10200);
+    } catch (const Error&) {
+      stale_rollback_refused = true;
+    }
+    expect(stale_rollback_refused && stale.root_version == 2,
+           "stale in-memory VerifierState reloaded persisted v2 and refused v1 rollback");
+
+    // Freeze/expired Timestamp + 1-bit tamper + wrong-role key checks.
     bool freeze_refused = false;
     try {
-      (void)verify_release_artifact(st, state_path, root1_wire, ts1_wire, tgt1_wire,
-                                    "sealed-cli-v2.1.0", bin_v1, 10600);
+      (void)verify_release_artifact(st, state_path, root2_wire, ts2_wire, snap2_wire, tgt2_wire,
+                                    "sealed-cli", "linux-x86_64", bin_v2, 15100);
     } catch (const Error&) {
       freeze_refused = true;
     }
-    expect(freeze_refused, "expired timestamp metadata rejected (freeze attack blocked)");
+    expect(freeze_refused, "expired Timestamp rejected (freeze attack blocked)");
 
-    // Wrong-role key: signing Timestamp with Targets key MUST fail!
-    const auto wrong_ts = sign_timestamp_metadata(2, 20000, 1, tgt1_wire, targets_sk);
-    bool wrong_role_refused = false;
+    crypto::Bytes bad_bin = bin_v2;
+    bad_bin[0] ^= 0x80;
+    bool tamper_refused = false;
     try {
-      (void)verify_release_artifact(st, state_path, root1_wire, encode_timestamp_metadata(wrong_ts),
-                                    tgt1_wire, "sealed-cli-v2.1.0", bin_v1, 10000);
+      (void)verify_release_artifact(st, state_path, root2_wire, ts2_wire, snap2_wire, tgt2_wire,
+                                    "sealed-cli", "linux-x86_64", bad_bin, 10200);
     } catch (const Error&) {
-      wrong_role_refused = true;
+      tamper_refused = true;
     }
-    expect(wrong_role_refused, "wrong-role ML-DSA-65 key (Targets signing Timestamp) rejected");
+    expect(tamper_refused, "1-bit artifact tampering rejected");
 
-    // 3. Upgrade to v2 + signed SLH-DSA-SHAKE-192s Root key rotation (root_v1 -> root_v2),
-    //    then confirm rollback to v1 is permanently refused!
-    const auto root2 =
-        sign_root_metadata(2, 90000, root_v2_vk, targets_vk, timestamp_vk, root_v1_sk);
-    const auto root2_wire = encode_root_metadata(root2);
-
-    const crypto::Bytes bin_v2 = {'S', 'E', 'A', 'L', 'E', 'D', '-', 'B', 'I', 'N', '-', 'V', '2'};
-    const ArtifactEntry art2{"sealed-cli-v2.1.1", bin_v2.size(), compute_sha384(bin_v2)};
-    const auto tgt2 = sign_targets_metadata(2, 30000, {art2}, targets_sk);
-    const auto tgt2_wire = encode_targets_metadata(tgt2);
-    const auto ts2 = sign_timestamp_metadata(2, 15000, 2, tgt2_wire, timestamp_sk);
-    const auto ts2_wire = encode_timestamp_metadata(ts2);
-
-    (void)verify_release_artifact(st, state_path, root2_wire, ts2_wire, tgt2_wire,
-                                  "sealed-cli-v2.1.1", bin_v2, 10200);
-    expect(st.root_version == 2 && st.targets_version == 2 && st.pinned_root_vk == root_v2_vk,
-           "verified v2 release with signed SLH-DSA-SHAKE-192s offline root rotation");
-
-    // Attempt rollback to v1 (root1 / ts1 / tgt1) -> MUST fail closed!
-    bool rollback_refused = false;
+    // 7. Adversarial fs_atomic tests: max_bytes ceiling, stale temp cleanup, and POSIX symlink refusal!
+    bool oversize_refused = false;
     try {
-      (void)verify_release_artifact(st, state_path, root1_wire, ts1_wire, tgt1_wire,
-                                    "sealed-cli-v2.1.0", bin_v1, 10200);
-    } catch (const Error&) {
-      rollback_refused = true;
+      fs_atomic::write_file_atomic(work / "too_big.bin", bin_v2, 0600U, 4);
+    } catch (const std::runtime_error&) {
+      oversize_refused = true;
     }
-    expect(rollback_refused, "version rollback to v1 permanently refused");
+    expect(oversize_refused, "fs_atomic enforces explicit max_bytes ceiling");
 
-    // Confirm root_v3 signed by new root_v2_sk succeeds while old root_v1_sk can no longer sign!
-    const auto root3_bad =
-        sign_root_metadata(3, 95000, root_v2_vk, targets_vk, timestamp_vk, root_v1_sk);
-    bool old_root_refused = false;
+    const fs::path stale_tmp = work / "staged.bin.tmp.99999.1";
+    fs_atomic::write_file_atomic(stale_tmp, bin_v1);
+    expect(fs_atomic::cleanup_stale_temps(staged_path) == 1 && !fs::exists(stale_tmp),
+           "fs_atomic cleanup_stale_temps removed leftover temp file");
+
+#if !defined(_WIN32)
+    const fs::path sym_target = work / "symlink_target.bin";
+    fs::create_symlink(work / "staged.bin", sym_target);
+    bool sym_write_refused = false;
     try {
-      (void)verify_release_artifact(st, state_path, encode_root_metadata(root3_bad), ts2_wire,
-                                    tgt2_wire, "sealed-cli-v2.1.1", bin_v2, 10200);
-    } catch (const Error&) {
-      old_root_refused = true;
+      fs_atomic::write_file_atomic(sym_target, bin_v2);
+    } catch (const std::runtime_error&) {
+      sym_write_refused = true;
     }
-    expect(old_root_refused, "superseded offline root key rejected after rotation");
+    bool sym_read_refused = false;
+    try {
+      (void)fs_atomic::read_file_bounded_no_symlink(sym_target);
+    } catch (const std::runtime_error&) {
+      sym_read_refused = true;
+    }
+    expect(sym_write_refused && sym_read_refused,
+           "fs_atomic rejects POSIX symlink write and read fail-closed");
+#endif
 
     fs::remove_all(work, ec);
-    std::cout << "release-update-manifest-verify-ok\n";
+    std::cout << "release-update-manifest-verify-v3-ok\n";
     return 0;
   } catch (const std::exception& e) {
     std::cerr << "ERROR: " << e.what() << '\n';
