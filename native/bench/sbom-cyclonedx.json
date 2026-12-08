@@ -3,7 +3,7 @@
   "specVersion": "1.5",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-08T04:55:06Z",
+    "timestamp": "2026-12-08T11:23:54Z",
     "tools": [
       {
         "vendor": "Sealed",
@@ -20,11 +20,11 @@
     "properties": [
       {
         "name": "sealed:manifest_sha256:.github/workflows/test.yml",
-        "value": "ee08115c9f3cc5af313ffc47ea6fca2cb3e8956ddeec40a9bb6b0ddb76227267"
+        "value": "3edd6a53e91c1d3353c9726e4a608f469d6a1e6e7706e11fba2004113a1f19f1"
       },
       {
         "name": "sealed:manifest_sha256:native/CMakeLists.txt",
-        "value": "92955a2324055a002bdae29301b7063480c0fd8c20bcd23166b1ad48e461071b"
+        "value": "90de0f0eeb1b913308002b8b0c4a018a9acdd8a40f8ab587d854face39891a77"
       },
       {
         "name": "sealed:manifest_sha256:native/research/openmls/Cargo.lock",
@@ -32,7 +32,7 @@
       },
       {
         "name": "sealed:manifest_sha256:native/research/tink_helper/CMakeLists.txt",
-        "value": "7c2928c16722153edaef0c97fabeccfd9dcd415364d023fee7c70831bbcd24b0"
+        "value": "ed6fa3b78809041bfd3d8344ec98abaf5e218720ac3bf86aec2491f24d9192aa"
       },
       {
         "name": "sealed:manifest_sha256:native/tests/oracle-requirements.txt",
