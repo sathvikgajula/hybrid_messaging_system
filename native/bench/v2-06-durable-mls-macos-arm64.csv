@@ -1,0 +1,9 @@
+category,operation,leaves,artifact_bytes,wall_ms,note
+onboarding,create_and_add_2,3,65980,28.6846,slcr1_slml1_encrypted_persist
+onboarding,batch_add_31,32,661757,91.4896,commit_bytes=762059
+updates,self_update_pcs,3,27318,6.96975,ml_kem_768_leaf_rekey
+messaging,protect_app,3,3399,2.89225,suite_0x0021_mldsa65_signed
+messaging,unprotect_app,4,3397,4.66942,includes_slcr1_sender_verify
+offline_recovery,catchup_3_epochs_subprocess,4,105618,29.6023,restarted_os_process
+bulk_transport,seal_mlkem768_3of5_rs,32,661757,5.22537,non_circular_tink_rs_shards
+bulk_transport,open_mlkem768_3of5_rs_2lost,32,661757,6.16642,reconstructed_from_3_of_5_shards
