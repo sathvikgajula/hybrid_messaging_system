@@ -42,7 +42,7 @@ Direct-session feasibility integrated in [PR 88](https://github.com/sathvikgajul
 
 ## Pure-PQ transport evidence
 
-[V2-07 gate notes](TRANSPORT_GATE.md). First integration [PR 90](https://github.com/sathvikgajula/hybrid_messaging_system/pull/90). Foundation corrections in [PR 93](https://github.com/sathvikgajula/hybrid_messaging_system/pull/93), candidate `ebc3ef2d3fe3680897338ad3292fdbed2e9e4868`, main `4c80322610477f58416ee4bf6b11fc49a8579511` ([candidate CI](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/47814677862)): `SSL_CTX_set_num_tickets(0)` with `SSL_OP_NO_TICKET`, session cache off, expected-peer SPKI SHA-256 binding after CA pin, wrong-node-same-CA refusal, non-resumable session check, and authenticated TLS application-byte exchange. H2/H3 framing libraries still outstanding. Keep [V2-07](https://github.com/sathvikgajula/hybrid_messaging_system/issues/75) and [COR-48](https://github.com/sathvikgajula/hybrid_messaging_system/issues/48) open.
+[V2-07 gate notes](TRANSPORT_GATE.md). First integration [PR 90](https://github.com/sathvikgajula/hybrid_messaging_system/pull/90). Foundation corrections in [PR 93](https://github.com/sathvikgajula/hybrid_messaging_system/pull/93). HTTP/2 loopback via maintained nghttp2 over pure-PQ TLS Memory-BIO (optional `sealed-http2` when `libnghttp2` is present; POSIX CI installs the dependency). H3 application framing still outstanding. Keep [V2-07](https://github.com/sathvikgajula/hybrid_messaging_system/issues/75) and [COR-48](https://github.com/sathvikgajula/hybrid_messaging_system/issues/48) open.
 
 ## Mailbox harness evidence
 
