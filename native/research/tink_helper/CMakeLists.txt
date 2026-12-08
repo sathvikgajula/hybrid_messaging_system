@@ -3,6 +3,9 @@
 # Off by default — FetchContent of tink-cc + abseil + protobuf is heavy.
 
 cmake_minimum_required(VERSION 3.22)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  project(sealed_tink_helper LANGUAGES C CXX)
+endif()
 if(NOT SEALED_RESEARCH_TINK)
   return()
 endif()
@@ -11,6 +14,7 @@ include(FetchContent)
 set(TINK_USE_SYSTEM_OPENSSL ON CACHE BOOL "Tink uses OpenSSL::Crypto" FORCE)
 set(TINK_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 find_package(OpenSSL 1.1.1 REQUIRED)
+find_package(Threads REQUIRED)
 
 FetchContent_Declare(
   sealed_tink_cc
@@ -24,7 +28,7 @@ if(NOT sealed_tink_cc_POPULATED)
 endif()
 
 add_executable(sealed-tink-stream-helper probe.cpp)
-target_link_libraries(sealed-tink-stream-helper PRIVATE tink::static OpenSSL::Crypto)
+target_link_libraries(sealed-tink-stream-helper PRIVATE tink::static OpenSSL::Crypto Threads::Threads ${CMAKE_DL_LIBS})
 if(UNIX)
   target_link_libraries(sealed-tink-stream-helper PRIVATE
     tink::util::file_input_stream
