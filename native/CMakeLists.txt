@@ -50,6 +50,11 @@ add_library(sealed-network STATIC src/network.cpp)
 target_include_directories(sealed-network PUBLIC include)
 target_compile_features(sealed-network PUBLIC cxx_std_23)
 target_link_libraries(sealed-network PUBLIC sealed-crypto)
+# Optional Tink Streaming AEAD helper using system OpenSSL (no BoringSSL). Off by default.
+option(SEALED_RESEARCH_TINK "Fetch tink-cc and build sealed-tink-stream-helper against OpenSSL" OFF)
+if(SEALED_RESEARCH_TINK)
+  add_subdirectory(research/tink_helper)
+endif()
 # Research-only file/shard harness. Not a product dependency; see docs/v2/FILES_GATE.md.
 option(SEALED_RESEARCH_FILES "Build the isolated development file/shard research harness" ON)
 if(SEALED_RESEARCH_FILES)
