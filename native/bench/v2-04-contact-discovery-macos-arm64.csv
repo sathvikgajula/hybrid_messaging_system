@@ -1,0 +1,8 @@
+scheme,records_n,db_bytes,offline_hint_bytes,online_wire_bytes,server_scan_us,throughput_gbps,pq_secure
+local_qr_invite_default,0,0,0,0,127.09,0.00,yes
+two_server_xor_pir,1000,64000,0,384,1.49,42.94,yes_noncolluding
+single_server_simplepir_lwe,1000,64000,516096,1012,1.99,32.14,yes_lwe
+two_server_xor_pir,10000,640000,0,2640,13.72,46.65,yes_noncolluding
+single_server_simplepir_lwe,10000,640000,1638400,3200,14.76,43.35,yes_lwe
+two_server_xor_pir,100000,6400000,0,25136,348.90,18.34,yes_noncolluding
+single_server_simplepir_lwe,100000,6400000,5181440,10120,134.44,47.61,yes_lwe
