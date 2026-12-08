@@ -12,4 +12,6 @@
 
 **Opaque wakeups.** Token-only encoding; no account, device, peer or key bytes.
 
-**Not in this package.** iOS Keychain/Secure Enclave Swift shell, Android Keystore Kotlin shell, battery/background measurements on devices, AFU exposure matrix. Keep [V2-11](https://github.com/sathvikgajula/hybrid_messaging_system/issues/79) open.
+**Mobile foundations.** C ABI (`sealed-mobile`, `mobile-abi` CTest) plus Swift Keychain/lifecycle/opaque-wake sketches and Kotlin Keystore/lifecycle/opaque-wake sketches under `native/mobile/`. No Secure Enclave / StrongBox claims; no device battery measurements in CI. See [mobile/README.md](mobile/README.md).
+
+**Still open.** Full iOS/Android app packaging, hardware-backed verification on devices, AFU exposure matrix, battery/background measurements. Keep [V2-11](https://github.com/sathvikgajula/hybrid_messaging_system/issues/79) open.
