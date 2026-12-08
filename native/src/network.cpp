@@ -765,6 +765,28 @@ bool WitnessQuorum::detect_equivocation(const DirectoryCheckpoint& a, const Dire
   return false;
 }
 
+bool WitnessQuorum::verify_operator_diversity(
+    const std::vector<std::pair<NodeDescriptor, Bytes>>& witness_descriptors_with_auth_vk,
+    std::uint64_t now) const {
+  if (witnesses_.empty()) return false;
+  std::set<NodeId> matched_witnesses;
+  std::set<NodeId> distinct_operators;
+  for (const auto& [desc, auth_vk] : witness_descriptors_with_auth_vk) {
+    if (!has_role(desc.roles, Role::witness)) continue;
+    if (now < desc.not_before || now > desc.not_after) continue;
+    if (!verify_descriptor_offline(desc, auth_vk, desc.operator_id)) continue;
+    const auto it = std::find_if(witnesses_.begin(), witnesses_.end(), [&](const WitnessKey& wk) {
+      return wk.id == desc.id && wk.verify_key == desc.verify_key;
+    });
+    if (it == witnesses_.end()) continue;
+    if (!matched_witnesses.insert(desc.id).second) continue;
+    // Every witness in the quorum must belong to a distinct operator.
+    if (!distinct_operators.insert(desc.operator_id).second) return false;
+  }
+  return matched_witnesses.size() == witnesses_.size() &&
+         distinct_operators.size() == witnesses_.size();
+}
+
 // ---------------------------------------------------------------------------
 // Durable WitnessNode
 // ---------------------------------------------------------------------------

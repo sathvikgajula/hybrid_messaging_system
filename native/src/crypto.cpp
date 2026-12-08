@@ -160,6 +160,62 @@ template class PrivateKey<Role::signature>;
 template class PublicKey<Role::kem>;
 template class PublicKey<Role::signature>;
 
+RecoverySigningKey RecoverySigningKey::generate() {
+    auto ctx = owned<EVP_PKEY_CTX_free>(
+        EVP_PKEY_CTX_new_from_name(nullptr, profile::recovery_signature, nullptr),
+        "SLH-DSA keygen context");
+    check(EVP_PKEY_keygen_init(ctx.get()) == 1, "SLH-DSA keygen init");
+    EVP_PKEY* raw{};
+    const int rc = EVP_PKEY_generate(ctx.get(), &raw);
+    detail::Handle key(raw);
+    check(rc == 1 && key, "SLH-DSA key generation");
+    return RecoverySigningKey(std::move(key));
+}
+RecoverySigningKey RecoverySigningKey::import_private(View sk) {
+    require(sk.size() == kSlhDsa192sPrivateBytes, "invalid SLH-DSA-SHAKE-192s private key length");
+    detail::Handle key(EVP_PKEY_new_raw_private_key_ex(
+        nullptr, profile::recovery_signature, nullptr, sk.data(), sk.size()));
+    check(bool(key), "invalid SLH-DSA-SHAKE-192s private key");
+    return RecoverySigningKey(std::move(key));
+}
+Secret RecoverySigningKey::export_private() const {
+    Secret out(kSlhDsa192sPrivateBytes);
+    auto n = out.view().size();
+    check(key_ && EVP_PKEY_get_raw_private_key(key_.get(), out.writable().data(), &n) == 1 &&
+          n == kSlhDsa192sPrivateBytes, "SLH-DSA private export");
+    return out;
+}
+Bytes RecoverySigningKey::export_public() const {
+    Bytes out(kSlhDsa192sPublicBytes);
+    auto n = out.size();
+    check(key_ && EVP_PKEY_get_raw_public_key(key_.get(), out.data(), &n) == 1 &&
+          n == out.size(), "SLH-DSA public export");
+    return out;
+}
+Bytes RecoverySigningKey::sign(View message, View context) const {
+    auto md = signature_context(key_, message, context, true);
+    Bytes out(kSlhDsa192sSignatureBytes);
+    auto n = out.size();
+    check(EVP_DigestSign(md.get(), out.data(), &n, message.data(), message.size()) == 1 &&
+          n == kSlhDsa192sSignatureBytes, "SLH-DSA sign");
+    return out;
+}
+RecoveryVerificationKey RecoveryVerificationKey::import_raw(View v) {
+    require(v.size() == kSlhDsa192sPublicBytes, "invalid SLH-DSA-SHAKE-192s public key length");
+    detail::Handle key(EVP_PKEY_new_raw_public_key_ex(
+        nullptr, profile::recovery_signature, nullptr, v.data(), v.size()));
+    auto ctx = key_context(key);
+    check(EVP_PKEY_public_check(ctx.get()) == 1, "invalid SLH-DSA public key");
+    return RecoveryVerificationKey(std::move(key));
+}
+bool RecoveryVerificationKey::verify(View message, View context, View sig) const {
+    auto md = signature_context(key_, message, context, false);
+    if (sig.size() != kSlhDsa192sSignatureBytes) return false;
+    const int rc = EVP_DigestVerify(md.get(), sig.data(), sig.size(), message.data(), message.size());
+    check(rc >= 0, "SLH-DSA verification error");
+    return rc == 1;
+}
+
 Secret random_secret(std::size_t n) {
     require(n > 0, "empty random secret");
     Secret out(n);
