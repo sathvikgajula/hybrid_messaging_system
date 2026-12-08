@@ -2,9 +2,11 @@
 
 ## Controlled development network (this package)
 
-`sealed-network` publishes **explicitly provisioned** node descriptors signed with ML-DSA-65. Node IDs are SHA-256 of verify keys. Roles (mailbox/relay/storage/witness/sfu), validity windows and per-node quotas are directory-authoritative. Revocation hides nodes from lookup and authorization. `AdmissionPolicy.permissionless` is **false**; anonymous admission is refused.
+`sealed-network` publishes **independently authorized** ML-DSA-65 node descriptors: every `NodeDescriptor` carries BOTH a node proof-of-possession signature (`node_signature`) AND an independent Directory Authority issuer signature (`authority_signature`) binding `id`, `operator_id`, `network_profile`, monotonic `revision`, `roles`, validity window, and quotas. Self-signed descriptors without a valid independent authority signature — or where node key equals authority key — are rejected. Strict wire decoding rejects trailing bytes and oversized files.
 
-This is the independently operable multi-operator scaffolding for synthetic interoperability networks. It is **not** a public permissionless network.
+Directory freshness and consistency use monotonic authority-signed `DirectoryCheckpoint` snapshots verified by an independent `k`-of-`n` ML-DSA-65 `WitnessQuorum` (rejecting duplicate witness endorsements and expired checkpoints) and a monotonic `CheckpointTracker` that refuses stale replays and flags equivocation when two authority-signed checkpoints diverge at the same sequence.
+
+`AdmissionPolicy.permissionless` remains **false**; anonymous admission is refused. The `controlled-e2e-mailbox-rpc` CTest exercises the full controlled vertical slice: 2-of-3 witness checkpoint + independent authority descriptor verification -> real `127.0.0.1` UDP pure-PQ QUIC + HTTP/3 (`nghttp3`) and TCP pure-PQ TLS + HTTP/2 (`nghttp2`) -> transactional SQLite mailbox put, final-budget exact retry, offline ML-DSA-65 receipt verification, and get. This is controlled multi-operator development infrastructure, **not** a public permissionless network or activated messaging mode.
 
 ## Protocol candidates (evaluation, not activation)
 
