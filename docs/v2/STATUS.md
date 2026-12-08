@@ -70,7 +70,7 @@ Direct-session feasibility integrated in [PR 88](https://github.com/sathvikgajul
 
 ## Verification / backfill evidence
 
-[COR disposition](COR_DISPOSITION.md) · [Release gate](RELEASE_GATE.md). Client passphrase wrap/lock/unlock integrated with `sealed-platform`. SBOM stub generator `native/tools/sbom_stub.py`. Keep [V2-14](https://github.com/sathvikgajula/hybrid_messaging_system/issues/82), [V2-10](https://github.com/sathvikgajula/hybrid_messaging_system/issues/78) and [V2-11](https://github.com/sathvikgajula/hybrid_messaging_system/issues/79) open.
+[COR disposition](COR_DISPOSITION.md) · [Release gate](RELEASE_GATE.md). Client passphrase wrap/lock/unlock integrated with `sealed-platform`. Dependency-derived CycloneDX 1.5 SBOM generator `native/tools/generate_sbom.py` (`native/bench/sbom-cyclonedx.json`, `sbom-generator-verify` CTest enforcing zero prohibited copyleft licenses in product components). Reproducible native system benchmark (`native/bench/system_bench.cpp` → `native/bench/v2-14-system-macos-arm64.csv`) and dual libFuzzer targets (`sealed-framing-fuzz` + `sealed-network-fuzz`, 50,000 runs each locally and in Ubuntu CI). V1 Python regression baseline verified at `300 passed, 6 subtests passed, 0 failures, 0 skips`. Keep [V2-14](https://github.com/sathvikgajula/hybrid_messaging_system/issues/82), [V2-10](https://github.com/sathvikgajula/hybrid_messaging_system/issues/78) and [V2-11](https://github.com/sathvikgajula/hybrid_messaging_system/issues/79) open.
 
 **Issue hygiene.** PRs #93–#95 used negated closing keywords that still auto-closed #75/#78/#79; those issues were reopened. Prefer `Related issue: #N. Acceptance remains outstanding.`
 
