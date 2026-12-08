@@ -1,0 +1,10 @@
+hops,cell_bytes,crypto_overhead_bytes,wire_bytes,wire_expansion,wrap_p50_us,wrap_p95_us,peel_p50_us,peel_p95_us,amp_cover_10pct,amp_cover_25pct,amp_cover_50pct,samples,note
+1,1024,1104,2128,2.078,38.958,41.959,39.542,42.541,2.309,2.771,4.156,200,ml_kem_768_hkdf_sha384_aes256gcm_feasibility_only
+1,4096,1104,5200,1.270,39.583,43.917,40.291,44.500,1.411,1.693,2.539,200,ml_kem_768_hkdf_sha384_aes256gcm_feasibility_only
+1,16384,1104,17488,1.067,43.334,48.417,44.833,49.333,1.186,1.423,2.135,200,ml_kem_768_hkdf_sha384_aes256gcm_feasibility_only
+2,1024,2208,3232,3.156,80.125,85.416,81.625,88.083,3.507,4.208,6.312,200,ml_kem_768_hkdf_sha384_aes256gcm_feasibility_only
+2,4096,2208,6304,1.539,81.667,104.709,83.417,90.792,1.710,2.052,3.078,200,ml_kem_768_hkdf_sha384_aes256gcm_feasibility_only
+2,16384,2208,18592,1.135,86.084,93.375,88.833,95.041,1.261,1.513,2.270,200,ml_kem_768_hkdf_sha384_aes256gcm_feasibility_only
+3,1024,3312,4336,4.234,117.333,126.625,119.334,125.041,4.705,5.646,8.469,200,ml_kem_768_hkdf_sha384_aes256gcm_feasibility_only
+3,4096,3312,7408,1.809,120.250,130.666,122.917,131.417,2.010,2.411,3.617,200,ml_kem_768_hkdf_sha384_aes256gcm_feasibility_only
+3,16384,3312,19696,1.202,126.125,141.333,130.417,140.583,1.336,1.603,2.404,200,ml_kem_768_hkdf_sha384_aes256gcm_feasibility_only
