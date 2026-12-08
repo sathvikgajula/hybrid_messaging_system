@@ -140,6 +140,11 @@ if(SEALED_SQLCIPHER_DIR)
   target_include_directories(sealed-client PUBLIC include)
   target_compile_features(sealed-client PUBLIC cxx_std_23)
   target_link_libraries(sealed-client PUBLIC sealed-vault sealed-platform sealed-crypto)
+  # C ABI for Swift/Kotlin shells (sources under mobile/; no raw key export).
+  add_library(sealed-mobile STATIC mobile/src/mobile_abi.cpp)
+  target_include_directories(sealed-mobile PUBLIC mobile/include)
+  target_compile_features(sealed-mobile PUBLIC cxx_std_23)
+  target_link_libraries(sealed-mobile PUBLIC sealed-platform)
   add_executable(sealed-cli apps/cli_main.cpp)
   target_link_libraries(sealed-cli PRIVATE sealed-client)
   option(SEALED_DESKTOP "Build the optional Qt 6 desktop shell on top of sealed-client" OFF)
@@ -174,6 +179,10 @@ if(SEALED_SQLCIPHER_DIR)
     add_test(NAME platform-vaults COMMAND sealed-platform-test
              "${CMAKE_BINARY_DIR}/platform-harness-run")
     set_tests_properties(platform-vaults PROPERTIES ENVIRONMENT "SEALED_PLATFORM_FAST_KDF=1")
+    add_executable(sealed-mobile-abi-test tests/mobile_abi_test.cpp)
+    target_link_libraries(sealed-mobile-abi-test PRIVATE sealed-mobile)
+    add_test(NAME mobile-abi COMMAND sealed-mobile-abi-test
+             "${CMAKE_BINARY_DIR}/mobile-abi-run")
     if(SEALED_TEST_PYTHON)
       find_package(Python3 REQUIRED COMPONENTS Interpreter)
       add_test(NAME vault-restarts COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/vault_restarts.py"

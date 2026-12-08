@@ -58,7 +58,7 @@ Direct-session feasibility integrated in [PR 88](https://github.com/sathvikgajul
 
 ## Platform vault evidence
 
-[Platform notes](../../native/PLATFORM.md). Integrated in [PR 95](https://github.com/sathvikgajula/hybrid_messaging_system/pull/95), main `914f4dea90a811d3d01e3002281be6d327999a3b`. `sealed-platform`: Argon2id passphrase wrap of vault keys, lock session with cleansed memory, history-only backup gate refusing active DB paths, opaque wakeup tokens. Optional macOS Keychain wrapping when available. `platform-vaults` CTest. Mobile Swift/Kotlin shells and device battery measurements remain open. Keep [V2-11](https://github.com/sathvikgajula/hybrid_messaging_system/issues/79) open (reopened after PR auto-close from negated closing keywords).
+[Platform notes](../../native/PLATFORM.md). Integrated in [PR 95](https://github.com/sathvikgajula/hybrid_messaging_system/pull/95). Passphrase wrap/lock plus mobile foundations: `sealed-mobile` C ABI (`mobile-abi` CTest) and Swift/Kotlin Keychain/Keystore lifecycle sketches under `native/mobile/`. Hardware-backed claims and device battery measurements remain open. Keep [V2-11](https://github.com/sathvikgajula/hybrid_messaging_system/issues/79) open.
 
 ## Media research evidence
 
