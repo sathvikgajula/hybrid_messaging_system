@@ -209,7 +209,52 @@ void migrate(sqlite3* db, int role) {
         exec(db, "PRAGMA user_version=4");
         version = 4;
     }
-    need(version == 4, "unsupported vault schema");
+    if (version == 4) {
+        if (role == active_role) {
+            exec(db,
+                "CREATE TABLE IF NOT EXISTS pending_link("
+                " singleton INTEGER PRIMARY KEY CHECK(singleton=1),"
+                " request_id BLOB NOT NULL CHECK(length(request_id)=32),"
+                " device_id BLOB NOT NULL CHECK(length(device_id)=32),"
+                " device_seed BLOB NOT NULL CHECK(length(device_seed)=32),"
+                " device_vk BLOB NOT NULL CHECK(length(device_vk)=1952),"
+                " label TEXT NOT NULL,"
+                " created_at_s INTEGER NOT NULL,"
+                " expires_at_s INTEGER NOT NULL);"
+                "CREATE TABLE IF NOT EXISTS link_requests("
+                " request_id BLOB PRIMARY KEY CHECK(length(request_id)=32),"
+                " device_id BLOB NOT NULL CHECK(length(device_id)=32),"
+                " device_vk BLOB NOT NULL CHECK(length(device_vk)=1952),"
+                " label TEXT NOT NULL,"
+                " purpose INTEGER NOT NULL CHECK(purpose IN(1,2)),"
+                " status INTEGER NOT NULL CHECK(status IN(1,2)),"
+                " issued_at_s INTEGER NOT NULL,"
+                " expires_at_s INTEGER NOT NULL,"
+                " credential_blob BLOB NOT NULL) WITHOUT ROWID;"
+                "CREATE TABLE IF NOT EXISTS pending_rotation("
+                " singleton INTEGER PRIMARY KEY CHECK(singleton=1),"
+                " request_id BLOB NOT NULL CHECK(length(request_id)=32),"
+                " old_device_id BLOB NOT NULL CHECK(length(old_device_id)=32),"
+                " new_device_id BLOB NOT NULL CHECK(length(new_device_id)=32),"
+                " new_device_seed BLOB NOT NULL CHECK(length(new_device_seed)=32),"
+                " new_device_vk BLOB NOT NULL CHECK(length(new_device_vk)=1952),"
+                " created_at_s INTEGER NOT NULL,"
+                " expires_at_s INTEGER NOT NULL);"
+                "CREATE TABLE IF NOT EXISTS device_credentials("
+                " device_id BLOB PRIMARY KEY CHECK(length(device_id)=32),"
+                " prev_device_id BLOB NOT NULL CHECK(length(prev_device_id)=32),"
+                " purpose INTEGER NOT NULL CHECK(purpose IN(0,1,2)),"
+                " expires_at_s INTEGER NOT NULL,"
+                " credential_blob BLOB NOT NULL) WITHOUT ROWID;"
+                "CREATE TABLE IF NOT EXISTS device_revocations("
+                " device_id BLOB PRIMARY KEY CHECK(length(device_id)=32),"
+                " revoked_at_s INTEGER NOT NULL,"
+                " revocation_blob BLOB NOT NULL) WITHOUT ROWID;");
+        }
+        exec(db, "PRAGMA user_version=5");
+        version = 5;
+    }
+    need(version == 5, "unsupported vault schema");
     tx.commit();
 }
 crypto::Bytes pair_id(sqlite3* db) {
@@ -549,6 +594,434 @@ std::optional<LinkProvenanceRecord> Vault::link_provenance() {
     p.issued_at_s = q.number(2);
     p.expires_at_s = q.number(3);
     return p;
+}
+
+void Vault::store_pending_link(const PendingLinkRecord& rec) {
+    bounded_label(rec.label);
+    need(rec.device_seed.view().size() == 32 && rec.device_vk.size() == 1952, "invalid pending link keys");
+    need(rec.expires_at_s > rec.created_at_s, "invalid pending link ttl");
+    std::lock_guard lock(db_->mutex);
+    auto* a = db_->active.get();
+    Tx tx(a);
+    Query q(a, "INSERT INTO pending_link(singleton,request_id,device_id,device_seed,device_vk,label,created_at_s,expires_at_s) "
+               "VALUES(1,?,?,?,?,?,?,?)");
+    q.blob(1, rec.request_id);
+    q.blob(2, rec.device_id);
+    q.blob(3, rec.device_seed.view());
+    q.blob(4, rec.device_vk);
+    q.text_arg(5, rec.label);
+    q.integer(6, rec.created_at_s);
+    q.integer(7, rec.expires_at_s);
+    q.done();
+    tx.commit();
+}
+
+std::optional<PendingLinkRecord> Vault::pending_link() {
+    std::lock_guard lock(db_->mutex);
+    Query q(db_->active.get(),
+            "SELECT request_id,device_id,device_seed,device_vk,label,created_at_s,expires_at_s "
+            "FROM pending_link WHERE singleton=1");
+    if (!q.row()) return std::nullopt;
+    PendingLinkRecord r{};
+    auto rid = q.bytes(0);
+    auto did = q.bytes(1);
+    auto ds = q.bytes(2);
+    auto dvk = q.bytes(3);
+    need(rid.size() == 32 && did.size() == 32 && ds.size() == 32 && dvk.size() == 1952,
+         "invalid stored pending link");
+    std::ranges::copy(rid, r.request_id.begin());
+    std::ranges::copy(did, r.device_id.begin());
+    r.device_seed = copy_secret(ds);
+    r.device_vk.assign(dvk.begin(), dvk.end());
+    r.label = std::string(q.text(4));
+    r.created_at_s = q.number(5);
+    r.expires_at_s = q.number(6);
+    return r;
+}
+
+crypto::Bytes Vault::approve_link_request_atomic(const LinkRequestApproval& req,
+                                                 const DeviceRecord& dev,
+                                                 const DeviceCredentialRecord& cred,
+                                                 std::uint32_t max_active_devices) {
+    bounded_label(req.label);
+    bounded_label(dev.label);
+    need(req.device_vk.size() == 1952 && dev.verify_key.size() == 1952 && dev.cert_sig.size() == 3309,
+         "invalid approval key/sig lengths");
+    need(req.device_id == dev.device_id && dev.device_id == cred.device_id, "approval device_id mismatch");
+    need(req.purpose == 1 || req.purpose == 2, "invalid approval purpose");
+    need(!req.credential_blob.empty() && req.credential_blob.size() <= 16384, "invalid credential blob");
+    need(max_active_devices >= 1 && max_active_devices <= 256, "invalid max_active_devices");
+
+    std::lock_guard lock(db_->mutex);
+    auto* a = db_->active.get();
+    Tx tx(a);
+
+    // 1. Check idempotent retry / conflict on request_id.
+    Query prior(a, "SELECT device_id,device_vk,label,purpose,status,credential_blob "
+                   "FROM link_requests WHERE request_id=?");
+    prior.blob(1, req.request_id);
+    if (prior.row()) {
+        need(prior.number(4) == 1, "link request was revoked");
+        need(std::ranges::equal(prior.bytes(0), req.device_id) &&
+                 std::ranges::equal(prior.bytes(1), req.device_vk) &&
+                 prior.text(2) == req.label &&
+                 prior.number(3) == req.purpose,
+             "conflicting reuse of link request_id");
+        auto existing_blob = prior.bytes(5);
+        crypto::Bytes out(existing_blob.begin(), existing_blob.end());
+        tx.commit();
+        return out;
+    }
+
+    // 2. Reject duplicate device_id (active or revoked).
+    Query dup(a, "SELECT 1 FROM devices WHERE device_id=?");
+    dup.blob(1, dev.device_id);
+    need(!dup.row(), "device_id already enrolled or revoked");
+
+    // 3. For rotation (purpose==2), verify prev_device_id is currently active and revoke it atomically.
+    if (req.purpose == 2) {
+        Query prev(a, "SELECT status FROM devices WHERE device_id=?");
+        prev.blob(1, cred.prev_device_id);
+        need(prev.row() && prev.number(0) == 0, "previous device not active for rotation");
+        Query rev(a, "UPDATE devices SET status=1, revoked_at_s=? WHERE device_id=? AND status=0");
+        rev.integer(1, req.issued_at_s);
+        rev.blob(2, cred.prev_device_id);
+        rev.done();
+        need(sqlite3_changes(a) == 1, "failed revoking previous device during rotation approval");
+    } else {
+        // Enforce active device admission cap inside BEGIN IMMEDIATE (prevents concurrent bypass).
+        Query cnt(a, "SELECT count(*) FROM devices WHERE status=0");
+        need(cnt.row() && static_cast<std::uint64_t>(cnt.number(0)) < max_active_devices,
+             "active device admission limit reached");
+    }
+
+    // 4. Enroll device, credential, and consumed request_id atomically.
+    Query ins_dev(a, "INSERT INTO devices(device_id,verify_key,label,role,status,issued_at_s,revoked_at_s,cert_sig) "
+                     "VALUES(?,?,?,?,?,?,?,?)");
+    ins_dev.blob(1, dev.device_id);
+    ins_dev.blob(2, dev.verify_key);
+    ins_dev.text_arg(3, dev.label);
+    ins_dev.integer(4, dev.role);
+    ins_dev.integer(5, dev.status);
+    ins_dev.integer(6, dev.issued_at_s);
+    ins_dev.integer(7, dev.revoked_at_s);
+    ins_dev.blob(8, dev.cert_sig);
+    ins_dev.done();
+
+    Query ins_cred(a, "INSERT INTO device_credentials(device_id,prev_device_id,purpose,expires_at_s,credential_blob) "
+                      "VALUES(?,?,?,?,?)");
+    ins_cred.blob(1, cred.device_id);
+    ins_cred.blob(2, cred.prev_device_id);
+    ins_cred.integer(3, cred.purpose);
+    ins_cred.integer(4, cred.expires_at_s);
+    ins_cred.blob(5, cred.credential_blob);
+    ins_cred.done();
+
+    Query ins_req(a, "INSERT INTO link_requests(request_id,device_id,device_vk,label,purpose,status,issued_at_s,expires_at_s,credential_blob) "
+                     "VALUES(?,?,?,?,?,1,?,?,?)");
+    ins_req.blob(1, req.request_id);
+    ins_req.blob(2, req.device_id);
+    ins_req.blob(3, req.device_vk);
+    ins_req.text_arg(4, req.label);
+    ins_req.integer(5, req.purpose);
+    ins_req.integer(6, req.issued_at_s);
+    ins_req.integer(7, req.expires_at_s);
+    ins_req.blob(8, req.credential_blob);
+    ins_req.done();
+
+    fault("approve-before-commit");
+    tx.commit();
+    fault("approve-after-commit");
+    return req.credential_blob;
+}
+
+void Vault::finalize_pending_device_link_atomic(const AccountMeta& meta, View root_vk,
+                                                const DeviceRecord& dev,
+                                                const DeviceCredentialRecord& cred,
+                                                const LinkProvenanceRecord& prov) {
+    bounded_label(meta.label);
+    bounded_label(dev.label);
+    need(root_vk.size() == 1952 && dev.verify_key.size() == 1952 && dev.cert_sig.size() == 3309,
+         "invalid finalize link key/sig lengths");
+    need(meta.device_id == dev.device_id && dev.device_id == cred.device_id, "finalize device_id mismatch");
+
+    std::lock_guard lock(db_->mutex);
+    auto* a = db_->active.get();
+    Tx tx(a);
+
+    // Idempotent retry if already finalized with exact same account/device/request.
+    Query existing_meta(a, "SELECT account_id,device_id FROM account_meta WHERE singleton=1");
+    if (existing_meta.row()) {
+        Query existing_prov(a, "SELECT offer_id,issuer_device_id FROM link_provenance WHERE singleton=1");
+        need(existing_prov.row(), "account already initialized without link provenance");
+        need(std::ranges::equal(existing_meta.bytes(0), meta.account_id) &&
+                 std::ranges::equal(existing_meta.bytes(1), meta.device_id) &&
+                 std::ranges::equal(existing_prov.bytes(0), prov.offer_id) &&
+                 std::ranges::equal(existing_prov.bytes(1), prov.issuer_device_id),
+             "device already linked to a different credential");
+        tx.commit();
+        return;
+    }
+
+    // Must have matching pending_link row generated locally by this device.
+    Query pend(a, "SELECT request_id,device_id,device_seed,device_vk FROM pending_link WHERE singleton=1");
+    need(pend.row(), "no pending device-link request");
+    need(std::ranges::equal(pend.bytes(0), prov.offer_id) &&
+             std::ranges::equal(pend.bytes(1), meta.device_id) &&
+             std::ranges::equal(pend.bytes(3), dev.verify_key),
+         "credential does not match this device's pending link request/key");
+    auto dev_seed = copy_secret(pend.bytes(2));
+
+    Query ins_meta(a, "INSERT INTO account_meta(singleton,account_id,device_id,label) VALUES(1,?,?,?)");
+    ins_meta.blob(1, meta.account_id);
+    ins_meta.blob(2, meta.device_id);
+    ins_meta.text_arg(3, meta.label);
+    ins_meta.done();
+
+    Query ins_keys(a, "INSERT INTO identity_keys(singleton,root_seed,root_vk,device_seed,device_vk) VALUES(1,NULL,?,?,?)");
+    ins_keys.blob(1, root_vk);
+    ins_keys.blob(2, dev_seed.view());
+    ins_keys.blob(3, dev.verify_key);
+    ins_keys.done();
+
+    Query ins_dev(a, "INSERT INTO devices(device_id,verify_key,label,role,status,issued_at_s,revoked_at_s,cert_sig) "
+                     "VALUES(?,?,?,?,?,?,?,?)");
+    ins_dev.blob(1, dev.device_id);
+    ins_dev.blob(2, dev.verify_key);
+    ins_dev.text_arg(3, dev.label);
+    ins_dev.integer(4, dev.role);
+    ins_dev.integer(5, dev.status);
+    ins_dev.integer(6, dev.issued_at_s);
+    ins_dev.integer(7, dev.revoked_at_s);
+    ins_dev.blob(8, dev.cert_sig);
+    ins_dev.done();
+
+    Query ins_cred(a, "INSERT INTO device_credentials(device_id,prev_device_id,purpose,expires_at_s,credential_blob) "
+                      "VALUES(?,?,?,?,?)");
+    ins_cred.blob(1, cred.device_id);
+    ins_cred.blob(2, cred.prev_device_id);
+    ins_cred.integer(3, cred.purpose);
+    ins_cred.integer(4, cred.expires_at_s);
+    ins_cred.blob(5, cred.credential_blob);
+    ins_cred.done();
+
+    Query ins_prov(a, "INSERT INTO link_provenance(singleton,issuer_device_id,offer_id,issued_at_s,expires_at_s) "
+                      "VALUES(1,?,?,?,?)");
+    ins_prov.blob(1, prov.issuer_device_id);
+    ins_prov.blob(2, prov.offer_id);
+    ins_prov.integer(3, prov.issued_at_s);
+    ins_prov.integer(4, prov.expires_at_s);
+    ins_prov.done();
+
+    exec(a, "DELETE FROM pending_link WHERE singleton=1");
+
+    fault("finalize-link-before-commit");
+    tx.commit();
+    fault("finalize-link-after-commit");
+}
+
+void Vault::atomic_rotate_device(const std::array<crypto::Byte, 32>& old_device_id,
+                                 const DeviceRecord& new_dev,
+                                 const DeviceCredentialRecord& new_cred,
+                                 std::optional<View> root_seed, View root_vk,
+                                 View new_device_seed, std::int64_t now_s,
+                                 bool clear_pending_rotation) {
+    bounded_label(new_dev.label);
+    need(!root_seed.has_value() || root_seed->size() == 32, "invalid root seed length");
+    need(root_vk.size() == 1952 && new_device_seed.size() == 32 &&
+             new_dev.verify_key.size() == 1952 && new_dev.cert_sig.size() == 3309,
+         "invalid rotate key/sig lengths");
+    need(new_dev.device_id == new_cred.device_id && new_cred.prev_device_id == old_device_id,
+         "rotate credential chain mismatch");
+    need(old_device_id != new_dev.device_id, "new device_id must differ from old");
+
+    std::lock_guard lock(db_->mutex);
+    auto* a = db_->active.get();
+    Tx tx(a);
+
+    Query cur(a, "SELECT device_id FROM account_meta WHERE singleton=1");
+    need(cur.row() && std::ranges::equal(cur.bytes(0), old_device_id),
+         "stale active device_id during rotation");
+
+    Query rev(a, "UPDATE devices SET status=1, revoked_at_s=? WHERE device_id=? AND status=0");
+    rev.integer(1, now_s);
+    rev.blob(2, old_device_id);
+    rev.done();
+    need(sqlite3_changes(a) == 1, "active old device record missing during rotation");
+
+    Query ins_dev(a, "INSERT INTO devices(device_id,verify_key,label,role,status,issued_at_s,revoked_at_s,cert_sig) "
+                     "VALUES(?,?,?,?,?,?,?,?)");
+    ins_dev.blob(1, new_dev.device_id);
+    ins_dev.blob(2, new_dev.verify_key);
+    ins_dev.text_arg(3, new_dev.label);
+    ins_dev.integer(4, new_dev.role);
+    ins_dev.integer(5, new_dev.status);
+    ins_dev.integer(6, new_dev.issued_at_s);
+    ins_dev.integer(7, new_dev.revoked_at_s);
+    ins_dev.blob(8, new_dev.cert_sig);
+    ins_dev.done();
+
+    Query ins_cred(a, "INSERT INTO device_credentials(device_id,prev_device_id,purpose,expires_at_s,credential_blob) "
+                      "VALUES(?,?,?,?,?)");
+    ins_cred.blob(1, new_cred.device_id);
+    ins_cred.blob(2, new_cred.prev_device_id);
+    ins_cred.integer(3, new_cred.purpose);
+    ins_cred.integer(4, new_cred.expires_at_s);
+    ins_cred.blob(5, new_cred.credential_blob);
+    ins_cred.done();
+
+    Query upd_keys(a, "UPDATE identity_keys SET root_seed=?, root_vk=?, device_seed=?, device_vk=? WHERE singleton=1");
+    if (root_seed.has_value()) {
+        upd_keys.blob(1, *root_seed);
+    } else {
+        ok(sqlite3_bind_null(upd_keys.stmt.get(), 1));
+    }
+    upd_keys.blob(2, root_vk);
+    upd_keys.blob(3, new_device_seed);
+    upd_keys.blob(4, new_dev.verify_key);
+    upd_keys.done();
+    need(sqlite3_changes(a) == 1, "identity_keys missing during rotation");
+
+    Query upd_meta(a, "UPDATE account_meta SET device_id=? WHERE singleton=1");
+    upd_meta.blob(1, new_dev.device_id);
+    upd_meta.done();
+    need(sqlite3_changes(a) == 1, "account_meta missing during rotation");
+
+    if (clear_pending_rotation) {
+        exec(a, "DELETE FROM pending_rotation WHERE singleton=1");
+    }
+
+    fault("rotate-before-commit");
+    tx.commit();
+    fault("rotate-after-commit");
+}
+
+void Vault::store_pending_rotation(const PendingRotationRecord& rec) {
+    need(rec.new_device_seed.view().size() == 32 && rec.new_device_vk.size() == 1952,
+         "invalid pending rotation keys");
+    need(rec.expires_at_s > rec.created_at_s, "invalid pending rotation ttl");
+    std::lock_guard lock(db_->mutex);
+    auto* a = db_->active.get();
+    Tx tx(a);
+    Query q(a, "INSERT INTO pending_rotation(singleton,request_id,old_device_id,new_device_id,new_device_seed,new_device_vk,created_at_s,expires_at_s) "
+               "VALUES(1,?,?,?,?,?,?,?) "
+               "ON CONFLICT(singleton) DO UPDATE SET request_id=excluded.request_id, old_device_id=excluded.old_device_id,"
+               " new_device_id=excluded.new_device_id, new_device_seed=excluded.new_device_seed,"
+               " new_device_vk=excluded.new_device_vk, created_at_s=excluded.created_at_s, expires_at_s=excluded.expires_at_s");
+    q.blob(1, rec.request_id);
+    q.blob(2, rec.old_device_id);
+    q.blob(3, rec.new_device_id);
+    q.blob(4, rec.new_device_seed.view());
+    q.blob(5, rec.new_device_vk);
+    q.integer(6, rec.created_at_s);
+    q.integer(7, rec.expires_at_s);
+    q.done();
+    tx.commit();
+}
+
+std::optional<PendingRotationRecord> Vault::pending_rotation() {
+    std::lock_guard lock(db_->mutex);
+    Query q(db_->active.get(),
+            "SELECT request_id,old_device_id,new_device_id,new_device_seed,new_device_vk,created_at_s,expires_at_s "
+            "FROM pending_rotation WHERE singleton=1");
+    if (!q.row()) return std::nullopt;
+    PendingRotationRecord r{};
+    auto rid = q.bytes(0);
+    auto odid = q.bytes(1);
+    auto ndid = q.bytes(2);
+    auto ns = q.bytes(3);
+    auto nvk = q.bytes(4);
+    need(rid.size() == 32 && odid.size() == 32 && ndid.size() == 32 && ns.size() == 32 && nvk.size() == 1952,
+         "invalid stored pending rotation");
+    std::ranges::copy(rid, r.request_id.begin());
+    std::ranges::copy(odid, r.old_device_id.begin());
+    std::ranges::copy(ndid, r.new_device_id.begin());
+    r.new_device_seed = copy_secret(ns);
+    r.new_device_vk.assign(nvk.begin(), nvk.end());
+    r.created_at_s = q.number(5);
+    r.expires_at_s = q.number(6);
+    return r;
+}
+
+void Vault::clear_pending_rotation() {
+    std::lock_guard lock(db_->mutex);
+    auto* a = db_->active.get();
+    Tx tx(a);
+    exec(a, "DELETE FROM pending_rotation WHERE singleton=1");
+    tx.commit();
+}
+
+void Vault::store_device_credential(const DeviceCredentialRecord& cred) {
+    need(!cred.credential_blob.empty() && cred.credential_blob.size() <= 16384, "invalid credential blob");
+    std::lock_guard lock(db_->mutex);
+    auto* a = db_->active.get();
+    Tx tx(a);
+    Query q(a, "INSERT INTO device_credentials(device_id,prev_device_id,purpose,expires_at_s,credential_blob) "
+               "VALUES(?,?,?,?,?) "
+               "ON CONFLICT(device_id) DO UPDATE SET prev_device_id=excluded.prev_device_id,"
+               " purpose=excluded.purpose, expires_at_s=excluded.expires_at_s, credential_blob=excluded.credential_blob");
+    q.blob(1, cred.device_id);
+    q.blob(2, cred.prev_device_id);
+    q.integer(3, cred.purpose);
+    q.integer(4, cred.expires_at_s);
+    q.blob(5, cred.credential_blob);
+    q.done();
+    tx.commit();
+}
+
+std::optional<DeviceCredentialRecord> Vault::device_credential(const std::array<crypto::Byte, 32>& device_id) {
+    std::lock_guard lock(db_->mutex);
+    Query q(db_->active.get(),
+            "SELECT device_id,prev_device_id,purpose,expires_at_s,credential_blob FROM device_credentials WHERE device_id=?");
+    q.blob(1, device_id);
+    if (!q.row()) return std::nullopt;
+    DeviceCredentialRecord r{};
+    auto did = q.bytes(0);
+    auto pid = q.bytes(1);
+    auto blob = q.bytes(4);
+    need(did.size() == 32 && pid.size() == 32, "invalid stored credential ids");
+    std::ranges::copy(did, r.device_id.begin());
+    std::ranges::copy(pid, r.prev_device_id.begin());
+    r.purpose = static_cast<std::uint8_t>(q.number(2));
+    r.expires_at_s = q.number(3);
+    r.credential_blob.assign(blob.begin(), blob.end());
+    return r;
+}
+
+void Vault::revoke_device_with_cert(const std::array<crypto::Byte, 32>& device_id,
+                                    std::int64_t revoked_at_s, View revocation_blob) {
+    need(!revocation_blob.empty() && revocation_blob.size() <= 16384, "invalid revocation blob");
+    std::lock_guard lock(db_->mutex);
+    auto* a = db_->active.get();
+    Tx tx(a);
+    Query rev(a, "UPDATE devices SET status=1, revoked_at_s=? WHERE device_id=? AND status=0");
+    rev.integer(1, revoked_at_s);
+    rev.blob(2, device_id);
+    rev.done();
+    need(sqlite3_changes(a) == 1, "device not found or already revoked");
+    Query ins(a, "INSERT INTO device_revocations(device_id,revoked_at_s,revocation_blob) VALUES(?,?,?) "
+                 "ON CONFLICT(device_id) DO UPDATE SET revoked_at_s=excluded.revoked_at_s, revocation_blob=excluded.revocation_blob");
+    ins.blob(1, device_id);
+    ins.integer(2, revoked_at_s);
+    ins.blob(3, revocation_blob);
+    ins.done();
+    tx.commit();
+}
+
+std::optional<DeviceRevocationRecord> Vault::device_revocation(const std::array<crypto::Byte, 32>& device_id) {
+    std::lock_guard lock(db_->mutex);
+    Query q(db_->active.get(),
+            "SELECT device_id,revoked_at_s,revocation_blob FROM device_revocations WHERE device_id=?");
+    q.blob(1, device_id);
+    if (!q.row()) return std::nullopt;
+    DeviceRevocationRecord r{};
+    auto did = q.bytes(0);
+    auto blob = q.bytes(2);
+    need(did.size() == 32, "invalid stored revocation id");
+    std::ranges::copy(did, r.device_id.begin());
+    r.revoked_at_s = q.number(1);
+    r.revocation_blob.assign(blob.begin(), blob.end());
+    return r;
 }
 
 void Vault::upsert_contact(const ContactRecord& contact) {

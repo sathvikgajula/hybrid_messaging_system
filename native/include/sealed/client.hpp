@@ -2,8 +2,8 @@
 
 // Shared native client application service. CLI and desktop call this layer only.
 // Does not establish messaging sessions, contact the network, or fabricate success.
-// Account metadata, contacts, trust state, and import provenance live inside the
-// encrypted SQLCipher vault and require an unlocked session.
+// Account metadata, contacts, trust state, ML-DSA-65 identity keys, device credentials,
+// and import provenance live inside the encrypted SQLCipher vault and require an unlocked session.
 
 #include "sealed/crypto.hpp"
 #include "sealed/platform.hpp"
@@ -88,6 +88,11 @@ struct OutboxEntry {
 
 enum class DeviceRole : std::uint8_t { primary_root = 0, linked = 1 };
 enum class DeviceStatus : std::uint8_t { active = 0, revoked = 1 };
+enum class CredentialPurpose : std::uint8_t {
+  primary_genesis = 0,
+  device_link = 1,
+  device_rotation = 2,
+};
 
 struct DeviceInfo {
   DeviceId device{};
@@ -99,19 +104,65 @@ struct DeviceInfo {
   bool is_self = false;
 };
 
-struct LinkOfferInfo {
-  std::array<Byte, 32> offer_id{};
-  DeviceId issuer{};
-  std::int64_t issued_at_s = 0;
-  std::int64_t expires_at_s = 0;
-  std::uint8_t status = 0;  // 0 = issued, 1 = accepted, 2 = revoked
-};
-
 struct HistoryItem {
   Id op{};
   Id stream{};
   crypto::Secret payload{0};
 };
+
+// Verified parsed wire structures for independent peer / directory validation.
+struct VerifiedDeviceLinkRequest {
+  std::array<Byte, 32> request_id{};
+  DeviceId device{};
+  std::int64_t created_at_s = 0;
+  std::int64_t expires_at_s = 0;
+  std::string label;
+  Bytes device_vk;
+};
+
+struct VerifiedDeviceRotationRequest {
+  AccountId account{};
+  std::array<Byte, 32> request_id{};
+  DeviceId old_device{};
+  DeviceId new_device{};
+  std::int64_t created_at_s = 0;
+  std::int64_t expires_at_s = 0;
+  Bytes new_device_vk;
+  crypto::Signature old_device_sig{};
+  Bytes signable_body;
+};
+
+struct VerifiedDeviceCredential {
+  AccountId account{};
+  DeviceId approver_device{};
+  std::array<Byte, 32> request_id{};
+  DeviceId device{};
+  CredentialPurpose purpose = CredentialPurpose::device_link;
+  DeviceRole role = DeviceRole::linked;
+  std::int64_t issued_at_s = 0;
+  std::int64_t expires_at_s = 0;
+  DeviceId prev_device{};  // all-zero unless purpose == device_rotation
+  Bytes root_vk;
+  Bytes device_vk;
+  crypto::Signature root_signature{};
+};
+
+struct VerifiedDeviceRevocation {
+  AccountId account{};
+  DeviceId revoked_device{};
+  std::int64_t revoked_at_s = 0;
+  Bytes root_vk;
+  crypto::Signature root_signature{};
+};
+
+// Standalone peer/directory verifiers (fail closed on self-signed, tampered, expired, or trailing bytes).
+VerifiedDeviceLinkRequest verify_device_link_request(View wire, std::int64_t now_s = 0);
+VerifiedDeviceRotationRequest verify_device_rotation_request(View wire, View enrolled_old_device_vk,
+                                                             std::int64_t now_s = 0);
+VerifiedDeviceCredential verify_device_credential(View wire, std::int64_t now_s = 0,
+                                                  std::optional<AccountId> expected_account = std::nullopt);
+VerifiedDeviceRevocation verify_device_revocation(View wire,
+                                                  std::optional<AccountId> expected_account = std::nullopt);
 
 class Core {
 public:
@@ -119,6 +170,15 @@ public:
   // lock clears in-memory keys and denies all private metadata/vault operations.
   static Core create_with_passphrase(const std::filesystem::path& root, View passphrase,
                                      std::string_view label = "local");
+  // Step 1 of authorized device linking: new device generates its own independent vault keys
+  // and ML-DSA-65 device keypair locally, stores pending state inside encrypted SQLCipher active.db,
+  // and exports a PoP-signed SLRQ1 device-link request binding its exact device_id & device_vk.
+  static Core create_pending_device_with_passphrase(const std::filesystem::path& root,
+                                                    View passphrase,
+                                                    const std::filesystem::path& request_out_path,
+                                                    std::string_view label = "linked",
+                                                    std::int64_t ttl_seconds = 600,
+                                                    std::int64_t now_s_override = 0);
   static Core open_with_passphrase(const std::filesystem::path& root, View passphrase);
   ~Core();
   Core(Core&&) noexcept;
@@ -131,7 +191,9 @@ public:
   void lock() noexcept;
   void unlock(View passphrase);
 
-  // All methods below require an unlocked session and read/write inside SQLCipher.
+  bool is_pending_link() const;
+
+  // All methods below require an unlocked, activated (non-pending) session.
   Account account() const;
   void set_account_label(std::string_view label);
 
@@ -154,34 +216,55 @@ public:
   std::vector<HistoryItem> list_history(std::size_t limit = 100) const;
   std::vector<HistoryItem> search_history(std::string_view needle, std::size_t limit = 100) const;
 
-  // ML-DSA-65 authorized offline device linking, rotation, and revocation.
-  // All private seeds, device rosters, offer journals, and link provenance stay inside
-  // encrypted SQLCipher active.db (never plaintext disk files).
-  // AccountId is cryptographically bound to SHA-256("sealed.v2.account-root-id.v1" || root_vk).
+  // Root-authorized device linking (SLRQ1 -> SLCR1), rotation (SLRT1 -> SLCR1), and revocation (SLRV1).
+  // AccountId = SHA-256("sealed.v2.account-root-id.v1:" || root_vk).
+  // DeviceId  = SHA-256("sealed.v2.device-id.v1:" || device_vk).
+  // No root signing seed is ever copied to linked devices; no self-signed credentials are accepted.
   bool has_root_authority() const;
-  bool linked_from_offer() const;
-  std::array<Byte, 32> export_device_link_offer(const std::filesystem::path& offer_path,
-                                                std::int64_t ttl_seconds = 600,
-                                                std::int64_t now_s_override = 0);
-  void revoke_device_link_offer(const std::array<Byte, 32>& offer_id);
-  std::vector<LinkOfferInfo> link_offers() const;
-  static Core create_from_device_link_offer_with_passphrase(
-      const std::filesystem::path& root, const std::filesystem::path& offer_path,
-      View passphrase, std::string_view label = "linked", std::int64_t now_s_override = 0);
+  bool linked_from_credential() const;
 
-  // Device roster, local device key rotation, and root-authorized revocation.
+  // Step 2 (Root device): verify PoP-signed SLRQ1, enforce active device cap & single-use request_id
+  // atomically (with idempotent retry), enroll device, and write root-signed SLCR1 credential.
+  DeviceId approve_device_link_request(const std::filesystem::path& request_path,
+                                       const std::filesystem::path& credential_out_path,
+                                       std::int64_t credential_ttl_seconds = 30 * 86400,
+                                       std::uint32_t max_active_devices = 64,
+                                       std::int64_t now_s_override = 0);
+
+  // Step 3 (Pending device): verify root-signed SLCR1 matches this device's locally generated
+  // pending request_id/device_id/device_vk and atomically activate the vault (idempotent on retry).
+  void complete_device_link(const std::filesystem::path& credential_path,
+                            std::int64_t now_s_override = 0);
+
+  // Device roster, credential export, and authenticated rotation/revocation.
   std::vector<DeviceInfo> devices() const;
-  DeviceId rotate_device_key(std::int64_t now_s_override = 0);
-  void revoke_device(const DeviceId& device_id, std::int64_t now_s_override = 0);
+  std::optional<Bytes> device_credential_wire(const DeviceId& device_id) const;
 
-  // Portable encrypted history-only backup. Wraps a fresh random 256-bit backup key and
-  // the history-backup.db SHA-256 commitment under backup_passphrase (SLWK v2).
-  // Never writes an unwrapped backup.key, never includes active.db/sessions, never overwrites.
+  // Atomic root-authorized rotation for the primary root device ONLY.
+  // Fails closed on secondary linked devices (use export/approve/complete_device_rotation instead).
+  DeviceId rotate_device_key(std::int64_t credential_ttl_seconds = 30 * 86400,
+                             std::int64_t now_s_override = 0);
+
+  // Authenticated two-step rotation for linked secondary devices (old-device + new-device PoP -> root SLCR1).
+  DeviceId export_device_rotation_request(const std::filesystem::path& request_out_path,
+                                          std::int64_t ttl_seconds = 600,
+                                          std::int64_t now_s_override = 0);
+  DeviceId approve_device_rotation_request(const std::filesystem::path& request_path,
+                                           const std::filesystem::path& credential_out_path,
+                                           std::int64_t credential_ttl_seconds = 30 * 86400,
+                                           std::int64_t now_s_override = 0);
+  void complete_device_rotation(const std::filesystem::path& credential_path,
+                                std::int64_t now_s_override = 0);
+
+  // Root-authorized device revocation producing a verifiable SLRV1 certificate.
+  Bytes revoke_device(const DeviceId& device_id,
+                      const std::filesystem::path& revocation_out_path = {},
+                      std::int64_t now_s_override = 0);
+
+  // Portable encrypted history-only backup (SLWK v2 backup.wrap + SHA-256 commitment).
   void backup_history(const std::filesystem::path& destination, View backup_passphrase);
 
   // Authenticated crash-recoverable offline history-only import with atomic fresh-trust reset.
-  // Verifies backup.wrap + history-backup.db SHA-256 before opening. Refuses legacy unwrapped
-  // backup.key exports, active.db files, symlinks, and tampered/swapped archives.
   std::uint32_t import_offline_history(const std::filesystem::path& backup_directory,
                                        View backup_passphrase);
   std::vector<ImportProvenance> import_provenance() const;

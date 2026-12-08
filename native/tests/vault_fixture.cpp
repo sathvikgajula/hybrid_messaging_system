@@ -83,6 +83,64 @@ int run(std::string_view action,const fs::path& dir) {
         std::cout << cs.size() << ',' << trusted << ',' << v.has_incomplete_import() << ','
                   << v.import_provenance().size() << ',' << bool(v.history(incoming)) << '\n';
     }
+    else if(action=="seed-identity") {
+        AccountMeta m{}; m.account_id.fill(0xa1); m.device_id.fill(0xd1); m.label="root";
+        v.init_account_meta(m);
+        Bytes rseed(32,0x11), rvk(1952,0x22), dseed(32,0x33), dvk(1952,0x44), sig(3309,0x55);
+        v.store_identity_keys(rseed, rvk, dseed, dvk);
+        DeviceRecord d{}; d.device_id=m.device_id; d.verify_key=dvk; d.label="root";
+        d.role=0; d.status=0; d.issued_at_s=100; d.revoked_at_s=0; d.cert_sig=sig;
+        v.upsert_device(d);
+    }
+    else if(action=="approve-a" || action=="approve-b" || action=="approve-c") {
+        const Byte tag = action=="approve-a" ? 0xaa : (action=="approve-b" ? 0xbb : 0xcc);
+        LinkRequestApproval req{};
+        req.request_id.fill(tag); req.device_id.fill(tag); req.device_vk.assign(1952, tag);
+        req.label = std::string(action); req.purpose = 1; req.issued_at_s = 200; req.expires_at_s = 800;
+        req.credential_blob.assign(64, tag);
+        DeviceRecord d{}; d.device_id=req.device_id; d.verify_key=req.device_vk; d.label=req.label;
+        d.role=1; d.status=0; d.issued_at_s=200; d.revoked_at_s=0; d.cert_sig.assign(3309, tag);
+        DeviceCredentialRecord c{}; c.device_id=req.device_id; c.purpose=1; c.expires_at_s=800;
+        c.credential_blob=req.credential_blob;
+        // Admission cap = 2 (1 existing root + at most 1 linked device).
+        (void)v.approve_link_request_atomic(req, d, c, 2);
+    }
+    else if(action=="seed-pending-link") {
+        PendingLinkRecord p{}; p.request_id.fill(0xe1); p.device_id.fill(0xe2);
+        std::fill(p.device_seed.writable().begin(), p.device_seed.writable().end(), 0xe3);
+        p.device_vk.assign(1952, 0xe4); p.label="pending-tab"; p.created_at_s=100; p.expires_at_s=700;
+        v.store_pending_link(p);
+    }
+    else if(action=="finalize-link") {
+        AccountMeta m{}; m.account_id.fill(0xa1); m.device_id.fill(0xe2); m.label="pending-tab";
+        Bytes rvk(1952, 0x22), dvk(1952, 0xe4), sig(3309, 0x66);
+        DeviceRecord d{}; d.device_id=m.device_id; d.verify_key=dvk; d.label=m.label;
+        d.role=1; d.status=0; d.issued_at_s=200; d.revoked_at_s=0; d.cert_sig=sig;
+        DeviceCredentialRecord c{}; c.device_id=m.device_id; c.purpose=1; c.expires_at_s=900;
+        c.credential_blob.assign(64, 0x77);
+        LinkProvenanceRecord prov{}; prov.issuer_device_id.fill(0xd1); prov.offer_id.fill(0xe1);
+        prov.issued_at_s=200; prov.expires_at_s=900;
+        v.finalize_pending_device_link_atomic(m, rvk, d, c, prov);
+    }
+    else if(action=="rotate-dev") {
+        std::array<Byte,32> old_id{}; old_id.fill(0xd1);
+        std::array<Byte,32> new_id{}; new_id.fill(0xd2);
+        Bytes rseed(32,0x11), rvk(1952,0x22), nseed(32,0x88), nvk(1952,0x89), sig(3309,0x8a);
+        DeviceRecord nd{}; nd.device_id=new_id; nd.verify_key=nvk; nd.label="root";
+        nd.role=0; nd.status=0; nd.issued_at_s=300; nd.revoked_at_s=0; nd.cert_sig=sig;
+        DeviceCredentialRecord nc{}; nc.device_id=new_id; nc.prev_device_id=old_id; nc.purpose=2;
+        nc.expires_at_s=900; nc.credential_blob.assign(64, 0x8b);
+        v.atomic_rotate_device(old_id, nd, nc, rseed, rvk, nseed, 300, false);
+    }
+    else if(action=="identity-status") {
+        auto m = v.account_meta();
+        auto devs = v.devices();
+        int active=0, revoked=0;
+        for(const auto& d : devs) { if(d.status==0) ++active; else ++revoked; }
+        std::cout << bool(m) << ',' << (m ? int(m->device_id[0]) : 0) << ','
+                  << bool(v.pending_link()) << ',' << active << ',' << revoked << ','
+                  << bool(v.pending_outgoing()) << '\n';
+    }
     else if(action=="status"){
         auto out=v.queued(op); auto send=v.state(stream),recv=v.state(sender); auto hist=v.history(incoming);
         if(out) check(std::ranges::equal(*out,wire));
