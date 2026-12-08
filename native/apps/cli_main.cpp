@@ -32,7 +32,10 @@ void usage() {
             << "sealed-cli <root> outbox-enqueue <op-hex16> <stream-hex16> <payload>\n"
             << "sealed-cli <root> outbox-pending\n"
             << "sealed-cli <root> history-backup <dest>\n"
-            << "sealed-cli <root> history-import <backup-dir>\n";
+            << "sealed-cli <root> history-import <backup-dir>\n"
+            << "sealed-cli <root> link-export <offer-path> [pass]\n"
+            << "sealed-cli <new-root> link-accept <offer-path> [label]\n"
+            << "sealed-cli <new-root> link-accept-passphrase <offer-path> <pass> [label]\n";
 }
 
 std::array<sealed::crypto::Byte, 32> parse_hex32(std::string_view hex) {
@@ -121,6 +124,24 @@ int main(int argc, char** argv) {
       std::cout << "unlocked\n";
       return 0;
     }
+    if (cmd == "link-accept" && argc > 3) {
+      const std::string label = argc > 4 ? argv[4] : "linked";
+      auto core = sealed::client::Core::create_from_device_link_offer(root, argv[3], label);
+      const auto account = core.account();
+      std::cout << "linked account=" << hex32(account.account) << " device=" << hex32(account.device)
+                << " label=" << account.label << " sessions=none\n";
+      return 0;
+    }
+    if (cmd == "link-accept-passphrase" && argc > 4) {
+      setenv("SEALED_PLATFORM_FAST_KDF", "1", 0);
+      const std::string label = argc > 5 ? argv[5] : "linked";
+      sealed::crypto::View pass{reinterpret_cast<const sealed::crypto::Byte*>(argv[4]),
+                                std::strlen(argv[4])};
+      auto core = sealed::client::Core::create_from_device_link_offer_with_passphrase(
+          root, argv[3], pass, label);
+      std::cout << "linked-passphrase label=" << core.account().label << " sessions=none\n";
+      return 0;
+    }
     sealed::client::Core core = [&] {
       if (std::filesystem::exists(root / "keys" / "wrapped.bin")) {
         if (argc <= 3) {
@@ -201,6 +222,11 @@ int main(int argc, char** argv) {
     if (cmd == "history-import" && argc > arg_base) {
       const auto n = core.import_offline_history(argv[arg_base]);
       std::cout << "history-import-ok rows=" << n << " fresh-trust=yes sessions=none\n";
+      return 0;
+    }
+    if (cmd == "link-export" && argc > arg_base) {
+      core.export_device_link_offer(argv[arg_base]);
+      std::cout << "link-export-ok bearer-offer (offline transfer; no sessions copied)\n";
       return 0;
     }
     usage();

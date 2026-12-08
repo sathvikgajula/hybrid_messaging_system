@@ -23,4 +23,6 @@ ctest --test-dir build/native-client -R 'shared-client-core|cli-passphrase-smoke
 
 **Offline history import.** `backup_history` writes `history-backup.db` plus `backup.key`. `import_offline_history` validates the history-only gate, imports idempotent history rows, writes `import-fresh-trust.marker`, and resets all contacts to `unverified`. No sessions are restored (gates D/G remain blocked).
 
-Keep [V2-10](https://github.com/sathvikgajula/hybrid_messaging_system/issues/78) open until full CLI/desktop feature parity and authorized linking acceptance are complete.
+**Authorized device linking.** `export_device_link_offer` writes a bearer offer signed with an account-local ML-DSA-65 link key (seed sealed under the active vault key; context `sealed.v2.client.device-link.v1`). `create_from_device_link_offer` / `_with_passphrase` verify the signature, create a **new** vault and device id under the same account id, and write `linked-from.offer`. Contacts, outbox, history, and vault keys are **not** copied. Physical transfer of the offer file is the authorization channel. Gates D/G remain blocked (`can_send_*` stays false). CLI: `link-export`, `link-accept`, `link-accept-passphrase`.
+
+Keep [V2-10](https://github.com/sathvikgajula/hybrid_messaging_system/issues/78) open until full CLI/desktop feature parity acceptance is complete.

@@ -1,6 +1,8 @@
 #include "sealed/client.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <fstream>
 #include <optional>
 #include <stdexcept>
@@ -14,6 +16,14 @@ void need(bool ok, const char* why) {
     fail(why);
   }
 }
+
+constexpr char kLinkMagic[] = "SEALEDLNK";
+constexpr Byte kLinkVersion = 1;
+constexpr std::size_t kLinkVerifyKeyLen = 1952;
+constexpr std::size_t kLinkSigLen = 3309;
+constexpr std::size_t kLinkSeedLen = 32;
+const View kLinkContext{reinterpret_cast<const Byte*>("sealed.v2.client.device-link.v1"), 33};
+const View kLinkSeedAad{reinterpret_cast<const Byte*>("link-seed-v1"), 12};
 
 void write_atomic(const std::filesystem::path& path, View bytes) {
   auto tmp = path;
@@ -62,6 +72,45 @@ std::array<Byte, 32> require_id() {
   std::array<Byte, 32> out{};
   std::copy_n(secret.view().begin(), 32, out.begin());
   return out;
+}
+
+void append_bytes(Bytes& out, View v) { out.insert(out.end(), v.begin(), v.end()); }
+
+crypto::SigningKey load_or_create_link_key(const std::filesystem::path& root, View active_key) {
+  const auto sealed_path = root / "keys" / "link.sealed";
+  if (std::filesystem::exists(sealed_path)) {
+    auto blob = read_all(sealed_path);
+    need(blob.size() == 12 + kLinkSeedLen + 16, "link sealed size");
+    View nonce{blob.data(), 12};
+    View ct{blob.data() + 12, kLinkSeedLen};
+    View tag{blob.data() + 12 + kLinkSeedLen, 16};
+    auto seed = crypto::open(active_key, nonce, kLinkSeedAad, ct, tag);
+    return crypto::SigningKey::import_seed(seed.view());
+  }
+  auto key = crypto::SigningKey::generate();
+  auto seed = key.export_seed();
+  need(seed.view().size() == kLinkSeedLen, "link seed length");
+  auto nonce_secret = crypto::random_secret(12);
+  auto sealed = crypto::seal(active_key, nonce_secret.view(), kLinkSeedAad, seed.view());
+  Bytes blob;
+  append_bytes(blob, nonce_secret.view());
+  append_bytes(blob, sealed.ciphertext);
+  append_bytes(blob, sealed.tag);
+  write_atomic(sealed_path, blob);
+  return key;
+}
+
+Bytes encode_link_offer_body(const AccountId& account, const DeviceId& issuer,
+                             const std::array<Byte, 32>& offer_id, View verify_key) {
+  Bytes body;
+  append_bytes(body, View{reinterpret_cast<const Byte*>(kLinkMagic), 8});
+  body.push_back(kLinkVersion);
+  append_bytes(body, View{account.data(), account.size()});
+  append_bytes(body, View{issuer.data(), issuer.size()});
+  append_bytes(body, View{offer_id.data(), offer_id.size()});
+  need(verify_key.size() == kLinkVerifyKeyLen, "verify key length");
+  append_bytes(body, verify_key);
+  return body;
 }
 
 }  // namespace
@@ -389,6 +438,118 @@ std::uint32_t Core::import_offline_history(const std::filesystem::path& backup_d
   write_atomic(impl_->root / "import-fresh-trust.marker",
                View{reinterpret_cast<const Byte*>("offline-history-import-v1"), 26});
   return imported;
+}
+
+void Core::export_device_link_offer(const std::filesystem::path& offer_path) {
+  impl_->require_unlocked();
+  auto link_key = load_or_create_link_key(impl_->root, impl_->active_key());
+  const auto verify_key = link_key.export_public();
+  const auto offer_id = require_id();
+  auto body =
+      encode_link_offer_body(impl_->account.account, impl_->account.device, offer_id, verify_key);
+  const auto signature = link_key.sign(body, kLinkContext);
+  Bytes offer = body;
+  append_bytes(offer, View{signature.data(), signature.size()});
+  write_atomic(offer_path, offer);
+  std::filesystem::create_directories(impl_->root / "links" / "issued");
+  write_atomic(impl_->root / "links" / "issued" / (hex(offer_id) + ".offer"),
+               View{reinterpret_cast<const Byte*>("issued"), 6});
+}
+
+namespace {
+
+struct ParsedOffer {
+  AccountId account{};
+  DeviceId issuer{};
+  std::array<Byte, 32> offer_id{};
+  Bytes verify_key;
+};
+
+ParsedOffer parse_and_verify_offer(View offer) {
+  const std::size_t body_len = 8 + 1 + 32 + 32 + 32 + kLinkVerifyKeyLen;
+  need(offer.size() == body_len + kLinkSigLen, "offer size");
+  need(std::memcmp(offer.data(), kLinkMagic, 8) == 0, "offer magic");
+  need(offer[8] == kLinkVersion, "offer version");
+  ParsedOffer parsed{};
+  std::copy_n(offer.begin() + 9, 32, parsed.account.begin());
+  std::copy_n(offer.begin() + 41, 32, parsed.issuer.begin());
+  std::copy_n(offer.begin() + 73, 32, parsed.offer_id.begin());
+  parsed.verify_key.assign(offer.begin() + 105,
+                           offer.begin() + 105 + static_cast<std::ptrdiff_t>(kLinkVerifyKeyLen));
+  View body{offer.data(), body_len};
+  View sig{offer.data() + body_len, kLinkSigLen};
+  auto vk = crypto::VerificationKey::import_raw(parsed.verify_key);
+  need(vk.verify(body, kLinkContext, sig), "offer signature");
+  need(parsed.account != parsed.issuer, "account/device distinct");
+  return parsed;
+}
+
+}  // namespace
+
+void Core::bind_linked_account(const AccountId& account, const DeviceId& issuer,
+                               const std::array<Byte, 32>& offer_id, View verify_key,
+                               std::string_view label) {
+  impl_->account.account = account;
+  impl_->account.device = require_id();
+  need(impl_->account.device != issuer && impl_->account.device != account, "device id");
+  impl_->account.label = std::string(label);
+  impl_->persist_account();
+  Bytes marker;
+  marker.insert(marker.end(), issuer.begin(), issuer.end());
+  marker.insert(marker.end(), offer_id.begin(), offer_id.end());
+  write_atomic(impl_->root / "linked-from.offer", marker);
+  write_atomic(impl_->root / "keys" / "link.verify", verify_key);
+}
+
+Core Core::create_from_device_link_offer(const std::filesystem::path& root,
+                                        const std::filesystem::path& offer_path,
+                                        std::string_view label) {
+  need(!std::filesystem::exists(root), "client root exists");
+  auto offer_bytes = read_all(offer_path);
+  const auto parsed = parse_and_verify_offer(offer_bytes);
+  std::filesystem::create_directories(root);
+  std::filesystem::create_directories(root / "contacts");
+  auto keys = DevelopmentKeyMaterial::create(root);
+  auto vault = storage::Vault::create(root / "vault", keys.active_key(), keys.history_key());
+  auto impl = std::make_unique<Impl>();
+  impl->root = root;
+  impl->passphrase_mode = false;
+  impl->file_keys = std::move(keys);
+  impl->vault = std::move(vault);
+  Core core{std::move(impl)};
+  core.bind_linked_account(parsed.account, parsed.issuer, parsed.offer_id, parsed.verify_key, label);
+  return core;
+}
+
+Core Core::create_from_device_link_offer_with_passphrase(const std::filesystem::path& root,
+                                                        const std::filesystem::path& offer_path,
+                                                        View passphrase, std::string_view label) {
+  need(!std::filesystem::exists(root), "client root exists");
+  need(!passphrase.empty(), "passphrase");
+  auto offer_bytes = read_all(offer_path);
+  const auto parsed = parse_and_verify_offer(offer_bytes);
+  std::filesystem::create_directories(root);
+  std::filesystem::create_directories(root / "contacts");
+  std::filesystem::create_directories(root / "keys");
+  auto active = crypto::random_secret(32);
+  auto history = crypto::random_secret(32);
+  auto wrapped = platform::wrap_with_passphrase(passphrase, active.view(), history.view());
+  write_atomic(root / "keys" / "wrapped.bin", wrapped.blob);
+  write_atomic(root / "keys" / "protection.txt",
+               View{reinterpret_cast<const Byte*>("passphrase-wrap-v1"), 18});
+  auto vault = storage::Vault::create(root / "vault", active.view(), history.view());
+  auto impl = std::make_unique<Impl>();
+  impl->root = root;
+  impl->passphrase_mode = true;
+  impl->session.unlock(std::move(active), std::move(history));
+  impl->vault = std::move(vault);
+  Core core{std::move(impl)};
+  core.bind_linked_account(parsed.account, parsed.issuer, parsed.offer_id, parsed.verify_key, label);
+  return core;
+}
+
+bool Core::linked_from_offer() const {
+  return impl_ && std::filesystem::exists(impl_->root / "linked-from.offer");
 }
 
 bool Core::can_send_direct() const noexcept { return false; }

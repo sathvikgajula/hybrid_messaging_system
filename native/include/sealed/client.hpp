@@ -46,7 +46,7 @@ struct ProtocolStatus {
   std::string direct_reason = "gate D blocked: no reviewed pure-PQ asynchronous AKE";
   std::string group_reason = "gate G open: research OpenMLS harness only";
   std::string transport_reason =
-      "pure-PQ TLS + optional nghttp2 H2 loopback; H3 app framing outstanding";
+      "pure-PQ TLS + H2 + OpenSSL QUIC loopback; HTTP/3 framing (nghttp3) outstanding";
   std::string mailbox_reason = "development harness; not permissionless admission";
   std::string files_reason = "Tink streaming AEAD not pinned; research profile only";
   std::string media_reason = "SFrame research harness; no PQ session-derived call keys";
@@ -134,6 +134,19 @@ public:
   // Fresh trust: all contacts become unverified. No sessions are restored (gates remain blocked).
   std::uint32_t import_offline_history(const std::filesystem::path& backup_directory);
 
+  // Offline authorized device linking (ML-DSA-65). Bearer offer; physical transfer is the
+  // authorization channel. Creates a new vault/device under the same account id. No sessions,
+  // outbox, or vault keys are copied. Gates D/G remain blocked.
+  void export_device_link_offer(const std::filesystem::path& offer_path);
+  static Core create_from_device_link_offer(const std::filesystem::path& root,
+                                           const std::filesystem::path& offer_path,
+                                           std::string_view label = "linked");
+  static Core create_from_device_link_offer_with_passphrase(const std::filesystem::path& root,
+                                                           const std::filesystem::path& offer_path,
+                                                           View passphrase,
+                                                           std::string_view label = "linked");
+  bool linked_from_offer() const;
+
   // Messaging paths refuse transmission while gates remain blocked.
   bool can_send_direct() const noexcept;
   bool can_send_group() const noexcept;
@@ -141,6 +154,9 @@ public:
 private:
   struct Impl;
   explicit Core(std::unique_ptr<Impl>);
+  void bind_linked_account(const AccountId& account, const DeviceId& issuer,
+                           const std::array<Byte, 32>& offer_id, View verify_key,
+                           std::string_view label);
   std::unique_ptr<Impl> impl_;
 };
 

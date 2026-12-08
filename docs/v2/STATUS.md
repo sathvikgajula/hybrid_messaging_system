@@ -54,7 +54,7 @@ Direct-session feasibility integrated in [PR 88](https://github.com/sathvikgajul
 
 ## Shared client core evidence
 
-[Client core notes](../../native/CLIENT.md). Integrated in [PR 94](https://github.com/sathvikgajula/hybrid_messaging_system/pull/94); passphrase wrap/lock via platform in [PR 98](https://github.com/sathvikgajula/hybrid_messaging_system/pull/98); CLI/desktop smoke in [PR 101](https://github.com/sathvikgajula/hybrid_messaging_system/pull/101). Offline history import restores history-only rows with fresh unverified trust and no sessions. Authorized device linking and full UI feature parity remain open. Keep [V2-10](https://github.com/sathvikgajula/hybrid_messaging_system/issues/78) open.
+[Client core notes](../../native/CLIENT.md). Integrated in [PR 94](https://github.com/sathvikgajula/hybrid_messaging_system/pull/94); passphrase wrap/lock via platform in [PR 98](https://github.com/sathvikgajula/hybrid_messaging_system/pull/98); CLI/desktop smoke in [PR 101](https://github.com/sathvikgajula/hybrid_messaging_system/pull/101). Offline history import restores history-only rows with fresh unverified trust and no sessions. Offline ML-DSA-65 authorized device-link offers create a new device/vault under the same account id without copying sessions or keys. Full UI feature parity remains open. Keep [V2-10](https://github.com/sathvikgajula/hybrid_messaging_system/issues/78) open.
 
 ## Platform vault evidence
 

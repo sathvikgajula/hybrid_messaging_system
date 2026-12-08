@@ -2,9 +2,11 @@
 
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -116,6 +118,36 @@ int main(int argc, char** argv) {
   expect(pw.unlocked() && pw.account().label == "pw-alice", "unlock restores");
   auto again = sealed::client::Core::open_with_passphrase(pw_root, pass);
   expect(again.account().label == "pw-alice", "reopen with passphrase");
+
+  // Authorized offline device link: same account id, fresh device/vault, no sessions.
+  {
+    const fs::path offer = root / "device.link";
+    core.export_device_link_offer(offer);
+    expect(fs::exists(offer), "link offer written");
+    const fs::path linked_root = root / "linked-device";
+    auto linked = sealed::client::Core::create_from_device_link_offer(linked_root, offer, "phone");
+    expect(linked.linked_from_offer(), "linked marker");
+    expect(linked.account().account == core.account().account, "same account id");
+    expect(linked.account().device != core.account().device, "distinct device id");
+    expect(!linked.can_send_direct() && !linked.can_send_group(), "no sessions on linked device");
+    expect(linked.contacts().empty(), "no contact copy");
+    bool rejected = false;
+    try {
+      const fs::path damaged_path = root / "device.link.bad";
+      {
+        std::ifstream in(offer, std::ios::binary);
+        std::vector<char> buf((std::istreambuf_iterator<char>(in)), {});
+        expect(!buf.empty(), "offer readable");
+        buf.back() = static_cast<char>(buf.back() ^ 0x5a);
+        std::ofstream out(damaged_path, std::ios::binary | std::ios::trunc);
+        out.write(buf.data(), static_cast<std::streamsize>(buf.size()));
+      }
+      (void)sealed::client::Core::create_from_device_link_offer(root / "bad-link", damaged_path, "x");
+    } catch (const std::exception&) {
+      rejected = true;
+    }
+    expect(rejected, "tampered offer rejected");
+  }
 
   std::cout << "client-core-ok\n";
   return 0;
