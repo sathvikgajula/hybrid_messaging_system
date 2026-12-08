@@ -1,4 +1,5 @@
 // Isolated pure-PQ TLS 1.3 evidence for V2-07. Loopback BIO only; no public bind.
+#include "sealed/quic.hpp"
 #include "sealed/transport.hpp"
 #if defined(SEALED_HAVE_NGHTTP2)
 #include "sealed/http2.hpp"
@@ -9,6 +10,7 @@
 #include <openssl/evp.h>
 #include <openssl/x509v3.h>
 
+#include <atomic>
 #include <cstring>
 #include <iostream>
 #include <memory>
@@ -24,9 +26,11 @@ using sealed::transport::ContextOptions;
 using sealed::transport::Role;
 using sealed::transport::acceptable;
 using sealed::transport::http2_alpn;
+using sealed::transport::http3_alpn;
 using sealed::transport::inspect;
 using sealed::transport::make_context;
 using sealed::transport::spki_sha256;
+using sealed::transport::tls_ciphersuite;
 using sealed::transport::tls_group;
 using sealed::transport::tls_signature;
 
@@ -48,14 +52,16 @@ void add_ext(X509* cert, X509* issuer, int nid, const char* value) {
 }
 
 auto generate_mldsa() {
-  auto ctx = owned<EVP_PKEY_CTX_free>(EVP_PKEY_CTX_new_from_name(nullptr, "ML-DSA-65", nullptr), "ML-DSA");
+  auto ctx =
+      owned<EVP_PKEY_CTX_free>(EVP_PKEY_CTX_new_from_name(nullptr, "ML-DSA-65", nullptr), "ML-DSA");
   need(EVP_PKEY_keygen_init(ctx.get()) == 1, "keygen init");
   EVP_PKEY* key = nullptr;
   need(EVP_PKEY_generate(ctx.get(), &key) == 1, "keygen");
   return owned<EVP_PKEY_free>(key, "key");
 }
 
-auto issue(EVP_PKEY* subject_key, EVP_PKEY* signer, X509* issuer, const char* cn, long serial, bool ca) {
+auto issue(EVP_PKEY* subject_key, EVP_PKEY* signer, X509* issuer, const char* cn, long serial,
+           bool ca) {
   auto cert = owned<X509_free>(X509_new(), "cert");
   need(X509_set_version(cert.get(), 2) == 1, "version");
   need(ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), serial) == 1, "serial");
@@ -82,22 +88,26 @@ auto issue(EVP_PKEY* subject_key, EVP_PKEY* signer, X509* issuer, const char* cn
 }
 
 struct Pair {
-  SSL* client = nullptr;
-  SSL* server = nullptr;
+  sealed::quic::SslHandle client;
+  sealed::quic::SslHandle server;
 };
 
 Pair open_pair(SSL_CTX* client_ctx, SSL_CTX* server_ctx) {
   BIO* client_bio = nullptr;
   BIO* server_bio = nullptr;
   need(BIO_new_bio_pair(&client_bio, 0, &server_bio, 0) == 1, "bio pair");
-  SSL* client = SSL_new(client_ctx);
-  SSL* server = SSL_new(server_ctx);
-  need(client && server, "ssl new");
-  SSL_set_connect_state(client);
-  SSL_set_accept_state(server);
-  SSL_set_bio(client, client_bio, client_bio);
-  SSL_set_bio(server, server_bio, server_bio);
-  return {client, server};
+  sealed::quic::SslHandle client(SSL_new(client_ctx));
+  sealed::quic::SslHandle server(SSL_new(server_ctx));
+  if (!client || !server) {
+    BIO_free(client_bio);
+    BIO_free(server_bio);
+    fail("ssl new");
+  }
+  SSL_set_connect_state(client.get());
+  SSL_set_accept_state(server.get());
+  SSL_set_bio(client.get(), client_bio, client_bio);
+  SSL_set_bio(server.get(), server_bio, server_bio);
+  return {std::move(client), std::move(server)};
 }
 
 bool drive_handshake(SSL* client, SSL* server) {
@@ -119,25 +129,24 @@ bool drive_handshake(SSL* client, SSL* server) {
   return SSL_is_init_finished(client) && SSL_is_init_finished(server);
 }
 
-bool handshake(SSL_CTX* client_ctx, SSL_CTX* server_ctx, sealed::transport::Negotiated* out = nullptr) {
+bool handshake(SSL_CTX* client_ctx, SSL_CTX* server_ctx,
+               sealed::transport::Negotiated* out = nullptr) {
   auto pair = open_pair(client_ctx, server_ctx);
-  const bool ok = drive_handshake(pair.client, pair.server);
+  const bool ok = drive_handshake(pair.client.get(), pair.server.get());
   if (ok && out) {
-    *out = inspect(pair.client, client_ctx);
+    *out = inspect(pair.client.get(), client_ctx);
   }
-  SSL_free(pair.client);
-  SSL_free(pair.server);
   return ok;
 }
 
 bool pump_once(SSL* a, SSL* b) {
   char buf[256];
-  // Drain pending reads opportunistically.
   for (SSL* side : {a, b}) {
     const int n = SSL_read(side, buf, sizeof(buf));
     if (n < 0) {
       const int err = SSL_get_error(side, n);
-      if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE && err != SSL_ERROR_ZERO_RETURN) {
+      if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE &&
+          err != SSL_ERROR_ZERO_RETURN) {
         return false;
       }
     }
@@ -148,52 +157,42 @@ bool pump_once(SSL* a, SSL* b) {
 bool app_exchange(SSL_CTX* client_ctx, SSL_CTX* server_ctx, const std::string& request,
                   std::string* response_out) {
   auto pair = open_pair(client_ctx, server_ctx);
-  if (!drive_handshake(pair.client, pair.server)) {
-    SSL_free(pair.client);
-    SSL_free(pair.server);
+  if (!drive_handshake(pair.client.get(), pair.server.get())) {
     return false;
   }
   size_t written = 0;
-  if (SSL_write_ex(pair.client, request.data(), request.size(), &written) != 1 ||
+  if (SSL_write_ex(pair.client.get(), request.data(), request.size(), &written) != 1 ||
       written != request.size()) {
-    SSL_free(pair.client);
-    SSL_free(pair.server);
     return false;
   }
   std::string got;
   char buf[256];
   for (int i = 0; i < 64 && got.size() < request.size(); ++i) {
     size_t n = 0;
-    if (SSL_read_ex(pair.server, buf, sizeof(buf), &n) == 1 && n > 0) {
+    if (SSL_read_ex(pair.server.get(), buf, sizeof(buf), &n) == 1 && n > 0) {
       got.append(buf, n);
     } else {
-      pump_once(pair.client, pair.server);
+      pump_once(pair.client.get(), pair.server.get());
     }
   }
   if (got != request) {
-    SSL_free(pair.client);
-    SSL_free(pair.server);
     return false;
   }
   const std::string reply = "ACK:" + request;
   written = 0;
-  if (SSL_write_ex(pair.server, reply.data(), reply.size(), &written) != 1 ||
+  if (SSL_write_ex(pair.server.get(), reply.data(), reply.size(), &written) != 1 ||
       written != reply.size()) {
-    SSL_free(pair.client);
-    SSL_free(pair.server);
     return false;
   }
   std::string client_got;
   for (int i = 0; i < 64 && client_got.size() < reply.size(); ++i) {
     size_t n = 0;
-    if (SSL_read_ex(pair.client, buf, sizeof(buf), &n) == 1 && n > 0) {
+    if (SSL_read_ex(pair.client.get(), buf, sizeof(buf), &n) == 1 && n > 0) {
       client_got.append(buf, n);
     } else {
-      pump_once(pair.client, pair.server);
+      pump_once(pair.client.get(), pair.server.get());
     }
   }
-  SSL_free(pair.client);
-  SSL_free(pair.server);
   if (client_got != reply) {
     return false;
   }
@@ -201,16 +200,32 @@ bool app_exchange(SSL_CTX* client_ctx, SSL_CTX* server_ctx, const std::string& r
   return true;
 }
 
-SSL_CTX* classical_client(X509* trust, const char* groups) {
-  SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
-  need(ctx, "classical ctx");
-  need(SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION) == 1, "min");
-  need(SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION) == 1, "max");
-  need(SSL_CTX_set1_groups_list(ctx, groups) == 1, "groups");
-  need(SSL_CTX_set1_sigalgs_list(ctx, tls_signature) == 1, "sigalgs");
-  need(X509_STORE_add_cert(SSL_CTX_get_cert_store(ctx), trust) == 1, "trust");
-  SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
+auto custom_client_ctx(X509* trust, const char* groups, const char* ciphersuites,
+                       std::string_view alpn, bool quic) {
+  const SSL_METHOD* method = quic ? OSSL_QUIC_client_method() : TLS_client_method();
+  auto ctx = owned<SSL_CTX_free>(SSL_CTX_new(method), "custom client ctx");
+  need(SSL_CTX_set_min_proto_version(ctx.get(), TLS1_3_VERSION) == 1, "min");
+  need(SSL_CTX_set_max_proto_version(ctx.get(), TLS1_3_VERSION) == 1, "max");
+  need(SSL_CTX_set1_groups_list(ctx.get(), groups) == 1, "groups");
+  need(SSL_CTX_set1_sigalgs_list(ctx.get(), tls_signature) == 1, "sigalgs");
+  if (ciphersuites) {
+    need(SSL_CTX_set_ciphersuites(ctx.get(), ciphersuites) == 1, "ciphersuites");
+  }
+  if (!alpn.empty()) {
+    need(SSL_CTX_set_alpn_protos(ctx.get(), reinterpret_cast<const unsigned char*>(alpn.data()),
+                                 static_cast<unsigned>(alpn.size())) == 0,
+         "custom alpn");
+  }
+  need(X509_STORE_add_cert(SSL_CTX_get_cert_store(ctx.get()), trust) == 1, "trust");
+  SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER, nullptr);
   return ctx;
+}
+
+std::atomic<int> g_new_sessions{0};
+
+int count_new_session_cb(SSL*, SSL_SESSION*) noexcept {
+  g_new_sessions.fetch_add(1, std::memory_order_relaxed);
+  return 0;  // do not retain session reference
 }
 
 void expect(bool cond, const char* name) {
@@ -237,6 +252,17 @@ int main() {
   const auto expected_b = spki_sha256(other_leaf.get());
   expect(expected_a != expected_b, "distinct node SPKI digests");
 
+  // Client context creation must fail closed when expected_peer_spki_sha256 is omitted.
+  bool unpinned_refused = false;
+  try {
+    (void)make_context(ContextOptions{.role = Role::client,
+                                      .trust_anchor = ca.get(),
+                                      .alpn = http2_alpn});
+  } catch (const std::exception&) {
+    unpinned_refused = true;
+  }
+  expect(unpinned_refused, "client context requires expected peer SPKI by default");
+
   ContextOptions server_opts{.role = Role::server,
                              .certificate = leaf.get(),
                              .private_key = leaf_key.get(),
@@ -254,10 +280,12 @@ int main() {
   sealed::transport::Negotiated got;
   expect(handshake(client.get(), server.get(), &got), "pure-pq handshake");
   expect(got.group == tls_group, "negotiated MLKEM768");
+  expect(got.cipher == tls_ciphersuite, "negotiated TLS_AES_256_GCM_SHA384");
   expect(got.peer_signature_type_nid == NID_ML_DSA_65, "peer mldsa65");
   expect(got.alpn == "h2", "alpn h2");
   expect(got.verify_result == X509_V_OK, "pinned verify");
   expect(got.tls13 && !got.quic, "tls13 non-quic");
+  expect(!got.session_reused, "session not reused");
   expect(got.num_tickets == 0, "inspect tickets zero");
   expect(got.peer_spki_matched && got.peer_spki_sha256 == expected_a, "expected node SPKI");
   expect(SSL_CTX_get_max_early_data(server.get()) == 0, "server 0-RTT disabled");
@@ -271,11 +299,17 @@ int main() {
                                                   .alpn = http2_alpn});
   expect(!handshake(client.get(), wrong_server.get()), "reject wrong node same CA");
 
-  // CA pin alone without SPKI still accepts any leaf under that CA (documented baseline).
+  // Explicit test-only CA-only opt-in may complete the synthetic handshake, but acceptable()
+  // must STILL reject any connection without peer_spki_matched.
   auto loose_client = make_context(ContextOptions{.role = Role::client,
                                                   .trust_anchor = ca.get(),
+                                                  .allow_unpinned_ca_only_for_test = true,
                                                   .alpn = http2_alpn});
-  expect(handshake(loose_client.get(), wrong_server.get()), "CA-only accepts sibling node");
+  sealed::transport::Negotiated loose_got;
+  expect(handshake(loose_client.get(), wrong_server.get(), &loose_got),
+         "synthetic CA-only handshake");
+  expect(!loose_got.peer_spki_matched, "CA-only peer_spki_matched false");
+  expect(!acceptable(loose_got, "h2"), "acceptable rejects unpinned CA-only peer");
 
   // Authenticated application bytes over the negotiated TLS session (baseline).
   std::string reply;
@@ -287,16 +321,15 @@ int main() {
   // Real HTTP/2 POST/response framing (nghttp2) over the same pure-PQ TLS Memory-BIO path.
   {
     auto pair = open_pair(client.get(), server.get());
-    expect(drive_handshake(pair.client, pair.server), "http2 handshake");
-    sealed::transport::Negotiated h2got = inspect(pair.client, client.get());
+    expect(drive_handshake(pair.client.get(), pair.server.get()), "http2 handshake");
+    sealed::transport::Negotiated h2got = inspect(pair.client.get());
     expect(acceptable(h2got, "h2"), "http2 policy");
     sealed::http2::ExchangeResult h2;
-    expect(sealed::http2::post_exchange(pair.client, pair.server, "/sealed", "SEALED-V2-07-H2", &h2),
+    expect(sealed::http2::post_exchange(pair.client.get(), pair.server.get(), "/sealed",
+                                        "SEALED-V2-07-H2", &h2),
            "http2 post exchange");
     expect(h2.status == "200" && h2.body == "ACK:SEALED-V2-07-H2", "http2 response");
     expect(h2.client_bytes_written > 0 && h2.server_bytes_written > 0, "http2 framed bytes");
-    SSL_free(pair.client);
-    SSL_free(pair.server);
   }
 #else
   std::cout << "skip http2 post exchange (libnghttp2 not linked)\n";
@@ -304,46 +337,49 @@ int main() {
 
   // 0-RTT write must fail when max_early_data is zero.
   {
-    BIO* a = nullptr;
-    BIO* b = nullptr;
-    need(BIO_new_bio_pair(&a, 0, &b, 0) == 1, "early bio");
-    SSL* c = SSL_new(client.get());
-    SSL* s = SSL_new(server.get());
-    SSL_set_connect_state(c);
-    SSL_set_accept_state(s);
-    SSL_set_bio(c, a, a);
-    SSL_set_bio(s, b, b);
+    auto pair = open_pair(client.get(), server.get());
     size_t written = 0;
-    const int rc = SSL_write_early_data(c, "x", 1, &written);
+    const int rc = SSL_write_early_data(pair.client.get(), "x", 1, &written);
     expect(rc != 1 && written == 0, "early data refused");
-    SSL_free(c);
-    SSL_free(s);
   }
 
-  // Attempted session resumption after a completed handshake must not reuse tickets.
+  // Verify no TLS 1.3 NewSessionTicket is issued across handshake + app exchange.
   {
+    auto probe_client = make_context(client_opts);
+    g_new_sessions.store(0, std::memory_order_relaxed);
+    SSL_CTX_set_session_cache_mode(probe_client.get(), SSL_SESS_CACHE_CLIENT);
+    SSL_CTX_sess_set_new_cb(probe_client.get(), count_new_session_cb);
+    std::string probe_reply;
+    expect(app_exchange(probe_client.get(), server.get(), "TICKET-PROBE", &probe_reply),
+           "tls ticket probe exchange");
+    expect(g_new_sessions.load(std::memory_order_relaxed) == 0, "tls zero new session tickets");
     auto pair = open_pair(client.get(), server.get());
-    expect(drive_handshake(pair.client, pair.server), "ticket probe handshake");
-    SSL_SESSION* sess = SSL_get1_session(pair.client);
-    expect(sess == nullptr || SSL_SESSION_is_resumable(sess) == 0, "no resumable session");
+    expect(drive_handshake(pair.client.get(), pair.server.get()), "ticket probe handshake");
+    SSL_SESSION* sess = SSL_get1_session(pair.client.get());
+    expect(sess == nullptr || SSL_SESSION_is_resumable(sess) == 0, "no resumable tls session");
     if (sess) {
       SSL_SESSION_free(sess);
     }
-    SSL_free(pair.client);
-    SSL_free(pair.server);
   }
 
+  // Classical and hybrid groups must be rejected.
   for (const char* groups : {"x25519", "X25519MLKEM768", "secp256r1", "SecP256r1MLKEM768"}) {
-    auto* bad = classical_client(ca.get(), groups);
-    expect(!handshake(bad, server.get()), groups);
-    SSL_CTX_free(bad);
+    auto bad = custom_client_ctx(ca.get(), groups, tls_ciphersuite, http2_alpn, false);
+    expect(!handshake(bad.get(), server.get()), groups);
+  }
+
+  // Unapproved TLS 1.3 cipher suites must be rejected.
+  for (const char* bad_suite : {"TLS_AES_128_GCM_SHA256", "TLS_CHACHA20_POLY1305_SHA256"}) {
+    auto bad = custom_client_ctx(ca.get(), tls_group, bad_suite, http2_alpn, false);
+    expect(!handshake(bad.get(), server.get()), bad_suite);
   }
 
   // Trust rotation: after pinning CA-B, CA-A leaves are rejected and CA-B accepted.
   auto ca_b_key = generate_mldsa();
   auto leaf_b_key = generate_mldsa();
   auto ca_b = issue(ca_b_key.get(), ca_b_key.get(), nullptr, "sealed-v2-07-ca-b", 10, true);
-  auto leaf_b = issue(leaf_b_key.get(), ca_b_key.get(), ca_b.get(), "sealed-v2-07-leaf-b", 11, false);
+  auto leaf_b =
+      issue(leaf_b_key.get(), ca_b_key.get(), ca_b.get(), "sealed-v2-07-leaf-b", 11, false);
   auto server_b = make_context(ContextOptions{.role = Role::server,
                                               .certificate = leaf_b.get(),
                                               .private_key = leaf_b_key.get(),
@@ -355,27 +391,84 @@ int main() {
   expect(!handshake(client_b.get(), server.get()), "reject previous trust anchor");
   expect(handshake(client_b.get(), server_b.get()), "accept rotated trust anchor");
 
-  // QUIC methods accept the same pure-PQ constraints; loopback H3 handshake is separate evidence.
+  // OpenSSL QUIC loopback (BIO_dgram_pair) with ALPN h3 + stream application exchange.
+  // HTTP/3 framing (nghttp3) remains a separate acceptance item.
   auto quic_server = make_context(ContextOptions{.role = Role::server,
                                                  .certificate = leaf.get(),
                                                  .private_key = leaf_key.get(),
-                                                 .alpn = sealed::transport::http3_alpn,
+                                                 .alpn = http3_alpn,
                                                  .quic = true});
   auto quic_client = make_context(ContextOptions{.role = Role::client,
                                                  .trust_anchor = ca.get(),
                                                  .expected_peer_spki_sha256 = expected_a,
-                                                 .alpn = sealed::transport::http3_alpn,
+                                                 .alpn = http3_alpn,
                                                  .quic = true});
   expect(SSL_CTX_get_max_early_data(quic_server.get()) == 0, "quic 0-RTT disabled");
   expect(SSL_CTX_get_num_tickets(quic_server.get()) == 0, "quic tickets zero");
   {
-    SSL* listener = SSL_new_listener(quic_server.get(), 0);
-    SSL* qc = SSL_new(quic_client.get());
-    expect(listener && qc && SSL_is_quic(listener) == 1 && SSL_is_quic(qc) == 1, "quic ssl objects");
-    SSL_free(qc);
-    SSL_free(listener);
+    auto quic_probe_client = make_context(ContextOptions{.role = Role::client,
+                                                         .trust_anchor = ca.get(),
+                                                         .expected_peer_spki_sha256 = expected_a,
+                                                         .alpn = http3_alpn,
+                                                         .quic = true});
+    g_new_sessions.store(0, std::memory_order_relaxed);
+    SSL_CTX_set_session_cache_mode(quic_probe_client.get(), SSL_SESS_CACHE_CLIENT);
+    SSL_CTX_sess_set_new_cb(quic_probe_client.get(), count_new_session_cb);
+
+    sealed::quic::LoopbackPair qp;
+    expect(sealed::quic::connect_in_memory_loopback(quic_probe_client.get(), quic_server.get(), &qp),
+           "quic loopback handshake");
+    sealed::transport::Negotiated qgot = inspect(qp.client.get());
+    expect(acceptable(qgot, "h3"), "quic policy");
+    expect(qgot.quic && qgot.alpn == "h3" && qgot.group == tls_group &&
+               qgot.cipher == tls_ciphersuite && qgot.peer_spki_matched && !qgot.session_reused,
+           "quic negotiated");
+    sealed::quic::StreamExchangeResult qx{};
+    expect(sealed::quic::stream_exchange(qp.client.get(), qp.server.get(), "SEALED-V2-07-QUIC", &qx),
+           "quic stream exchange");
+    expect(qx.response == "ACK:SEALED-V2-07-QUIC", "quic response");
+    expect(qx.client_bytes_written > 0 && qx.server_bytes_written > 0, "quic framed bytes");
+    expect(g_new_sessions.load(std::memory_order_relaxed) == 0, "quic zero new session tickets");
+    SSL_SESSION* qsess = SSL_get1_session(qp.client.get());
+    expect(qsess == nullptr || SSL_SESSION_is_resumable(qsess) == 0, "no resumable quic session");
+    if (qsess) {
+      SSL_SESSION_free(qsess);
+    }
   }
 
-  std::cout << "transport-policy-ok group=" << tls_group << " sig=" << tls_signature << '\n';
+  // QUIC negative tests: wrong expected node under same CA, classical/hybrid group, wrong cipher, wrong ALPN.
+  {
+    auto wrong_quic_server = make_context(ContextOptions{.role = Role::server,
+                                                         .certificate = other_leaf.get(),
+                                                         .private_key = other_leaf_key.get(),
+                                                         .alpn = http3_alpn,
+                                                         .quic = true});
+    sealed::quic::LoopbackPair qp;
+    expect(!sealed::quic::connect_in_memory_loopback(quic_client.get(), wrong_quic_server.get(), &qp),
+           "quic reject wrong node same CA");
+  }
+  for (const char* groups : {"x25519", "X25519MLKEM768"}) {
+    auto bad_q = custom_client_ctx(ca.get(), groups, tls_ciphersuite, http3_alpn, true);
+    sealed::quic::LoopbackPair qp;
+    expect(!sealed::quic::connect_in_memory_loopback(bad_q.get(), quic_server.get(), &qp),
+           (std::string("quic reject group ") + groups).c_str());
+  }
+  {
+    auto bad_cipher_q =
+        custom_client_ctx(ca.get(), tls_group, "TLS_AES_128_GCM_SHA256", http3_alpn, true);
+    sealed::quic::LoopbackPair qp;
+    expect(!sealed::quic::connect_in_memory_loopback(bad_cipher_q.get(), quic_server.get(), &qp),
+           "quic reject TLS_AES_128_GCM_SHA256");
+  }
+  {
+    auto bad_alpn_q =
+        custom_client_ctx(ca.get(), tls_group, tls_ciphersuite, http2_alpn, true);
+    sealed::quic::LoopbackPair qp;
+    expect(!sealed::quic::connect_in_memory_loopback(bad_alpn_q.get(), quic_server.get(), &qp),
+           "quic reject wrong ALPN h2");
+  }
+
+  std::cout << "transport-policy-ok group=" << tls_group << " cipher=" << tls_ciphersuite
+            << " sig=" << tls_signature << '\n';
   return 0;
 }
