@@ -1,9 +1,9 @@
 #pragma once
 
-/* C ABI for Swift/Kotlin mobile shells.
- * Vault keys are generated, wrapped, unwrapped, and cleansed strictly inside the
- * native platform layer and NEVER cross this C ABI boundary.
- * All entry points are thread-safe per session handle and contain C++ exceptions.
+/* C ABI for Swift (iOS) and Kotlin/JNI (Android) mobile applications.
+ * Vault keys and ML-DSA-65 private keys are generated, wrapped, unwrapped, and
+ * cleansed strictly inside native C++ and NEVER cross this C ABI boundary.
+ * All entry points are thread-safe per handle and contain C++ exceptions.
  */
 
 #include <stddef.h>
@@ -14,6 +14,7 @@ extern "C" {
 #endif
 
 typedef struct sealed_mobile_session sealed_mobile_session;
+typedef struct sealed_mobile_vault sealed_mobile_vault;
 
 enum sealed_mobile_status {
   SEALED_MOBILE_OK = 0,
@@ -28,37 +29,88 @@ typedef struct sealed_mobile_wakeup {
   uint8_t token[16];
 } sealed_mobile_wakeup;
 
+/* --- Low-level key-wrap session API (preserved) --- */
+
 sealed_mobile_session* sealed_mobile_session_create(void);
 void sealed_mobile_session_destroy(sealed_mobile_session* session);
 
-/* Provision fresh random active+history vault keys inside native code, wrap them
- * with Argon2id SLWK v2 under passphrase, output the authenticated wrapped blob,
- * and leave the session unlocked. Raw vault keys never cross the ABI.
- */
 int sealed_mobile_session_provision_passphrase(sealed_mobile_session* session,
                                                const uint8_t* passphrase, size_t passphrase_len,
                                                uint8_t* wrapped_out, size_t wrapped_cap,
                                                size_t* wrapped_len_out);
 
-/* Unwrap an SLWK v2 passphrase blob inside native code and unlock the session.
- * Rejects weak/excessive KDF parameters, tampered envelopes, and wrong passphrases.
- */
 int sealed_mobile_session_unlock_passphrase(sealed_mobile_session* session,
                                             const uint8_t* passphrase, size_t passphrase_len,
                                             const uint8_t* wrapped, size_t wrapped_len);
 
 int sealed_mobile_session_unlocked(const sealed_mobile_session* session);
 void sealed_mobile_session_lock(sealed_mobile_session* session);
-
-/* Returns SEALED_MOBILE_ERR_LOCKED when locked; never copies key bytes out. */
 int sealed_mobile_session_assert_unlocked(const sealed_mobile_session* session);
 
 int sealed_mobile_wakeup_encode(const sealed_mobile_wakeup* wake, uint8_t* out, size_t out_len,
                                 size_t* written);
 int sealed_mobile_wakeup_decode(const uint8_t* bytes, size_t len, sealed_mobile_wakeup* wake);
 
-/* History-only restore gate: 0 if backup_root looks history-only, else error. */
 int sealed_mobile_assert_history_backup_only(const char* backup_root_utf8);
+
+/* --- Full encrypted-vault mobile client API (backed by sealed-client + SQLCipher v6) --- */
+
+/* Frees any heap string returned by *_json APIs (cleanses memory before free). */
+void sealed_mobile_free_string(char* str);
+
+int sealed_mobile_vault_create(const char* root_utf8, const uint8_t* passphrase,
+                               size_t passphrase_len, const char* label_utf8,
+                               sealed_mobile_vault** out_vault);
+
+int sealed_mobile_vault_open(const char* root_utf8, const uint8_t* passphrase,
+                             size_t passphrase_len, sealed_mobile_vault** out_vault);
+
+int sealed_mobile_vault_create_pending_link(const char* root_utf8, const uint8_t* passphrase,
+                                            size_t passphrase_len, const char* req_out_utf8,
+                                            const char* label_utf8, int64_t ttl_seconds,
+                                            sealed_mobile_vault** out_vault);
+
+void sealed_mobile_vault_destroy(sealed_mobile_vault* vault);
+
+int sealed_mobile_vault_unlocked(const sealed_mobile_vault* vault);
+void sealed_mobile_vault_lock(sealed_mobile_vault* vault);
+int sealed_mobile_vault_unlock(sealed_mobile_vault* vault, const uint8_t* passphrase,
+                               size_t passphrase_len);
+
+/* Returns JSON string (caller frees via sealed_mobile_free_string). Fails closed when locked. */
+int sealed_mobile_vault_status_json(const sealed_mobile_vault* vault, char** out_json);
+
+int sealed_mobile_vault_upsert_contact(sealed_mobile_vault* vault, const char* peer_hex64,
+                                       const char* label_utf8, int locally_marked);
+int sealed_mobile_vault_remove_contact(sealed_mobile_vault* vault, const char* peer_hex64);
+int sealed_mobile_vault_contacts_json(const sealed_mobile_vault* vault, char** out_json);
+
+int sealed_mobile_vault_approve_link(sealed_mobile_vault* vault, const char* req_in_utf8,
+                                     const char* cred_out_utf8, int64_t ttl_seconds);
+int sealed_mobile_vault_complete_link(sealed_mobile_vault* vault, const char* cred_in_utf8);
+int sealed_mobile_vault_devices_json(const sealed_mobile_vault* vault, char** out_json);
+int sealed_mobile_vault_rotate_device(sealed_mobile_vault* vault);
+int sealed_mobile_vault_revoke_device(sealed_mobile_vault* vault, const char* device_hex64,
+                                      const char* rev_out_utf8);
+
+int sealed_mobile_vault_set_privacy(sealed_mobile_vault* vault, uint32_t retention_days,
+                                    uint32_t auto_lock_minutes, int hide_previews_when_locked,
+                                    int no_clobber_downloads);
+
+int sealed_mobile_vault_backup_export(sealed_mobile_vault* vault, const char* dest_utf8,
+                                      const uint8_t* backup_pass, size_t backup_pass_len);
+int sealed_mobile_vault_backup_import(sealed_mobile_vault* vault, const char* src_utf8,
+                                      const uint8_t* backup_pass, size_t backup_pass_len,
+                                      uint32_t* out_rows);
+
+/* --- Bounded-memory encrypted streaming file API (Tink AES256_GCM_HKDF_1MB + 3-of-5 RS) --- */
+
+int sealed_mobile_file_seal(const char* in_file_utf8, const char* obj_dir_utf8,
+                            const char* key_out_utf8);
+int sealed_mobile_file_repair(const char* shards_dir_utf8, const char* manifest_utf8,
+                              const char* key_in_utf8);
+int sealed_mobile_file_open(const char* shards_dir_utf8, const char* manifest_utf8,
+                            const char* key_in_utf8, const char* out_file_utf8, int no_clobber);
 
 #ifdef __cplusplus
 }

@@ -1,0 +1,114 @@
+import Foundation
+import SealedMobile
+
+func check(_ ok: Bool, _ label: String) throws {
+    if !ok {
+        throw NSError(domain: "SealedMobileSmoke", code: 1, userInfo: [NSLocalizedDescriptionKey: "FAIL: \(label)"])
+    }
+    print("ok \(label)")
+}
+
+@main
+struct SealedMobileSmokeMain {
+    static func main() {
+        do {
+            let fm = FileManager.default
+            let baseDir = CommandLine.arguments.count > 1
+                ? URL(fileURLWithPath: CommandLine.arguments[1])
+                : URL(fileURLWithPath: "/tmp")
+            let root = baseDir.appendingPathComponent("sealed-swift-smoke-\(UUID().uuidString)")
+            try fm.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: root) }
+
+            let pass = Data("swiftpm-production-argon2id-pass".utf8)
+            let bpass = Data("swiftpm-backup-pass-99".utf8)
+            let acctPath = root.appendingPathComponent("acct").path
+
+            // 1. Account create, honest Gate D/G disabled status, background resign-active lock.
+            let vault = try SealedVaultClient.create(rootPath: acctPath, passphrase: pass, label: "ios-root")
+            try check(vault.isUnlocked, "swift vault created and unlocked")
+            let st0 = try vault.status()
+            try check(st0.is_root && st0.direct == "unavailable" && st0.group == "unavailable",
+                      "swift honest gate D/G unavailable status")
+            try check(!st0.can_send_direct && !st0.can_send_group, "swift send disabled while gates closed")
+
+            let lifecycle = AppLifecycle()
+            lifecycle.onWillResignActive { vault.lock() }
+            lifecycle.markUnlocked()
+            lifecycle.handleWillResignActive()
+            try check(!vault.isUnlocked, "swift resign-active locked vault")
+
+            var lockedRefused = false
+            do { _ = try vault.status() } catch MobileSessionError.locked { lockedRefused = true }
+            try check(lockedRefused, "swift locked vault fails closed")
+
+            var wrongRefused = false
+            do { try vault.unlock(passphrase: Data("wrong".utf8)) } catch { wrongRefused = true }
+            try check(wrongRefused, "swift wrong passphrase refused")
+            try vault.unlock(passphrase: pass)
+            try check(vault.isUnlocked, "swift unlock succeeded")
+
+            // 2. Contacts & encrypted privacy settings.
+            let peerHex = String(repeating: "a", count: 64)
+            try vault.upsertContact(peerHex64: peerHex, label: "Bob iOS", locallyMarked: true)
+            try check((try vault.contacts()).count == 1, "swift contact stored")
+            try vault.setPrivacy(retentionDays: 21, autoLockMinutes: 5, hidePreviews: true, noClobber: true)
+            let st1 = try vault.status()
+            try check(st1.retention_days == 21 && st1.auto_lock_minutes == 5, "swift encrypted privacy settings persisted")
+
+            // 3. PoP device-link SLRQ1 -> SLCR1 -> complete -> revoke.
+            let reqPath = root.appendingPathComponent("dev.slrq1").path
+            let credPath = root.appendingPathComponent("dev.slcr1").path
+            let linkedPath = root.appendingPathComponent("linked").path
+            let linked = try SealedVaultClient.createPendingLink(
+                rootPath: linkedPath, passphrase: pass, requestOutPath: reqPath, label: "ipad-linked", ttlSeconds: 600
+            )
+            try vault.approveDeviceLink(requestPath: reqPath, credentialOutPath: credPath)
+            try linked.completeDeviceLink(credentialPath: credPath)
+            let linkedSt = try linked.status()
+            try check(!linkedSt.is_root && linkedSt.account == st0.account, "swift linked device activated without root seed")
+            try vault.revokeDevice(deviceHex64: linkedSt.device)
+            let devs = try vault.devices()
+            try check(devs.contains(where: { $0.device == linkedSt.device && $0.status == "revoked" }), "swift device revoked")
+
+            // 4. History-only encrypted backup & import (fresh-trust reset).
+            let backupDir = root.appendingPathComponent("backup").path
+            try vault.exportHistoryBackup(destination: backupDir, backupPassphrase: bpass)
+            try MobileSession.assertHistoryBackupOnly(path: backupDir)
+            _ = try vault.importHistoryBackup(source: backupDir, backupPassphrase: bpass)
+            try check((try vault.contacts()).first?.trust == "unverified", "swift history import reset contact trust")
+
+            // 5. Streaming encrypted file seal -> drop 2 shards -> repair -> open -> NoClobber refusal.
+            let samplePath = root.appendingPathComponent("sample.bin")
+            let payload = Data(repeating: 0x5A, count: 65536)
+            try payload.write(to: samplePath)
+            let objDir = root.appendingPathComponent("fobj")
+            let keyPath = root.appendingPathComponent("fkey.hex").path
+            try SealedVaultClient.sealFile(inputPath: samplePath.path, objectDir: objDir.path, keyOutPath: keyPath)
+            let shardsDir = objDir.appendingPathComponent("shards")
+            try fm.removeItem(at: shardsDir.appendingPathComponent("shard-1.bin"))
+            try fm.removeItem(at: shardsDir.appendingPathComponent("shard-4.bin"))
+            let manifestPath = objDir.appendingPathComponent("manifest.bin").path
+            try SealedVaultClient.repairFile(shardsDir: shardsDir.path, manifestPath: manifestPath, keyInPath: keyPath)
+            let recoveredPath = root.appendingPathComponent("recovered.bin")
+            try SealedVaultClient.openFile(shardsDir: shardsDir.path, manifestPath: manifestPath, keyInPath: keyPath, outputPath: recoveredPath.path, noClobber: true)
+            try check((try Data(contentsOf: recoveredPath)) == payload, "swift streaming file recovered exact bytes")
+            var noClobberBlocked = false
+            do {
+                try SealedVaultClient.openFile(shardsDir: shardsDir.path, manifestPath: manifestPath, keyInPath: keyPath, outputPath: recoveredPath.path, noClobber: true)
+            } catch { noClobberBlocked = true }
+            try check(noClobberBlocked, "swift NoClobber refused overwrite")
+
+            // 6. Opaque push wakeup roundtrip.
+            let token = Data(repeating: 0x3C, count: 16)
+            let enc = try OpaqueNotification.encode(token: token)
+            let dec = try OpaqueNotification.decode(enc)
+            try check(dec == token, "swift opaque wakeup roundtrip")
+
+            print("swift-mobile-smoke-ok")
+        } catch {
+            fputs("ERROR: \(error)\n", stderr)
+            exit(1)
+        }
+    }
+}

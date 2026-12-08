@@ -9,6 +9,8 @@ let package = Package(
     ],
     products: [
         .library(name: "SealedMobile", targets: ["SealedMobile"]),
+        .executable(name: "SealedApp", targets: ["SealedApp"]),
+        .executable(name: "SealedMobileSmoke", targets: ["SealedMobileSmoke"]),
     ],
     targets: [
         .systemLibrary(
@@ -19,6 +21,16 @@ let package = Package(
             name: "SealedMobile",
             dependencies: ["CSealedMobile"],
             path: "SealedMobile"
+        ),
+        .executableTarget(
+            name: "SealedApp",
+            dependencies: ["SealedMobile"],
+            path: "SealedApp"
+        ),
+        .executableTarget(
+            name: "SealedMobileSmoke",
+            dependencies: ["SealedMobile"],
+            path: "SealedMobileSmoke"
         ),
     ]
 )

@@ -9,16 +9,15 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * Android Keystore AES-GCM wrapper for a random wrapping key.
- * Does not claim StrongBox / hardware attestation unless verified on device.
+ * Android Keystore wrapper for already-wrapped SLWK v2 envelopes.
+ * NOTE: Hardware TEE/StrongBox security claims require verification on physical Android devices.
  */
-class KeystoreProtector(private val alias: String = "sealed-v2-wrap") {
-    private val androidKeyStore = "AndroidKeyStore"
+class KeystoreProtector(private val alias: String = "app.sealed.v2.wrapkey") {
 
-    fun ensureKey() {
-        val ks = KeyStore.getInstance(androidKeyStore).apply { load(null) }
-        if (ks.containsAlias(alias)) return
-        val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, androidKeyStore)
+    private fun getOrCreateKey(): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (ks.getKey(alias, null) as? SecretKey)?.let { return it }
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
         val spec = KeyGenParameterSpec.Builder(
             alias,
             KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
@@ -26,36 +25,21 @@ class KeystoreProtector(private val alias: String = "sealed-v2-wrap") {
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
             .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
             .setKeySize(256)
-            .setUserAuthenticationRequired(false)
+            .setUnlockedDeviceRequired(true)
             .build()
-        keyGenerator.init(spec)
-        keyGenerator.generateKey()
+        gen.init(spec)
+        return gen.generateKey()
     }
 
-    fun wrap(plaintext: ByteArray): ByteArray {
-        ensureKey()
-        val ks = KeyStore.getInstance(androidKeyStore).apply { load(null) }
-        val key = (ks.getEntry(alias, null) as KeyStore.SecretKeyEntry).secretKey
+    fun wrapBlob(plainBlob: ByteArray): Pair<ByteArray, ByteArray> {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, key)
-        val iv = cipher.iv
-        val ct = cipher.doFinal(plaintext)
-        return iv + ct
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+        return Pair(cipher.iv, cipher.doFinal(plainBlob))
     }
 
-    fun unwrap(blob: ByteArray): ByteArray {
-        require(blob.size > 12) { "blob too short" }
-        val ks = KeyStore.getInstance(androidKeyStore).apply { load(null) }
-        val key = (ks.getEntry(alias, null) as KeyStore.SecretKeyEntry).secretKey
-        val iv = blob.copyOfRange(0, 12)
-        val ct = blob.copyOfRange(12, blob.size)
+    fun unwrapBlob(iv: ByteArray, ciphertext: ByteArray): ByteArray {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
-        return cipher.doFinal(ct)
-    }
-
-    fun deleteKey() {
-        val ks = KeyStore.getInstance(androidKeyStore).apply { load(null) }
-        if (ks.containsAlias(alias)) ks.deleteEntry(alias)
+        cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(128, iv))
+        return cipher.doFinal(ciphertext)
     }
 }
