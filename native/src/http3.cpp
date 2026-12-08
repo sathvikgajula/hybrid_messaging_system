@@ -216,8 +216,8 @@ nghttp3_ssize cb_read_data(nghttp3_conn*, int64_t, nghttp3_vec* vec, size_t vecc
 
 nghttp3_nv make_nv(const char* name, std::string_view value) {
   nghttp3_nv out{};
-  out.name = reinterpret_cast<const uint8_t*>(name);
-  out.value = reinterpret_cast<const uint8_t*>(value.data());
+  out.name = reinterpret_cast<uint8_t*>(const_cast<char*>(name));
+  out.value = reinterpret_cast<uint8_t*>(const_cast<char*>(value.data()));
   out.namelen = std::strlen(name);
   out.valuelen = value.size();
   out.flags = NGHTTP3_NV_FLAG_NONE;
@@ -257,7 +257,6 @@ ConnHandle init_h3_peer(H3Peer* peer) {
   settings.qpack_encoder_max_dtable_capacity = 4096;
   settings.qpack_blocked_streams = max_concurrent_streams;
   settings.enable_connect_protocol = 0;
-  settings.h3_datagram = 0;
 
   nghttp3_conn* raw = nullptr;
   const int rc = peer->is_server
