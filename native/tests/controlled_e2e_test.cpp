@@ -103,31 +103,42 @@ int main(int argc, char** argv) {
   fs::remove_all(root);
   fs::create_directories(root);
 
-  // 1. Independent Directory Authority + 2-of-3 witness quorum authorizes Mailbox node.
+  // 1. Independent Directory Authority + 3-of-4 Byzantine witness quorum authorizes Mailbox node.
   sealed::network::NodeId operator_id{};
   operator_id.fill(0x31);
-  auto dir = sealed::network::Directory::create(root / "directory", operator_id);
+  auto w1 = sealed::crypto::SigningKey::generate();
+  auto w2 = sealed::crypto::SigningKey::generate();
+  auto w3 = sealed::crypto::SigningKey::generate();
+  auto w4 = sealed::crypto::SigningKey::generate();
+  auto mk_w = [](sealed::crypto::SigningKey& k) {
+    auto p = k.export_public();
+    return sealed::network::WitnessKey{sealed::crypto::sha256(p), std::move(p)};
+  };
+  auto quorum = sealed::network::WitnessQuorum::for_byzantine_tolerance(
+      {mk_w(w1), mk_w(w2), mk_w(w3), mk_w(w4)}, 1);
+
+  auto dir = sealed::network::Directory::create(root / "directory", operator_id, quorum.digest());
   dir.set_clock(5000);
+
+  auto wn1 = sealed::network::WitnessNode::create_with_key(
+      root / "w1", std::move(w1), operator_id, dir.authority_verify_key(), quorum.digest());
+  auto wn2 = sealed::network::WitnessNode::create_with_key(
+      root / "w2", std::move(w2), operator_id, dir.authority_verify_key(), quorum.digest());
+  auto wn3 = sealed::network::WitnessNode::create_with_key(
+      root / "w3", std::move(w3), operator_id, dir.authority_verify_key(), quorum.digest());
 
   auto mb_dir_key = sealed::crypto::SigningKey::generate();
   auto desc = dir.provision(mb_dir_key, static_cast<std::uint8_t>(sealed::network::Role::mailbox),
                             7200, {});
   auto cp = dir.sign_checkpoint(600);
 
-  auto w1 = sealed::crypto::SigningKey::generate();
-  auto w2 = sealed::crypto::SigningKey::generate();
-  auto w3 = sealed::crypto::SigningKey::generate();
-  auto mk_w = [](sealed::crypto::SigningKey& k) {
-    auto p = k.export_public();
-    return sealed::network::WitnessKey{sealed::crypto::sha256(p), std::move(p)};
-  };
-  sealed::network::WitnessQuorum quorum({mk_w(w1), mk_w(w2), mk_w(w3)}, 2);
-  sealed::network::CheckpointTracker tracker;
+  auto tracker = sealed::network::CheckpointTracker::open_or_create(
+      root / "client_tracker.state", operator_id, dir.authority_verify_key(), quorum);
   expect(tracker.accept(cp,
-                        {sealed::network::WitnessQuorum::endorse(cp, w1),
-                         sealed::network::WitnessQuorum::endorse(cp, w3)},
-                        quorum, dir.authority_verify_key(), 5050),
-         "client verifies 2-of-3 witness checkpoint");
+                        {wn1.endorse_checkpoint(cp, 5050), wn2.endorse_checkpoint(cp, 5050),
+                         wn3.endorse_checkpoint(cp, 5050)},
+                        5050),
+         "client verifies durable 3-of-4 Byzantine witness checkpoint");
   expect(sealed::network::verify_descriptor_offline(desc, dir.authority_verify_key(), operator_id),
          "client verifies independent authority node descriptor");
 
