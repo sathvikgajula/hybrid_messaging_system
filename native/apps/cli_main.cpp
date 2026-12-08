@@ -1,13 +1,78 @@
 #include "sealed/client.hpp"
 
+#include <openssl/crypto.h>
+
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <termios.h>
+#include <unistd.h>
+#include <vector>
 
 namespace {
+
+struct CleansedString {
+  std::string value;
+  ~CleansedString() {
+    if (!value.empty()) {
+      OPENSSL_cleanse(value.data(), value.size());
+    }
+  }
+  sealed::crypto::View view() const noexcept {
+    return {reinterpret_cast<const sealed::crypto::Byte*>(value.data()), value.size()};
+  }
+};
+
+std::string read_line_from_fd(int fd) {
+  std::string line;
+  char ch = 0;
+  while (line.size() < sealed::platform::kMaxPassphraseBytes + 1) {
+    const ssize_t n = ::read(fd, &ch, 1);
+    if (n <= 0) {
+      break;
+    }
+    if (ch == '\n') {
+      break;
+    }
+    if (ch != '\r') {
+      line.push_back(ch);
+    }
+  }
+  return line;
+}
+
+CleansedString read_passphrase(const char* prompt, bool from_stdin, int fd_override) {
+  CleansedString out;
+  if (fd_override >= 0) {
+    out.value = read_line_from_fd(fd_override);
+  } else if (from_stdin) {
+    out.value = read_line_from_fd(STDIN_FILENO);
+  } else if (::isatty(STDIN_FILENO)) {
+    std::cerr << prompt << std::flush;
+    struct termios oldt{};
+    const bool have_tty = (::tcgetattr(STDIN_FILENO, &oldt) == 0);
+    if (have_tty) {
+      struct termios newt = oldt;
+      newt.c_lflag &= ~static_cast<tcflag_t>(ECHO);
+      ::tcsetattr(STDIN_FILENO, TCSANOW, &newt);
+    }
+    out.value = read_line_from_fd(STDIN_FILENO);
+    if (have_tty) {
+      ::tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
+      std::cerr << '\n';
+    }
+  } else {
+    throw std::runtime_error(
+        "refusing non-interactive passphrase without --passphrase-stdin or --passphrase-fd");
+  }
+  if (out.value.empty() || out.value.size() > sealed::platform::kMaxPassphraseBytes) {
+    throw std::runtime_error("passphrase empty or exceeds maximum length");
+  }
+  return out;
+}
 
 std::string hex32(const std::array<sealed::crypto::Byte, 32>& id) {
   static constexpr char alphabet[] = "0123456789abcdef";
@@ -20,19 +85,22 @@ std::string hex32(const std::array<sealed::crypto::Byte, 32>& id) {
 }
 
 void usage() {
-  std::cerr << "sealed-cli <root> create [label]\n"
-            << "sealed-cli <root> create-passphrase <pass> [label]\n"
-            << "sealed-cli <root> open-passphrase <pass>\n"
-            << "sealed-cli <root> status [pass]\n"
-            << "sealed-cli <root> lock <pass>\n"
-            << "sealed-cli <root> unlock <pass>\n"
-            << "sealed-cli <root> label <text>\n"
-            << "sealed-cli <root> contact-add <peer-hex32> <label> [unverified|local]\n"
-            << "sealed-cli <root> contacts\n"
-            << "sealed-cli <root> outbox-enqueue <op-hex16> <stream-hex16> <payload>\n"
-            << "sealed-cli <root> outbox-pending\n"
-            << "sealed-cli <root> history-backup <dest>\n"
-            << "sealed-cli <root> history-import <backup-dir>\n";
+  std::cerr << "Usage: sealed-cli [--passphrase-stdin | --passphrase-fd <fd>] <root> <cmd> ...\n"
+            << "Passphrases are read from TTY (echo disabled), stdin, or fd — never argv.\n"
+            << "Commands:\n"
+            << "  create [label]\n"
+            << "  open\n"
+            << "  status\n"
+            << "  lock\n"
+            << "  unlock\n"
+            << "  label <text>\n"
+            << "  contact-add <peer-hex32> <label> [unverified|local]\n"
+            << "  contact-remove <peer-hex32>\n"
+            << "  contacts\n"
+            << "  outbox-enqueue <op-hex16> <stream-hex16> <payload>\n"
+            << "  outbox-pending\n"
+            << "  history-backup <dest>    (reads account pass line 1, backup pass line 2)\n"
+            << "  history-import <dir>     (reads account pass line 1, backup pass line 2)\n";
 }
 
 std::array<sealed::crypto::Byte, 32> parse_hex32(std::string_view hex) {
@@ -72,68 +140,59 @@ sealed::storage::Id parse_hex16(std::string_view hex) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc < 3) {
+  bool pass_stdin = false;
+  int pass_fd = -1;
+  std::vector<std::string_view> pos;
+  for (int i = 1; i < argc; ++i) {
+    const std::string_view a{argv[i]};
+    if (a == "--passphrase-stdin") {
+      pass_stdin = true;
+    } else if (a == "--passphrase-fd" && i + 1 < argc) {
+      pass_fd = std::atoi(argv[++i]);
+      if (pass_fd < 0) {
+        std::cerr << "error: invalid fd\n";
+        return 2;
+      }
+    } else {
+      pos.push_back(a);
+    }
+  }
+  if (pos.size() < 2) {
     usage();
     return 2;
   }
-  const std::filesystem::path root{argv[1]};
-  const std::string cmd{argv[2]};
+
+  const std::filesystem::path root{pos[0]};
+  const std::string cmd{pos[1]};
   try {
-    if (cmd == "create") {
-      const std::string label = argc > 3 ? argv[3] : "local";
-      auto core = sealed::client::Core::create(root, label);
+    if (cmd == "create" || cmd == "create-passphrase") {
+      const std::string label = pos.size() > 2 ? std::string(pos[2]) : "local";
+      auto pass = read_passphrase("New account passphrase: ", pass_stdin, pass_fd);
+      auto core = sealed::client::Core::create_with_passphrase(root, pass.view(), label);
       const auto account = core.account();
       std::cout << "created account=" << hex32(account.account) << " device=" << hex32(account.device)
                 << " label=" << account.label << '\n';
       return 0;
     }
-    if (cmd == "create-passphrase" && argc > 3) {
-      setenv("SEALED_PLATFORM_FAST_KDF", "1", 0);
-      const std::string label = argc > 4 ? argv[4] : "local";
-      sealed::crypto::View pass{reinterpret_cast<const sealed::crypto::Byte*>(argv[3]),
-                                std::strlen(argv[3])};
-      auto core = sealed::client::Core::create_with_passphrase(root, pass, label);
-      std::cout << "created-passphrase label=" << core.account().label << '\n';
+
+    auto pass = read_passphrase("Account passphrase: ", pass_stdin, pass_fd);
+    auto core = sealed::client::Core::open_with_passphrase(root, pass.view());
+
+    if (cmd == "open" || cmd == "open-passphrase") {
+      std::cout << "opened unlocked=" << (core.unlocked() ? "yes" : "no") << '\n';
       return 0;
     }
-    if (cmd == "open-passphrase" && argc > 3) {
-      sealed::crypto::View pass{reinterpret_cast<const sealed::crypto::Byte*>(argv[3]),
-                                std::strlen(argv[3])};
-      auto core = sealed::client::Core::open_with_passphrase(root, pass);
-      std::cout << "opened-passphrase unlocked=" << (core.unlocked() ? "yes" : "no") << '\n';
-      return 0;
-    }
-    if (cmd == "lock" && argc > 3) {
-      sealed::crypto::View pass{reinterpret_cast<const sealed::crypto::Byte*>(argv[3]),
-                                std::strlen(argv[3])};
-      auto core = sealed::client::Core::open_with_passphrase(root, pass);
+    if (cmd == "lock") {
       core.lock();
       std::cout << "locked\n";
       return 0;
     }
-    if (cmd == "unlock" && argc > 3) {
-      sealed::crypto::View pass{reinterpret_cast<const sealed::crypto::Byte*>(argv[3]),
-                                std::strlen(argv[3])};
-      auto core = sealed::client::Core::open_with_passphrase(root, pass);
-      // open_with_passphrase already unlocks; demonstrate lock then unlock.
+    if (cmd == "unlock") {
       core.lock();
-      core.unlock(pass);
+      core.unlock(pass.view());
       std::cout << "unlocked\n";
       return 0;
     }
-    sealed::client::Core core = [&] {
-      if (std::filesystem::exists(root / "keys" / "wrapped.bin")) {
-        if (argc <= 3) {
-          throw std::runtime_error("passphrase account: supply <pass> after the command");
-        }
-        sealed::crypto::View pass{reinterpret_cast<const sealed::crypto::Byte*>(argv[3]),
-                                  std::strlen(argv[3])};
-        return sealed::client::Core::open_with_passphrase(root, pass);
-      }
-      return sealed::client::Core::open(root);
-    }();
-    // For passphrase accounts, argv[3] is the pass; shift remaining args for subcommands.
-    const int arg_base = std::filesystem::exists(root / "keys" / "wrapped.bin") ? 4 : 3;
     if (cmd == "status") {
       const auto st = core.status();
       const auto account = core.account();
@@ -150,19 +209,24 @@ int main(int argc, char** argv) {
       std::cout << "can_send_group=" << (core.can_send_group() ? "yes" : "no") << '\n';
       return 0;
     }
-    if (cmd == "label" && argc > arg_base) {
-      core.set_account_label(argv[arg_base]);
+    if (cmd == "label" && pos.size() > 2) {
+      core.set_account_label(pos[2]);
       std::cout << "label-updated\n";
       return 0;
     }
-    if (cmd == "contact-add" && argc > arg_base + 1) {
-      auto peer = parse_hex32(argv[arg_base]);
+    if (cmd == "contact-add" && pos.size() > 3) {
+      auto peer = parse_hex32(pos[2]);
       auto trust = sealed::client::Trust::unverified;
-      if (argc > arg_base + 2 && std::string(argv[arg_base + 2]) == "local") {
+      if (pos.size() > 4 && pos[4] == "local") {
         trust = sealed::client::Trust::locally_marked;
       }
-      core.upsert_contact(peer, argv[arg_base + 1], trust);
+      core.upsert_contact(peer, pos[3], trust);
       std::cout << "contact-stored\n";
+      return 0;
+    }
+    if (cmd == "contact-remove" && pos.size() > 2) {
+      core.remove_contact(parse_hex32(pos[2]));
+      std::cout << "contact-removed\n";
       return 0;
     }
     if (cmd == "contacts") {
@@ -173,10 +237,10 @@ int main(int argc, char** argv) {
       }
       return 0;
     }
-    if (cmd == "outbox-enqueue" && argc > arg_base + 2) {
-      auto op = parse_hex16(argv[arg_base]);
-      auto stream = parse_hex16(argv[arg_base + 1]);
-      std::string payload = argv[arg_base + 2];
+    if (cmd == "outbox-enqueue" && pos.size() > 4) {
+      auto op = parse_hex16(pos[2]);
+      auto stream = parse_hex16(pos[3]);
+      std::string_view payload = pos[4];
       sealed::crypto::Bytes state{1, 0};
       core.enqueue(op, stream, 0, state,
                    sealed::crypto::View{reinterpret_cast<const sealed::crypto::Byte*>(payload.data()),
@@ -193,13 +257,15 @@ int main(int argc, char** argv) {
       }
       return 0;
     }
-    if (cmd == "history-backup" && argc > arg_base) {
-      core.backup_history(argv[arg_base]);
+    if (cmd == "history-backup" && pos.size() > 2) {
+      auto backup_pass = read_passphrase("Backup recovery passphrase: ", pass_stdin, pass_fd);
+      core.backup_history(std::filesystem::path{pos[2]}, backup_pass.view());
       std::cout << "history-backup-ok\n";
       return 0;
     }
-    if (cmd == "history-import" && argc > arg_base) {
-      const auto n = core.import_offline_history(argv[arg_base]);
+    if (cmd == "history-import" && pos.size() > 2) {
+      auto backup_pass = read_passphrase("Backup recovery passphrase: ", pass_stdin, pass_fd);
+      const auto n = core.import_offline_history(std::filesystem::path{pos[2]}, backup_pass.view());
       std::cout << "history-import-ok rows=" << n << " fresh-trust=yes sessions=none\n";
       return 0;
     }

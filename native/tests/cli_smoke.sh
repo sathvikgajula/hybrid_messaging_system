@@ -1,14 +1,34 @@
 #!/usr/bin/env bash
-# Exercises sealed-cli passphrase create/status/lock/unlock without fabricated messaging.
+# Exercises sealed-cli passphrase create/open/status/lock/unlock/contacts/backup/import
+# via stdin (never argv) using production Argon2id parameters (no FAST_KDF).
 set -euo pipefail
 cli="${1:?sealed-cli path}"
 root="${2:?harness root}"
 rm -rf "$root"
 mkdir -p "$root"
-export SEALED_PLATFORM_FAST_KDF=1
-"$cli" "$root/acct" create-passphrase 'smoke-pass' 'cli-smoke' >/dev/null
-"$cli" "$root/acct" open-passphrase 'smoke-pass' | grep -q 'opened-passphrase unlocked=yes'
-"$cli" "$root/acct" status 'smoke-pass' | grep -q 'direct='
-"$cli" "$root/acct" lock 'smoke-pass' | grep -q 'locked'
-"$cli" "$root/acct" unlock 'smoke-pass' | grep -q 'unlocked'
+
+pass='smoke-pass-production-kdf'
+bpass='backup-recovery-pass-99'
+peer='4444444444444444444444444444444444444444444444444444444444444444'
+
+printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" create 'cli-smoke' >/dev/null
+test ! -e "$root/acct/account.bin"
+test ! -e "$root/acct/contacts"
+test ! -e "$root/acct/keys/active.key"
+
+printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" open | grep -q 'opened unlocked=yes'
+printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" status | grep -q 'direct=unavailable'
+printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" lock | grep -q 'locked'
+printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" unlock | grep -q 'unlocked'
+printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" contact-add "$peer" 'bob-cli' local | grep -q 'contact-stored'
+printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" contacts | grep -q 'trust=local label=bob-cli'
+
+printf '%s\n%s\n' "$pass" "$bpass" | "$cli" --passphrase-stdin "$root/acct" history-backup "$root/backup" | grep -q 'history-backup-ok'
+test -f "$root/backup/history-backup.db"
+test -f "$root/backup/backup.wrap"
+test ! -e "$root/backup/backup.key"
+
+printf '%s\n%s\n' "$pass" "$bpass" | "$cli" --passphrase-stdin "$root/acct" history-import "$root/backup" | grep -q 'fresh-trust=yes'
+printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" contacts | grep -q 'trust=unverified label=bob-cli'
+
 echo 'cli-smoke-ok'

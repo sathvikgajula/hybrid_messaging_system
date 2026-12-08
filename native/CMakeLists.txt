@@ -177,19 +177,17 @@ if(SEALED_SQLCIPHER_DIR)
     add_test(NAME cli-passphrase-smoke
              COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_smoke.sh"
                      "$<TARGET_FILE:sealed-cli>" "${CMAKE_BINARY_DIR}/cli-smoke-run")
-    set_tests_properties(cli-passphrase-smoke PROPERTIES ENVIRONMENT "SEALED_PLATFORM_FAST_KDF=1")
     if(SEALED_DESKTOP)
       add_test(NAME desktop-offscreen-smoke
-               COMMAND "$<TARGET_FILE:sealed-desktop>" --smoke
-                       "${CMAKE_BINARY_DIR}/desktop-smoke-run")
+               COMMAND bash -c "rm -rf \"$2\" && printf '%s\\n' 'desktop-smoke-pass' | \"$1\" --smoke --passphrase-stdin \"$2\""
+                       -- "$<TARGET_FILE:sealed-desktop>" "${CMAKE_BINARY_DIR}/desktop-smoke-run")
       set_tests_properties(desktop-offscreen-smoke PROPERTIES
-                           ENVIRONMENT "SEALED_PLATFORM_FAST_KDF=1;SEALED_DESKTOP_PASS=desktop-smoke;QT_QPA_PLATFORM=offscreen")
+                           ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     endif()
     add_executable(sealed-platform-test tests/platform_test.cpp)
     target_link_libraries(sealed-platform-test PRIVATE sealed-platform sealed-vault)
     add_test(NAME platform-vaults COMMAND sealed-platform-test
              "${CMAKE_BINARY_DIR}/platform-harness-run")
-    set_tests_properties(platform-vaults PROPERTIES ENVIRONMENT "SEALED_PLATFORM_FAST_KDF=1")
     add_executable(sealed-mobile-abi-test tests/mobile_abi_test.cpp)
     target_link_libraries(sealed-mobile-abi-test PRIVATE sealed-mobile)
     add_test(NAME mobile-abi COMMAND sealed-mobile-abi-test

@@ -1,10 +1,13 @@
 #include "sealed/client.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -15,15 +18,66 @@ void expect(bool ok, const char* name) {
   }
   std::cout << "ok " << name << '\n';
 }
+
+bool dir_contains_bytes(const fs::path& dir, std::string_view needle) {
+  for (const auto& entry : fs::recursive_directory_iterator(dir)) {
+    if (!entry.is_regular_file()) {
+      continue;
+    }
+    std::ifstream in(entry.path(), std::ios::binary);
+    std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (data.find(needle) != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
+template <typename Fn>
+bool throws_locked(Fn&& fn) {
+  try {
+    fn();
+    return false;
+  } catch (const sealed::platform::LockedError&) {
+    return true;
+  }
+}
+
+template <typename Fn>
+bool throws_any(Fn&& fn) {
+  try {
+    fn();
+    return false;
+  } catch (const std::exception&) {
+    return true;
+  }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
-  const fs::path root = argc > 1 ? fs::path{argv[1]} : fs::temp_directory_path() / "sealed-v2-10-client";
+  const fs::path root =
+      argc > 1 ? fs::path{argv[1]} : fs::temp_directory_path() / "sealed-v2-10-client";
   fs::remove_all(root);
+  fs::create_directories(root);
 
-  auto core = sealed::client::Core::create(root, "alice-dev");
+  const fs::path alice_root = root / "alice";
+  const std::string pass_str = "correct-horse-battery-staple";
+  const sealed::crypto::View pass{reinterpret_cast<const sealed::crypto::Byte*>(pass_str.data()),
+                                  pass_str.size()};
+  const std::string backup_pass_str = "portable-recovery-secret-99";
+  const sealed::crypto::View backup_pass{
+      reinterpret_cast<const sealed::crypto::Byte*>(backup_pass_str.data()),
+      backup_pass_str.size()};
+
+  auto core = sealed::client::Core::create_with_passphrase(alice_root, pass,
+                                                           "secret-alice-label-9876");
   auto account = core.account();
-  expect(!account.label.empty() && account.account != account.device, "account created");
+  expect(account.label == "secret-alice-label-9876" && account.account != account.device,
+         "passphrase account created");
+  expect(!fs::exists(alice_root / "account.bin"), "no plaintext account.bin");
+  expect(!fs::exists(alice_root / "contacts"), "no plaintext contacts dir");
+  expect(!fs::exists(alice_root / "keys" / "active.key"), "no raw active.key");
+  expect(!fs::exists(alice_root / "keys" / "history.key"), "no raw history.key");
 
   auto status = core.status();
   expect(status.direct_session == sealed::client::Availability::unavailable, "direct unavailable");
@@ -32,10 +86,37 @@ int main(int argc, char** argv) {
 
   sealed::client::PeerId peer{};
   peer.fill(0x44);
-  core.upsert_contact(peer, "bob", sealed::client::Trust::locally_marked);
+  core.upsert_contact(peer, "secret-bob-contact-4321", sealed::client::Trust::locally_marked);
   auto contacts = core.contacts();
-  expect(contacts.size() == 1 && contacts[0].label == "bob", "contact stored");
+  expect(contacts.size() == 1 && contacts[0].label == "secret-bob-contact-4321" &&
+             contacts[0].trust == sealed::client::Trust::locally_marked,
+         "encrypted contact stored");
 
+  // Locked session MUST deny ALL private metadata and vault methods.
+  core.lock();
+  expect(!core.unlocked(), "client locked");
+  expect(throws_locked([&] { (void)core.account(); }), "locked denies account");
+  expect(throws_locked([&] { core.set_account_label("x"); }), "locked denies set_account_label");
+  expect(throws_locked([&] { (void)core.contacts(); }), "locked denies contacts");
+  expect(throws_locked([&] { core.upsert_contact(peer, "x", sealed::client::Trust::unverified); }),
+         "locked denies upsert_contact");
+  expect(throws_locked([&] { core.remove_contact(peer); }), "locked denies remove_contact");
+  expect(throws_locked([&] { (void)core.pending_outgoing(); }), "locked denies pending_outgoing");
+  expect(throws_locked([&] { (void)core.import_provenance(); }), "locked denies provenance");
+  expect(throws_locked([&] { core.backup_history(root / "no-backup", backup_pass); }),
+         "locked denies backup");
+
+  // Wrong passphrase cannot unlock.
+  const std::string wrong_str = "wrong-passphrase";
+  const sealed::crypto::View wrong{reinterpret_cast<const sealed::crypto::Byte*>(wrong_str.data()),
+                                   wrong_str.size()};
+  expect(throws_any([&] { core.unlock(wrong); }), "wrong passphrase unlock denied");
+  expect(!core.unlocked(), "still locked after wrong passphrase");
+
+  core.unlock(pass);
+  expect(core.unlocked() && core.account().label == "secret-alice-label-9876", "unlock restores");
+
+  // Opaque outbox and exact retry bytes after reopen.
   sealed::storage::Id op{};
   op.fill(0x01);
   sealed::storage::Id stream{};
@@ -46,47 +127,123 @@ int main(int argc, char** argv) {
   expect(core.queued(op).has_value() && core.queued(op)->size() == 3, "opaque outbox");
   expect(core.pending_outgoing().has_value(), "pending outgoing");
 
-  // Exact retry bytes after reopen.
   {
-    auto again = sealed::client::Core::open(root);
-    expect(again.account().label == "alice-dev", "reopen account");
+    auto again = sealed::client::Core::open_with_passphrase(alice_root, pass);
+    expect(again.account().label == "secret-alice-label-9876", "reopen account");
     expect(again.queued(op) == core.queued(op), "exact outbox bytes");
-    expect(again.contacts().size() == 1, "contacts durable");
+    expect(again.contacts().size() == 1 && again.contacts()[0].label == "secret-bob-contact-4321",
+           "encrypted contacts durable across reopen");
     expect(!again.can_send_direct(), "still refused after reopen");
   }
 
   core.confirm_delivered(op);
   expect(!core.pending_outgoing().has_value(), "confirmed clears pending");
 
-  // Authenticated receive path produces durable history for offline import.
+  // Authenticated receive path produces durable history for portable encrypted backup.
   sealed::storage::Id incoming{};
   incoming.fill(0x41);
   sealed::storage::Id in_stream{};
   in_stream.fill(0x42);
-  sealed::crypto::Byte hist_payload[] = {'h', 'i', 's', 't'};
+  const std::string hist_text = "secret-history-message-7777";
+  const sealed::crypto::View hist_payload{
+      reinterpret_cast<const sealed::crypto::Byte*>(hist_text.data()), hist_text.size()};
   core.stage_verified(incoming, in_stream, 0, state, wire, hist_payload);
   core.complete_received(incoming);
   expect(core.history(incoming).has_value(), "history row present");
 
-  sealed::client::PeerId peer2{};
-  peer2.fill(0x55);
-  core.upsert_contact(peer2, "trusted-peer", sealed::client::Trust::locally_marked);
-  expect(core.contacts().size() == 2, "trusted contact stored");
+  // Plaintext metadata scan: neither account label, contact label, nor history text may appear
+  // in plaintext anywhere in the client data directory (DBs, WALs, wrapped keys).
+  expect(!dir_contains_bytes(alice_root, "secret-alice-label-9876"),
+         "account label not plaintext on disk");
+  expect(!dir_contains_bytes(alice_root, "secret-bob-contact-4321"),
+         "contact label not plaintext on disk");
+  expect(!dir_contains_bytes(alice_root, "secret-history-message-7777"),
+         "history payload not plaintext on disk");
 
-  const fs::path backup = root / "history-backup";
-  core.backup_history(backup);
-  expect(fs::exists(backup) && fs::exists(backup / "backup.key"), "history backup directory");
+  // Portable encrypted history backup (NO raw backup.key).
+  const fs::path backup1 = root / "history-backup-1";
+  core.backup_history(backup1, backup_pass);
+  expect(fs::exists(backup1 / "history-backup.db") && fs::exists(backup1 / "backup.wrap"),
+         "encrypted history backup created");
+  expect(!fs::exists(backup1 / "backup.key"), "no raw backup.key in backup");
+  expect(!dir_contains_bytes(backup1, "secret-history-message-7777"),
+         "backup db has no plaintext history");
+  expect(!dir_contains_bytes(backup1, "secret-bob-contact-4321"),
+         "backup db has no contact metadata");
 
+  // Attempting to backup to an existing destination must fail and preserve existing files.
+  const fs::path existing_dest = root / "preserve-me";
+  fs::create_directories(existing_dest);
+  {
+    std::ofstream f(existing_dest / "sentinel.txt");
+    f << "keep-intact";
+  }
+  expect(throws_any([&] { core.backup_history(existing_dest, backup_pass); }),
+         "existing backup destination refused");
+  expect(fs::exists(existing_dest / "sentinel.txt"), "existing destination preserved");
+
+  // Create a second backup to test swapped-archive rejection.
+  const fs::path backup2 = root / "history-backup-2";
+  core.backup_history(backup2, backup_pass);
+
+  // Import into a separate account: test wrong pass, tampered wrapper, swapped DB, legacy key,
+  // incomplete archive, and valid import with atomic fresh-trust reset & idempotency.
   {
     const fs::path import_root = root / "import-account";
-    auto dest = sealed::client::Core::create(import_root, "importer");
+    auto dest = sealed::client::Core::create_with_passphrase(import_root, pass, "importer");
     sealed::client::PeerId other{};
     other.fill(0x66);
     dest.upsert_contact(other, "local-before-import", sealed::client::Trust::locally_marked);
-    const auto imported = dest.import_offline_history(backup);
-    expect(imported >= 1, "imported history rows");
-    expect(dest.history(incoming).has_value(), "imported history readable");
-    expect(fs::exists(import_root / "import-fresh-trust.marker"), "fresh trust marker");
+
+    // Wrong backup passphrase fails closed AND does NOT reset contacts!
+    expect(throws_any([&] { dest.import_offline_history(backup1, wrong); }),
+           "wrong backup passphrase fails");
+    expect(dest.contacts()[0].trust == sealed::client::Trust::locally_marked,
+           "failed auth preserves contact state");
+
+    // Swapped history-backup.db (backup2's DB paired with backup1's wrap) fails closed!
+    const fs::path swapped = root / "swapped-backup";
+    fs::create_directories(swapped);
+    fs::copy_file(backup1 / "backup.wrap", swapped / "backup.wrap");
+    fs::copy_file(backup2 / "history-backup.db", swapped / "history-backup.db");
+    expect(throws_any([&] { dest.import_offline_history(swapped, backup_pass); }),
+           "swapped backup archive rejected");
+
+    // Tampered backup.wrap fails closed.
+    const fs::path tampered = root / "tampered-backup";
+    fs::create_directories(tampered);
+    fs::copy_file(backup1 / "history-backup.db", tampered / "history-backup.db");
+    {
+      std::ifstream in(backup1 / "backup.wrap", std::ios::binary);
+      std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      raw.back() ^= 0x01;
+      std::ofstream out(tampered / "backup.wrap", std::ios::binary);
+      out.write(raw.data(), static_cast<std::streamsize>(raw.size()));
+    }
+    expect(throws_any([&] { dest.import_offline_history(tampered, backup_pass); }),
+           "tampered backup.wrap rejected");
+
+    // Legacy archive with raw backup.key fails closed.
+    const fs::path legacy_dir = root / "legacy-backup";
+    fs::create_directories(legacy_dir);
+    fs::copy_file(backup1 / "history-backup.db", legacy_dir / "history-backup.db");
+    fs::copy_file(backup1 / "backup.wrap", legacy_dir / "backup.wrap");
+    std::ofstream(legacy_dir / "backup.key") << "raw-key-forbidden";
+    expect(throws_any([&] { dest.import_offline_history(legacy_dir, backup_pass); }),
+           "legacy backup.key archive rejected");
+
+    // Valid import succeeds, resets ALL contacts to unverified, records encrypted provenance.
+    const auto imported = dest.import_offline_history(backup1, backup_pass);
+    expect(imported == 1, "imported history rows");
+    auto got_hist = dest.history(incoming);
+    expect(got_hist.has_value() && got_hist->view().size() == hist_text.size(),
+           "imported history readable");
+    expect(!fs::exists(import_root / "import-fresh-trust.marker"),
+           "no plaintext import marker file");
+    expect(!dest.has_incomplete_import() && dest.import_provenance().size() == 1 &&
+               dest.import_provenance()[0].complete &&
+               dest.import_provenance()[0].imported_rows == 1,
+           "encrypted import provenance recorded");
     bool all_unverified = true;
     for (const auto& c : dest.contacts()) {
       if (c.trust != sealed::client::Trust::unverified) {
@@ -95,27 +252,18 @@ int main(int argc, char** argv) {
     }
     expect(all_unverified && !dest.contacts().empty(), "contacts reset to unverified");
     expect(!dest.can_send_direct() && !dest.can_send_group(), "no sessions after import");
+
+    // Idempotent replay of the same backup returns 0 new rows.
+    expect(dest.import_offline_history(backup1, backup_pass) == 0, "idempotent import replay");
   }
 
-  // Passphrase-wrapped path with lock/unlock via sealed-platform.
-  const fs::path pw_root = root / "passphrase-account";
-  const sealed::crypto::Byte pass[] = {'p', 'a', 's', 's'};
-  setenv("SEALED_PLATFORM_FAST_KDF", "1", 1);
-  auto pw = sealed::client::Core::create_with_passphrase(pw_root, pass, "pw-alice");
-  expect(pw.unlocked(), "passphrase unlocked");
-  pw.lock();
-  expect(!pw.unlocked(), "passphrase locked");
-  bool locked_ops = false;
-  try {
-    (void)pw.pending_outgoing();
-  } catch (const std::exception&) {
-    locked_ops = true;
+  // Planting legacy raw active.key in a client dir must cause open_with_passphrase to fail closed.
+  {
+    std::ofstream(alice_root / "keys" / "active.key") << "legacy-raw";
+    expect(throws_any([&] { (void)sealed::client::Core::open_with_passphrase(alice_root, pass); }),
+           "legacy raw key file refused on open");
+    fs::remove(alice_root / "keys" / "active.key");
   }
-  expect(locked_ops, "locked vault denied");
-  pw.unlock(pass);
-  expect(pw.unlocked() && pw.account().label == "pw-alice", "unlock restores");
-  auto again = sealed::client::Core::open_with_passphrase(pw_root, pass);
-  expect(again.account().label == "pw-alice", "reopen with passphrase");
 
   std::cout << "client-core-ok\n";
   return 0;
