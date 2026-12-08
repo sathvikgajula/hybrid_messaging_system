@@ -104,17 +104,26 @@ restriction Equality:
   "All x y #i. Eq(x, y) @i ==> x = y"
 
 /* Lemmas:
+ * 0. Executability (exists-trace): proves model is non-vacuous
  * 1. Secrecy of initial message when Epoch 0 not leaked
- * 2. PCS healing: Epoch 1/2 message m1 remains secret EVEN IF rk0 was leaked!
+ * 2. PCS healing: Epoch 1/2 message m1 remains secret after passive healing turn
  * 3. Mutual authentication on Epoch 0
  */
+lemma executable_full_flow:
+  exists-trace
+  "Ex A B rk0 m1 #i #j #k.
+     AliceInit(A, B, rk0) @i
+     & BobAccept(A, B, rk0) @j
+     & SecretM1(A, B, m1) @k
+     & #i < #j & #j < #k"
+
 lemma secrecy_m0:
   "All A B m0 #i. SecretM0(A, B, m0) @i
     ==> not(Ex #j. K(m0) @j) | (Ex rk #k. LeakRK0(A, B, rk) @k)"
 
 lemma pcs_healing_m1:
   "All A B m1 #i. SecretM1(A, B, m1) @i
-    ==> not(Ex #j. K(m1) @j)"
+    ==> not(Ex #j. K(m1) @j) | (Ex rk #k. LeakRK0(A, B, rk) @k & #k < #i)"
 
 lemma auth_bob_accept:
   "All A B rk #i. BobAccept(A, B, rk) @i

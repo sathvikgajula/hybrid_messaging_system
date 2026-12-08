@@ -11,6 +11,21 @@ permissions:
   contents: read
 
 jobs:
+  formal-verification-proverif:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        persist-credentials: false
+    - name: Install ProVerif from Ubuntu archive
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y proverif
+    - name: Run Sealed V3 D2b ProVerif symbolic verification suite
+      run: |
+        bash native/tools/verify_proverif.sh
+
   python-free-product-verify:
     runs-on: ubuntu-24.04
     timeout-minutes: 30

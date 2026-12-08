@@ -1,0 +1,140 @@
+(* Sealed V3 — D2b Post-Compromise Security (PCS) ProVerif Model (sealed.v3.d2b.v1)
+ *
+ * Models temporary state compromise of Epoch 0 root key rk0 (explicitly leaked
+ * to the attacker on public channel c!), followed by one uncompromised ML-KEM-768
+ * ratchet turn (observed passively on c while delivered authentically on c_heal),
+ * followed by full active attacker control on c for Epoch 2 DM1.
+ *
+ * Proves:
+ *   1. Non-vacuity: BobRecvDM1 is reachable (FALSE)
+ *   2. Compromise realism: attacker(dm0_secret) is FALSE (leaking rk0 truly compromises Epoch 0!)
+ *   3. PCS Confidentiality healing: attacker(dm1_secret) is TRUE (Epoch 2 heals completely!)
+ *   4. PCS Authentication healing: inj-event(BobRecvDM1) ==> inj-event(AliceSendDM1) is TRUE!
+ *)
+
+free c : channel.
+free c_heal : channel [private].
+
+type sk_dsa.
+type pk_dsa.
+type sk_kem.
+type pk_kem.
+type kem_ct.
+type key.
+type tag.
+type dev_id.
+
+fun pk_of_dsa(sk_dsa) : pk_dsa.
+fun dsa_sign(bitstring, bitstring, sk_dsa) : bitstring.
+reduc forall m:bitstring, ctx:bitstring, sk:sk_dsa;
+  dsa_verify(m, ctx, dsa_sign(m, ctx, sk), pk_of_dsa(sk)) = true.
+
+fun pk_of_kem(sk_kem) : pk_kem.
+fun kem_encap_ct(pk_kem, bitstring) : kem_ct.
+fun kem_encap_ss(pk_kem, bitstring) : key.
+reduc forall sk:sk_kem, r:bitstring;
+  kem_decap(kem_encap_ct(pk_of_kem(sk), r), sk) = kem_encap_ss(pk_of_kem(sk), r).
+
+fun hkdf(bitstring, bitstring) : key.
+fun kdf_chain(key, bitstring) : key.
+fun aead_enc(key, bitstring, bitstring) : bitstring.
+reduc forall k:key, ad:bitstring, pt:bitstring;
+  aead_dec(k, ad, aead_enc(k, ad, pt)) = pt.
+fun hmac(key, bitstring) : tag.
+
+const CTX_PREKEY : bitstring.
+const CTX_INIT   : bitstring.
+const INFO_RK0   : bitstring.
+const INFO_KC    : bitstring.
+const INFO_DM0   : bitstring.
+const INFO_RK1   : bitstring.
+const INFO_RK2   : bitstring.
+const INFO_DM1   : bitstring.
+
+event AliceSendDM1(dev_id, dev_id, bitstring).
+event BobRecvDM1(dev_id, dev_id, bitstring).
+
+free dm0_secret : bitstring [private].
+free dm1_secret : bitstring [private].
+
+(* 1. Reachability: MUST evaluate to FALSE *)
+query a:dev_id, b:dev_id, m:bitstring; event(BobRecvDM1(a, b, m)).
+
+(* 2. Compromise realism: rk0 leak MUST compromise dm0_secret (FALSE) *)
+query attacker(dm0_secret).
+
+(* 3. PCS Healing: dm1_secret confidentiality & injective auth MUST hold (TRUE) *)
+query attacker(dm1_secret).
+query a:dev_id, b:dev_id, m:bitstring;
+  inj-event(BobRecvDM1(a, b, m)) ==> inj-event(AliceSendDM1(a, b, m)).
+
+let Alice(idA:dev_id, skA:sk_dsa, idB:dev_id, pkB:pk_dsa) =
+  in(c, (spkB:pk_kem, opkB:pk_kem, sigBundle:bitstring));
+  if dsa_verify((idB, spkB, opkB), CTX_PREKEY, sigBundle, pkB) = true then
+  new r1:bitstring; new r2:bitstring; new ekA:sk_kem;
+  let ct1 = kem_encap_ct(spkB, r1) in
+  let ss1 = kem_encap_ss(spkB, r1) in
+  let ct2 = kem_encap_ct(opkB, r2) in
+  let ss2 = kem_encap_ss(opkB, r2) in
+  let transcript = (idA, idB, pk_of_dsa(skA), pkB, spkB, opkB, ct1, ct2, pk_of_kem(ekA)) in
+  let sigInit = dsa_sign(transcript, CTX_INIT, skA) in
+  let rk0 = hkdf((ss1, ss2), (INFO_RK0, transcript)) in
+  let kcKey = kdf_chain(rk0, INFO_KC) in
+  let mk0 = kdf_chain(rk0, INFO_DM0) in
+  (* Explicit temporary state compromise of Epoch 0 root key rk0 *)
+  out(c, rk0);
+  out(c, (idA, ct1, ct2, pk_of_kem(ekA), sigInit, aead_enc(mk0, (idA, idB, INFO_DM0, transcript), dm0_secret)));
+
+  (* Passive healing turn: attacker observes every byte on c, does not MITM pkB_next *)
+  in(c_heal, (ct_pcs:kem_ct, pkB_next:pk_kem, kc_mac:tag));
+  if kc_mac = hmac(kcKey, (transcript, ct_pcs, pkB_next)) then
+  let ss_pcs = kem_decap(ct_pcs, ekA) in
+  let rk1 = hkdf((rk0, ss_pcs), (INFO_RK1, ct_pcs, pkB_next)) in
+  new r3:bitstring; new ekA_next:sk_kem;
+  let ct3 = kem_encap_ct(pkB_next, r3) in
+  let ss3 = kem_encap_ss(pkB_next, r3) in
+  let rk2 = hkdf((rk1, ss3), (INFO_RK2, ct3, pk_of_kem(ekA_next))) in
+  let mk1 = kdf_chain(rk2, INFO_DM1) in
+  event AliceSendDM1(idA, idB, dm1_secret);
+  (* Epoch 2 DM1 transmitted over fully active public channel c *)
+  out(c, (ct3, pk_of_kem(ekA_next), aead_enc(mk1, (idA, idB, ct3, pk_of_kem(ekA_next)), dm1_secret))).
+
+let Bob(idB:dev_id, skB:sk_dsa, idA:dev_id, pkA:pk_dsa) =
+  new spkB_sk:sk_kem; new opkB_sk:sk_kem;
+  let spkB = pk_of_kem(spkB_sk) in
+  let opkB = pk_of_kem(opkB_sk) in
+  let sigBundle = dsa_sign((idB, spkB, opkB), CTX_PREKEY, skB) in
+  out(c, (spkB, opkB, sigBundle));
+
+  in(c, (=idA, ct1:kem_ct, ct2:kem_ct, ekA_pk:pk_kem, sigInit:bitstring, ct_dm0:bitstring));
+  let transcript = (idA, idB, pkA, pk_of_dsa(skB), spkB, opkB, ct1, ct2, ekA_pk) in
+  if dsa_verify(transcript, CTX_INIT, sigInit, pkA) = true then
+  let ss1 = kem_decap(ct1, spkB_sk) in
+  let ss2 = kem_decap(ct2, opkB_sk) in
+  let rk0 = hkdf((ss1, ss2), (INFO_RK0, transcript)) in
+  let kcKey = kdf_chain(rk0, INFO_KC) in
+  let mk0 = kdf_chain(rk0, INFO_DM0) in
+  let pt0 = aead_dec(mk0, (idA, idB, INFO_DM0, transcript), ct_dm0) in
+
+  new r_pcs:bitstring; new skB_next:sk_kem;
+  let ct_pcs = kem_encap_ct(ekA_pk, r_pcs) in
+  let ss_pcs = kem_encap_ss(ekA_pk, r_pcs) in
+  let pkB_next = pk_of_kem(skB_next) in
+  let kc_mac = hmac(kcKey, (transcript, ct_pcs, pkB_next)) in
+  let rk1 = hkdf((rk0, ss_pcs), (INFO_RK1, ct_pcs, pkB_next)) in
+  (* Eavesdropper sees full wire transcript of healing turn *)
+  out(c, (ct_pcs, pkB_next, kc_mac));
+  out(c_heal, (ct_pcs, pkB_next, kc_mac));
+
+  in(c, (ct3:kem_ct, ekA_next_pk:pk_kem, ct_dm1:bitstring));
+  let ss3 = kem_decap(ct3, skB_next) in
+  let rk2 = hkdf((rk1, ss3), (INFO_RK2, ct3, ekA_next_pk)) in
+  let mk1 = kdf_chain(rk2, INFO_DM1) in
+  let pt1 = aead_dec(mk1, (idA, idB, ct3, ekA_next_pk), ct_dm1) in
+  event BobRecvDM1(idA, idB, pt1).
+
+process
+  new idA:dev_id; new idB:dev_id;
+  new skA:sk_dsa; new skB:sk_dsa;
+  out(c, (idA, pk_of_dsa(skA), idB, pk_of_dsa(skB)));
+  (Alice(idA, skA, idB, pk_of_dsa(skB)) | Bob(idB, skB, idA, pk_of_dsa(skA)))

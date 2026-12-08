@@ -1,19 +1,25 @@
-(* Sealed V2.1 P03 — Candidate D2b ProVerif Symbolic Model (RESEARCH ARTIFACT ONLY)
+(* Sealed V3 — D2b Core ProVerif Symbolic Model (sealed.v3.d2b.v1)
  *
- * Candidate D2b: Explicit ML-DSA-65 session-setup authentication bound to SLCR1 device
- * credentials + ML-KEM-768 signed prekey (SPK) & transactional one-time prekey (OPK)
- * + pure-PQ continuous ML-KEM-768 ratchet with symmetric-only AES-256-GCM ordinary DMs.
+ * Verifies against an active Dolev-Yao adversary:
+ *   1. Non-vacuity / reachability of BobRecvDM0, AliceConfirmed, BobRecvDM1
+ *   2. Confidentiality of DM0 (0-RTT) and DM1 (post-PCS Epoch 2)
+ *   3. Injective responder agreement on initiator + prekeys + rk0 (P1/P3)
+ *   4. Injective mutual key confirmation (AliceConfirmed ==> BobConfirm)
+ *   5. Injective symmetric-only ordinary DM authentication (P6)
+ *
+ * Companion models:
+ *   - gate_d_d2b_fs.pv  : Forward Secrecy under phase-1 long-term & SPK compromise
+ *   - gate_d_d2b_pcs.pv : Post-Compromise Security healing after explicit rk0 leak
+ *   - gate_d_d2b_kci.pv : Key Compromise Impersonation resistance under responder leak
  *
  * Scope & Honesty:
- * - Symbolic Dolev-Yao model ONLY; does NOT substitute for QROM/computational proofs
- *   or independent cryptographic review.
- * - Requires execution with ProVerif >= 2.05 (not installed on build host during P03).
- * - Explicitly satisfies P1–P7; explicitly does NOT claim P8 (handshake-participation deniability).
+ *   - Symbolic Dolev-Yao verification ONLY; does NOT substitute for QROM proofs
+ *     or independent external cryptographic review.
+ *   - Satisfies P1-P7; explicitly does NOT claim P8 (handshake deniability).
  *)
 
 free c : channel.
 
-(* Cryptographic types *)
 type sk_dsa.
 type pk_dsa.
 type sk_kem.
@@ -29,14 +35,14 @@ fun dsa_sign(bitstring, bitstring, sk_dsa) : bitstring.
 reduc forall m:bitstring, ctx:bitstring, sk:sk_dsa;
   dsa_verify(m, ctx, dsa_sign(m, ctx, sk), pk_of_dsa(sk)) = true.
 
-(* ML-KEM-768 (FIPS 203) modeled as IND-CCA2 KEM with implicit randomness *)
+(* ML-KEM-768 (FIPS 203) *)
 fun pk_of_kem(sk_kem) : pk_kem.
 fun kem_encap_ct(pk_kem, bitstring) : kem_ct.
 fun kem_encap_ss(pk_kem, bitstring) : key.
 reduc forall sk:sk_kem, r:bitstring;
   kem_decap(kem_encap_ct(pk_of_kem(sk), r), sk) = kem_encap_ss(pk_of_kem(sk), r).
 
-(* HKDF-SHA-384 & AEAD AES-256-GCM *)
+(* HKDF-SHA-384, HMAC-SHA-384, AES-256-GCM *)
 fun hkdf(bitstring, bitstring) : key.
 fun kdf_chain(key, bitstring) : key.
 fun aead_enc(key, bitstring, bitstring) : bitstring.
@@ -44,16 +50,16 @@ reduc forall k:key, ad:bitstring, pt:bitstring;
   aead_dec(k, ad, aead_enc(k, ad, pt)) = pt.
 fun hmac(key, bitstring) : tag.
 
-(* Domain separation constants *)
+(* Domain separation constants matching docs/v3/D2B_PROTOCOL_SPEC.md *)
 const CTX_PREKEY : bitstring.
 const CTX_INIT   : bitstring.
 const INFO_RK0   : bitstring.
 const INFO_KC    : bitstring.
 const INFO_DM0   : bitstring.
 const INFO_RK1   : bitstring.
+const INFO_RK2   : bitstring.
 const INFO_DM1   : bitstring.
 
-(* Events for injective authentication, key confirmation, FS, and PCS *)
 event AliceInit(dev_id, dev_id, pk_kem, pk_kem, key).
 event BobAcceptInit(dev_id, dev_id, pk_kem, pk_kem, key).
 event BobConfirm(dev_id, dev_id, key).
@@ -62,19 +68,20 @@ event AliceSendDM0(dev_id, dev_id, bitstring).
 event BobRecvDM0(dev_id, dev_id, bitstring).
 event AliceSendDM1(dev_id, dev_id, bitstring).
 event BobRecvDM1(dev_id, dev_id, bitstring).
-event CompromiseEpoch0(key).
 
 free dm0_secret : bitstring [private].
 free dm1_secret : bitstring [private].
 
-(* Queries:
- * 1. Secrecy of initial DM0 and post-PCS DM1
- * 2. Injective responder agreement on initiator + prekeys + root key (P1/P3)
- * 3. Mutual key confirmation after responder reply
- * 4. Ordinary DM authentication (symmetric-only, P6)
- *)
+(* 1. Reachability sanity checks: MUST evaluate to FALSE (reachable) *)
+query a:dev_id, b:dev_id, m:bitstring; event(BobRecvDM0(a, b, m)).
+query a:dev_id, b:dev_id, rk:key; event(AliceConfirmed(a, b, rk)).
+query a:dev_id, b:dev_id, m:bitstring; event(BobRecvDM1(a, b, m)).
+
+(* 2. Confidentiality: MUST evaluate to TRUE *)
 query attacker(dm0_secret).
 query attacker(dm1_secret).
+
+(* 3. Injective Authentication & Key Confirmation: MUST evaluate to TRUE *)
 query a:dev_id, b:dev_id, spk:pk_kem, opk:pk_kem, rk:key;
   inj-event(BobAcceptInit(a, b, spk, opk, rk)) ==> inj-event(AliceInit(a, b, spk, opk, rk)).
 query a:dev_id, b:dev_id, rk:key;
@@ -82,7 +89,6 @@ query a:dev_id, b:dev_id, rk:key;
 query a:dev_id, b:dev_id, m:bitstring;
   inj-event(BobRecvDM1(a, b, m)) ==> inj-event(AliceSendDM1(a, b, m)).
 
-(* Initiator (Alice) *)
 let Alice(idA:dev_id, skA:sk_dsa, idB:dev_id, pkB:pk_dsa) =
   in(c, (spkB:pk_kem, opkB:pk_kem, sigBundle:bitstring));
   if dsa_verify((idB, spkB, opkB), CTX_PREKEY, sigBundle, pkB) = true then
@@ -100,25 +106,23 @@ let Alice(idA:dev_id, skA:sk_dsa, idB:dev_id, pkB:pk_dsa) =
   let mk0 = kdf_chain(rk0, INFO_DM0) in
   event AliceInit(idA, idB, spkB, opkB, rk0);
   event AliceSendDM0(idA, idB, dm0_secret);
-  let ct_dm0 = aead_enc(mk0, (idA, idB, INFO_DM0), dm0_secret) in
+  let ct_dm0 = aead_enc(mk0, (idA, idB, INFO_DM0, transcript), dm0_secret) in
   out(c, (idA, ct1, ct2, pk_of_kem(ekA), sigInit, ct_dm0));
 
-  (* Receive responder reply with fresh KEM epoch & key confirmation MAC *)
   in(c, (ct_pcs:kem_ct, pkB_next:pk_kem, kc_mac:tag));
   if kc_mac = hmac(kcKey, (transcript, ct_pcs, pkB_next)) then
   event AliceConfirmed(idA, idB, rk0);
   let ss_pcs = kem_decap(ct_pcs, ekA) in
-  let rk1 = hkdf((rk0, ss_pcs), (INFO_RK1, pkB_next)) in
-  (* Send post-PCS ordinary DM1 authenticated purely via symmetric AEAD *)
+  let rk1 = hkdf((rk0, ss_pcs), (INFO_RK1, ct_pcs, pkB_next)) in
   new r3:bitstring;
+  new ekA_next:sk_kem;
   let ct3 = kem_encap_ct(pkB_next, r3) in
   let ss3 = kem_encap_ss(pkB_next, r3) in
-  let rk2 = hkdf((rk1, ss3), INFO_DM1) in
+  let rk2 = hkdf((rk1, ss3), (INFO_RK2, ct3, pk_of_kem(ekA_next))) in
   let mk1 = kdf_chain(rk2, INFO_DM1) in
   event AliceSendDM1(idA, idB, dm1_secret);
-  out(c, (ct3, aead_enc(mk1, (idA, idB, ct3), dm1_secret))).
+  out(c, (ct3, pk_of_kem(ekA_next), aead_enc(mk1, (idA, idB, ct3, pk_of_kem(ekA_next)), dm1_secret))).
 
-(* Responder (Bob) with single-use transactional OPK *)
 let Bob(idB:dev_id, skB:sk_dsa, idA:dev_id, pkA:pk_dsa) =
   new spkB_sk:sk_kem;
   new opkB_sk:sk_kem;
@@ -132,30 +136,28 @@ let Bob(idB:dev_id, skB:sk_dsa, idA:dev_id, pkA:pk_dsa) =
   if dsa_verify(transcript, CTX_INIT, sigInit, pkA) = true then
   let ss1 = kem_decap(ct1, spkB_sk) in
   let ss2 = kem_decap(ct2, opkB_sk) in
-  (* OPK opkB_sk is consumed transactionally here and erased *)
   let rk0 = hkdf((ss1, ss2), (INFO_RK0, transcript)) in
   let kcKey = kdf_chain(rk0, INFO_KC) in
   let mk0 = kdf_chain(rk0, INFO_DM0) in
-  let pt0 = aead_dec(mk0, (idA, idB, INFO_DM0), ct_dm0) in
+  let pt0 = aead_dec(mk0, (idA, idB, INFO_DM0, transcript), ct_dm0) in
   event BobAcceptInit(idA, idB, spkB, opkB, rk0);
   event BobRecvDM0(idA, idB, pt0);
 
-  (* Responder advances fresh ML-KEM-768 PCS epoch and sends symmetric key confirmation *)
   new r_pcs:bitstring;
   new skB_next:sk_kem;
   let ct_pcs = kem_encap_ct(ekA_pk, r_pcs) in
   let ss_pcs = kem_encap_ss(ekA_pk, r_pcs) in
   let pkB_next = pk_of_kem(skB_next) in
   let kc_mac = hmac(kcKey, (transcript, ct_pcs, pkB_next)) in
-  let rk1 = hkdf((rk0, ss_pcs), (INFO_RK1, pkB_next)) in
+  let rk1 = hkdf((rk0, ss_pcs), (INFO_RK1, ct_pcs, pkB_next)) in
   event BobConfirm(idA, idB, rk0);
   out(c, (ct_pcs, pkB_next, kc_mac));
 
-  in(c, (ct3:kem_ct, ct_dm1:bitstring));
+  in(c, (ct3:kem_ct, ekA_next_pk:pk_kem, ct_dm1:bitstring));
   let ss3 = kem_decap(ct3, skB_next) in
-  let rk2 = hkdf((rk1, ss3), INFO_DM1) in
+  let rk2 = hkdf((rk1, ss3), (INFO_RK2, ct3, ekA_next_pk)) in
   let mk1 = kdf_chain(rk2, INFO_DM1) in
-  let pt1 = aead_dec(mk1, (idA, idB, ct3), ct_dm1) in
+  let pt1 = aead_dec(mk1, (idA, idB, ct3, ekA_next_pk), ct_dm1) in
   event BobRecvDM1(idA, idB, pt1).
 
 process

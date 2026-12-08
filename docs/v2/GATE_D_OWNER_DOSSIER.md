@@ -1,9 +1,10 @@
-# Gate D Owner Decision Dossier & Formal Candidate Specifications (V2.1 P03)
+# Gate D Owner Decision Dossier & Formal Candidate Specifications (V2.1 P03 → V3 D2b)
 
-**Gate D Status: CLOSED (P05 implementation remains BLOCKED pending owner protocol-scope selection and independent cryptographic review).**  
+**Owner Direction Decision (V3):** **Option D2b SELECTED** for formal specification, automated symbolic verification, native implementation, and E2E testing under explicit development-candidate isolation.  
+**Production Activation Gate:** **STILL GATED** — independent external cryptographic/systems review and explicit production release authorization remain mandatory before production activation.  
 **Related issues:** `#73` (`V2-05`), `#45` (`COR-12` FS), `#46` (`COR-13` PCS).
 
-This dossier extends [DIRECT_GATE.md](DIRECT_GATE.md) with exact candidate protocol specifications for **Option D2b** (leading engineering candidate under Owner C13 scope) and **Option D2a** (offline handshake-deniable KEM-only candidate), a complete 15-dimension security & failure analysis, checked-in ProVerif & Tamarin symbolic models, and reproducible primitive cost measurements. **No direct-message sending has been enabled.**
+This dossier records the comparative P1–P8 analysis between **Option D2b** (owner-selected) and **Option D2a** (retained as historical research reference). The authoritative wire-exact specification for D2b is now maintained in [../v3/D2B_PROTOCOL_SPEC.md](../v3/D2B_PROTOCOL_SPEC.md).
 
 ---
 
