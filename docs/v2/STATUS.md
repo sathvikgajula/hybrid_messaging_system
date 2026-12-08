@@ -62,7 +62,7 @@ Direct-session feasibility integrated in [PR 88](https://github.com/sathvikgajul
 
 ## Media research evidence
 
-[V2-12 gate notes](MEDIA_GATE.md). Integrated in [PR 96](https://github.com/sathvikgajula/hybrid_messaging_system/pull/96), main `bb38885e8b62202b7051b848663be0e19ff4d0f5` ([candidate CI](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/47908088916); macOS job cancelled after other profiles passed). Research harness for RFC 9605 `AES_256_GCM_SHA512_128`. cisco/sframe remains the preferred pin candidate. Keep [V2-12](https://github.com/sathvikgajula/hybrid_messaging_system/issues/80) and [COR-47](https://github.com/sathvikgajula/hybrid_messaging_system/issues/47) open.
+[V2-12 gate notes](MEDIA_GATE.md). Integrated in [PR 96](https://github.com/sathvikgajula/hybrid_messaging_system/pull/96), main `bb38885e8b62202b7051b848663be0e19ff4d0f5`. Isolated research harness (`SEALED_RESEARCH_MEDIA=OFF` by default) hardened against replay-window integer overflow, O(advance) counter-jump DoS, unbounded SFU queues, and uncleansed derived keys; cross-checked against independent Python RFC 9605 Section 4.4.2 `AES_256_GCM_SHA512_128` derivation/framing (`research-media-sframe` CTest). `cisco/sframe` remains the preferred pin candidate; PQ call key management stays blocked on Gates D/G. Keep [V2-12](https://github.com/sathvikgajula/hybrid_messaging_system/issues/80) and [COR-47](https://github.com/sathvikgajula/hybrid_messaging_system/issues/47) open.
 
 ## Controlled network evidence
 

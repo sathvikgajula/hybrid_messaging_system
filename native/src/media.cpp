@@ -1,12 +1,14 @@
 #include "sealed/media.hpp"
 
 #include <openssl/core_names.h>
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/kdf.h>
 #include <openssl/params.h>
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <memory>
 
 namespace sealed::media {
@@ -108,11 +110,22 @@ Bytes ctr_nonce_bytes(Counter ctr) {
 
 }  // namespace
 
+Derived::~Derived() {
+  if (!key.empty()) OPENSSL_cleanse(key.data(), key.size());
+  if (!salt.empty()) OPENSSL_cleanse(salt.data(), salt.size());
+}
+
 Derived derive_key_salt(KeyId kid, View base_key) {
   need(base_key.size() == aead_nk, "base_key length");
-  // HKDF-Extract("", base_key): empty salt => HashLen zeros (RFC 5869).
+  // HKDF-Extract("", base_key): empty salt => HashLen zeros (RFC 5869 / RFC 9605).
   Bytes zero_salt(hash_nh, 0);
   auto sframe_secret = hkdf_sha512_extract(zero_salt, base_key);
+  struct Cleanse {
+    Bytes& b;
+    ~Cleanse() {
+      if (!b.empty()) OPENSSL_cleanse(b.data(), b.size());
+    }
+  } cleanse_secret{sframe_secret};
 
   const auto kid_be = be8(kid);
   const auto suite = be2(cipher_suite_aes_256_gcm_sha512);
@@ -208,16 +221,25 @@ Context::Context(std::uint16_t cipher_suite) : suite_(cipher_suite) {
   need(suite_ == cipher_suite_aes_256_gcm_sha512, "unsupported suite");
 }
 
-void Context::set_replay_window(std::uint64_t window) noexcept { replay_window_ = window; }
+void Context::set_replay_window(std::uint64_t window) {
+  need(window <= max_replay_window, "replay window exceeds bound");
+  replay_window_ = window;
+}
 
-void Context::add_send_key(KeyId kid, View base_key) {
+void Context::set_max_frames_per_key(std::uint64_t limit) {
+  need(limit > 0 && limit <= default_max_frames_per_key, "max frames per key out of bounds");
+  max_frames_per_key_ = limit;
+}
+
+void Context::add_send_key(KeyId kid, View base_key, Counter initial_ctr) {
   need(keys_.find(kid) == keys_.end(), "kid exists");
   KeySlot slot;
   slot.role = KeyRole::send;
   need(base_key.size() == 32, "base");
   std::copy(base_key.begin(), base_key.end(), slot.base.writable().begin());
   slot.derived = derive_key_salt(kid, base_key);
-  slot.next_ctr = 0;
+  slot.next_ctr = initial_ctr;
+  slot.sent_frames = 0;
   keys_.emplace(kid, std::move(slot));
 }
 
@@ -242,10 +264,13 @@ Bytes Context::encrypt(KeyId kid, View metadata, View plaintext) {
   auto it = keys_.find(kid);
   need(it != keys_.end() && it->second.role == KeyRole::send, "send key");
   auto& slot = it->second;
+  need(slot.sent_frames < max_frames_per_key_, "per-key AEAD frame limit exhausted; rekey required");
   const Counter ctr = slot.next_ctr;
-  need(ctr < UINT64_MAX, "ctr overflow");
-  // Persist-before-use: advance CTR before AEAD so crash cannot reuse nonce.
+  need(ctr < std::numeric_limits<Counter>::max(), "ctr overflow");
+  // Advance in-memory monotonic counter before sealing (ephemeral per-call/per-epoch keys only;
+  // callers must never persist & reuse a base key across restarts).
   slot.next_ctr = ctr + 1;
+  slot.sent_frames += 1;
 
   auto header = encode_header(kid, ctr);
   Bytes aad = header;
@@ -271,15 +296,14 @@ std::optional<Bytes> Context::decrypt(View metadata, View sframe_ciphertext) {
   }
   auto& slot = it->second;
 
-  if (replay_window_ > 0 && slot.recv_initialized) {
-    if (parsed.ctr + replay_window_ < slot.highest_recv) {
+  // Overflow-safe pre-check against replay window (never mutates state before AEAD verification).
+  if (replay_window_ > 0 && slot.recv_initialized && parsed.ctr <= slot.highest_recv) {
+    const std::uint64_t delta = slot.highest_recv - parsed.ctr;
+    if (delta >= replay_window_) {
       return std::nullopt;
     }
-    if (parsed.ctr <= slot.highest_recv) {
-      const auto delta = slot.highest_recv - parsed.ctr;
-      if (delta < slot.replay.size() && slot.replay[static_cast<std::size_t>(delta)]) {
-        return std::nullopt;
-      }
+    if (delta < slot.replay.size() && slot.replay[static_cast<std::size_t>(delta)]) {
+      return std::nullopt;
     }
   }
 
@@ -301,18 +325,26 @@ std::optional<Bytes> Context::decrypt(View metadata, View sframe_ciphertext) {
         slot.replay.push_front(true);
         slot.recv_initialized = true;
       } else if (parsed.ctr > slot.highest_recv) {
-        const auto advance = parsed.ctr - slot.highest_recv;
-        for (std::uint64_t i = 0; i < advance; ++i) {
-          slot.replay.push_front(false);
-        }
-        while (slot.replay.size() > replay_window_) {
-          slot.replay.pop_back();
+        const std::uint64_t advance = parsed.ctr - slot.highest_recv;
+        if (advance >= replay_window_) {
+          // O(1) window reset when counter jumps past the entire replay window (prevents O(advance) DoS).
+          slot.replay.assign(1, true);
+        } else {
+          for (std::uint64_t i = 0; i < advance; ++i) {
+            slot.replay.push_front(false);
+          }
+          while (slot.replay.size() > replay_window_) {
+            slot.replay.pop_back();
+          }
+          slot.replay.front() = true;
         }
         slot.highest_recv = parsed.ctr;
-        slot.replay.front() = true;
       } else {
-        const auto delta = slot.highest_recv - parsed.ctr;
-        if (delta < slot.replay.size()) {
+        const std::uint64_t delta = slot.highest_recv - parsed.ctr;
+        if (delta < replay_window_) {
+          if (slot.replay.size() <= delta) {
+            slot.replay.resize(static_cast<std::size_t>(delta) + 1, false);
+          }
           slot.replay[static_cast<std::size_t>(delta)] = true;
         }
       }
@@ -330,14 +362,27 @@ Secret Context::ratchet_base_key(View base_key) {
   const char label[] = "SFrame 1.0 Ratchet";
   auto expanded = hkdf_sha512_expand(
       extracted, View{reinterpret_cast<const Byte*>(label), sizeof(label) - 1}, hash_nh);
+  OPENSSL_cleanse(extracted.data(), extracted.size());
   Secret out(32);
   std::copy_n(expanded.begin(), 32, out.writable().begin());
+  OPENSSL_cleanse(expanded.data(), expanded.size());
   return out;
 }
 
-void SyntheticSfu::forward(View opaque_frame) {
+SyntheticSfu::SyntheticSfu(std::size_t max_frames, std::size_t max_bytes)
+    : max_frames_(max_frames), max_bytes_(max_bytes) {
+  need(max_frames_ > 0 && max_bytes_ > 0, "SFU bounds must be positive");
+}
+
+bool SyntheticSfu::forward(View opaque_frame) {
   need(!opaque_frame.empty() && opaque_frame.size() <= max_frame_plain + 256, "forward size");
+  if (q_.size() >= max_frames_ || queued_bytes_ + opaque_frame.size() > max_bytes_) {
+    ++dropped_frames_;
+    return false;
+  }
   q_.emplace_back(opaque_frame.begin(), opaque_frame.end());
+  queued_bytes_ += opaque_frame.size();
+  return true;
 }
 
 std::optional<Bytes> SyntheticSfu::take() {
@@ -346,9 +391,12 @@ std::optional<Bytes> SyntheticSfu::take() {
   }
   auto out = std::move(q_.front());
   q_.pop_front();
+  queued_bytes_ -= out.size();
   return out;
 }
 
 std::size_t SyntheticSfu::queued() const noexcept { return q_.size(); }
+std::size_t SyntheticSfu::queued_bytes() const noexcept { return queued_bytes_; }
+std::uint64_t SyntheticSfu::dropped_frames() const noexcept { return dropped_frames_; }
 
 }  // namespace sealed::media
