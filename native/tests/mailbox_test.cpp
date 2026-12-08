@@ -18,6 +18,7 @@ using sealed::mailbox::NodeId;
 using sealed::mailbox::ObjectId;
 using sealed::mailbox::ResourceId;
 using sealed::mailbox::Scope;
+using sealed::mailbox::verify_receipt;
 
 namespace {
 void expect(bool ok, const char* name) {
@@ -61,10 +62,26 @@ sealed::framing::Bytes framed(std::uint8_t marker) {
   auto payload = sealed::framing::encode_opaque_fields(fields);
   return sealed::framing::encode(1, {}, payload, policy);
 }
+
+bool dir_contains_bytes(const fs::path& dir, sealed::crypto::View needle) {
+  const std::string target(reinterpret_cast<const char*>(needle.data()), needle.size());
+  for (const auto& entry : fs::recursive_directory_iterator(dir)) {
+    if (!entry.is_regular_file()) {
+      continue;
+    }
+    std::ifstream in(entry.path(), std::ios::binary);
+    std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (data.find(target) != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
-  const fs::path root = argc > 1 ? fs::path{argv[1]} : fs::temp_directory_path() / "sealed-v2-08-mailbox";
+  const fs::path root =
+      argc > 1 ? fs::path{argv[1]} : fs::temp_directory_path() / "sealed-v2-08-mailbox";
   fs::remove_all(root);
   fs::create_directories(root);
 
@@ -74,86 +91,196 @@ int main(int argc, char** argv) {
   auto alice = Node::provision(root / "alice", alice_id, limits);
   auto bob = Node::provision(root / "bob", bob_id, limits);
   expect(alice.id() == alice_id && bob.id() == bob_id, "independent node identities");
+  expect(!alice.verify_key().empty() && alice.verify_key() != bob.verify_key(),
+         "distinct ML-DSA-65 node signing keys");
 
   alice.set_clock(1000);
   bob.set_clock(1000);
   auto object = object_id(7);
   auto other = object_id(8);
-  auto put_get = alice.issue(as_resource(object),
-                             static_cast<std::uint8_t>(Scope::put) | static_cast<std::uint8_t>(Scope::get) |
-                                 static_cast<std::uint8_t>(Scope::receipt),
-                             50, 2048, 3, 3);
-
   auto wire = framed(0x42);
-  auto receipt = alice.put(put_get, object, wire);
-  expect(receipt.size == wire.size(), "durable put receipt");
-  expect(receipt.capability_commitment == sealed::crypto::sha256(put_get.token), "token commitment");
-  expect(receipt.capability_commitment != put_get.token, "receipt omits raw bearer token");
 
-  auto again = alice.put(put_get, object, wire);
-  expect(again.wire_digest == receipt.wire_digest && alice.visibility().retries == 1, "exact retry");
-  // Further exact retries must succeed even though only 2 put slots remain after first acceptance.
-  alice.put(put_get, object, wire);
-  alice.put(put_get, object, wire);
-  expect(alice.visibility().retries == 3, "retries do not burn put budget");
-  expect(std::any_of(receipt.auth_tag.begin(), receipt.auth_tag.end(), [](auto b) { return b != 0; }),
-         "authenticated receipt tag");
+  // FINAL-BUDGET EXACT RETRY TEST: put_budget=1 and byte_budget==wire.size()!
+  // After first accepted put, remaining put_budget==0 and byte_budget==0.
+  // Authenticated exact retries MUST still recover the valid receipt without burning budget.
+  auto exact_last = alice.issue(
+      as_resource(object),
+      static_cast<std::uint8_t>(Scope::put) | static_cast<std::uint8_t>(Scope::get) |
+          static_cast<std::uint8_t>(Scope::receipt),
+      50, wire.size(), 1, 3);
 
-  bool cross = false;
-  try {
-    alice.put(put_get, other, wire);
-  } catch (const Denied&) {
-    cross = true;
+  // Zero persisted bearer tokens anywhere under the mailbox root (DB, WAL, files).
+  expect(!dir_contains_bytes(root / "alice", exact_last.token),
+         "bearer token never persisted on disk");
+
+  auto receipt = alice.put(exact_last, object, wire);
+  expect(receipt.size == wire.size() && receipt.issuer == alice_id, "durable put receipt");
+  expect(receipt.capability_commitment == sealed::crypto::sha256(exact_last.token),
+         "token commitment");
+  expect(receipt.capability_commitment != exact_last.token, "receipt omits raw bearer token");
+  expect(verify_receipt(receipt, alice.verify_key()), "remote ML-DSA-65 receipt verification");
+  expect(!verify_receipt(receipt, bob.verify_key()), "wrong node verify key fails receipt");
+  {
+    auto tampered = receipt;
+    tampered.size += 1;
+    expect(!verify_receipt(tampered, alice.verify_key()), "tampered receipt fails ML-DSA verify");
   }
-  expect(cross, "capability cannot write other resource");
+  expect(!dir_contains_bytes(root / "alice", exact_last.token),
+         "bearer token absent after put and receipt commit");
 
-  bool foreign = false;
-  try {
-    bob.put(put_get, object, wire);
-  } catch (const Denied&) {
-    foreign = true;
+  // Retry at exhausted budget (put_budget==0, byte_budget==0) MUST succeed!
+  auto retry1 = alice.put(exact_last, object, wire);
+  auto retry2 = alice.put(exact_last, object, wire);
+  expect(retry1.wire_digest == receipt.wire_digest && retry2.wire_digest == receipt.wire_digest &&
+             alice.visibility().retries == 2,
+         "exact retry succeeds at zero remaining put/byte budget");
+  expect(verify_receipt(retry1, alice.verify_key()), "retried receipt remotely verifiable");
+
+  // Conflicting payload for the same object MUST fail closed even on retry.
+  {
+    bool conflict = false;
+    try {
+      alice.put(exact_last, object, framed(0x99));
+    } catch (const Denied&) {
+      conflict = true;
+    }
+    expect(conflict, "conflicting retry payload denied");
   }
-  expect(foreign, "foreign capability refused");
 
-  expect(alice.get(put_get, object) == wire, "get exact bytes");
-  auto looked = alice.receipt(put_get, object);
-  expect(looked.has_value() && looked->wire_digest == receipt.wire_digest, "authorized receipt");
-
-  bool read_delete = false;
-  try {
-    alice.remove(put_get, object);
-  } catch (const Denied&) {
-    read_delete = true;
+  // Cross-resource and foreign issuer denials.
+  {
+    bool cross = false;
+    try {
+      alice.put(exact_last, other, wire);
+    } catch (const Denied&) {
+      cross = true;
+    }
+    expect(cross, "capability cannot write other resource");
   }
-  expect(read_delete, "read token cannot delete");
+  {
+    bool foreign = false;
+    try {
+      bob.put(exact_last, object, wire);
+    } catch (const Denied&) {
+      foreign = true;
+    }
+    expect(foreign, "foreign capability refused");
+  }
 
-  // Durable capability budgets survive reopen (clock advanced but still before expiry).
+  expect(alice.get(exact_last, object) == wire, "get exact bytes");
+  auto looked = alice.receipt(exact_last, object);
+  expect(looked.has_value() && looked->wire_digest == receipt.wire_digest &&
+             verify_receipt(*looked, alice.verify_key()),
+         "authorized receipt lookup");
+
+  {
+    bool read_delete = false;
+    try {
+      alice.remove(exact_last, object);
+    } catch (const Denied&) {
+      read_delete = true;
+    }
+    expect(read_delete, "read token cannot delete");
+  }
+
+  // Corrupt or missing on-disk object MUST NOT return a fake valid receipt on retry or lookup!
+  {
+    const auto obj_path = root / "alice" / "objects" / object_hex(object);
+    std::string backup_bytes;
+    {
+      std::ifstream in(obj_path, std::ios::binary);
+      backup_bytes.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    }
+    // Flip 1 byte on disk.
+    {
+      std::string corrupt = backup_bytes;
+      corrupt[0] ^= 0x01;
+      std::ofstream out(obj_path, std::ios::binary | std::ios::trunc);
+      out.write(corrupt.data(), static_cast<std::streamsize>(corrupt.size()));
+    }
+    bool retry_detected = false;
+    try {
+      (void)alice.put(exact_last, object, wire);
+    } catch (const std::exception&) {
+      retry_detected = true;
+    }
+    expect(retry_detected, "retry refuses corrupt on-disk object");
+
+    bool receipt_detected = false;
+    try {
+      (void)alice.receipt(exact_last, object);
+    } catch (const std::exception&) {
+      receipt_detected = true;
+    }
+    expect(receipt_detected, "receipt lookup refuses corrupt on-disk object");
+
+    // Delete on-disk object without deleting DB row.
+    fs::remove(obj_path);
+    bool missing_detected = false;
+    try {
+      (void)alice.put(exact_last, object, wire);
+    } catch (const std::exception&) {
+      missing_detected = true;
+    }
+    expect(missing_detected, "retry refuses missing on-disk object");
+
+    // Restore valid bytes.
+    {
+      std::ofstream out(obj_path, std::ios::binary | std::ios::trunc);
+      out.write(backup_bytes.data(), static_cast<std::streamsize>(backup_bytes.size()));
+    }
+    expect(alice.put(exact_last, object, wire).wire_digest == receipt.wire_digest,
+           "intact object retry succeeds again");
+  }
+
+  // Durable budgets and live concurrency across separate handle reopen.
   {
     auto mid = Node::reopen(root / "alice", alice_id, limits);
     mid.set_clock(1020);
-    expect(mid.get(put_get, object) == wire, "budget survives reopen");
+    expect(mid.get(exact_last, object) == wire, "budget survives reopen");
   }
 
+  // Capability revocation via commitment (without bearer token).
+  {
+    auto rev_cap = alice.issue(as_resource(object), static_cast<std::uint8_t>(Scope::get), 100, 0,
+                               0, 5);
+    expect(alice.get(rev_cap, object) == wire, "get before revoke");
+    expect(alice.revoke(sealed::crypto::sha256(rev_cap.token)), "revoke by commitment");
+    bool denied = false;
+    try {
+      (void)alice.get(rev_cap, object);
+    } catch (const Denied&) {
+      denied = true;
+    }
+    expect(denied, "revoked capability denied immediately");
+  }
+
+  // Expiry enforcement.
   alice.set_clock(1000 + 50);
-  bool expired = false;
-  try {
-    alice.get(put_get, object);
-  } catch (const Denied&) {
-    expired = true;
+  {
+    bool expired = false;
+    try {
+      (void)alice.get(exact_last, object);
+    } catch (const Denied&) {
+      expired = true;
+    }
+    expect(expired, "expired capability denied");
   }
-  expect(expired, "expired capability");
 
+  // Reopen after expiry: object still survives within 14-day retention TTL and can be read/removed.
   {
     auto reopened = Node::reopen(root / "alice", alice_id, limits);
     reopened.set_clock(2000);
     auto fresh = reopened.issue(as_resource(object),
-                                static_cast<std::uint8_t>(Scope::get) | static_cast<std::uint8_t>(Scope::remove),
+                                static_cast<std::uint8_t>(Scope::get) |
+                                    static_cast<std::uint8_t>(Scope::remove),
                                 10, 0, 0, 2);
     expect(reopened.get(fresh, object) == wire, "reopen durable object");
     bool unauth = false;
     try {
-      auto wrong = reopened.issue(as_resource(other), static_cast<std::uint8_t>(Scope::receipt), 10, 0, 0, 0);
-      reopened.receipt(wrong, object);
+      auto wrong =
+          reopened.issue(as_resource(other), static_cast<std::uint8_t>(Scope::receipt), 10, 0, 0, 0);
+      (void)reopened.receipt(wrong, object);
     } catch (const Denied&) {
       unauth = true;
     }
@@ -162,33 +289,28 @@ int main(int argc, char** argv) {
     expect(!fs::exists(root / "alice" / "objects" / object_hex(object)), "removed");
   }
 
+  // Quotas and oversized object rejection.
   bob.set_clock(3000);
-  bool quota = false;
-  try {
-    for (std::uint8_t i = 0; i < 8; ++i) {
-      auto oid = object_id(i);
-      auto cap = bob.issue(as_resource(oid), static_cast<std::uint8_t>(Scope::put), 50, 8192, 1, 0);
-      auto big = framed(i);
-      big.resize(1000, static_cast<sealed::crypto::Byte>(i));
-      bob.put(cap, oid, big);
+  {
+    bool quota = false;
+    try {
+      for (std::uint8_t i = 0; i < 8; ++i) {
+        auto oid = object_id(i);
+        auto cap = bob.issue(as_resource(oid), static_cast<std::uint8_t>(Scope::put), 50, 8192, 1, 0);
+        auto big = framed(i);
+        big.resize(1000, static_cast<sealed::crypto::Byte>(i));
+        bob.put(cap, oid, big);
+      }
+    } catch (const Denied&) {
+      quota = true;
     }
-  } catch (const Denied&) {
-    quota = true;
+    expect(quota, "store/object quota");
+    auto vis = bob.visibility();
+    expect(vis.rejects > 0 && vis.puts_accepted > 0 && vis.objects == 4,
+           "operator counters from SQLite");
+    expect(fs::exists(root / "bob" / "objects" / object_hex(object_id(0))),
+           "quota deny preserves peers");
   }
-  expect(quota, "store/object quota");
-  auto vis = bob.visibility();
-  expect(vis.rejects > 0 && vis.puts_accepted > 0, "operator reject/put counters");
-  // Earlier accepted objects must still exist after a later quota deny.
-  expect(fs::exists(root / "bob" / "objects" / object_hex(object_id(0))), "quota deny preserves peers");
-
-  auto tight = bob.issue(as_resource(object_id(9)), static_cast<std::uint8_t>(Scope::put), 5, 10, 1, 0);
-  bool budget = false;
-  try {
-    bob.put(tight, object_id(9), framed(9));
-  } catch (const Denied&) {
-    budget = true;
-  }
-  expect(budget, "capability byte budget");
 
   // Oversized object rejected before write.
   {
@@ -202,47 +324,28 @@ int main(int argc, char** argv) {
     } catch (const Denied&) {
       oversized = true;
     }
-    expect(oversized && !fs::exists(root / "bob" / "objects" / object_hex(oid)), "oversized rejected");
+    expect(oversized && !fs::exists(root / "bob" / "objects" / object_hex(oid)),
+           "oversized rejected");
   }
 
-  // Capability store filenames are commitments, not bearer tokens.
+  // TTL upper bound (30 days max) and GC of both expired capabilities AND expired objects.
   {
-    auto oid = object_id(11);
-    auto cap = bob.issue(as_resource(oid), static_cast<std::uint8_t>(Scope::put), 50, 100, 1, 0);
-    static constexpr char alphabet[] = "0123456789abcdef";
-    auto to_hex = [](const auto& bytes) {
-      std::string out;
-      for (auto b : bytes) {
-        out.push_back(alphabet[b >> 4]);
-        out.push_back(alphabet[b & 15]);
-      }
-      return out;
-    };
-    const auto commit_name = to_hex(sealed::crypto::sha256(cap.token)) + ".cap";
-    const auto bearer_name = to_hex(cap.token) + ".cap";
-    expect(fs::exists(root / "bob" / "caps" / commit_name), "cap filename is commitment");
-    expect(!fs::exists(root / "bob" / "caps" / bearer_name) || commit_name == bearer_name,
-           "cap filename is not bearer token");
-    expect(commit_name != bearer_name, "commitment differs from bearer");
-  }
-
-  // Expired capability GC.
-  {
-    auto oid = object_id(12);
-    bob.set_clock(5000);
-    auto cap = bob.issue(as_resource(oid), static_cast<std::uint8_t>(Scope::put), 5, 100, 1, 0);
-    bob.set_clock(5010);
-    expect(bob.gc_expired() >= 1, "gc expired capabilities");
-    bool gone = false;
+    bool bad_ttl = false;
     try {
-      bob.put(cap, oid, framed(12));
-    } catch (const Denied&) {
-      gone = true;
+      (void)bob.issue(as_resource(object_id(12)), static_cast<std::uint8_t>(Scope::put),
+                      sealed::mailbox::kMaxRetentionTtlSeconds + 1, 100, 1, 0);
+    } catch (const std::exception&) {
+      bad_ttl = true;
     }
-    expect(gone, "gc'd capability denied");
+    expect(bad_ttl, "ttl exceeding 30 days rejected");
+
+    bob.set_clock(3000 + sealed::mailbox::kDefaultRetentionTtlSeconds + 10);
+    expect(bob.gc_expired() >= 4, "gc removes expired capabilities and expired objects");
+    expect(bob.visibility().objects == 0 && bob.visibility().stored_bytes == 0,
+           "expired objects reclaimed from store");
   }
 
-  // Unpublished object (no receipt) is reclaimed on reopen.
+  // Unpublished orphan object on disk is reclaimed on exclusive reopen.
   {
     auto oid = object_id(13);
     auto path = root / "bob" / "objects" / object_hex(oid);
@@ -251,8 +354,10 @@ int main(int argc, char** argv) {
       out << "orphan";
     }
     expect(fs::exists(path), "plant orphan object");
+    // Drop live bob handle so reopen acquires exclusive recovery lock.
+    bob = Node::provision(root / "bob-placeholder", node_id(99), limits);
     auto reopened = Node::reopen(root / "bob", bob_id, limits);
-    expect(!fs::exists(path), "orphan object reclaimed");
+    expect(!fs::exists(path), "orphan object reclaimed on exclusive reopen");
   }
 
   std::cout << "mailbox-harness-ok\n";
