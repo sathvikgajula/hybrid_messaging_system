@@ -38,7 +38,7 @@ Identity feasibility integrated in [PR 87](https://github.com/sathvikgajula/hybr
 
 Direct-session feasibility integrated in [PR 88](https://github.com/sathvikgajula/hybrid_messaging_system/pull/88), main `13f4eabb3f9aa7d72a78a5d7341a832aa50cc875` ([candidate](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/47795386075), [main](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/47795793310)).
 
-**Gate G remains open.** [Exact draft-suite OpenMLS evidence](GROUP_GATE.md). Synthetic two-device tests pass for Welcome, application delivery, tampering, replay, removal, new-epoch exclusion and rejection of cross-fork application data. Identifying divergent epochs is not repair. No operational group connector or new Sealed membership credential.
+**Gate G remains open.** [Exact draft-suite OpenMLS evidence and durable experimental adapter](GROUP_GATE.md). Opt-in `SEALED_RESEARCH_MLS=ON` (`research-mls-exact-suite`, `research-mls-fork`, `research-mls-durable-adapter`) now verifies AES-256-GCM encrypted durable `0x0021` group state across real OS process restarts, Sealed `SLCR1`+`SLML1` credential/role/revocation enforcement, 3-epoch offline catch-up, removal/PCS exclusion, divergent-epoch refusal & authorized recovery, and non-circular `ML-KEM-768` + `sealed-streaming-files` 3-of-5 RS bulk Welcome/Commit transport. Isolated from product builds; second-implementation interop, authenticated delivery ordering, independent review, draft finalization, and license audit remain open. Keep [V2-06](https://github.com/sathvikgajula/hybrid_messaging_system/issues/74) and [COR-43](https://github.com/sathvikgajula/hybrid_messaging_system/issues/43) open.
 
 ## Pure-PQ transport evidence
 
