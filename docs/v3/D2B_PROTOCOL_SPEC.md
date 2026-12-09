@@ -154,12 +154,12 @@ ct[..]            = AES-256-GCM(mk, nonce, aad_dm, plaintext)
   1. Generate fresh `(my_next_sk, my_next_pk) = ML-KEM-768.KeyGen()`.
   2. `(ct_pcs, ss_pcs) = ML-KEM-768.Encap(peer_kem_pk)`.
   3. Advance `epoch = current_epoch + 1`, set `prev_chain_len = previous_send_count`, reset `send_msg_index = 0`.
-  4. `rk_new = HKDF-SHA-384(ikm = rk_old || ss_pcs, salt = session_id, info = "sealed.v3.d2b.rk.step.v1" || u64_be(epoch) || sender_dir || ct_pcs || my_next_pk, len = 48)`.
+  4. `rk_new = HKDF-SHA-384(ikm = rk_old || ss_pcs, salt = session_id, info = "sealed.v3.d2b.rk.step.v1" || u64_be(epoch) || sender_dir || SHA-384(ct_pcs || my_next_pk), len = 48)`.
   5. `send_ck = HKDF-SHA-384(ikm = rk_new, salt = session_id, info = "sealed.v3.d2b.ck.step.v1" || u64_be(epoch) || sender_dir, len = 48)`.
   6. If responder is sending its very first reply (`epoch == 1`, `sender_dir == 0x01`, `!kc_sent`): set `FLAG_KEY_CONFIRM` and compute `kc_mac = HMAC-SHA-384(kc_key, transcript_hash || ct_pcs || my_next_pk)`. Erase `kc_key` once confirmed/completed.
   7. Retain `my_prev_kem_sk` ONLY until peer advances to a higher epoch using `my_next_pk`, then erase old KEM secret keys (`OPENSSL_cleanse`).
   8. Erase `rk_old` and `ss_pcs` immediately after atomic persistence.
-- Subsequent messages in the **same direction** before the peer replies carry `flags = 0x00` (only `67 B` header + `16 B` tag = `83 B` total wire overhead, zero signatures, zero KEM overhead!) and advance the symmetric `send_ck` chain cleanly.
+- Subsequent messages in the **same direction** before the peer replies carry `flags = 0x00` (only `66 B` header + `4 B` length + `16 B` tag = `86 B` total wire overhead, zero signatures, zero KEM overhead!) and advance the symmetric `send_ck` chain cleanly.
 - `aad_dm = "sealed.v3.d2b.aad.dm.v1" || header_bytes[0..before ct_len]` — binds EVERY header field (`magic`, `version`, `suite_id`, `flags`, `session_id`, `sender_dir`, `epoch`, `prev_chain_len`, `msg_index`, optional `ct_pcs`/`next_kem_pk`/`kc_mac`) into the AEAD tag!
 
 ### 4.4 Symmetric Delivery Acknowledgement (`SLD2A`) — ZERO Public Signatures
