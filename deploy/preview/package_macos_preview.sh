@@ -44,6 +44,15 @@ EOF
 
 cp "$BIN/sealed-desktop" "$APP/Contents/MacOS/Sealed-V3-Preview"
 chmod +x "$APP/Contents/MacOS/Sealed-V3-Preview"
+# Drop Homebrew Qt rpaths baked in at link time so the .app only uses bundled Frameworks.
+while IFS= read -r rpath; do
+  case "$rpath" in
+    /opt/homebrew/*|/usr/local/*)
+      install_name_tool -delete_rpath "$rpath" "$APP/Contents/MacOS/Sealed-V3-Preview" 2>/dev/null || true
+      ;;
+  esac
+done < <(otool -l "$APP/Contents/MacOS/Sealed-V3-Preview" | awk '/cmd LC_RPATH/{getline; getline; sub(/^ *path /,""); sub(/ \(offset .*/,""); print}')
+install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP/Contents/MacOS/Sealed-V3-Preview" 2>/dev/null || true
 
 # Bundle CLI + controlled launch helpers for the private preview workflow.
 cp "$BIN/sealed-cli" "$APP/Contents/Helpers/sealed-cli"

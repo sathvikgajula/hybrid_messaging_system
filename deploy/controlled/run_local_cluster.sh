@@ -57,11 +57,40 @@ ensure_node_id() {
 start_daemon() {
   local name="$1"
   shift
-  # nohup + disown so daemons survive the launcher shell exiting.
-  nohup "$@" >"$STATE_DIR/logs/$name.log" 2>&1 &
-  local pid=$!
-  disown "$pid" 2>/dev/null || true
-  echo "$pid" >"$STATE_DIR/pids/$name.pid"
+  # Double-fork + setsid so daemons are reparented to launchd and leave the launcher PGID.
+  local log="$STATE_DIR/logs/$name.log"
+  local pidfile="$STATE_DIR/pids/$name.pid"
+  : >"$log"
+  python3 - "$log" "$pidfile" "$@" <<'PY'
+import os, sys, time
+log, pidfile, cmd = sys.argv[1], sys.argv[2], sys.argv[3:]
+pid = os.fork()
+if pid != 0:
+    # First parent: wait briefly for grandchild pid file.
+    for _ in range(50):
+        if os.path.exists(pidfile):
+            sys.exit(0)
+        time.sleep(0.02)
+    sys.exit(0)
+os.setsid()
+pid = os.fork()
+if pid != 0:
+    sys.exit(0)
+with open(pidfile, "w", encoding="utf-8") as f:
+    f.write(str(os.getpid()) + "\n")
+out = open(log, "ab", buffering=0)
+os.dup2(out.fileno(), 1)
+os.dup2(out.fileno(), 2)
+os.execvp(cmd[0], cmd)
+PY
+  local pid
+  pid="$(tr -d '\n' <"$pidfile" 2>/dev/null || true)"
+  if [[ -z "$pid" ]] || ! kill -0 "$pid" 2>/dev/null; then
+    nohup "$@" >"$log" 2>&1 &
+    pid=$!
+    disown "$pid" 2>/dev/null || true
+    echo "$pid" >"$pidfile"
+  fi
   echo "started $name pid=$pid"
 }
 
