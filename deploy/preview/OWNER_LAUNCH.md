@@ -1,35 +1,29 @@
-# Sealed V3 Preview — Owner Launch
+# Sealed — Owner Launch
 
 Unaudited **private development preview**. Production Gate D remains closed.
 Ad-hoc signed only (not Developer ID / not notarized).
 
-## Start (simplest)
+## Start
 
 ```bash
 cd "/Users/max/Desktop/PHd courses/practical aspects of modern cryptography/hybrid_messaging_system"
 bash deploy/preview/run_preview_stack.sh
 ```
 
-Or double-click: `deploy/preview/Open-Sealed-Preview.command`
+Or open `build/preview-package/Sealed.app` after the stack is running.
 
-This starts the local PQ mailbox cluster, unlocks the existing Alice/Bob vaults
-(passphrase below), and opens two packaged app windows.
+Development Alice/Bob vaults: `build/preview-owner/`  
+Launcher passphrase for those vaults: `preview-passphrase-change-me`  
+(New personal accounts use username-only + macOS Keychain — no passphrase.)
 
-**Passphrase:** `preview-passphrase-change-me`
+## Use
 
-Accounts live under `build/preview-owner/` and persist across restarts.
-(Older `build/preview-live/` data is preserved and unused by default.)
+1. **Chats** tab → select the other contact  
+2. Type a message → **Send** (Enter); Shift+Enter for newline  
+3. **Audio** / **Video** → peer **Accept** / **Decline** → **End**  
+4. Find others with `@username` when a local username index exists  
 
-## Messaging / calls
-
-1. Messenger tab → select Bob or Alice in the contact list  
-2. Identity/prekey is auto-published on launch (or press **Publish Identity**)  
-3. Type a message → **Send**  
-4. **Audio Call** / **Video Call** → peer **Accept** or **Reject** → **End Call**
-
-Transport is mailbox-only (`SEALED_PREVIEW_ALLOW_SPOOL=0`).
-
-## Stop (keeps account data)
+## Stop
 
 ```bash
 bash deploy/preview/run_preview_stack.sh --stop
@@ -37,6 +31,4 @@ bash deploy/preview/run_preview_stack.sh --stop
 
 ## Same-Mac call limits
 
-Both windows share one mic/camera on one Mac: expect OS permission prompts,
-possible camera contention, and use headphones to avoid feedback. Media is
-loopback UDP only (not multi-host NAT).
+Shared mic/camera, use headphones, loopback UDP media only (not multi-host NAT).

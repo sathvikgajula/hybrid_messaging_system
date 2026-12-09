@@ -252,6 +252,18 @@ public:
                                                     std::int64_t ttl_seconds = 600,
                                                     std::int64_t now_s_override = 0);
   static Core open_with_passphrase(const std::filesystem::path& root, View passphrase);
+#if defined(__APPLE__) && defined(SEALED_HAVE_KEYCHAIN)
+  // Username-only onboarding: random wrap key in macOS Keychain; vault keys stay file-local SLWK.
+  static Core create_with_keychain(const std::filesystem::path& root, std::string_view label,
+                                   std::string_view keychain_service = "dev.sealed.preview");
+  static Core open_with_keychain(const std::filesystem::path& root,
+                                 std::string_view keychain_service = "dev.sealed.preview");
+  // After authenticated passphrase unlock, re-wrap vault keys under Keychain (migration).
+  void migrate_passphrase_wrap_to_keychain(View passphrase,
+                                           std::string_view keychain_service = "dev.sealed.preview");
+  void unlock_with_keychain(std::string_view keychain_service = "dev.sealed.preview");
+#endif
+  static std::string protection_marker(const std::filesystem::path& root);
   ~Core();
   Core(Core&&) noexcept;
   Core& operator=(Core&&) noexcept;

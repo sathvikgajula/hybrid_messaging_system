@@ -1,4 +1,6 @@
 #include "sealed/client.hpp"
+#include "sealed/platform.hpp"
+#include "sealed/recovery.hpp"
 #include "sealed/streaming_files.hpp"
 #if defined(SEALED_HAVE_SERVICES)
 #include "sealed/preview_transport.hpp"
@@ -12,19 +14,25 @@
 
 #include <QApplication>
 #include <QCheckBox>
+#include <QColor>
 #include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QFileDialog>
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QInputDialog>
+#include <QKeyEvent>
 #include <QLabel>
-#include <QPixmap>
-#include <QLineEdit>
 #include <QListWidget>
 #include <QMessageBox>
+#include <QPixmap>
+#include <QLineEdit>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QSpinBox>
+#include <QStackedWidget>
+#include <QTextEdit>
 #include <QTabWidget>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -38,6 +46,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -209,11 +218,58 @@ CleansedSecret read_stdin_passphrase() {
 std::string humanize_vault_error(const std::exception& ex) {
   const std::string msg = ex.what();
   if (msg.find("GCM authentication failed") != std::string::npos) {
-    return "Incorrect passphrase (vault key unwrap failed). "
-           "Development preview passphrase is preview-passphrase-change-me unless you chose another.";
+    return "Unable to unlock this account. Check the passphrase and try again.";
+  }
+  if (msg.find("keychain") != std::string::npos) {
+    return "Unable to unlock this account from the system credential store.";
   }
   return msg;
 }
+
+constexpr const char* kKeychainService = "dev.sealed.preview";
+
+QString sealed_theme_qss() {
+  return QStringLiteral(
+      "QWidget { background-color:#111B21; color:#E9EDEF; font-size:14px; }"
+      "QLineEdit, QTextEdit, QSpinBox, QComboBox { background:#2A3942; border:1px solid #2A3942;"
+      " border-radius:8px; padding:8px; color:#E9EDEF; selection-background-color:#00A884; }"
+      "QPushButton { background:#202C33; border:1px solid #2A3942; border-radius:10px; padding:8px 14px; }"
+      "QPushButton:hover { background:#2A3942; }"
+      "QPushButton#primaryBtn { background:#00A884; color:#04261f; font-weight:600; border:0; }"
+      "QPushButton#dangerBtn { background:#F15C6D; color:white; border:0; }"
+      "QListWidget { background:#111B21; border:0; outline:0; }"
+      "QListWidget::item { padding:10px 12px; border-radius:10px; margin:2px 4px; }"
+      "QListWidget::item:selected { background:#2A3942; }"
+      "QTabWidget::pane { border:0; }"
+      "QTabBar::tab { background:#202C33; color:#8696A0; padding:10px 14px; border:0; }"
+      "QTabBar::tab:selected { color:#E9EDEF; background:#111B21; }"
+      "QLabel#muted { color:#8696A0; }"
+      "QScrollBar:vertical { background:#111B21; width:10px; }"
+      "QScrollBar::handle:vertical { background:#2A3942; border-radius:4px; }");
+}
+
+class ComposerEdit : public QTextEdit {
+ public:
+  explicit ComposerEdit(QWidget* parent = nullptr) : QTextEdit(parent) {
+    setAcceptRichText(false);
+    setPlaceholderText(QStringLiteral("Type a message"));
+    setFixedHeight(64);
+  }
+  void set_send_action(std::function<void()> fn) { send_ = std::move(fn); }
+
+ protected:
+  void keyPressEvent(QKeyEvent* e) override {
+    if (e->key() == Qt::Key_Return && !(e->modifiers() & Qt::ShiftModifier)) {
+      if (send_) send_();
+      e->accept();
+      return;
+    }
+    QTextEdit::keyPressEvent(e);
+  }
+
+ private:
+  std::function<void()> send_;
+};
 
 CleansedSecret prompt_gui_passphrase(QWidget* parent, const QString& title, const QString& label) {
   bool ok = false;
@@ -237,28 +293,153 @@ int main(int argc, char** argv) {
     qputenv("QT_QPA_PLATFORM", QByteArrayLiteral("offscreen"));
   }
   QApplication app(argc, argv);
+  app.setApplicationName(QStringLiteral("Sealed"));
+  app.setOrganizationName(QStringLiteral("Sealed"));
+  app.setStyleSheet(sealed_theme_qss());
 
   try {
-    const std::filesystem::path root = root_arg(argc, argv);
+    std::filesystem::path root = root_arg(argc, argv);
+    if (root.empty() || root == ".") {
+      root = sealed::platform::default_app_data_dir() / "default-account";
+    }
     const bool exists = std::filesystem::exists(root / "keys" / "wrapped.bin");
+    std::shared_ptr<sealed::client::Core> core;
 
-    CleansedSecret pass = pass_stdin
-                              ? read_stdin_passphrase()
-                              : prompt_gui_passphrase(
-                                    nullptr,
-                                    exists ? QStringLiteral("Unlock Sealed Vault")
-                                           : QStringLiteral("Create Sealed Account"),
-                                    exists ? QStringLiteral("Enter account passphrase:")
-                                           : QStringLiteral("Choose a strong account passphrase:"));
+    if (pass_stdin) {
+      CleansedSecret pass = read_stdin_passphrase();
+      const auto marker = sealed::client::Core::protection_marker(root);
+      if (marker == "keychain-wrap-v2") {
+#if defined(__APPLE__) && defined(SEALED_HAVE_KEYCHAIN)
+        core = std::make_shared<sealed::client::Core>(
+            sealed::client::Core::open_with_keychain(root, kKeychainService));
+#else
+        throw std::runtime_error("Keychain account requires macOS Keychain support");
+#endif
+      } else {
+        core = std::make_shared<sealed::client::Core>(
+            sealed::client::Core::open_with_passphrase(root, pass.view()));
+#if defined(__APPLE__) && defined(SEALED_HAVE_KEYCHAIN)
+        try {
+          core->migrate_passphrase_wrap_to_keychain(pass.view(), kKeychainService);
+        } catch (...) {
+        }
+#endif
+      }
+    } else if (exists) {
+      const auto marker = sealed::client::Core::protection_marker(root);
+      if (marker == "keychain-wrap-v2") {
+#if defined(__APPLE__) && defined(SEALED_HAVE_KEYCHAIN)
+        core = std::make_shared<sealed::client::Core>(
+            sealed::client::Core::open_with_keychain(root, kKeychainService));
+#else
+        throw std::runtime_error("Keychain account requires macOS Keychain support");
+#endif
+      } else {
+        CleansedSecret pass = prompt_gui_passphrase(
+            nullptr, QStringLiteral("Unlock Sealed"),
+            QStringLiteral("Enter the passphrase for this existing account:"));
+        core = std::make_shared<sealed::client::Core>(
+            sealed::client::Core::open_with_passphrase(root, pass.view()));
+#if defined(__APPLE__) && defined(SEALED_HAVE_KEYCHAIN)
+        const auto mig = QMessageBox::question(
+            nullptr, QStringLiteral("Sealed"),
+            QStringLiteral("Enable passwordless unlock on this Mac using Keychain?"),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
+        if (mig == QMessageBox::Yes) {
+          try {
+            core->migrate_passphrase_wrap_to_keychain(pass.view(), kKeychainService);
+          } catch (const std::exception& ex) {
+            QMessageBox::warning(nullptr, QStringLiteral("Migration"),
+                                 QString::fromStdString(humanize_vault_error(ex)));
+          }
+        }
+#endif
+      }
+    } else {
+      QDialog welcome;
+      welcome.setWindowTitle(QStringLiteral("Welcome to Sealed"));
+      auto* lay = new QVBoxLayout(&welcome);
+      auto* brand = new QLabel(QStringLiteral("Sealed"));
+      brand->setStyleSheet(QStringLiteral("font-size:32px;font-weight:700;color:#E9EDEF;"));
+      auto* sub = new QLabel(QStringLiteral("Choose a username to create your private account."));
+      sub->setObjectName(QStringLiteral("muted"));
+      sub->setWordWrap(true);
+      auto* user = new QLineEdit();
+      user->setPlaceholderText(QStringLiteral("username"));
+      auto* create = new QPushButton(QStringLiteral("Create account"));
+      create->setObjectName(QStringLiteral("primaryBtn"));
+      auto* err = new QLabel();
+      err->setStyleSheet(QStringLiteral("color:#F15C6D;"));
+      lay->addWidget(brand);
+      lay->addWidget(sub);
+      lay->addWidget(user);
+      lay->addWidget(create);
+      lay->addWidget(err);
+      welcome.resize(420, 260);
+      QObject::connect(create, &QPushButton::clicked, &welcome, [&]() {
+        try {
+          const auto handle = sealed::recovery::normalize_handle(user->text().trimmed().toStdString());
+          const std::string label = "@" + handle;
+#if defined(__APPLE__) && defined(SEALED_HAVE_KEYCHAIN)
+          core = std::make_shared<sealed::client::Core>(
+              sealed::client::Core::create_with_keychain(root, label, kKeychainService));
+#else
+          throw std::runtime_error(
+              "Passwordless accounts require macOS Keychain in this preview build.");
+#endif
+          // Local username index for preview discovery (not an unauthenticated remote directory).
+          if (const char* ph = std::getenv("SEALED_PREVIEW_HOME"); ph && *ph) {
+            const auto idx = std::filesystem::path(ph) / "username-index";
+            std::filesystem::create_directories(idx);
+            std::ofstream out(idx / handle, std::ios::trunc);
+            out << sealed::client::Core::protection_marker(root) << '\n';
+            // device id filled after create below via reopen path — write root path for lookup
+            out << root.string() << '\n';
+          }
+          welcome.accept();
+        } catch (const std::exception& ex) {
+          err->setText(QString::fromStdString(humanize_vault_error(ex)));
+        }
+      });
+      if (welcome.exec() != QDialog::Accepted || !core) {
+        return 0;
+      }
+    }
 
-    auto core = std::make_shared<sealed::client::Core>(
-        exists ? sealed::client::Core::open_with_passphrase(root, pass.view())
-               : sealed::client::Core::create_with_passphrase(root, pass.view(), "desktop-local"));
+    if (!core) {
+      throw std::runtime_error("Unable to open Sealed account");
+    }
+
+    // Register username → vault path for local preview discovery.
+    if (const char* ph = std::getenv("SEALED_PREVIEW_HOME"); ph && *ph) {
+      try {
+        auto handle = core->account().label;
+        if (!handle.empty() && handle[0] == '@') handle.erase(0, 1);
+        if (!handle.empty()) {
+          const auto idx = std::filesystem::path(ph) / "username-index";
+          std::filesystem::create_directories(idx);
+          std::ofstream out(idx / handle, std::ios::trunc);
+          out << device_hex64(core->account().device) << '\n';
+          out << root.string() << '\n';
+          const auto vk_path = std::filesystem::path(ph) / (handle + ".vk");
+          (void)core->export_root_verify_key();  // ensure keys available
+          // export via writing bytes
+          auto vk = core->export_root_verify_key();
+          std::ofstream vkout(vk_path, std::ios::binary | std::ios::trunc);
+          vkout.write(reinterpret_cast<const char*>(vk.data()),
+                      static_cast<std::streamsize>(vk.size()));
+          out << vk_path.string() << '\n';
+        }
+      } catch (...) {
+      }
+    }
 
     const auto account = core->account();
     const auto status = core->status();
 
     if (smoke) {
+      CleansedSecret smoke_pass;
+      smoke_pass.value = "smoke-passphrase-not-for-production";
       // 1. Contacts & device-link request/approval + revocation.
       sealed::client::PeerId peer{};
       peer.fill(0x2a);
@@ -274,7 +455,7 @@ int main(int argc, char** argv) {
       std::filesystem::remove(cred_path, ec);
       std::filesystem::remove_all(pend_root, ec);
       auto pending = sealed::client::Core::create_pending_device_with_passphrase(
-          pend_root, pass.view(), req_path, "smoke-linked", 300);
+          pend_root, smoke_pass.view(), req_path, "smoke-linked", 300);
       const auto linked_did = core->approve_device_link_request(req_path, cred_path);
       pending.complete_device_link(cred_path);
       if (!pending.linked_from_credential() || pending.has_root_authority()) {
@@ -340,7 +521,11 @@ int main(int argc, char** argv) {
       if (!locked_refused) {
         throw std::runtime_error("locked privacy_settings unexpectedly succeeded");
       }
-      core->unlock(pass.view());
+#if defined(__APPLE__) && defined(SEALED_HAVE_KEYCHAIN)
+      core->unlock_with_keychain(kKeychainService);
+#else
+      throw std::runtime_error("smoke unlock requires keychain support");
+#endif
       const auto reloaded_ps = core->privacy_settings();
       const auto reloaded_eps = core->network_endpoints();
       if (reloaded_ps.retention_days != 21 || reloaded_eps.size() != 1 ||
@@ -357,23 +542,31 @@ int main(int argc, char** argv) {
     }
 
     QWidget window;
-    window.setWindowTitle(QStringLiteral("Sealed V3 Preview — Private Development Build"));
+    window.setWindowTitle(QStringLiteral("Sealed"));
     auto* root_layout = new QVBoxLayout(&window);
+    root_layout->setContentsMargins(0, 0, 0, 0);
+    root_layout->setSpacing(0);
 
-    // Header & lock bar
     auto* header_row = new QHBoxLayout();
-    auto* title = new QLabel(QStringLiteral("Sealed V3 Preview (Unaudited Dev Build)"));
-    title->setStyleSheet(QStringLiteral("font-size: 24px; font-weight: 600;"));
-    auto* lock_btn = new QPushButton(QStringLiteral("Lock / Unlock"));
-    auto* label_btn = new QPushButton(QStringLiteral("Rename Account"));
+    header_row->setContentsMargins(16, 12, 16, 8);
+    auto* title = new QLabel(QStringLiteral("Sealed"));
+    title->setStyleSheet(QStringLiteral("font-size: 22px; font-weight: 700; letter-spacing:-0.5px;"));
+    auto* preview_note = new QLabel(QStringLiteral("Private preview · unaudited"));
+    preview_note->setObjectName(QStringLiteral("muted"));
+    auto* lock_btn = new QPushButton(QStringLiteral("Lock"));
+    auto* label_btn = new QPushButton(QStringLiteral("Profile"));
     header_row->addWidget(title);
+    header_row->addWidget(preview_note);
     header_row->addStretch();
     header_row->addWidget(label_btn);
     header_row->addWidget(lock_btn);
     root_layout->addLayout(header_row);
 
     auto* acct_label = new QLabel();
+    acct_label->setObjectName(QStringLiteral("muted"));
+    acct_label->setContentsMargins(16, 0, 16, 0);
     auto* lock_state = new QLabel();
+    lock_state->setVisible(false);
     root_layout->addWidget(acct_label);
     root_layout->addWidget(lock_state);
 
@@ -393,7 +586,7 @@ int main(int argc, char** argv) {
     contact_btns->addWidget(remove_contact_btn);
     contacts_layout->addWidget(contacts_list);
     contacts_layout->addLayout(contact_btns);
-    tabs->addTab(contacts_tab, QStringLiteral("Contacts"));
+    // Added after Messenger tab below.
 
     // --- Tab 2: Encrypted History & Backups ---
     auto* history_tab = new QWidget();
@@ -413,7 +606,7 @@ int main(int argc, char** argv) {
     history_layout->addLayout(search_row);
     history_layout->addWidget(history_list);
     history_layout->addLayout(backup_row);
-    tabs->addTab(history_tab, QStringLiteral("History & Backups"));
+    tabs->addTab(history_tab, QStringLiteral("Settings · History"));
 
     // --- Tab 3: Devices & ML-DSA Linking ---
     auto* devices_tab = new QWidget();
@@ -428,7 +621,7 @@ int main(int argc, char** argv) {
     dev_btns->addWidget(revoke_dev_btn);
     devices_layout->addWidget(devices_list);
     devices_layout->addLayout(dev_btns);
-    tabs->addTab(devices_tab, QStringLiteral("Devices & Linking"));
+    tabs->addTab(devices_tab, QStringLiteral("Settings · Devices"));
 
     // --- Tab 4: Encrypted Files (Tink AES256_GCM_HKDF_1MB + 3-of-5 RS) ---
     auto* files_tab = new QWidget();
@@ -456,7 +649,7 @@ int main(int argc, char** argv) {
     files_layout->addWidget(file_progress);
     files_layout->addWidget(file_status);
     files_layout->addStretch();
-    tabs->addTab(files_tab, QStringLiteral("Encrypted Files"));
+    tabs->addTab(files_tab, QStringLiteral("Settings · Files"));
 
     // --- Tab 5: Privacy & Controlled Network (encrypted SQLCipher active.db) ---
     auto* privacy_tab = new QWidget();
@@ -488,7 +681,7 @@ int main(int argc, char** argv) {
     net_btns->addWidget(health_net_btn);
     privacy_layout->addWidget(net_list);
     privacy_layout->addLayout(net_btns);
-    tabs->addTab(privacy_tab, QStringLiteral("Privacy & Network"));
+    tabs->addTab(privacy_tab, QStringLiteral("Settings · Privacy"));
 
     // --- Tab 6: Protocol Gates & Status ---
     auto* status_tab = new QWidget();
@@ -515,48 +708,47 @@ int main(int argc, char** argv) {
     send_disabled_btn->setEnabled(false);
     status_layout->addWidget(send_disabled_btn);
     status_layout->addStretch();
-    tabs->addTab(status_tab, QStringLiteral("Protocol Gates"));
+    tabs->addTab(status_tab, QStringLiteral("Settings · Advanced"));
 
-    // --- Tab 7: Messenger preview (D2b + mailbox/spool; Gate D production closed) ---
+    // --- Chats (primary) ---
     auto* dm_tab = new QWidget();
     auto* dm_layout = new QVBoxLayout(dm_tab);
-    auto* dm_banner = new QLabel(QStringLiteral(
-        "PRIVATE PREVIEW — unaudited. Ordinary Send uses D2b encryption over the controlled "
-        "PQ mailbox (HTTP/2) when configured; otherwise a labeled local spool. "
-        "Production Gate D remains closed."));
-    dm_banner->setWordWrap(true);
-    dm_layout->addWidget(dm_banner);
+    dm_layout->setContentsMargins(12, 8, 12, 12);
     auto* dm_peer_combo = new QComboBox();
     dm_peer_combo->setEditable(false);
     auto* dm_peer_edit = new QLineEdit();
-    dm_peer_edit->setPlaceholderText(QStringLiteral("Advanced: peer device ID (64 hex)..."));
+    dm_peer_edit->setPlaceholderText(QStringLiteral("Find @username or paste peer id"));
     auto* dm_top_row = new QHBoxLayout();
     auto* dm_export_pk_btn = new QPushButton(QStringLiteral("Publish Identity"));
+    dm_export_pk_btn->setVisible(false);
     auto* dm_safety_btn = new QPushButton(QStringLiteral("Safety Number"));
     auto* dm_recv_btn = new QPushButton(QStringLiteral("Import Wire File..."));
-    dm_top_row->addWidget(new QLabel(QStringLiteral("Contact:")));
+    dm_recv_btn->setVisible(false);
+    auto* dm_audio_btn = new QPushButton(QStringLiteral("Audio"));
+    auto* dm_video_btn = new QPushButton(QStringLiteral("Video"));
+    auto* dm_mute_btn = new QPushButton(QStringLiteral("Mute"));
+    auto* dm_end_btn = new QPushButton(QStringLiteral("End"));
+    dm_end_btn->setObjectName(QStringLiteral("dangerBtn"));
+    auto* dm_accept_btn = new QPushButton(QStringLiteral("Accept"));
+    dm_accept_btn->setObjectName(QStringLiteral("primaryBtn"));
+    auto* dm_reject_btn = new QPushButton(QStringLiteral("Decline"));
     dm_top_row->addWidget(dm_peer_combo, 1);
-    dm_top_row->addWidget(dm_export_pk_btn);
+    dm_top_row->addWidget(dm_peer_edit, 1);
+    dm_top_row->addWidget(dm_audio_btn);
+    dm_top_row->addWidget(dm_video_btn);
     dm_top_row->addWidget(dm_safety_btn);
+    dm_top_row->addWidget(dm_export_pk_btn);
     dm_top_row->addWidget(dm_recv_btn);
     dm_layout->addLayout(dm_top_row);
-    dm_layout->addWidget(dm_peer_edit);
     auto* dm_timeline = new QListWidget();
-    dm_layout->addWidget(dm_timeline);
+    dm_timeline->setSpacing(6);
+    dm_layout->addWidget(dm_timeline, 1);
     auto* dm_compose_row = new QHBoxLayout();
-    auto* dm_msg_edit = new QLineEdit();
-    dm_msg_edit->setPlaceholderText(QStringLiteral("Message…"));
+    auto* dm_msg_edit = new ComposerEdit();
     auto* dm_send_btn = new QPushButton(QStringLiteral("Send"));
-    auto* dm_audio_btn = new QPushButton(QStringLiteral("Audio Call"));
-    auto* dm_video_btn = new QPushButton(QStringLiteral("Video Call"));
-    auto* dm_mute_btn = new QPushButton(QStringLiteral("Mute"));
-    auto* dm_end_btn = new QPushButton(QStringLiteral("End Call"));
-    auto* dm_accept_btn = new QPushButton(QStringLiteral("Accept Call"));
-    auto* dm_reject_btn = new QPushButton(QStringLiteral("Reject Call"));
+    dm_send_btn->setObjectName(QStringLiteral("primaryBtn"));
     dm_compose_row->addWidget(dm_msg_edit, 1);
     dm_compose_row->addWidget(dm_send_btn);
-    dm_compose_row->addWidget(dm_audio_btn);
-    dm_compose_row->addWidget(dm_video_btn);
     dm_layout->addLayout(dm_compose_row);
     auto* dm_call_row = new QHBoxLayout();
     dm_call_row->addWidget(dm_accept_btn);
@@ -564,10 +756,11 @@ int main(int argc, char** argv) {
     dm_call_row->addWidget(dm_mute_btn);
     dm_call_row->addWidget(dm_end_btn);
     dm_layout->addLayout(dm_call_row);
-    auto* dm_remote_video = new QLabel(QStringLiteral("(remote video)"));
-    dm_remote_video->setMinimumHeight(160);
+    auto* dm_remote_video = new QLabel();
+    dm_remote_video->setMinimumHeight(180);
     dm_remote_video->setAlignment(Qt::AlignCenter);
-    dm_remote_video->setStyleSheet(QStringLiteral("background:#111;color:#888;"));
+    dm_remote_video->setStyleSheet(QStringLiteral("background:#0B141A;color:#8696A0;border-radius:12px;"));
+    dm_remote_video->setVisible(false);
     dm_layout->addWidget(dm_remote_video);
     dm_accept_btn->setEnabled(false);
     dm_reject_btn->setEnabled(false);
@@ -581,7 +774,8 @@ int main(int argc, char** argv) {
     auto* dm_spool_status = new QLabel(QStringLiteral("Transport: (initializing)"));
     dm_spool_status->setWordWrap(true);
     dm_layout->addWidget(dm_spool_status);
-    tabs->addTab(dm_tab, QStringLiteral("Messenger"));
+    tabs->insertTab(0, dm_tab, QStringLiteral("Chats"));
+    tabs->insertTab(1, contacts_tab, QStringLiteral("Contacts"));
     tabs->setCurrentWidget(dm_tab);
 
     const auto spool_root = preview_spool_root(root);
@@ -1045,10 +1239,14 @@ int main(int argc, char** argv) {
         }
 #endif
         std::string body(reinterpret_cast<const char*>(v.data()), v.size());
-        dm_timeline->addItem(QString::fromStdString(
-            (m.direction == sealed::client::DirectMessageDirection::outgoing ? "[OUT] " : "[IN] ") +
-            body));
+        const bool out = m.direction == sealed::client::DirectMessageDirection::outgoing;
+        auto* item = new QListWidgetItem(QString::fromStdString(body));
+        item->setTextAlignment(out ? Qt::AlignRight : Qt::AlignLeft);
+        item->setBackground(out ? QColor(QStringLiteral("#005C4B")) : QColor(QStringLiteral("#202C33")));
+        item->setForeground(QColor(QStringLiteral("#E9EDEF")));
+        dm_timeline->addItem(item);
       }
+      dm_timeline->scrollToBottom();
     };
 
     auto mailbox_endpoint = [&]() -> std::optional<sealed::client::NetworkEndpoint> {
@@ -1096,14 +1294,20 @@ int main(int argc, char** argv) {
           pending_offer = *sig;
           dm_accept_btn->setEnabled(true);
           dm_reject_btn->setEnabled(true);
-          const auto kind = sig->video ? QStringLiteral("video") : QStringLiteral("audio");
-          dm_spool_status->setText(QStringLiteral("Incoming %1 call…").arg(kind));
-          dm_timeline->addItem(QStringLiteral("[IN] Incoming %1 call").arg(kind));
+          const auto kind = sig->video ? QStringLiteral("Video") : QStringLiteral("Audio");
+          dm_spool_status->setText(QStringLiteral("Incoming %1 call…").arg(kind.toLower()));
+          dm_accept_btn->setEnabled(true);
+          dm_reject_btn->setEnabled(true);
+          dm_remote_video->setVisible(sig->video);
+          QMessageBox::information(
+              &window, QStringLiteral("Incoming %1 call").arg(kind),
+              QStringLiteral("%1 is calling. Use Accept or Decline.").arg(kind));
         } else if (sig->kind == sealed::preview_call::SignalKind::accept && active_call) {
           active_call->set_peer_endpoint(sig->udp_port);
-          dm_spool_status->setText(QStringLiteral("Call accepted — media live (loopback UDP)"));
+          dm_spool_status->setText(QStringLiteral("Connected"));
           dm_mute_btn->setEnabled(true);
           dm_end_btn->setEnabled(true);
+          dm_remote_video->setVisible(active_call->video_enabled());
         } else if (sig->kind == sealed::preview_call::SignalKind::reject ||
                    sig->kind == sealed::preview_call::SignalKind::end) {
           if (active_call) {
@@ -1389,11 +1593,53 @@ int main(int argc, char** argv) {
         QMessageBox::warning(&window, QStringLiteral("Safety Number Error"), QString::fromUtf8(ex.what()));
       }
     });
+    dm_msg_edit->set_send_action([&]() { dm_send_btn->click(); });
+
     QObject::connect(dm_send_btn, &QPushButton::clicked, &window, [&]() {
       try {
         if (!core->unlocked()) throw std::runtime_error("Unlock vault first");
+        // Username search: resolve @handle via local preview username-index when present.
+        {
+          auto typed = dm_peer_edit->text().trimmed().toStdString();
+          if (!typed.empty() && typed[0] == '@') typed.erase(0, 1);
+          if (!typed.empty() && typed.size() != 64) {
+            try {
+              typed = sealed::recovery::normalize_handle(typed);
+              if (const char* ph = std::getenv("SEALED_PREVIEW_HOME"); ph && *ph) {
+                const auto idx = std::filesystem::path(ph) / "username-index" / typed;
+                if (std::filesystem::exists(idx)) {
+                  std::ifstream in(idx);
+                  std::string devhex;
+                  std::string vault_path;
+                  std::string vk_path;
+                  std::getline(in, devhex);
+                  std::getline(in, vault_path);
+                  std::getline(in, vk_path);
+                  if (devhex.size() == 64) {
+                    dm_peer_edit->setText(QString::fromStdString(devhex));
+                    if (!vk_path.empty() && std::filesystem::exists(vk_path)) {
+                      auto peer = parse_hex32(devhex);
+                      auto vk = read_entire_file(vk_path);
+                      try {
+                        (void)core->compute_peer_safety_number(peer);
+                      } catch (...) {
+                        core->pin_peer_identity(peer, vk, "@" + typed,
+                                                sealed::client::Trust::locally_marked);
+                      }
+                      core->upsert_contact(peer, "@" + typed, sealed::client::Trust::locally_marked);
+                      refresh();
+                      int cidx = dm_peer_combo->findData(QString::fromStdString(devhex));
+                      if (cidx >= 0) dm_peer_combo->setCurrentIndex(cidx);
+                    }
+                  }
+                }
+              }
+            } catch (...) {
+            }
+          }
+        }
         auto peer = selected_peer();
-        const auto text = dm_msg_edit->text().toStdString();
+        const auto text = dm_msg_edit->toPlainText().trimmed().toStdString();
         if (text.empty()) throw std::runtime_error("Message cannot be empty");
         ensure_peer_pinned(peer);
         std::optional<sealed::crypto::Bytes> bundle_buf;
@@ -1523,9 +1769,8 @@ int main(int argc, char** argv) {
         dm_reject_btn->setEnabled(false);
         dm_mute_btn->setEnabled(true);
         dm_end_btn->setEnabled(true);
-        dm_spool_status->setText(
-            video ? QStringLiteral("In video call (mic+camera→SFrame→UDP)")
-                  : QStringLiteral("In call (mic→Opus→SFrame→UDP)"));
+        dm_remote_video->setVisible(video);
+        dm_spool_status->setText(QStringLiteral("Connected"));
       } catch (const std::exception& ex) {
         QMessageBox::warning(&window, QStringLiteral("Accept Error"), QString::fromUtf8(ex.what()));
       }
@@ -1564,8 +1809,8 @@ int main(int argc, char** argv) {
         }
         dm_end_btn->setEnabled(false);
         dm_mute_btn->setEnabled(false);
-        dm_remote_video->setText(QStringLiteral("(remote video)"));
         dm_remote_video->setPixmap(QPixmap());
+        dm_remote_video->setVisible(false);
         dm_spool_status->setText(QStringLiteral("Call ended"));
       } catch (const std::exception& ex) {
         QMessageBox::warning(&window, QStringLiteral("End Call Error"), QString::fromUtf8(ex.what()));

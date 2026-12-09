@@ -5,7 +5,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 BIN="${SEALED_BIN_DIR:-$ROOT/build/native-v3}"
 OUT="${SEALED_PREVIEW_OUT:-$ROOT/build/preview-package}"
-APP_NAME="Sealed-V3-Preview"
+APP_NAME="${SEALED_APP_NAME:-Sealed}"
 APP="$OUT/$APP_NAME.app"
 REV="$(git -C "$ROOT" rev-parse HEAD)"
 MACDEPLOYQT="${MACDEPLOYQT:-$(command -v macdeployqt)}"
@@ -27,12 +27,12 @@ cat >"$APP/Contents/Info.plist" <<EOF
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>Sealed V3 Preview</string>
-  <key>CFBundleDisplayName</key><string>Sealed V3 Preview</string>
-  <key>CFBundleIdentifier</key><string>dev.sealed.v3.preview</string>
+  <key>CFBundleName</key><string>Sealed</string>
+  <key>CFBundleDisplayName</key><string>Sealed</string>
+  <key>CFBundleIdentifier</key><string>dev.sealed.preview</string>
   <key>CFBundleVersion</key><string>${REV:0:12}</string>
   <key>CFBundleShortVersionString</key><string>3.0.0-preview</string>
-  <key>CFBundleExecutable</key><string>Sealed-V3-Preview</string>
+  <key>CFBundleExecutable</key><string>Sealed</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
@@ -42,17 +42,17 @@ cat >"$APP/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-cp "$BIN/sealed-desktop" "$APP/Contents/MacOS/Sealed-V3-Preview"
-chmod +x "$APP/Contents/MacOS/Sealed-V3-Preview"
+cp "$BIN/sealed-desktop" "$APP/Contents/MacOS/Sealed"
+chmod +x "$APP/Contents/MacOS/Sealed"
 # Drop Homebrew Qt rpaths baked in at link time so the .app only uses bundled Frameworks.
 while IFS= read -r rpath; do
   case "$rpath" in
     /opt/homebrew/*|/usr/local/*)
-      install_name_tool -delete_rpath "$rpath" "$APP/Contents/MacOS/Sealed-V3-Preview" 2>/dev/null || true
+      install_name_tool -delete_rpath "$rpath" "$APP/Contents/MacOS/Sealed" 2>/dev/null || true
       ;;
   esac
-done < <(otool -l "$APP/Contents/MacOS/Sealed-V3-Preview" | awk '/cmd LC_RPATH/{getline; getline; sub(/^ *path /,""); sub(/ \(offset .*/,""); print}')
-install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP/Contents/MacOS/Sealed-V3-Preview" 2>/dev/null || true
+done < <(otool -l "$APP/Contents/MacOS/Sealed" | awk '/cmd LC_RPATH/{getline; getline; sub(/^ *path /,""); sub(/ \(offset .*/,""); print}')
+install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP/Contents/MacOS/Sealed" 2>/dev/null || true
 
 # Bundle CLI + controlled launch helpers for the private preview workflow.
 cp "$BIN/sealed-cli" "$APP/Contents/Helpers/sealed-cli"
@@ -75,7 +75,7 @@ if [[ -e "$QT_LIB/QtDBus.framework" ]]; then
   rm -rf "$APP/Contents/Frameworks/QtDBus.framework"
   ditto "$(cd "$QT_LIB/QtDBus.framework" && pwd -P)" "$APP/Contents/Frameworks/QtDBus.framework"
 fi
-install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP/Contents/MacOS/Sealed-V3-Preview" 2>/dev/null || true
+install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP/Contents/MacOS/Sealed" 2>/dev/null || true
 
 # Copy Homebrew OpenSSL / nghttp deps macdeployqt does not relocate.
 copy_dylib() {
@@ -100,7 +100,7 @@ collect_homebrew_deps() {
   done < <(otool -L "$target" 2>/dev/null | awk 'NR>1 {print $1}')
 }
 
-collect_homebrew_deps "$APP/Contents/MacOS/Sealed-V3-Preview"
+collect_homebrew_deps "$APP/Contents/MacOS/Sealed"
 # Two passes over Frameworks to pull transitive deps (brotli, etc.).
 for _pass in 1 2 3; do
   for f in "$APP/Contents/Frameworks"/*.dylib; do
@@ -142,7 +142,7 @@ rewire_dylib_refs() {
   done < <(otool -L "$target" 2>/dev/null | awk 'NR>1 {print $1}')
 }
 
-rewire_dylib_refs "$APP/Contents/MacOS/Sealed-V3-Preview"
+rewire_dylib_refs "$APP/Contents/MacOS/Sealed"
 for f in "$APP/Contents/Frameworks"/*.dylib; do
   [[ -f "$f" ]] || continue
   install_name_tool -id "@executable_path/../Frameworks/$(basename "$f")" "$f" 2>/dev/null || true
@@ -155,7 +155,7 @@ cp "$ROOT/deploy/preview/OWNER_LAUNCH.md" "$OUT/OWNER_LAUNCH.md"
 # Ad-hoc sign so Gatekeeper can launch a local unsigned preview on Apple Silicon.
 codesign --force --deep --sign - "$APP" >/dev/null
 
-ZIP="$OUT/${APP_NAME}-macOS-arm64.zip"
+ZIP="$OUT/${APP_NAME}-macOS-arm64-Preview.zip"
 rm -f "$ZIP"
 (
   cd "$OUT"
@@ -165,7 +165,7 @@ rm -f "$ZIP"
 SIZE="$(du -h "$APP" | awk '{print $1}')"
 ZIP_SIZE="$(du -h "$ZIP" | awk '{print $1}')"
 SHA="$(shasum -a 256 "$ZIP" | awk '{print $1}')"
-ARCH="$(file "$APP/Contents/MacOS/Sealed-V3-Preview" | sed 's/.*: //')"
+ARCH="$(file "$APP/Contents/MacOS/Sealed" | sed 's/.*: //')"
 
 cat >"$OUT/CHECKSUMS.txt" <<EOF
 artifact=$(basename "$ZIP")

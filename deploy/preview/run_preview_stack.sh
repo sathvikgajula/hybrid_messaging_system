@@ -14,13 +14,13 @@ BOB="$PREVIEW_HOME/bob"
 PASS="${SEALED_PREVIEW_PASS:-preview-passphrase-change-me}"
 BASE_PORT="${SEALED_PREVIEW_BASE_PORT:-19440}"
 CLI="$BIN/sealed-cli"
-PKG_APP="$ROOT/build/preview-package/Sealed-V3-Preview.app/Contents/MacOS/Sealed-V3-Preview"
+PKG_APP="$ROOT/build/preview-package/Sealed.app/Contents/MacOS/Sealed"
 if [[ -x "$PKG_APP" ]]; then
   DESKTOP="$PKG_APP"
 elif [[ -x "$BIN/sealed-desktop" ]]; then
   DESKTOP="$BIN/sealed-desktop"
 else
-  echo "FAIL: missing sealed-desktop / Sealed-V3-Preview.app" >&2
+  echo "FAIL: missing sealed-desktop / Sealed.app" >&2
   exit 1
 fi
 
