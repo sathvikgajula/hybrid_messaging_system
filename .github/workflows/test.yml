@@ -18,12 +18,28 @@ jobs:
     - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       with:
         persist-credentials: false
-    - name: Install ProVerif from Ubuntu archive
+    - name: Restore cached pinned ProVerif 2.05 binary
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      id: proverif-cache
+      with:
+        path: build/proverif-bin
+        key: proverif-2.05-ubuntu-24.04-${{ runner.arch }}-4871f53c32ab4a04
+    - name: Build pinned ProVerif 2.05 from verified source (OCaml, zero Python)
+      if: steps.proverif-cache.outputs.cache-hit != 'true'
       run: |
         sudo apt-get update
-        sudo apt-get install -y proverif
-    - name: Run Sealed V3 D2b ProVerif symbolic verification suite
+        sudo apt-get install -y ocaml-nox
+        mkdir -p build/proverif-src build/proverif-bin
+        curl --fail --location --retry 3 -o build/proverif2.05.tar.gz \
+          https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz
+        echo "4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4  build/proverif2.05.tar.gz" | sha256sum -c -
+        tar -xzf build/proverif2.05.tar.gz -C build/proverif-src
+        (cd build/proverif-src/proverif2.05 && ./build)
+        cp build/proverif-src/proverif2.05/proverif build/proverif-bin/proverif
+        rm -rf build/proverif-src build/proverif2.05.tar.gz
+    - name: Run Sealed V3 D2b ProVerif 2.05 symbolic verification suite
       run: |
+        export PATH="$PWD/build/proverif-bin:$PATH"
         bash native/tools/verify_proverif.sh
 
   python-free-product-verify:
