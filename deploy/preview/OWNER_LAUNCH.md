@@ -1,71 +1,45 @@
-# Sealed V3 Preview — Owner Launch Instructions
+# Sealed V3 Preview — Owner Launch
 
-Unaudited **private development preview**. Production Gate D / Gate G remain closed. Do not use real secrets or production data.
+Unaudited **private development preview**. Production Gate D remains closed.
 
-## What you get
-
-- macOS Apple Silicon app: `Sealed-V3-Preview.app`
-- Zip: `Sealed-V3-Preview-macOS-arm64.zip`
-- Two-account launcher: `deploy/preview/launch_alice_bob.sh`
-- Controlled cluster scripts (optional): `deploy/controlled/`
-
-Exact paths and checksums are written next to the package in `CHECKSUMS.txt` after packaging.
-
-## Quick start (recommended)
-
-Uses the rebuilt `build/native-v3/sealed-desktop` binary (most reliable on this Mac):
+## One-command demo (recommended)
 
 ```bash
 cd "/Users/max/Desktop/PHd courses/practical aspects of modern cryptography/hybrid_messaging_system"
-bash deploy/preview/launch_alice_bob.sh
+bash deploy/preview/run_preview_stack.sh
 ```
 
-1. Enter the development passphrase in **both** unlock dialogs (default: `preview-passphrase-change-me`).
-2. In **each** window open **Direct Messages (Dev)** → click **Publish Prekey to Spool**.
-3. Paste the peer device ID printed by the launcher into the Peer field.
-4. Type a message → **Send**. The other window should show it within about one second.
+This will:
 
-No manual Save/Open of wire files is required for this preview path.
+1. Provision/start the local PQ mailbox cluster (loopback only)
+2. Create Alice and Bob vaults
+3. Pin identities and configure the mailbox endpoint
+4. Open two desktop windows
 
-## Open the packaged app directly
+**Passphrase:** `preview-passphrase-change-me`
+
+### Messaging
+
+1. Messenger tab → select the other contact
+2. Click **Publish Identity** once on each window
+3. Type a message → **Send**
+4. The peer receives it automatically over the PQ mailbox (HTTP/2)
+
+### Audio call
+
+1. Select contact → **Audio Call**
+2. Peer clicks **Accept Call**
+3. Speak (use headphones to avoid feedback on one Mac)
+4. **Mute** / **End Call** as needed
+
+Video button is present but camera encode/render is not integrated yet.
+
+### Stop
 
 ```bash
-open "/Users/max/Desktop/PHd courses/practical aspects of modern cryptography/hybrid_messaging_system/build/preview-package/Sealed-V3-Preview.app" --args \
-  "/Users/max/Desktop/PHd courses/practical aspects of modern cryptography/hybrid_messaging_system/build/preview-accounts/alice"
+bash deploy/preview/run_preview_stack.sh --stop
 ```
 
-Repeat with a second Terminal/`open` for `.../bob` and set:
+## Packaged app
 
-```bash
-export SEALED_PREVIEW_SPOOL="/Users/max/Desktop/PHd courses/practical aspects of modern cryptography/hybrid_messaging_system/build/preview-accounts/sealed-preview-spool"
-```
-
-Prefer `launch_alice_bob.sh` — it sets the shared spool and creates both vaults.
-
-## Optional controlled network
-
-Text preview above uses a **local encrypted spool**, not the mailbox cluster.
-
-To start authority + witnesses + mailboxes on loopback:
-
-```bash
-bash deploy/controlled/provision_cluster.sh ./build/preview-cluster
-bash deploy/controlled/run_local_cluster.sh ./build/native-v3 ./build/preview-cluster
-# stop:
-bash deploy/controlled/run_local_cluster.sh --stop ./build/preview-cluster
-```
-
-## What works / what does not
-
-| Capability | Status |
-|---|---|
-| Launch macOS desktop UI | Working |
-| Create / unlock accounts | Working |
-| Encrypted D2b text Alice↔Bob via preview spool | Working (CLI verified; GUI auto-spool integrated) |
-| Audio / video calls | Incomplete (media research path only; no mic/camera UI) |
-| Production networked mailbox messaging | Incomplete / gated |
-| Android APK / iOS device install | Not packaged in this preview round |
-
-## Security reminder
-
-This build is for personal evaluation only. It is not an audited production messenger.
+See `build/preview-package/CHECKSUMS.txt` after packaging.
