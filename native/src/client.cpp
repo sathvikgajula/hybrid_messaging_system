@@ -1,4 +1,5 @@
 #include "sealed/client.hpp"
+#include "sealed/recovery.hpp"
 
 #include <openssl/crypto.h>
 
@@ -1325,6 +1326,403 @@ std::vector<NetworkEndpoint> Core::network_endpoints() const {
 
 bool Core::can_send_direct() const noexcept { return false; }
 bool Core::can_send_group() const noexcept { return false; }
+
+Bytes Core::export_root_verify_key() const {
+  impl_->require_activated();
+  auto keys = impl_->vault->identity_keys();
+  need(keys.has_value(), "missing identity keys");
+  return keys->root_vk;
+}
+
+void Core::pin_peer_identity(const DeviceId& peer_device_id, View peer_root_vk,
+                             std::string_view label, Trust trust) {
+  impl_->require_activated();
+  const auto acct_id = direct::derive_account_id(peer_root_vk);
+  storage::D2bPeerRootRecord rec{};
+  rec.peer_device_id = peer_device_id;
+  rec.account_id = acct_id;
+  rec.root_vk.assign(peer_root_vk.begin(), peer_root_vk.end());
+  impl_->vault->upsert_d2b_peer_root(rec);
+  upsert_contact(peer_device_id, label, trust);
+}
+
+std::string Core::compute_peer_safety_number(const DeviceId& peer_device_id) const {
+  impl_->require_activated();
+  auto acct = account();
+  auto keys = impl_->vault->identity_keys();
+  need(keys.has_value(), "missing local identity keys");
+  auto peer_root = impl_->vault->d2b_peer_root(peer_device_id);
+  need(peer_root.has_value(), "peer identity root_vk not pinned");
+  return recovery::compute_safety_number(acct.account, keys->root_vk, peer_root->account_id,
+                                         peer_root->root_vk);
+}
+
+Bytes Core::d2b_export_prekey_bundle(std::size_t replenish_batch, std::int64_t ttl_seconds,
+                                     std::int64_t now_s_override) {
+  impl_->require_activated();
+  need(replenish_batch >= 1 && replenish_batch <= 256, "invalid OPK replenish batch size");
+  need(ttl_seconds > 0 && ttl_seconds <= 30 * 86400, "invalid prekey bundle TTL");
+  const auto acct = account();
+  auto keys = impl_->vault->identity_keys();
+  need(keys.has_value(), "missing identity keys");
+  auto cred = impl_->vault->device_credential(acct.device);
+  need(cred.has_value(), "missing local SLCR1 device credential");
+
+  direct::PrekeyStore ks;
+  if (auto blob = impl_->vault->load_d2b_prekeys(); blob.has_value()) {
+    ks = direct::PrekeyStore::deserialize(blob->view());
+  }
+  if (!ks.active_spk_id().has_value()) {
+    (void)ks.generate_spk(1);
+  }
+  if (!ks.next_available_opk_id().has_value()) {
+    // Generate monotonic fresh OPK IDs starting from random nonzero base to avoid reuse across batches.
+    auto r = crypto::random_secret(6);
+    std::uint64_t base = 1;
+    for (std::size_t i = 0; i < 6; ++i) {
+      base = (base << 8) | static_cast<std::uint64_t>(r.view()[i]);
+    }
+    base = (base & 0x0000FFFFFFFFFFFFULL) | 0x1000ULL;
+    (void)ks.generate_opks(base, replenish_batch);
+  }
+  const std::uint64_t opk_id = *ks.next_available_opk_id();
+  auto dev_sk = crypto::SigningKey::import_seed(keys->device_seed.view());
+  const std::int64_t now_s = current_unix_s(now_s_override);
+  auto bundle = ks.export_bundle(acct.device, cred->credential_blob, dev_sk, opk_id,
+                                 static_cast<std::uint64_t>(now_s - 60),
+                                 static_cast<std::uint64_t>(now_s + ttl_seconds));
+  auto ks_blob = ks.serialize();
+  impl_->vault->store_d2b_prekeys(ks_blob.view());
+  return bundle;
+}
+
+DirectSendResult Core::d2b_send_message(const DeviceId& peer_device_id, View plaintext,
+                                        std::optional<View> peer_bundle_wire,
+                                        std::int64_t now_s_override) {
+  impl_->require_activated();
+  const auto acct = account();
+  auto keys = impl_->vault->identity_keys();
+  need(keys.has_value(), "missing identity keys");
+  auto cred = impl_->vault->device_credential(acct.device);
+  need(cred.has_value(), "missing local SLCR1 device credential");
+  auto peer_root = impl_->vault->d2b_peer_root(peer_device_id);
+  need(peer_root.has_value(), "peer identity root_vk must be pinned before messaging");
+
+  direct::RevocationList revs;
+  for (const auto& r : impl_->vault->list_d2b_peer_revocations()) {
+    try {
+      revs.add_verified_revocation(r.rev_blob, peer_root->root_vk);
+    } catch (const std::exception&) {
+    }
+  }
+  need(!revs.is_revoked(peer_device_id), "cannot send to revoked peer device");
+
+  const std::int64_t now_s = current_unix_s(now_s_override);
+  const auto msg_id = random_id<16>();
+  auto existing = impl_->vault->load_d2b_session(peer_device_id);
+
+  if (existing.has_value()) {
+    auto sess = direct::DirectSession::deserialize(existing->state_blob.view());
+    need(!sess.is_terminated(), "direct session with peer was terminated");
+    const std::uint64_t prev_epoch = sess.send_epoch();
+    auto wire = sess.encrypt_message(plaintext);
+    const std::uint64_t epoch = sess.send_epoch();
+    const std::uint64_t idx = sess.send_msg_index() - 1;
+    (void)prev_epoch;
+
+    storage::D2bSessionRecord srec{};
+    srec.peer_device_id = peer_device_id;
+    srec.session_id = sess.session_id();
+    srec.state_blob = sess.serialize();
+    srec.revision = existing->revision + 1;
+
+    storage::D2bMessageRecord mrec{};
+    mrec.msg_id = msg_id;
+    mrec.peer_device_id = peer_device_id;
+    mrec.direction = 0;
+    mrec.epoch = epoch;
+    mrec.msg_index = idx;
+    mrec.status = 0;  // queued
+    mrec.timestamp_s = now_s;
+    mrec.body = crypto::Secret(plaintext.size());
+    std::copy(plaintext.begin(), plaintext.end(), mrec.body.writable().begin());
+    mrec.wire_blob = wire;
+
+    impl_->vault->store_d2b_session_atomic(srec, &mrec);
+    return DirectSendResult{
+        .msg_id = msg_id,
+        .session_id = sess.session_id(),
+        .epoch = epoch,
+        .msg_index = idx,
+        .initiated_new_session = false,
+        .wire = std::move(wire),
+    };
+  }
+
+  need(peer_bundle_wire.has_value(),
+       "no active session for peer; signed SLPK1 prekey bundle required to initiate");
+  auto dev_sk = crypto::SigningKey::import_seed(keys->device_seed.view());
+  auto init_res = direct::DirectSession::initiate(acct.device, cred->credential_blob, dev_sk,
+                                                  *peer_bundle_wire, peer_root->root_vk, revs,
+                                                  plaintext, now_s);
+  need(init_res.session.peer_device_id() == peer_device_id,
+       "SLPK1 bundle belongs to a different peer device");
+
+  storage::D2bSessionRecord srec{};
+  srec.peer_device_id = peer_device_id;
+  srec.session_id = init_res.session.session_id();
+  srec.state_blob = init_res.session.serialize();
+  srec.revision = 1;
+
+  storage::D2bMessageRecord mrec{};
+  mrec.msg_id = msg_id;
+  mrec.peer_device_id = peer_device_id;
+  mrec.direction = 0;
+  mrec.epoch = 0;
+  mrec.msg_index = 0;
+  mrec.status = 0;  // queued
+  mrec.timestamp_s = now_s;
+  mrec.body = crypto::Secret(plaintext.size());
+  std::copy(plaintext.begin(), plaintext.end(), mrec.body.writable().begin());
+  mrec.wire_blob = init_res.init_wire;
+
+  impl_->vault->store_d2b_session_atomic(srec, &mrec);
+  return DirectSendResult{
+      .msg_id = msg_id,
+      .session_id = init_res.session.session_id(),
+      .epoch = 0,
+      .msg_index = 0,
+      .initiated_new_session = true,
+      .wire = std::move(init_res.init_wire),
+  };
+}
+
+DirectReceiveResult Core::d2b_receive_wire(View wire, std::int64_t now_s_override) {
+  impl_->require_activated();
+  const auto kind = direct::inspect_wire_kind(wire);
+  const std::int64_t now_s = current_unix_s(now_s_override);
+
+  if (kind == direct::WireKind::session_init) {
+    need(wire.size() >= 5 + 1 + 2 + 32, "truncated SLD2I");
+    DeviceId peer_dev{};
+    std::copy_n(wire.begin() + 8, 32, peer_dev.begin());
+    auto peer_root = impl_->vault->d2b_peer_root(peer_dev);
+    need(peer_root.has_value(), "SLD2I from unpinned peer device refused");
+
+    direct::RevocationList revs;
+    for (const auto& r : impl_->vault->list_d2b_peer_revocations()) {
+      try {
+        revs.add_verified_revocation(r.rev_blob, peer_root->root_vk);
+      } catch (const std::exception&) {
+      }
+    }
+
+    const auto acct = account();
+    auto cred = impl_->vault->device_credential(acct.device);
+    need(cred.has_value(), "missing local SLCR1 device credential");
+    auto ks_blob = impl_->vault->load_d2b_prekeys();
+    need(ks_blob.has_value(), "no local D2b prekey store initialized");
+    auto ks = direct::PrekeyStore::deserialize(ks_blob->view());
+
+    auto acc = direct::DirectSession::accept(acct.device, cred->credential_blob, ks, wire,
+                                             peer_root->root_vk, revs, now_s);
+    auto updated_ks = ks.serialize();
+
+    // Check simultaneous offline initiation: resolve canonically if outbound session exists!
+    auto existing = impl_->vault->load_d2b_session(peer_dev);
+    direct::DirectSession stored_sess = acc.session;
+    std::int64_t next_rev = 1;
+    if (existing.has_value()) {
+      auto existing_sess = direct::DirectSession::deserialize(existing->state_blob.view());
+      next_rev = existing->revision + 1;
+      if (existing_sess.is_initiator() && !existing_sess.is_terminated()) {
+        const bool keep_existing =
+            direct::DirectSession::resolve_simultaneous_initiation(existing_sess, acc.session);
+        if (keep_existing) {
+          stored_sess = existing_sess;
+        }
+      }
+    }
+
+    storage::D2bSessionRecord srec{};
+    srec.peer_device_id = peer_dev;
+    srec.session_id = stored_sess.session_id();
+    srec.state_blob = stored_sess.serialize();
+    srec.revision = next_rev;
+
+    storage::D2bMessageRecord mrec{};
+    mrec.msg_id = random_id<16>();
+    mrec.peer_device_id = peer_dev;
+    mrec.direction = 1;
+    mrec.epoch = 0;
+    mrec.msg_index = 0;
+    mrec.status = 2;  // received
+    mrec.timestamp_s = now_s;
+    mrec.body = crypto::Secret(acc.dm0_plaintext.view().size());
+    std::copy(acc.dm0_plaintext.view().begin(), acc.dm0_plaintext.view().end(),
+              mrec.body.writable().begin());
+
+    impl_->vault->store_d2b_session_atomic(srec, &mrec, updated_ks.view());
+    return DirectReceiveResult{
+        .kind = DirectWireEvent::received_init,
+        .peer_device = peer_dev,
+        .session_id = acc.session.session_id(),
+        .epoch = 0,
+        .msg_index = 0,
+        .plaintext = std::move(acc.dm0_plaintext),
+        .ack_wire = std::move(acc.ack_wire),
+        .key_confirmed_now = true,
+        .kem_ratcheted_now = false,
+    };
+  }
+
+  if (kind == direct::WireKind::direct_msg) {
+    need(wire.size() >= 5 + 1 + 2 + 1 + 32, "truncated SLD2M");
+    direct::SessionId sid{};
+    std::copy_n(wire.begin() + 9, 32, sid.begin());
+    auto srec_opt = impl_->vault->load_d2b_session_by_id(sid);
+    need(srec_opt.has_value(), "SLD2M for unknown session_id");
+
+    // Verify peer has not been revoked since session establishment.
+    auto peer_root = impl_->vault->d2b_peer_root(srec_opt->peer_device_id);
+    if (peer_root.has_value()) {
+      direct::RevocationList revs;
+      for (const auto& r : impl_->vault->list_d2b_peer_revocations()) {
+        try {
+          revs.add_verified_revocation(r.rev_blob, peer_root->root_vk);
+        } catch (const std::exception&) {
+        }
+      }
+      need(!revs.is_revoked(srec_opt->peer_device_id), "SLD2M from revoked peer device refused");
+    }
+
+    auto sess = direct::DirectSession::deserialize(srec_opt->state_blob.view());
+    auto dec = sess.decrypt_message(wire);
+
+    storage::D2bSessionRecord updated{};
+    updated.peer_device_id = srec_opt->peer_device_id;
+    updated.session_id = sess.session_id();
+    updated.state_blob = sess.serialize();
+    updated.revision = srec_opt->revision + 1;
+
+    storage::D2bMessageRecord mrec{};
+    mrec.msg_id = random_id<16>();
+    mrec.peer_device_id = srec_opt->peer_device_id;
+    mrec.direction = 1;
+    mrec.epoch = dec.epoch;
+    mrec.msg_index = dec.msg_index;
+    mrec.status = 2;  // received
+    mrec.timestamp_s = now_s;
+    mrec.body = crypto::Secret(dec.plaintext.view().size());
+    std::copy(dec.plaintext.view().begin(), dec.plaintext.view().end(),
+              mrec.body.writable().begin());
+
+    impl_->vault->store_d2b_session_atomic(updated, &mrec);
+    return DirectReceiveResult{
+        .kind = DirectWireEvent::received_message,
+        .peer_device = srec_opt->peer_device_id,
+        .session_id = sess.session_id(),
+        .epoch = dec.epoch,
+        .msg_index = dec.msg_index,
+        .plaintext = std::move(dec.plaintext),
+        .ack_wire = std::move(dec.ack_wire),
+        .key_confirmed_now = dec.key_confirmed_now,
+        .kem_ratcheted_now = dec.kem_ratcheted_now,
+    };
+  }
+
+  if (kind == direct::WireKind::delivery_ack) {
+    need(wire.size() >= 5 + 1 + 32, "truncated SLD2A");
+    direct::SessionId sid{};
+    std::copy_n(wire.begin() + 6, 32, sid.begin());
+    auto srec_opt = impl_->vault->load_d2b_session_by_id(sid);
+    need(srec_opt.has_value(), "SLD2A for unknown session_id");
+    auto sess = direct::DirectSession::deserialize(srec_opt->state_blob.view());
+    auto ack = sess.verify_ack(wire);
+    (void)impl_->vault->mark_d2b_message_acked(srec_opt->peer_device_id, ack.acked_epoch,
+                                               ack.acked_index);
+    return DirectReceiveResult{
+        .kind = DirectWireEvent::received_ack,
+        .peer_device = srec_opt->peer_device_id,
+        .session_id = ack.session_id,
+        .epoch = ack.acked_epoch,
+        .msg_index = ack.acked_index,
+        .plaintext = crypto::Secret(0),
+        .ack_wire = {},
+        .key_confirmed_now = false,
+        .kem_ratcheted_now = false,
+    };
+  }
+
+  fail("unrecognized direct wire frame");
+}
+
+void Core::d2b_import_peer_revocation(const DeviceId& peer_device_id, View slrv1_wire) {
+  impl_->require_activated();
+  auto peer_root = impl_->vault->d2b_peer_root(peer_device_id);
+  need(peer_root.has_value(), "peer identity root_vk not pinned");
+  auto rev = direct::verify_slrv1(slrv1_wire, peer_root->root_vk);
+  need(rev.revoked_device == peer_device_id, "SLRV1 revoked_device does not match target peer");
+  storage::D2bRevocationRecord rec{};
+  rec.device_id = peer_device_id;
+  rec.rev_blob.assign(slrv1_wire.begin(), slrv1_wire.end());
+  impl_->vault->store_d2b_peer_revocation(rec);
+
+  if (auto existing = impl_->vault->load_d2b_session(peer_device_id); existing.has_value()) {
+    auto sess = direct::DirectSession::deserialize(existing->state_blob.view());
+    sess.terminate();
+    storage::D2bSessionRecord updated{};
+    updated.peer_device_id = peer_device_id;
+    updated.session_id = sess.session_id();
+    updated.state_blob = sess.serialize();
+    updated.revision = existing->revision + 1;
+    impl_->vault->store_d2b_session_atomic(updated, nullptr);
+  }
+}
+
+std::vector<DirectMessage> Core::d2b_conversation_messages(const DeviceId& peer_device_id,
+                                                           std::size_t limit) const {
+  impl_->require_activated();
+  auto rows = impl_->vault->list_d2b_messages(peer_device_id, limit);
+  std::vector<DirectMessage> out;
+  out.reserve(rows.size());
+  for (auto& r : rows) {
+    out.push_back(DirectMessage{
+        .msg_id = r.msg_id,
+        .peer_device = r.peer_device_id,
+        .direction = r.direction == 0 ? DirectMessageDirection::outgoing
+                                      : DirectMessageDirection::incoming,
+        .epoch = r.epoch,
+        .msg_index = r.msg_index,
+        .status = static_cast<DirectMessageStatus>(r.status),
+        .timestamp_s = r.timestamp_s,
+        .body = std::move(r.body),
+    });
+  }
+  return out;
+}
+
+std::vector<DirectSessionInfo> Core::d2b_sessions() const {
+  impl_->require_activated();
+  auto rows = impl_->vault->list_d2b_sessions();
+  std::vector<DirectSessionInfo> out;
+  out.reserve(rows.size());
+  for (const auto& r : rows) {
+    auto sess = direct::DirectSession::deserialize(r.state_blob.view());
+    out.push_back(DirectSessionInfo{
+        .peer_device = r.peer_device_id,
+        .session_id = r.session_id,
+        .is_initiator = sess.is_initiator(),
+        .key_confirmed = sess.is_key_confirmed(),
+        .terminated = sess.is_terminated(),
+        .send_epoch = sess.send_epoch(),
+        .recv_epoch = sess.recv_epoch(),
+        .send_msg_index = sess.send_msg_index(),
+        .recv_msg_index = sess.recv_msg_index(),
+    });
+  }
+  return out;
+}
 
 std::string availability_name(Availability value) {
   switch (value) {

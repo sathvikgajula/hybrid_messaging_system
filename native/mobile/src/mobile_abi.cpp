@@ -723,4 +723,146 @@ int sealed_mobile_verify_recovery_anchor(const uint8_t* slra1_wire, size_t slra1
   }
 }
 
+int sealed_mobile_vault_export_root_vk(const sealed_mobile_vault* vault, uint8_t* out_vk,
+                                       size_t vk_cap, size_t* out_len) {
+  if (!vault || !out_vk || !out_len) return SEALED_MOBILE_ERR_ARGS;
+  try {
+    std::lock_guard<std::mutex> lock(vault->mu);
+    if (!vault->core) return SEALED_MOBILE_ERR_INTERNAL;
+    const auto vk = vault->core->export_root_verify_key();
+    *out_len = vk.size();
+    if (vk.size() > vk_cap) return SEALED_MOBILE_ERR_ARGS;
+    std::memcpy(out_vk, vk.data(), vk.size());
+    return SEALED_MOBILE_OK;
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  } catch (...) {
+    return SEALED_MOBILE_ERR_INTERNAL;
+  }
+}
+
+int sealed_mobile_vault_pin_peer(sealed_mobile_vault* vault, const char* peer_dev_hex64,
+                                 const uint8_t* peer_root_vk, size_t peer_root_vk_len,
+                                 const char* label_utf8) {
+  if (!vault || !peer_dev_hex64 || !peer_root_vk || peer_root_vk_len == 0 || !label_utf8) {
+    return SEALED_MOBILE_ERR_ARGS;
+  }
+  try {
+    std::lock_guard<std::mutex> lock(vault->mu);
+    if (!vault->core) return SEALED_MOBILE_ERR_INTERNAL;
+    vault->core->pin_peer_identity(parse_hex32(peer_dev_hex64),
+                                   sealed::crypto::View{peer_root_vk, peer_root_vk_len}, label_utf8);
+    return SEALED_MOBILE_OK;
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  } catch (...) {
+    return SEALED_MOBILE_ERR_INTERNAL;
+  }
+}
+
+int sealed_mobile_vault_export_prekey_bundle(sealed_mobile_vault* vault, uint8_t* out_buf,
+                                             size_t out_cap, size_t* out_len) {
+  if (!vault || !out_buf || !out_len) return SEALED_MOBILE_ERR_ARGS;
+  try {
+    std::lock_guard<std::mutex> lock(vault->mu);
+    if (!vault->core) return SEALED_MOBILE_ERR_INTERNAL;
+    const auto bundle = vault->core->d2b_export_prekey_bundle();
+    *out_len = bundle.size();
+    if (bundle.size() > out_cap) return SEALED_MOBILE_ERR_ARGS;
+    std::memcpy(out_buf, bundle.data(), bundle.size());
+    return SEALED_MOBILE_OK;
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  } catch (...) {
+    return SEALED_MOBILE_ERR_INTERNAL;
+  }
+}
+
+int sealed_mobile_vault_dm_send(sealed_mobile_vault* vault, const char* peer_dev_hex64,
+                                const uint8_t* plaintext, size_t plaintext_len,
+                                const uint8_t* optional_bundle, size_t optional_bundle_len,
+                                uint8_t* wire_out, size_t wire_cap, size_t* wire_len_out) {
+  if (!vault || !peer_dev_hex64 || !wire_out || !wire_len_out ||
+      (plaintext_len > 0 && !plaintext) || (optional_bundle_len > 0 && !optional_bundle)) {
+    return SEALED_MOBILE_ERR_ARGS;
+  }
+  try {
+    std::lock_guard<std::mutex> lock(vault->mu);
+    if (!vault->core) return SEALED_MOBILE_ERR_INTERNAL;
+    std::optional<sealed::crypto::View> bundle_view;
+    if (optional_bundle && optional_bundle_len > 0) {
+      bundle_view = sealed::crypto::View{optional_bundle, optional_bundle_len};
+    }
+    const auto res = vault->core->d2b_send_message(
+        parse_hex32(peer_dev_hex64), sealed::crypto::View{plaintext, plaintext_len}, bundle_view);
+    *wire_len_out = res.wire.size();
+    if (res.wire.size() > wire_cap) return SEALED_MOBILE_ERR_ARGS;
+    std::memcpy(wire_out, res.wire.data(), res.wire.size());
+    return SEALED_MOBILE_OK;
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  } catch (...) {
+    return SEALED_MOBILE_ERR_INTERNAL;
+  }
+}
+
+int sealed_mobile_vault_dm_recv(sealed_mobile_vault* vault, const uint8_t* wire, size_t wire_len,
+                                uint8_t* plaintext_out, size_t plaintext_cap,
+                                size_t* plaintext_len_out, uint8_t* ack_out, size_t ack_cap,
+                                size_t* ack_len_out) {
+  if (!vault || !wire || wire_len == 0 || !plaintext_len_out || !ack_len_out) {
+    return SEALED_MOBILE_ERR_ARGS;
+  }
+  try {
+    std::lock_guard<std::mutex> lock(vault->mu);
+    if (!vault->core) return SEALED_MOBILE_ERR_INTERNAL;
+    const auto res = vault->core->d2b_receive_wire(sealed::crypto::View{wire, wire_len});
+    *plaintext_len_out = res.plaintext.view().size();
+    if (*plaintext_len_out > 0) {
+      if (!plaintext_out || *plaintext_len_out > plaintext_cap) return SEALED_MOBILE_ERR_ARGS;
+      std::memcpy(plaintext_out, res.plaintext.view().data(), *plaintext_len_out);
+    }
+    *ack_len_out = res.ack_wire.size();
+    if (*ack_len_out > 0) {
+      if (!ack_out || *ack_len_out > ack_cap) return SEALED_MOBILE_ERR_ARGS;
+      std::memcpy(ack_out, res.ack_wire.data(), *ack_len_out);
+    }
+    return SEALED_MOBILE_OK;
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  } catch (...) {
+    return SEALED_MOBILE_ERR_INTERNAL;
+  }
+}
+
+int sealed_mobile_vault_dm_history_json(const sealed_mobile_vault* vault,
+                                        const char* peer_dev_hex64, char** out_json) {
+  if (!vault || !peer_dev_hex64 || !out_json) return SEALED_MOBILE_ERR_ARGS;
+  try {
+    std::lock_guard<std::mutex> lock(vault->mu);
+    if (!vault->core) return SEALED_MOBILE_ERR_INTERNAL;
+    const auto msgs = vault->core->d2b_conversation_messages(parse_hex32(peer_dev_hex64));
+    std::ostringstream ss;
+    ss << "[";
+    for (std::size_t i = 0; i < msgs.size(); ++i) {
+      if (i > 0) ss << ",";
+      std::string body(reinterpret_cast<const char*>(msgs[i].body.view().data()),
+                       msgs[i].body.view().size());
+      const char* dir = (msgs[i].direction == sealed::client::DirectMessageDirection::outgoing) ? "out" : "in";
+      const char* st = (msgs[i].status == sealed::client::DirectMessageStatus::queued)   ? "queued"
+                       : (msgs[i].status == sealed::client::DirectMessageStatus::acked)  ? "acked"
+                                                                                         : "received";
+      ss << "{\"dir\":\"" << dir << "\",\"status\":\"" << st << "\",\"epoch\":" << msgs[i].epoch
+         << ",\"index\":" << msgs[i].msg_index << ",\"body\":\"" << json_escape(body) << "\"}";
+    }
+    ss << "]";
+    *out_json = dup_heap_string(ss.str());
+    return *out_json ? SEALED_MOBILE_OK : SEALED_MOBILE_ERR_INTERNAL;
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  } catch (...) {
+    return SEALED_MOBILE_ERR_INTERNAL;
+  }
+}
+
 }  // extern "C"

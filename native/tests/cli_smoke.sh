@@ -70,4 +70,23 @@ if "$cli" "$root/acct" handle-check "$(printf '\xd0\xb0lice')" 2>/dev/null; then
   exit 1
 fi
 
+# End-to-end two-vault CLI-to-CLI encrypted D2b direct messaging (dev candidate)
+pass_bob='bob-cli-pass-production-kdf'
+printf '%s\n' "$pass_bob" | "$cli" --passphrase-stdin "$root/bob" create 'bob-cli' >/dev/null
+alice_dev="$(printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" identity-export "$root/alice.vk" | sed -n 's/.*device=\([0-9a-f]\{64\}\).*/\1/p')"
+bob_dev="$(printf '%s\n' "$pass_bob" | "$cli" --passphrase-stdin "$root/bob" identity-export "$root/bob.vk" | sed -n 's/.*device=\([0-9a-f]\{64\}\).*/\1/p')"
+printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" peer-pin "$bob_dev" "$root/bob.vk" 'Bob' | grep -q 'peer-pinned'
+printf '%s\n' "$pass_bob" | "$cli" --passphrase-stdin "$root/bob" peer-pin "$alice_dev" "$root/alice.vk" 'Alice' | grep -q 'peer-pinned'
+sn_a="$(printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" safety-number "$bob_dev")"
+sn_b="$(printf '%s\n' "$pass_bob" | "$cli" --passphrase-stdin "$root/bob" safety-number "$alice_dev")"
+test "$sn_a" = "$sn_b"
+printf '%s\n' "$pass_bob" | "$cli" --passphrase-stdin "$root/bob" prekey-export "$root/bob.slpk1" | grep -q 'prekey-exported'
+printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" dm-send "$bob_dev" "$root/dm0.bin" 'hello-bob-cli-v3' "$root/bob.slpk1" | grep -q 'dm-sent epoch=0 index=0 init=yes'
+printf '%s\n' "$pass_bob" | "$cli" --passphrase-stdin "$root/bob" dm-recv "$root/dm0.bin" "$root/ack0.bin" | grep -q 'text=hello-bob-cli-v3'
+printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" dm-recv "$root/ack0.bin" | grep -q 'dm-ack'
+printf '%s\n' "$pass_bob" | "$cli" --passphrase-stdin "$root/bob" dm-send "$alice_dev" "$root/reply1.bin" 'hello-alice-pcs-epoch1' | grep -q 'dm-sent epoch=1 index=0 init=no'
+printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" dm-recv "$root/reply1.bin" "$root/ack1.bin" | grep -q 'text=hello-alice-pcs-epoch1'
+printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" dm-history "$bob_dev" | grep -q 'out \[acked\] e=0 i=0 hello-bob-cli-v3'
+printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" dm-sessions | grep -q 'confirmed=yes'
+
 echo 'cli-smoke-ok'

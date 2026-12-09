@@ -465,6 +465,36 @@ int main(int argc, char** argv) {
     status_layout->addStretch();
     tabs->addTab(status_tab, QStringLiteral("Protocol Gates"));
 
+    // --- Tab 7: Direct Messages (D2b Dev Candidate — Gate D Production Review Pending) ---
+    auto* dm_tab = new QWidget();
+    auto* dm_layout = new QVBoxLayout(dm_tab);
+    auto* dm_banner = new QLabel(QStringLiteral(
+        "DEV CANDIDATE (Option D2b — Pure-PQ ML-KEM-768 + ML-DSA-65 setup + symmetric AES-256-GCM DMs). "
+        "Independent external review pending before production release."));
+    dm_banner->setWordWrap(true);
+    dm_layout->addWidget(dm_banner);
+    auto* dm_peer_edit = new QLineEdit();
+    dm_peer_edit->setPlaceholderText(QStringLiteral("Peer device ID (64 hex chars)..."));
+    auto* dm_top_row = new QHBoxLayout();
+    auto* dm_export_pk_btn = new QPushButton(QStringLiteral("Export Prekey Bundle..."));
+    auto* dm_safety_btn = new QPushButton(QStringLiteral("Safety Number"));
+    auto* dm_recv_btn = new QPushButton(QStringLiteral("Import Wire / ACK..."));
+    dm_top_row->addWidget(dm_peer_edit);
+    dm_top_row->addWidget(dm_export_pk_btn);
+    dm_top_row->addWidget(dm_safety_btn);
+    dm_top_row->addWidget(dm_recv_btn);
+    dm_layout->addLayout(dm_top_row);
+    auto* dm_timeline = new QListWidget();
+    dm_layout->addWidget(dm_timeline);
+    auto* dm_compose_row = new QHBoxLayout();
+    auto* dm_msg_edit = new QLineEdit();
+    dm_msg_edit->setPlaceholderText(QStringLiteral("Type encrypted message (D2b dev candidate)..."));
+    auto* dm_send_btn = new QPushButton(QStringLiteral("Encrypt & Export Wire..."));
+    dm_compose_row->addWidget(dm_msg_edit);
+    dm_compose_row->addWidget(dm_send_btn);
+    dm_layout->addLayout(dm_compose_row);
+    tabs->addTab(dm_tab, QStringLiteral("Direct Messages (Dev)"));
+
     std::vector<sealed::client::Contact> cached_contacts;
     std::vector<sealed::client::DeviceInfo> cached_devices;
     std::vector<sealed::client::NetworkEndpoint> cached_endpoints;
@@ -872,6 +902,84 @@ int main(int argc, char** argv) {
     });
 
     // Privacy & Controlled-Network actions
+    QObject::connect(dm_export_pk_btn, &QPushButton::clicked, &window, [&]() {
+      try {
+        if (!core->unlocked()) throw std::runtime_error("Unlock vault first");
+        QString out_p = QFileDialog::getSaveFileName(&window, QStringLiteral("Export Signed SLPK1 Prekey Bundle"));
+        if (out_p.isEmpty()) return;
+        auto bundle = core->d2b_export_prekey_bundle();
+        sealed::platform::write_private_file_atomic(out_p.toStdString(), bundle);
+        QMessageBox::information(&window, QStringLiteral("Prekey Bundle Exported"),
+                                 QString::fromStdString("Exported SLPK1 (" + std::to_string(bundle.size()) + " bytes)."));
+      } catch (const std::exception& ex) {
+        QMessageBox::warning(&window, QStringLiteral("Prekey Error"), QString::fromUtf8(ex.what()));
+      }
+    });
+    QObject::connect(dm_safety_btn, &QPushButton::clicked, &window, [&]() {
+      try {
+        if (!core->unlocked()) throw std::runtime_error("Unlock vault first");
+        auto peer = parse_hex32(dm_peer_edit->text().toStdString());
+        QMessageBox::information(&window, QStringLiteral("60-Digit Safety Number"),
+                                 QString::fromStdString(core->compute_peer_safety_number(peer)));
+      } catch (const std::exception& ex) {
+        QMessageBox::warning(&window, QStringLiteral("Safety Number Error"), QString::fromUtf8(ex.what()));
+      }
+    });
+    QObject::connect(dm_send_btn, &QPushButton::clicked, &window, [&]() {
+      try {
+        if (!core->unlocked()) throw std::runtime_error("Unlock vault first");
+        auto peer = parse_hex32(dm_peer_edit->text().toStdString());
+        const auto text = dm_msg_edit->text().toStdString();
+        if (text.empty()) throw std::runtime_error("Message cannot be empty");
+        QString out_p = QFileDialog::getSaveFileName(&window, QStringLiteral("Save Encrypted D2b Wire"));
+        if (out_p.isEmpty()) return;
+        std::optional<sealed::crypto::Bytes> bundle_buf;
+        std::optional<sealed::crypto::View> bundle_view;
+        bool have_session = false;
+        for (const auto& s : core->d2b_sessions()) {
+          if (s.peer_device == peer && !s.terminated) have_session = true;
+        }
+        if (!have_session) {
+          QString bp = QFileDialog::getOpenFileName(&window, QStringLiteral("Select Peer SLPK1 Prekey Bundle"));
+          if (bp.isEmpty()) return;
+          std::ifstream in(bp.toStdString(), std::ios::binary);
+          bundle_buf.emplace((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+          bundle_view = *bundle_buf;
+        }
+        auto res = core->d2b_send_message(
+            peer, {reinterpret_cast<const sealed::crypto::Byte*>(text.data()), text.size()},
+            bundle_view);
+        sealed::platform::write_private_file_atomic(out_p.toStdString(), res.wire);
+        dm_msg_edit->clear();
+        dm_timeline->clear();
+        for (const auto& m : core->d2b_conversation_messages(peer)) {
+          std::string body(reinterpret_cast<const char*>(m.body.view().data()), m.body.view().size());
+          dm_timeline->addItem(QString::fromStdString(
+              (m.direction == sealed::client::DirectMessageDirection::outgoing ? "[OUT] " : "[IN] ") + body));
+        }
+      } catch (const std::exception& ex) {
+        QMessageBox::warning(&window, QStringLiteral("Direct Send Error"), QString::fromUtf8(ex.what()));
+      }
+    });
+    QObject::connect(dm_recv_btn, &QPushButton::clicked, &window, [&]() {
+      try {
+        if (!core->unlocked()) throw std::runtime_error("Unlock vault first");
+        QString in_p = QFileDialog::getOpenFileName(&window, QStringLiteral("Import Encrypted D2b Wire or ACK"));
+        if (in_p.isEmpty()) return;
+        std::ifstream in(in_p.toStdString(), std::ios::binary);
+        sealed::crypto::Bytes wire((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        auto res = core->d2b_receive_wire(wire);
+        dm_timeline->clear();
+        for (const auto& m : core->d2b_conversation_messages(res.peer_device)) {
+          std::string body(reinterpret_cast<const char*>(m.body.view().data()), m.body.view().size());
+          dm_timeline->addItem(QString::fromStdString(
+              (m.direction == sealed::client::DirectMessageDirection::outgoing ? "[OUT] " : "[IN] ") + body));
+        }
+      } catch (const std::exception& ex) {
+        QMessageBox::warning(&window, QStringLiteral("Direct Receive Error"), QString::fromUtf8(ex.what()));
+      }
+    });
+
     QObject::connect(save_privacy_btn, &QPushButton::clicked, &window, [&]() {
       try {
         if (!core->unlocked()) throw std::runtime_error("Unlock vault first");
