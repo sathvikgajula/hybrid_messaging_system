@@ -649,6 +649,204 @@ Core Core::open_with_passphrase(const std::filesystem::path& root, View passphra
   return Core{std::move(impl)};
 }
 
+std::string Core::protection_marker(const std::filesystem::path& root) {
+  const auto path = root / "keys" / "protection.txt";
+  if (!std::filesystem::exists(path)) {
+    return {};
+  }
+  platform::reject_symlink(root);
+  platform::reject_symlink(root / "keys");
+  auto marker = platform::read_private_file_bounded(path, 64);
+  return std::string(marker.begin(), marker.end());
+}
+
+#if defined(__APPLE__) && defined(SEALED_HAVE_KEYCHAIN)
+namespace {
+std::string keychain_account_name(const std::filesystem::path& root) {
+  return root.lexically_normal().string();
+}
+}  // namespace
+
+Core Core::create_with_keychain(const std::filesystem::path& root, std::string_view label,
+                                std::string_view keychain_service) {
+  need(!root.empty(), "client root required");
+  need(label.size() <= kMaxLabelBytes, "label too long");
+  need(!keychain_service.empty(), "keychain service required");
+  platform::reject_symlink(root);
+  if (root.has_parent_path() && !root.parent_path().empty()) {
+    platform::ensure_private_dir(root.parent_path());
+  }
+  platform::create_exclusive_private_dir(root);
+  StagingCleanup rollback{root, true};
+
+  platform::create_exclusive_private_dir(root / "keys");
+  auto active = crypto::random_secret(32);
+  auto history = crypto::random_secret(32);
+  auto wrapped =
+      platform::wrap_with_keychain(keychain_service, keychain_account_name(root), active.view(),
+                                   history.view());
+  platform::write_private_file_atomic(root / "keys" / "wrapped.bin", wrapped.blob);
+  platform::write_private_file_atomic(
+      root / "keys" / "protection.txt",
+      View{reinterpret_cast<const Byte*>("keychain-wrap-v2"), 16});
+
+  auto vault = storage::Vault::create(root / "vault", active.view(), history.view());
+  auto root_sk = crypto::SigningKey::generate();
+  auto root_seed = root_sk.export_seed();
+  auto root_vk = root_sk.export_public();
+  auto dev_sk = crypto::SigningKey::generate();
+  auto dev_seed = dev_sk.export_seed();
+  auto dev_vk = dev_sk.export_public();
+
+  storage::AccountMeta meta{};
+  meta.account_id = account_id_from_root_vk(root_vk);
+  meta.device_id = device_id_from_device_vk(dev_vk);
+  meta.label = std::string(label);
+  vault.init_account_meta(meta);
+  vault.store_identity_keys(root_seed.view(), root_vk, dev_seed.view(), dev_vk);
+
+  const std::int64_t now_s = current_unix_s(0);
+  const std::int64_t exp_s = now_s + 365LL * 86400LL;
+  const DeviceId zero_id{};
+  const auto genesis_req = random_id<32>();
+  crypto::Signature cred_sig{};
+  auto cred_wire = build_signed_credential(meta.account_id, meta.device_id, genesis_req,
+                                           meta.device_id, CredentialPurpose::primary_genesis,
+                                           DeviceRole::primary_root, now_s, exp_s, zero_id,
+                                           root_vk, dev_vk, root_sk, cred_sig);
+  storage::DeviceRecord self_dev{};
+  self_dev.device_id = meta.device_id;
+  self_dev.verify_key = dev_vk;
+  self_dev.label = meta.label;
+  self_dev.role = static_cast<std::uint8_t>(DeviceRole::primary_root);
+  self_dev.status = static_cast<std::uint8_t>(DeviceStatus::active);
+  self_dev.issued_at_s = now_s;
+  self_dev.revoked_at_s = 0;
+  self_dev.cert_sig.assign(cred_sig.begin(), cred_sig.end());
+  vault.upsert_device(self_dev);
+
+  storage::DeviceCredentialRecord cred_rec{};
+  cred_rec.device_id = meta.device_id;
+  cred_rec.prev_device_id = zero_id;
+  cred_rec.purpose = static_cast<std::uint8_t>(CredentialPurpose::primary_genesis);
+  cred_rec.expires_at_s = exp_s;
+  cred_rec.credential_blob = std::move(cred_wire);
+  vault.store_device_credential(cred_rec);
+
+  platform::fsync_dir(root);
+
+  auto impl = std::make_unique<Impl>();
+  impl->root = root;
+  impl->session.unlock(std::move(active), std::move(history));
+  impl->vault = std::move(vault);
+  rollback.active = false;
+  return Core{std::move(impl)};
+}
+
+Core Core::open_with_keychain(const std::filesystem::path& root,
+                              std::string_view keychain_service) {
+  need(!root.empty(), "client root required");
+  need(!keychain_service.empty(), "keychain service required");
+  platform::reject_symlink(root);
+  platform::reject_symlink(root / "keys");
+  platform::reject_symlink(root / "vault");
+  reject_legacy_raw_keys(root);
+
+  auto marker = platform::read_private_file_bounded(root / "keys" / "protection.txt", 64);
+  need(std::string(marker.begin(), marker.end()) == "keychain-wrap-v2",
+       "unsupported or legacy key protection marker");
+  auto blob = platform::read_private_file_bounded(root / "keys" / "wrapped.bin", kMaxWrappedBytes);
+  platform::WrappedKeys wrapped;
+  wrapped.kind = platform::ProtectorKind::macos_keychain;
+  wrapped.blob = std::move(blob);
+
+  crypto::Secret active(32);
+  crypto::Secret history(32);
+  platform::unwrap_with_keychain(keychain_service, keychain_account_name(root), wrapped, active,
+                                 history);
+  auto vault = storage::Vault::reopen(root / "vault", active.view(), history.view());
+  need(vault.account_meta().has_value() || vault.pending_link().has_value(),
+       "encrypted account metadata missing");
+
+  auto impl = std::make_unique<Impl>();
+  impl->root = root;
+  impl->session.unlock(std::move(active), std::move(history));
+  impl->vault = std::move(vault);
+  return Core{std::move(impl)};
+}
+
+void Core::unlock_with_keychain(std::string_view keychain_service) {
+  need(!impl_->vault.has_value(), "already unlocked");
+  need(!keychain_service.empty(), "keychain service required");
+  platform::reject_symlink(impl_->root);
+  platform::reject_symlink(impl_->root / "keys");
+  platform::reject_symlink(impl_->root / "vault");
+  reject_legacy_raw_keys(impl_->root);
+
+  auto marker = platform::read_private_file_bounded(impl_->root / "keys" / "protection.txt", 64);
+  need(std::string(marker.begin(), marker.end()) == "keychain-wrap-v2",
+       "unsupported or legacy key protection marker");
+  auto blob = platform::read_private_file_bounded(impl_->wrapped_path(), kMaxWrappedBytes);
+  platform::WrappedKeys wrapped;
+  wrapped.kind = platform::ProtectorKind::macos_keychain;
+  wrapped.blob = std::move(blob);
+  crypto::Secret active(32);
+  crypto::Secret history(32);
+  platform::unwrap_with_keychain(keychain_service, keychain_account_name(impl_->root), wrapped,
+                                 active, history);
+  auto vault = storage::Vault::reopen(impl_->root / "vault", active.view(), history.view());
+  need(vault.account_meta().has_value() || vault.pending_link().has_value(),
+       "encrypted account metadata missing");
+  impl_->vault = std::move(vault);
+  impl_->session.unlock(std::move(active), std::move(history));
+}
+
+void Core::migrate_passphrase_wrap_to_keychain(View passphrase,
+                                               std::string_view keychain_service) {
+  need(unlocked(), "unlock required");
+  need(!passphrase.empty(), "passphrase required");
+  need(!keychain_service.empty(), "keychain service required");
+  auto marker = protection_marker(impl_->root);
+  need(marker == "passphrase-wrap-v2", "account is not passphrase-wrapped");
+
+  // Authenticate with the current passphrase before re-wrapping session vault keys.
+  crypto::Secret active(32);
+  crypto::Secret history(32);
+  {
+    auto blob = platform::read_private_file_bounded(impl_->wrapped_path(), kMaxWrappedBytes);
+    platform::WrappedKeys old_wrap;
+    old_wrap.kind = platform::ProtectorKind::passphrase_wrap;
+    old_wrap.blob = std::move(blob);
+    platform::unwrap_with_passphrase(passphrase, old_wrap, active, history);
+  }
+
+  auto wrapped = platform::wrap_with_keychain(keychain_service, keychain_account_name(impl_->root),
+                                              active.view(), history.view());
+  // Verify the Keychain item actually unwraps back to identical keys before modifying on-disk state.
+  {
+    crypto::Secret verify_active(32);
+    crypto::Secret verify_history(32);
+    platform::unwrap_with_keychain(keychain_service, keychain_account_name(impl_->root), wrapped,
+                                   verify_active, verify_history);
+    need(CRYPTO_memcmp(verify_active.view().data(), active.view().data(), 32) == 0 &&
+             CRYPTO_memcmp(verify_history.view().data(), history.view().data(), 32) == 0,
+         "keychain wrap self-check failed");
+  }
+  // Keep a recoverable backup of the passphrase-wrapped blob until both files are durably committed.
+  const auto keys_dir = impl_->root / "keys";
+  const auto backup_path = keys_dir / "wrapped.bin.pre-keychain";
+  const auto old_blob = platform::read_private_file_bounded(impl_->wrapped_path(), kMaxWrappedBytes);
+  platform::write_private_file_atomic(backup_path, old_blob);
+  platform::write_private_file_atomic(impl_->wrapped_path(), wrapped.blob);
+  platform::write_private_file_atomic(
+      keys_dir / "protection.txt",
+      View{reinterpret_cast<const Byte*>("keychain-wrap-v2"), 16});
+  platform::fsync_dir(keys_dir);
+  std::error_code ec;
+  std::filesystem::remove(backup_path, ec);
+}
+#endif
+
 const std::filesystem::path& Core::root() const noexcept { return impl_->root; }
 
 ProtocolStatus Core::status() const { return ProtocolStatus{}; }

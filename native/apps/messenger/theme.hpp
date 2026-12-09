@@ -1,0 +1,315 @@
+#pragma once
+
+#include <QString>
+
+namespace sealed::messenger {
+
+// Cohesive dark design system for Sealed Desktop.
+// All structural panel borders use explicit #objectName selectors so borders NEVER cascade
+// onto child labels, avatars, or buttons.
+inline QString theme_qss() {
+  return QStringLiteral(R"(
+QWidget {
+  background-color: #111B21;
+  color: #E9EDEF;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "Helvetica Neue", sans-serif;
+  font-size: 14px;
+}
+
+QToolTip {
+  background-color: #202C33;
+  color: #E9EDEF;
+  border: 1px solid #2F3E47;
+  border-radius: 6px;
+  padding: 6px 10px;
+  font-size: 12px;
+}
+
+/* Scrollbars */
+QScrollBar:vertical {
+  background: transparent;
+  width: 7px;
+  margin: 4px 1px 4px 1px;
+}
+QScrollBar::handle:vertical {
+  background: #2F3E47;
+  border-radius: 3px;
+  min-height: 36px;
+}
+QScrollBar::handle:vertical:hover {
+  background: #3D515C;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+  background: transparent;
+  height: 0;
+}
+
+/* Structural panels (strict ID selectors prevent border cascading) */
+QWidget#navRail {
+  background-color: #202C33;
+  border-right: 1px solid #2A3942;
+}
+QWidget#chatSidebar {
+  background-color: #111B21;
+  border-right: 1px solid #2A3942;
+}
+QWidget#chatHeader {
+  background-color: #202C33;
+  border-bottom: 1px solid #2A3942;
+}
+QWidget#composerBar {
+  background-color: #202C33;
+  border-top: 1px solid #2A3942;
+}
+QWidget#chatEmptyPane, QWidget#conversationPane, QWidget#timelineCanvas, QWidget#settingsContent {
+  background-color: #0B141A;
+}
+QWidget#settingsSidebar {
+  background-color: #111B21;
+  border-right: 1px solid #2A3942;
+}
+QFrame#settingsCard {
+  background-color: #18232B;
+  border: 1px solid #26353E;
+  border-radius: 14px;
+}
+QWidget#callScreen {
+  background-color: #0B141A;
+}
+
+/* Inputs */
+QLineEdit, QTextEdit, QPlainTextEdit {
+  background-color: #202C33;
+  border: 1px solid #2A3942;
+  border-radius: 10px;
+  padding: 9px 14px;
+  color: #E9EDEF;
+  selection-background-color: #005C4B;
+}
+QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus {
+  border: 1px solid #00A884;
+}
+QLineEdit#sidebarSearch {
+  background-color: #202C33;
+  border: 1px solid #2A3942;
+  border-radius: 10px;
+  padding: 8px 12px 8px 12px;
+  font-size: 13px;
+}
+QLineEdit#sidebarSearch:focus {
+  border: 1px solid #00A884;
+}
+
+/* Buttons */
+QPushButton {
+  background-color: #202C33;
+  border: 1px solid #2F3E47;
+  border-radius: 10px;
+  padding: 9px 16px;
+  color: #E9EDEF;
+  font-weight: 500;
+}
+QPushButton:hover {
+  background-color: #2A3942;
+}
+QPushButton:pressed {
+  background-color: #1A242B;
+}
+QPushButton:disabled {
+  color: #667781;
+  background-color: #162026;
+  border-color: #202C33;
+}
+QPushButton#primaryBtn {
+  background-color: #00A884;
+  border: none;
+  color: #0B141A;
+  font-weight: 600;
+}
+QPushButton#primaryBtn:hover {
+  background-color: #06C297;
+}
+QPushButton#primaryBtn:pressed {
+  background-color: #008F6F;
+}
+QPushButton#primaryBtn:disabled {
+  background-color: #1E3E37;
+  color: #667781;
+}
+QPushButton#dangerBtn {
+  background-color: #E74C5E;
+  border: none;
+  color: #FFFFFF;
+  font-weight: 600;
+}
+QPushButton#dangerBtn:hover {
+  background-color: #F15C6D;
+}
+
+/* Icon tool buttons */
+QToolButton {
+  background-color: transparent;
+  border: none;
+  border-radius: 10px;
+  padding: 8px;
+  color: #8696A0;
+}
+QToolButton:hover {
+  background-color: #2A3942;
+  color: #E9EDEF;
+}
+QToolButton:checked {
+  background-color: #2A3942;
+  color: #00A884;
+}
+QToolButton#headerAction {
+  background-color: transparent;
+  border-radius: 18px;
+  padding: 6px;
+}
+QToolButton#headerAction:hover {
+  background-color: #2A3942;
+}
+QToolButton#sendBtn {
+  background-color: #00A884;
+  border-radius: 20px;
+  padding: 0;
+}
+QToolButton#sendBtn:hover {
+  background-color: #06C297;
+}
+QToolButton#sendBtn:disabled {
+  background-color: #1F2D35;
+}
+
+/* Lists */
+QListWidget {
+  background-color: transparent;
+  border: none;
+  outline: none;
+}
+QListWidget#conversationList::item {
+  border-radius: 10px;
+  margin: 2px 4px;
+  padding: 0px;
+}
+QListWidget#conversationList::item:selected {
+  background-color: #27363E;
+}
+QListWidget#conversationList::item:hover:!selected {
+  background-color: #1C272E;
+}
+QListWidget#settingsNav::item {
+  border-radius: 10px;
+  padding: 10px 14px;
+  margin: 2px 0;
+  color: #C7D1D8;
+  font-size: 14px;
+}
+QListWidget#settingsNav::item:selected {
+  background-color: #27363E;
+  color: #E9EDEF;
+  font-weight: 600;
+}
+QListWidget#settingsNav::item:hover:!selected {
+  background-color: #1C272E;
+}
+QListWidget#cardList {
+  background-color: #111B21;
+  border: 1px solid #2A3942;
+  border-radius: 10px;
+  padding: 6px;
+}
+QListWidget#cardList::item {
+  padding: 8px 10px;
+  border-radius: 8px;
+}
+QListWidget#cardList::item:selected {
+  background-color: #27363E;
+}
+
+/* Typography helpers */
+QLabel {
+  background: transparent;
+}
+QLabel#muted {
+  color: #8696A0;
+}
+QLabel#heading {
+  font-size: 22px;
+  font-weight: 700;
+  color: #E9EDEF;
+}
+QLabel#sectionTitle {
+  font-size: 18px;
+  font-weight: 700;
+  color: #E9EDEF;
+}
+QLabel#cardLabel {
+  font-size: 13px;
+  font-weight: 600;
+  color: #8696A0;
+}
+
+/* Form controls */
+QComboBox, QSpinBox {
+  background-color: #202C33;
+  border: 1px solid #2F3E47;
+  border-radius: 8px;
+  padding: 7px 12px;
+  color: #E9EDEF;
+  min-height: 20px;
+}
+QComboBox:hover, QSpinBox:hover {
+  border-color: #3E525E;
+}
+QComboBox::drop-down {
+  border: none;
+  width: 24px;
+}
+QComboBox QAbstractItemView {
+  background-color: #202C33;
+  border: 1px solid #2F3E47;
+  selection-background-color: #27363E;
+  color: #E9EDEF;
+}
+QCheckBox {
+  spacing: 10px;
+  color: #E9EDEF;
+  background: transparent;
+}
+QProgressBar {
+  background-color: #202C33;
+  border: none;
+  border-radius: 5px;
+  height: 10px;
+  text-align: center;
+  font-size: 11px;
+}
+QProgressBar::chunk {
+  background-color: #00A884;
+  border-radius: 5px;
+}
+QMenu {
+  background-color: #202C33;
+  border: 1px solid #2F3E47;
+  border-radius: 10px;
+  padding: 6px;
+}
+QMenu::item {
+  padding: 8px 18px;
+  border-radius: 6px;
+  color: #E9EDEF;
+}
+QMenu::item:selected {
+  background-color: #2A3942;
+}
+QSplitter::handle {
+  background-color: transparent;
+  width: 1px;
+}
+)");
+}
+
+}  // namespace sealed::messenger
