@@ -229,7 +229,7 @@ jobs:
           "${desktop[@]}"
         cmake --build build/native --config Release --parallel 3
         ctest --test-dir build/native -C Release --output-on-failure --no-tests=error
-    - name: Verify full native build with ASan/UBSan and dual 50k libFuzzer (Linux)
+    - name: Verify full native build with ASan/UBSan and 4x50k libFuzzer (Linux)
       if: runner.os == 'Linux'
       run: |
         CC=clang CXX=clang++ cmake -S native -B build/san -DCMAKE_BUILD_TYPE=Debug \
@@ -246,6 +246,7 @@ jobs:
         build/san/sealed-framing-fuzz -runs=50000 -max_len=8192 -seed=9420
         build/san/sealed-network-fuzz -runs=50000 -max_len=16384 -seed=9420
         build/san/sealed-direct-session-fuzz -runs=50000 -max_len=16384 -seed=9420
+        build/san/sealed-update-manifest-fuzz -runs=50000 -max_len=16384 -seed=9420
 
   ios-mobile-build:
     runs-on: macos-15

@@ -6,7 +6,8 @@
 //   - native/CMakeLists.txt (product vs optional/research dependency graph)
 //   - native/research/tink_helper/CMakeLists.txt (pinned tink-cc v2.4.0 URL & SHA-256)
 //   - native/research/openmls/Cargo.lock (locked research-only Rust crates & checksums)
-//   - Optional --build-dir CMakeCache.txt (actual configured nghttp2/nghttp3/Qt6 versions)
+//   - native/research/pq_zk_admission/Cargo.lock (locked research-only Winterfell STARK crates)
+//   - Optional --build-dir CMakeCache.txt (actual configured nghttp2/nghttp3/Qt6/libopus versions)
 //
 // Enforces architectural license boundary: exits non-zero if any required or optional
 // product component declares a prohibited copyleft license (AGPL / GPL-2 / GPL-3).
@@ -118,6 +119,10 @@ std::map<std::string, PinInfo> parse_workflow_pins(const std::string& text) {
   if (std::regex_search(text, m, std::regex(R"(sqlcipher/tarball/([0-9a-f]{40}))"))) {
     pins["sqlcipher"] = PinInfo{"4.21.0", m[1].str(), "", ""};
   }
+  if (std::regex_search(text, m,
+                        std::regex(R"(proverif([0-9.]+)\.tar\.gz[\s\S]{0,200}?([0-9a-f]{64}))"))) {
+    pins["proverif"] = PinInfo{m[1].str(), "", "", m[2].str()};
+  }
   return pins;
 }
 
@@ -144,7 +149,7 @@ std::map<std::string, std::string> parse_cmake_cache(const fs::path& build_dir) 
   std::ifstream in(cache);
   std::string line;
   while (std::getline(in, line)) {
-    for (const char* prefix : {"NGHTTP2_VERSION:", "NGHTTP3_VERSION:", "Qt6_VERSION:", "Qt6Widgets_VERSION:"}) {
+    for (const char* prefix : {"NGHTTP2_VERSION:", "NGHTTP3_VERSION:", "Qt6_VERSION:", "Qt6Widgets_VERSION:", "OPUS_VERSION:"}) {
       if (line.rfind(prefix, 0) == 0) {
         const auto eq = line.find('=');
         const auto colon = line.find(':');
@@ -161,7 +166,10 @@ std::map<std::string, std::string> parse_cmake_cache(const fs::path& build_dir) 
   return out;
 }
 
-std::vector<Component> parse_cargo_lock(const fs::path& lock_path) {
+std::vector<Component> parse_cargo_lock(const fs::path& lock_path,
+                                        const std::string& role,
+                                        const std::string& manifest_rel,
+                                        const std::string& root_pkg_name) {
   std::vector<Component> out;
   if (!fs::is_regular_file(lock_path)) return out;
   std::ifstream in(lock_path);
@@ -170,15 +178,15 @@ std::vector<Component> parse_cargo_lock(const fs::path& lock_path) {
   bool in_pkg = false;
 
   auto flush = [&]() {
-    if (in_pkg && !name.empty() && name != "sealed_mls_trial") {
+    if (in_pkg && !name.empty() && name != root_pkg_name) {
       Component c;
       c.name = name;
       c.version = version;
       c.scope = "excluded";
       c.purl = "pkg:cargo/" + name + "@" + version;
       c.sha256 = checksum;
-      c.props.push_back({"sealed:role", "research-only-openmls"});
-      c.props.push_back({"sealed:source_manifest", "native/research/openmls/Cargo.lock"});
+      c.props.push_back({"sealed:role", role});
+      c.props.push_back({"sealed:source_manifest", manifest_rel});
       out.push_back(std::move(c));
     }
     name.clear();
@@ -275,6 +283,7 @@ int main(int argc, char** argv) {
     const fs::path cmake_path = repo_root / "native" / "CMakeLists.txt";
     const fs::path tink_path = repo_root / "native" / "research" / "tink_helper" / "CMakeLists.txt";
     const fs::path cargo_path = repo_root / "native" / "research" / "openmls" / "Cargo.lock";
+    const fs::path stark_cargo_path = repo_root / "native" / "research" / "pq_zk_admission" / "Cargo.lock";
 
     const auto wf_pins = parse_workflow_pins(read_text(wf_path));
     const auto tink_pin = parse_tink_pin(read_text(tink_path));
@@ -374,16 +383,55 @@ int main(int argc, char** argv) {
       }
     }
 
-    const auto cargo = parse_cargo_lock(cargo_path);
+    const auto cargo = parse_cargo_lock(cargo_path, "research-only-openmls",
+                                        "native/research/openmls/Cargo.lock", "sealed_mls_trial");
+    const auto stark_cargo = parse_cargo_lock(stark_cargo_path, "research-only-pq-stark",
+                                              "native/research/pq_zk_admission/Cargo.lock",
+                                              "sealed_pq_zk_admission");
+    std::vector<Component> excluded_tools;
+    if (wf_pins.count("proverif")) {
+      const auto& pv = wf_pins.at("proverif");
+      Component c;
+      c.type = "application";
+      c.name = "proverif";
+      c.version = pv.version;
+      c.scope = "excluded";
+      c.license_id = "GPL-2.0-or-later";
+      c.sha256 = pv.sha256;
+      c.props = {
+          {"sealed:role", "ci-formal-verifier-not-shipped"},
+          {"sealed:product_linkage", "none"},
+      };
+      excluded_tools.push_back(std::move(c));
+    }
+    {
+      Component c;
+      c.name = "libopus";
+      c.version = get_cache("OPUS_VERSION", "optional-research-only");
+      c.scope = "excluded";
+      c.license_id = "BSD-3-Clause";
+      c.purl = "pkg:github/xiph/opus";
+      c.props = {
+          {"sealed:role", "research-only-media-call-pipeline"},
+          {"sealed:product_linkage", "none"},
+      };
+      excluded_tools.push_back(std::move(c));
+    }
+
     std::map<std::string, std::string> manifest_hashes{
         {".github/workflows/test.yml", sha256_file(wf_path)},
         {"native/CMakeLists.txt", sha256_file(cmake_path)},
         {"native/research/openmls/Cargo.lock", sha256_file(cargo_path)},
         {"native/research/tink_helper/CMakeLists.txt", sha256_file(tink_path)},
     };
+    if (fs::is_regular_file(stark_cargo_path)) {
+      manifest_hashes["native/research/pq_zk_admission/Cargo.lock"] = sha256_file(stark_cargo_path);
+    }
 
     std::vector<Component> all = product;
+    all.insert(all.end(), excluded_tools.begin(), excluded_tools.end());
     all.insert(all.end(), cargo.begin(), cargo.end());
+    all.insert(all.end(), stark_cargo.begin(), stark_cargo.end());
 
     if (output_path.has_parent_path()) fs::create_directories(output_path.parent_path());
     std::ofstream out(output_path, std::ios::binary | std::ios::trunc);
@@ -396,13 +444,13 @@ int main(int argc, char** argv) {
     out << "  \"metadata\": {\n";
     out << "    \"timestamp\": \"" << utc_now_iso8601() << "\",\n";
     out << "    \"tools\": [\n";
-    out << "      {\"vendor\": \"Sealed\", \"name\": \"native/tools/sbom_gen.cpp\", \"version\": \"2.1.0\"}\n";
+    out << "      {\"vendor\": \"Sealed\", \"name\": \"native/tools/sbom_gen.cpp\", \"version\": \"3.0.0\"}\n";
     out << "    ],\n";
     out << "    \"component\": {\n";
     out << "      \"type\": \"application\",\n";
-    out << "      \"name\": \"sealed-v2-native\",\n";
-    out << "      \"version\": \"2.1.0-dev\",\n";
-    out << "      \"description\": \"Sealed V2 pure-post-quantum native C++23 core (zero Python runtime/build; Gates D/G closed)\"\n";
+    out << "      \"name\": \"sealed-v3-native\",\n";
+    out << "      \"version\": \"3.0.0-dev\",\n";
+    out << "      \"description\": \"Sealed V3 pure-post-quantum native C++23 core (zero Python runtime/build; D2b dev candidate; production activation gated)\"\n";
     out << "    },\n";
     out << "    \"properties\": [\n";
     std::vector<std::pair<std::string, std::string>> mprops;
@@ -410,7 +458,8 @@ int main(int argc, char** argv) {
       mprops.push_back({"sealed:manifest_sha256:" + k, v});
     }
     mprops.push_back({"sealed:product_component_count", std::to_string(product.size())});
-    mprops.push_back({"sealed:research_cargo_crate_count", std::to_string(cargo.size())});
+    mprops.push_back({"sealed:research_openmls_crate_count", std::to_string(cargo.size())});
+    mprops.push_back({"sealed:research_pq_stark_crate_count", std::to_string(stark_cargo.size())});
     mprops.push_back({"sealed:python_runtime_dependency", "none"});
     for (std::size_t i = 0; i < mprops.size(); ++i) {
       out << "      {\"name\": \"" << json_escape(mprops[i].first) << "\", \"value\": \""
