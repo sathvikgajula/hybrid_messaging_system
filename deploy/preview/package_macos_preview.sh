@@ -63,12 +63,17 @@ chmod +x "$APP/Contents/Resources/launch_alice_bob.sh"
 "$MACDEPLOYQT" "$APP" -verbose=1
 
 # macdeployqt sometimes omits QtDBus; QtGui needs it on macOS.
+# Homebrew may expose QtDBus.framework as a symlink into Cellar — use ditto on the real path.
 QT_LIB="$(dirname "$(dirname "$MACDEPLOYQT")")/lib"
-if [[ ! -d "$QT_LIB/QtDBus.framework" ]]; then
+if [[ ! -e "$QT_LIB/QtDBus.framework" ]]; then
   QT_LIB="/opt/homebrew/opt/qtbase/lib"
 fi
-if [[ -d "$QT_LIB/QtDBus.framework" && ! -d "$APP/Contents/Frameworks/QtDBus.framework" ]]; then
-  cp -R "$QT_LIB/QtDBus.framework" "$APP/Contents/Frameworks/"
+if [[ ! -e "$QT_LIB/QtDBus.framework" ]]; then
+  QT_LIB="/opt/homebrew/opt/qt/lib"
+fi
+if [[ -e "$QT_LIB/QtDBus.framework" ]]; then
+  rm -rf "$APP/Contents/Frameworks/QtDBus.framework"
+  ditto "$(cd "$QT_LIB/QtDBus.framework" && pwd -P)" "$APP/Contents/Frameworks/QtDBus.framework"
 fi
 install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP/Contents/MacOS/Sealed-V3-Preview" 2>/dev/null || true
 
