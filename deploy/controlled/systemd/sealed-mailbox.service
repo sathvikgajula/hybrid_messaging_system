@@ -1,0 +1,34 @@
+[Unit]
+Description=Sealed V3 Controlled Pure-PQ Mailbox & Shard Storage Node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=sealed-mailbox
+ConfigurationDirectory=sealed-mailbox
+ExecStart=/usr/local/bin/sealed-mailbox-node \
+  --data-dir /var/lib/sealed-mailbox \
+  --cert /etc/sealed-mailbox/node.crt \
+  --key /etc/sealed-mailbox/node.key \
+  --h2-port 18443
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=15s
+
+# Mandatory least-privilege sandboxing & memory bounding
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=512M
+LimitNOFILE=4096
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
