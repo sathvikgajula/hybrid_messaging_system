@@ -654,6 +654,8 @@ std::string Core::protection_marker(const std::filesystem::path& root) {
   if (!std::filesystem::exists(path)) {
     return {};
   }
+  platform::reject_symlink(root);
+  platform::reject_symlink(root / "keys");
   auto marker = platform::read_private_file_bounded(path, 64);
   return std::string(marker.begin(), marker.end());
 }
@@ -820,10 +822,28 @@ void Core::migrate_passphrase_wrap_to_keychain(View passphrase,
 
   auto wrapped = platform::wrap_with_keychain(keychain_service, keychain_account_name(impl_->root),
                                               active.view(), history.view());
+  // Verify the Keychain item actually unwraps back to identical keys before modifying on-disk state.
+  {
+    crypto::Secret verify_active(32);
+    crypto::Secret verify_history(32);
+    platform::unwrap_with_keychain(keychain_service, keychain_account_name(impl_->root), wrapped,
+                                   verify_active, verify_history);
+    need(CRYPTO_memcmp(verify_active.view().data(), active.view().data(), 32) == 0 &&
+             CRYPTO_memcmp(verify_history.view().data(), history.view().data(), 32) == 0,
+         "keychain wrap self-check failed");
+  }
+  // Keep a recoverable backup of the passphrase-wrapped blob until both files are durably committed.
+  const auto keys_dir = impl_->root / "keys";
+  const auto backup_path = keys_dir / "wrapped.bin.pre-keychain";
+  const auto old_blob = platform::read_private_file_bounded(impl_->wrapped_path(), kMaxWrappedBytes);
+  platform::write_private_file_atomic(backup_path, old_blob);
   platform::write_private_file_atomic(impl_->wrapped_path(), wrapped.blob);
   platform::write_private_file_atomic(
-      impl_->root / "keys" / "protection.txt",
+      keys_dir / "protection.txt",
       View{reinterpret_cast<const Byte*>("keychain-wrap-v2"), 16});
+  platform::fsync_dir(keys_dir);
+  std::error_code ec;
+  std::filesystem::remove(backup_path, ec);
 }
 #endif
 

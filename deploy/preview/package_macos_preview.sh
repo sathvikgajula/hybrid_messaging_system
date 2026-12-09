@@ -8,7 +8,21 @@ OUT="${SEALED_PREVIEW_OUT:-$ROOT/build/preview-package}"
 APP_NAME="${SEALED_APP_NAME:-Sealed}"
 APP="$OUT/$APP_NAME.app"
 REV="$(git -C "$ROOT" rev-parse HEAD)"
+DIRTY="$(git -C "$ROOT" status --porcelain | wc -l | tr -d ' ')"
+BUILD_ID="${REV}"
+if [[ "$DIRTY" != "0" ]]; then
+  BUILD_ID="${REV}-dirty"
+fi
 MACDEPLOYQT="${MACDEPLOYQT:-$(command -v macdeployqt)}"
+
+# Prefer an explicit rebuild so packaging never attaches a new Git SHA to a stale binary.
+if [[ "${SEALED_PACKAGE_SKIP_BUILD:-0}" != "1" ]]; then
+  if [[ -f "$BIN/CMakeCache.txt" ]]; then
+    cmake --build "$BIN" --target sealed-desktop -j "$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+  else
+    echo "WARN: $BIN/CMakeCache.txt missing; packaging whatever sealed-desktop is present" >&2
+  fi
+fi
 
 if [[ ! -x "$BIN/sealed-desktop" ]]; then
   echo "FAIL: missing $BIN/sealed-desktop" >&2
@@ -18,6 +32,25 @@ if [[ -z "$MACDEPLOYQT" || ! -x "$MACDEPLOYQT" ]]; then
   echo "FAIL: macdeployqt not found" >&2
   exit 1
 fi
+
+# Provenance evidence: binary mtime vs presentation sources.
+BIN_MTIME="$(stat -f '%m' "$BIN/sealed-desktop")"
+NEWEST_SRC="$BIN_MTIME"
+for src in \
+  "$ROOT/native/apps/desktop_main.cpp" \
+  "$ROOT/native/apps/preview_call.hpp" \
+  "$ROOT/native/apps/messenger/"*.hpp; do
+  [[ -f "$src" ]] || continue
+  mt="$(stat -f '%m' "$src")"
+  if [[ "$mt" -gt "$NEWEST_SRC" ]]; then
+    NEWEST_SRC="$mt"
+  fi
+done
+if [[ "$NEWEST_SRC" -gt "$BIN_MTIME" ]]; then
+  echo "FAIL: sealed-desktop is older than presentation sources; rebuild before packaging" >&2
+  exit 1
+fi
+BIN_SHA="$(shasum -a 256 "$BIN/sealed-desktop" | awk '{print $1}')"
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks" "$APP/Contents/Helpers"
@@ -30,7 +63,7 @@ cat >"$APP/Contents/Info.plist" <<EOF
   <key>CFBundleName</key><string>Sealed</string>
   <key>CFBundleDisplayName</key><string>Sealed</string>
   <key>CFBundleIdentifier</key><string>dev.sealed.preview</string>
-  <key>CFBundleVersion</key><string>${REV:0:12}</string>
+  <key>CFBundleVersion</key><string>${BUILD_ID:0:24}</string>
   <key>CFBundleShortVersionString</key><string>3.0.0-preview</string>
   <key>CFBundleExecutable</key><string>Sealed</string>
   <key>CFBundlePackageType</key><string>APPL</string>
@@ -71,9 +104,41 @@ fi
 if [[ ! -e "$QT_LIB/QtDBus.framework" ]]; then
   QT_LIB="/opt/homebrew/opt/qt/lib"
 fi
-if [[ -e "$QT_LIB/QtDBus.framework" ]]; then
+bundle_qtdbus() {
+  local src="$1"
+  [[ -e "$src" ]] || return 1
   rm -rf "$APP/Contents/Frameworks/QtDBus.framework"
-  ditto "$(cd "$QT_LIB/QtDBus.framework" && pwd -P)" "$APP/Contents/Frameworks/QtDBus.framework"
+  if ditto "$src" "$APP/Contents/Frameworks/QtDBus.framework" 2>/dev/null; then
+    return 0
+  fi
+  # Prefer a previously packaged framework when Homebrew TCC blocks Cellar reads.
+  return 1
+}
+if ! bundle_qtdbus "$QT_LIB/QtDBus.framework"; then
+  PRE_BUNDLED=""
+  for cand in \
+    "$ROOT/build/preview-package-cursor-bf2cbf8/Sealed.app/Contents/Frameworks/QtDBus.framework" \
+    "$ROOT/build/preview-package-before-ui-rebuild/Sealed.app/Contents/Frameworks/QtDBus.framework" \
+    "$ROOT/build/preview-package-checkpoint-3dd0125/Sealed-V3-Preview.app/Contents/Frameworks/QtDBus.framework"; do
+    if [[ -e "$cand/Versions/A/QtDBus" || -e "$cand/QtDBus" ]]; then
+      PRE_BUNDLED="$cand"
+      break
+    fi
+  done
+  if [[ -n "$PRE_BUNDLED" ]]; then
+    rm -rf "$APP/Contents/Frameworks/QtDBus.framework"
+    cp -a "$PRE_BUNDLED" "$APP/Contents/Frameworks/QtDBus.framework"
+  elif [[ -e "$QT_LIB/QtDBus.framework/Versions/A/QtDBus" ]]; then
+    # Minimal binary-only bundle when full framework copy is blocked.
+    mkdir -p "$APP/Contents/Frameworks/QtDBus.framework/Versions/A"
+    cp "$QT_LIB/QtDBus.framework/Versions/A/QtDBus" \
+      "$APP/Contents/Frameworks/QtDBus.framework/Versions/A/QtDBus"
+    ln -sfn A "$APP/Contents/Frameworks/QtDBus.framework/Versions/Current"
+    ln -sfn Versions/Current/QtDBus "$APP/Contents/Frameworks/QtDBus.framework/QtDBus"
+  else
+    echo "FAIL: unable to bundle QtDBus.framework" >&2
+    exit 1
+  fi
 fi
 install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP/Contents/MacOS/Sealed" 2>/dev/null || true
 
@@ -151,6 +216,16 @@ done
 
 cp "$ROOT/deploy/preview/OWNER_LAUNCH.md" "$APP/Contents/Resources/OWNER_LAUNCH.md"
 cp "$ROOT/deploy/preview/OWNER_LAUNCH.md" "$OUT/OWNER_LAUNCH.md"
+cp "$ROOT/deploy/preview/Open-Sealed-Preview.command" "$OUT/Open-Sealed-Preview.command"
+chmod +x "$OUT/Open-Sealed-Preview.command"
+
+cat >"$APP/Contents/Resources/BUILD_IDENTITY.txt" <<EOF
+revision=$REV
+build_id=$BUILD_ID
+dirty_files=$DIRTY
+binary_sha256=$BIN_SHA
+packaged_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+EOF
 
 # Ad-hoc sign so Gatekeeper can launch a local unsigned preview on Apple Silicon.
 codesign --force --deep --sign - "$APP" >/dev/null
@@ -173,7 +248,12 @@ sha256=$SHA
 app_path=$APP
 zip_path=$ZIP
 revision=$REV
+build_id=$BUILD_ID
+dirty_files=$DIRTY
+binary_sha256=$BIN_SHA
+binary_mtime_unix=$BIN_MTIME
 arch=$ARCH
+signing=ad-hoc
 build=Release-local-preview
 note=Unaudited private development preview. Not notarized. Production Gate D closed.
 EOF
@@ -184,5 +264,7 @@ Packaged:
   Zip:  $ZIP ($ZIP_SIZE)
   SHA256: $SHA
   Rev:  $REV
+  Build: $BUILD_ID
+  Binary SHA256: $BIN_SHA
   Arch: $ARCH
 EOF

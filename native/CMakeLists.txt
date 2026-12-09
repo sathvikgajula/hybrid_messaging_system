@@ -252,7 +252,17 @@ if(SEALED_SQLCIPHER_DIR)
     find_package(Qt6 REQUIRED COMPONENTS Widgets)
     find_package(Qt6 COMPONENTS Multimedia QUIET)
     add_executable(sealed-desktop apps/desktop_main.cpp)
+    # Presentation helpers live under apps/messenger/*.hpp (included by desktop_main.cpp).
+    target_include_directories(sealed-desktop PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/apps")
     target_link_libraries(sealed-desktop PRIVATE sealed-client sealed-streaming-files Qt6::Widgets)
+    # Force rebuild provenance whenever messenger presentation headers change.
+    set_property(SOURCE apps/desktop_main.cpp APPEND PROPERTY OBJECT_DEPENDS
+      "${CMAKE_CURRENT_SOURCE_DIR}/apps/messenger/main_shell.hpp"
+      "${CMAKE_CURRENT_SOURCE_DIR}/apps/messenger/widgets.hpp"
+      "${CMAKE_CURRENT_SOURCE_DIR}/apps/messenger/theme.hpp"
+      "${CMAKE_CURRENT_SOURCE_DIR}/apps/messenger/icons.hpp"
+      "${CMAKE_CURRENT_SOURCE_DIR}/apps/messenger/call_views.hpp"
+      "${CMAKE_CURRENT_SOURCE_DIR}/apps/preview_call.hpp")
     if(SEALED_HAVE_NGHTTP2)
       target_link_libraries(sealed-desktop PRIVATE sealed-services)
       target_compile_definitions(sealed-desktop PRIVATE SEALED_HAVE_SERVICES=1)

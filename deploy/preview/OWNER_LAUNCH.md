@@ -1,34 +1,50 @@
-# Sealed — Owner Launch
+# Sealed — Owner Launch Guide (Private Development Preview)
 
-Unaudited **private development preview**. Production Gate D remains closed.
-Ad-hoc signed only (not Developer ID / not notarized).
+Unaudited **private development preview** for macOS Apple Silicon (`arm64`).  
+Production Gate D / Gate G / public deployment remain closed. Ad-hoc signed only (not Developer ID / not notarized).
 
-## Start
+## 1. Open Sealed (Personal Username-Only Account)
+
+Double-click **`Open-Sealed-Preview.command`** in `build/preview-package/`, or run:
 
 ```bash
 cd "/Users/max/Desktop/PHd courses/practical aspects of modern cryptography/hybrid_messaging_system"
 bash deploy/preview/run_preview_stack.sh
 ```
 
-Or open `build/preview-package/Sealed.app` after the stack is running.
+- Starts the controlled loopback pure-PQ mailbox cluster (`127.0.0.1:19460`) automatically if not already running.
+- Opens **`Sealed.app`**:
+  - **First launch:** Enter a `@username` and click **Create account** (keys are generated locally and protected via macOS Keychain — no passphrase required).
+  - **Subsequent launches:** Reopens your saved account automatically via macOS Keychain.
+- Every newly created account is automatically provisioned with the local controlled-preview mailbox configuration and registered in the local preview username index.
 
-Development Alice/Bob vaults: `build/preview-owner/`  
-Launcher passphrase for those vaults: `preview-passphrase-change-me`  
-(New personal accounts use username-only + macOS Keychain — no passphrase.)
+## 2. Open Alice & Bob Side-by-Side Demo Accounts
 
-## Use
+```bash
+bash deploy/preview/run_preview_stack.sh --alice-bob
+```
 
-1. **Chats** tab → select the other contact  
-2. Type a message → **Send** (Enter); Shift+Enter for newline  
-3. **Audio** / **Video** → peer **Accept** / **Decline** → **End**  
-4. Find others with `@username` when a local username index exists  
+Opens both Alice and Bob windows connected over the local pure-PQ HTTP/2 mailbox (`SEALED_PREVIEW_ALLOW_SPOOL=0`). Existing vaults and conversation history in `build/preview-owner/` are preserved across restarts.
 
-## Stop
+## 3. Messaging & Calling
+
+1. **Select a conversation** from the sidebar, or type `@username` in **Search or find @username** and press **Enter**.
+2. **Send a message:** Type in the composer and press **Enter** (**Shift+Enter** for a new line).
+3. **Audio call:** Click the phone icon in the conversation header (requests macOS Microphone permission only).
+4. **Video call:** Click the video camera icon in the conversation header (requests macOS Microphone + Camera permissions).
+5. **Incoming call:** Click **Accept** or **Decline** in the incoming-call dialog.
+6. **In-call controls:** Toggle **Mute**, toggle **Camera**, switch **Audio / Camera devices**, or click red **End Call** (always releases mic/camera locally).
+
+## 4. Stop Preview Services
 
 ```bash
 bash deploy/preview/run_preview_stack.sh --stop
 ```
 
-## Same-Mac call limits
+Stops the owned Sealed preview windows and loopback cluster daemons while preserving all account data in `build/preview-owner/`.
 
-Shared mic/camera, use headphones, loopback UDP media only (not multi-host NAT).
+## 5. Known Preview Limitations
+
+- **Loopback media only:** Audio/video UDP SFrame streams bind to `127.0.0.1` (same-Mac loopback preview; no internet NAT/STUN/TURN traversal). Use headphones when testing audio calls between two windows on the same Mac.
+- **Local preview discovery only:** `@username` lookup uses a local development index (`build/preview-owner/username-index`) storing public device IDs and root verify keys (not a remote authoritative directory). Newly discovered contacts start as unverified until you compare their 60-digit safety number.
+- **Unaudited cryptography:** `sealed.v3.d2b.v1` and `sealed-media-call` remain development candidates pending independent external cryptographic and systems review.

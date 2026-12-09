@@ -57,36 +57,37 @@ ensure_node_id() {
 start_daemon() {
   local name="$1"
   shift
-  # Double-fork + setsid so daemons are reparented to launchd and leave the launcher PGID.
+  # Double-fork + setsid via POSIX Perl (zero Python) so daemons detach cleanly from the launcher PGID.
   local log="$STATE_DIR/logs/$name.log"
   local pidfile="$STATE_DIR/pids/$name.pid"
   : >"$log"
-  python3 - "$log" "$pidfile" "$@" <<'PY'
-import os, sys, time
-log, pidfile, cmd = sys.argv[1], sys.argv[2], sys.argv[3:]
-pid = os.fork()
-if pid != 0:
-    # First parent: wait briefly for grandchild pid file.
-    for _ in range(50):
-        if os.path.exists(pidfile):
-            sys.exit(0)
-        time.sleep(0.02)
-    sys.exit(0)
-os.setsid()
-pid = os.fork()
-if pid != 0:
-    sys.exit(0)
-with open(pidfile, "w", encoding="utf-8") as f:
-    f.write(str(os.getpid()) + "\n")
-out = open(log, "ab", buffering=0)
-os.dup2(out.fileno(), 1)
-os.dup2(out.fileno(), 2)
-os.execvp(cmd[0], cmd)
-PY
+  rm -f "$pidfile"
+  if command -v perl >/dev/null 2>&1; then
+    perl -MPOSIX=setsid -e '
+      my ($log, $pidfile, @cmd) = @ARGV;
+      my $pid = fork();
+      die "fork failed: $!" unless defined $pid;
+      if ($pid != 0) {
+        for (1..50) { last if -e $pidfile; select(undef, undef, undef, 0.02); }
+        exit 0;
+      }
+      setsid() or die "setsid failed: $!";
+      my $pid2 = fork();
+      die "fork2 failed: $!" unless defined $pid2;
+      exit 0 if $pid2 != 0;
+      open(my $pf, ">", $pidfile) or die "pidfile: $!";
+      print $pf "$$\n";
+      close($pf);
+      open(STDIN, "<", "/dev/null");
+      open(STDOUT, ">>", $log) or die "log: $!";
+      open(STDERR, ">&STDOUT");
+      exec(@cmd) or die "exec failed: $!";
+    ' "$log" "$pidfile" "$@" || true
+  fi
   local pid
   pid="$(tr -d '\n' <"$pidfile" 2>/dev/null || true)"
   if [[ -z "$pid" ]] || ! kill -0 "$pid" 2>/dev/null; then
-    nohup "$@" >"$log" 2>&1 &
+    nohup "$@" </dev/null >"$log" 2>&1 &
     pid=$!
     disown "$pid" 2>/dev/null || true
     echo "$pid" >"$pidfile"

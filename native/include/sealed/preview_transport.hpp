@@ -3,17 +3,24 @@
 // Private V3 preview helpers: deterministic mailbox object IDs + HTTP/2 put/get of
 // opaque D2b wires. Production Gate D remains closed; this is development-candidate only.
 //
-// Prekey objects are generation-scoped: each Publish Identity increments the generation and
-// puts a fresh SLPK1. Mailbox GET consumes that object (one-time transport). Cryptographic
-// one-time prekey use remains inside D2b (OPK consumed on session init). Identity VK uses a
-// stable object id; after a successful GET the local vault pin is authoritative.
+// Mailbox capability vs object semantics:
+// - `mailbox::Node::get` enforces single-use capability `get_budget=1` while the committed
+//   ciphertext remains stored until expiry/GC.
+// - Prekey bundles are generation-scoped (`prekey_oid(device, gen)`): each publish increments
+//   generation and puts a fresh SLPK1; cryptographic one-time prekey (OPK) consumption is enforced
+//   inside `sealed-direct-session`.
+// - Sequence counters are persisted atomically via `sealed::fs_atomic::write_file_atomic`.
+// - `mailbox_fetch` explicitly distinguishes an absent object (`not_found`) from transport or
+//   authentication failures (`transport_error`) so network faults are never silently hidden.
 
 #include "sealed/client.hpp"
 #include "sealed/crypto.hpp"
+#include "sealed/fs_atomic.hpp"
 #include "sealed/mailbox.hpp"
 #include "sealed/services.hpp"
 #include "sealed/transport.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -30,6 +37,7 @@ namespace sealed::preview_transport {
 inline constexpr std::string_view kDmTag = "sealed.v3.preview.dm.v1";
 inline constexpr std::string_view kPrekeyTag = "sealed.v3.preview.prekey.v2";
 inline constexpr std::string_view kVkTag = "sealed.v3.preview.vk.v1";
+
 inline mailbox::ObjectId oid16(std::string_view tag, crypto::View a,
                                crypto::View b = {}, std::uint64_t seq = 0) {
   std::vector<crypto::Byte> buf;
@@ -72,9 +80,13 @@ inline std::uint64_t load_seq(const std::filesystem::path& path) {
 }
 
 inline void store_seq(const std::filesystem::path& path, std::uint64_t v) {
-  std::filesystem::create_directories(path.parent_path());
-  std::ofstream out(path, std::ios::trunc);
-  out << v << '\n';
+  if (path.has_parent_path()) {
+    std::filesystem::create_directories(path.parent_path());
+  }
+  const std::string s = std::to_string(v) + "\n";
+  fs_atomic::write_file_atomic(
+      path,
+      {reinterpret_cast<const crypto::Byte*>(s.data()), s.size()});
 }
 
 inline services::ServiceClient make_mailbox_client(const client::NetworkEndpoint& ep) {
@@ -101,24 +113,49 @@ inline void mailbox_put_bytes(services::ServiceClient& cli, const mailbox::Objec
   const auto scopes = static_cast<std::uint8_t>(mailbox::Scope::put) |
                       static_cast<std::uint8_t>(mailbox::Scope::get) |
                       static_cast<std::uint8_t>(mailbox::Scope::receipt);
-  // put_budget=1 with exact-ciphertext retry on the issuer capability. Objects remain readable
-  // via fresh GET capabilities until GC/expiry; one-time prekey semantics use generation oids.
   auto cap = cli.mailbox_issue(oid, scopes, 3600, wire.size(), 1, 4);
   (void)cli.mailbox_put(cap, oid, wire);
 }
 
-inline std::optional<crypto::Bytes> mailbox_try_get(services::ServiceClient& cli,
-                                                    const mailbox::ObjectId& oid) {
+enum class FetchStatus { ok, not_found, transport_error };
+
+struct FetchResult {
+  FetchStatus status = FetchStatus::not_found;
+  crypto::Bytes bytes;
+  std::string error;
+};
+
+inline FetchResult mailbox_fetch(services::ServiceClient& cli, const mailbox::ObjectId& oid) {
   try {
     const auto scopes = static_cast<std::uint8_t>(mailbox::Scope::get) |
                         static_cast<std::uint8_t>(mailbox::Scope::receipt);
     auto cap = cli.mailbox_issue(oid, scopes, 3600, 1024 * 1024, 0, 1);
-    return cli.mailbox_get(cap, oid);
-  } catch (const mailbox::Denied&) {
-    return std::nullopt;
-  } catch (const std::exception&) {
-    return std::nullopt;
+    return FetchResult{FetchStatus::ok, cli.mailbox_get(cap, oid), {}};
+  } catch (const mailbox::Denied& ex) {
+    const std::string msg = ex.what();
+    if (msg.find("missing object") != std::string::npos ||
+        msg.find("object expired") != std::string::npos ||
+        msg.find("404") != std::string::npos) {
+      return FetchResult{FetchStatus::not_found, {}, {}};
+    }
+    return FetchResult{FetchStatus::transport_error, {}, msg};
+  } catch (const std::exception& ex) {
+    const std::string msg = ex.what();
+    if (msg.find("missing object") != std::string::npos ||
+        msg.find("404") != std::string::npos) {
+      return FetchResult{FetchStatus::not_found, {}, {}};
+    }
+    return FetchResult{FetchStatus::transport_error, {}, msg};
   }
+}
+
+inline std::optional<crypto::Bytes> mailbox_try_get(services::ServiceClient& cli,
+                                                    const mailbox::ObjectId& oid) {
+  auto res = mailbox_fetch(cli, oid);
+  if (res.status == FetchStatus::ok) {
+    return std::move(res.bytes);
+  }
+  return std::nullopt;
 }
 
 }  // namespace sealed::preview_transport
