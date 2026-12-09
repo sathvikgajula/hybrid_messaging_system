@@ -20,11 +20,13 @@
 #include <QPushButton>
 #include <QSpinBox>
 #include <QTabWidget>
+#include <QTimer>
 #include <QVBoxLayout>
 #include <QWidget>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -32,6 +34,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
@@ -143,6 +146,39 @@ std::filesystem::path root_arg(int argc, char** argv) {
     return std::filesystem::path{argv[i]};
   }
   return sealed::platform::default_app_data_dir() / "default-account";
+}
+
+// Private-preview automatic delivery: encrypted D2b wires are dropped into a local spool
+// directory so Alice/Bob do not need manual Save/Open dialogs. Not a production mailbox.
+std::filesystem::path preview_spool_root(const std::filesystem::path& vault_root) {
+  if (const char* env = std::getenv("SEALED_PREVIEW_SPOOL"); env && *env) {
+    return std::filesystem::path{env};
+  }
+  return vault_root.parent_path() / "sealed-preview-spool";
+}
+
+std::string device_hex64(const sealed::client::DeviceId& id) {
+  static constexpr char alphabet[] = "0123456789abcdef";
+  std::string out(64, '0');
+  for (std::size_t i = 0; i < 32; ++i) {
+    out[2 * i] = alphabet[id[i] >> 4];
+    out[2 * i + 1] = alphabet[id[i] & 15];
+  }
+  return out;
+}
+
+void write_spool_file(const std::filesystem::path& path, sealed::crypto::View bytes) {
+  std::filesystem::create_directories(path.parent_path());
+  sealed::platform::write_private_file_atomic(path, bytes);
+}
+
+sealed::crypto::Bytes read_entire_file(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    throw std::runtime_error("cannot read " + path.string());
+  }
+  return sealed::crypto::Bytes((std::istreambuf_iterator<char>(in)),
+                               std::istreambuf_iterator<char>());
 }
 
 CleansedSecret read_stdin_passphrase() {
@@ -305,12 +341,12 @@ int main(int argc, char** argv) {
     }
 
     QWidget window;
-    window.setWindowTitle(QStringLiteral("Sealed V2 — Pure Post-Quantum Native Client"));
+    window.setWindowTitle(QStringLiteral("Sealed V3 Preview — Private Development Build"));
     auto* root_layout = new QVBoxLayout(&window);
 
     // Header & lock bar
     auto* header_row = new QHBoxLayout();
-    auto* title = new QLabel(QStringLiteral("Sealed V2"));
+    auto* title = new QLabel(QStringLiteral("Sealed V3 Preview (Unaudited Dev Build)"));
     title->setStyleSheet(QStringLiteral("font-size: 24px; font-weight: 600;"));
     auto* lock_btn = new QPushButton(QStringLiteral("Lock / Unlock"));
     auto* label_btn = new QPushButton(QStringLiteral("Rename Account"));
@@ -469,16 +505,17 @@ int main(int argc, char** argv) {
     auto* dm_tab = new QWidget();
     auto* dm_layout = new QVBoxLayout(dm_tab);
     auto* dm_banner = new QLabel(QStringLiteral(
-        "DEV CANDIDATE (Option D2b — Pure-PQ ML-KEM-768 + ML-DSA-65 setup + symmetric AES-256-GCM DMs). "
-        "Independent external review pending before production release."));
+        "PRIVATE PREVIEW (Option D2b — Pure-PQ ML-KEM-768 + ML-DSA-65 setup + symmetric AES-256-GCM DMs). "
+        "Send places encrypted wires into a local preview spool (not a public mailbox). "
+        "Production Gate D remains closed; independent review pending."));
     dm_banner->setWordWrap(true);
     dm_layout->addWidget(dm_banner);
     auto* dm_peer_edit = new QLineEdit();
     dm_peer_edit->setPlaceholderText(QStringLiteral("Peer device ID (64 hex chars)..."));
     auto* dm_top_row = new QHBoxLayout();
-    auto* dm_export_pk_btn = new QPushButton(QStringLiteral("Export Prekey Bundle..."));
+    auto* dm_export_pk_btn = new QPushButton(QStringLiteral("Publish Prekey to Spool"));
     auto* dm_safety_btn = new QPushButton(QStringLiteral("Safety Number"));
-    auto* dm_recv_btn = new QPushButton(QStringLiteral("Import Wire / ACK..."));
+    auto* dm_recv_btn = new QPushButton(QStringLiteral("Import Wire File..."));
     dm_top_row->addWidget(dm_peer_edit);
     dm_top_row->addWidget(dm_export_pk_btn);
     dm_top_row->addWidget(dm_safety_btn);
@@ -488,12 +525,24 @@ int main(int argc, char** argv) {
     dm_layout->addWidget(dm_timeline);
     auto* dm_compose_row = new QHBoxLayout();
     auto* dm_msg_edit = new QLineEdit();
-    dm_msg_edit->setPlaceholderText(QStringLiteral("Type encrypted message (D2b dev candidate)..."));
-    auto* dm_send_btn = new QPushButton(QStringLiteral("Encrypt & Export Wire..."));
+    dm_msg_edit->setPlaceholderText(QStringLiteral("Type encrypted message (D2b private preview)..."));
+    auto* dm_send_btn = new QPushButton(QStringLiteral("Send"));
     dm_compose_row->addWidget(dm_msg_edit);
     dm_compose_row->addWidget(dm_send_btn);
     dm_layout->addLayout(dm_compose_row);
+    auto* dm_spool_status = new QLabel(QStringLiteral("Preview spool: (initializing)"));
+    dm_spool_status->setWordWrap(true);
+    dm_layout->addWidget(dm_spool_status);
     tabs->addTab(dm_tab, QStringLiteral("Direct Messages (Dev)"));
+
+    const auto spool_root = preview_spool_root(root);
+    const auto self_hex = device_hex64(account.device);
+    std::filesystem::create_directories(spool_root / self_hex / "inbox");
+    std::filesystem::create_directories(spool_root / self_hex / "processed");
+    dm_spool_status->setText(
+        QStringLiteral("Preview spool: %1  |  This device: %2")
+            .arg(QString::fromStdString(spool_root.string()),
+                 QString::fromStdString(self_hex.substr(0, 16) + "...")));
 
     std::vector<sealed::client::Contact> cached_contacts;
     std::vector<sealed::client::DeviceInfo> cached_devices;
@@ -901,16 +950,113 @@ int main(int argc, char** argv) {
       }
     });
 
-    // Privacy & Controlled-Network actions
+    auto refresh_dm_timeline = [&](const sealed::client::DeviceId& peer) {
+      dm_timeline->clear();
+      for (const auto& m : core->d2b_conversation_messages(peer)) {
+        std::string body(reinterpret_cast<const char*>(m.body.view().data()), m.body.view().size());
+        dm_timeline->addItem(QString::fromStdString(
+            (m.direction == sealed::client::DirectMessageDirection::outgoing ? "[OUT] " : "[IN] ") +
+            body));
+      }
+    };
+
+    auto drain_preview_inbox = [&]() {
+      if (!core->unlocked()) {
+        return;
+      }
+      // Preview-only: pin every published identity.vk under the shared spool so inbound
+      // SLD2I/SLD2M wires can be verified without manual file exchange.
+      if (std::filesystem::exists(spool_root)) {
+        for (const auto& peer_dir : std::filesystem::directory_iterator(spool_root)) {
+          if (!peer_dir.is_directory()) {
+            continue;
+          }
+          const auto name = peer_dir.path().filename().string();
+          if (name.size() != 64 || name == self_hex) {
+            continue;
+          }
+          const auto vk_path = peer_dir.path() / "identity.vk";
+          if (!std::filesystem::exists(vk_path)) {
+            continue;
+          }
+          try {
+            auto peer = parse_hex32(name);
+            auto vk = read_entire_file(vk_path);
+            core->pin_peer_identity(peer, vk, "preview-peer",
+                                    sealed::client::Trust::locally_marked);
+          } catch (...) {
+          }
+        }
+      }
+      const auto inbox = spool_root / self_hex / "inbox";
+      const auto processed = spool_root / self_hex / "processed";
+      if (!std::filesystem::exists(inbox)) {
+        return;
+      }
+      for (const auto& entry : std::filesystem::directory_iterator(inbox)) {
+        if (!entry.is_regular_file()) {
+          continue;
+        }
+        const auto path = entry.path();
+        try {
+          auto wire = read_entire_file(path);
+          auto res = core->d2b_receive_wire(wire);
+          if (!res.ack_wire.empty()) {
+            const auto peer_hex = device_hex64(res.peer_device);
+            const auto ack_name =
+                "ack-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
+                ".wire";
+            write_spool_file(spool_root / peer_hex / "inbox" / ack_name, res.ack_wire);
+          }
+          std::filesystem::create_directories(processed);
+          std::filesystem::rename(path, processed / path.filename());
+          const auto peer_hex_full = device_hex64(res.peer_device);
+          if (dm_peer_edit->text().trimmed().isEmpty()) {
+            dm_peer_edit->setText(QString::fromStdString(peer_hex_full));
+          }
+          try {
+            refresh_dm_timeline(res.peer_device);
+          } catch (...) {
+          }
+          dm_spool_status->setText(
+              QStringLiteral("Preview spool delivered inbound wire from %1")
+                  .arg(QString::fromStdString(peer_hex_full.substr(0, 16) + "...")));
+        } catch (const std::exception& ex) {
+          dm_spool_status->setText(QStringLiteral("Preview spool ingest error: %1")
+                                       .arg(QString::fromUtf8(ex.what())));
+        }
+      }
+    };
+
+    auto* dm_poll_timer = new QTimer(&window);
+    QObject::connect(dm_poll_timer, &QTimer::timeout, &window, drain_preview_inbox);
+    dm_poll_timer->start(750);
+    drain_preview_inbox();
+
+    auto ensure_peer_pinned_from_spool = [&](const sealed::client::DeviceId& peer) {
+      const auto peer_hex = device_hex64(peer);
+      const auto vk_path = spool_root / peer_hex / "identity.vk";
+      if (!std::filesystem::exists(vk_path)) {
+        throw std::runtime_error(
+            "Peer identity.vk missing from preview spool. Ask the peer to click "
+            "\"Publish Prekey to Spool\" first.");
+      }
+      auto vk = read_entire_file(vk_path);
+      core->pin_peer_identity(peer, vk, "preview-peer",
+                              sealed::client::Trust::locally_marked);
+    };
+
     QObject::connect(dm_export_pk_btn, &QPushButton::clicked, &window, [&]() {
       try {
         if (!core->unlocked()) throw std::runtime_error("Unlock vault first");
-        QString out_p = QFileDialog::getSaveFileName(&window, QStringLiteral("Export Signed SLPK1 Prekey Bundle"));
-        if (out_p.isEmpty()) return;
         auto bundle = core->d2b_export_prekey_bundle();
-        sealed::platform::write_private_file_atomic(out_p.toStdString(), bundle);
-        QMessageBox::information(&window, QStringLiteral("Prekey Bundle Exported"),
-                                 QString::fromStdString("Exported SLPK1 (" + std::to_string(bundle.size()) + " bytes)."));
+        auto root_vk = core->export_root_verify_key();
+        write_spool_file(spool_root / self_hex / "prekey.slpk1", bundle);
+        write_spool_file(spool_root / self_hex / "identity.vk", root_vk);
+        QMessageBox::information(
+            &window, QStringLiteral("Prekey Published"),
+            QStringLiteral("Published SLPK1 (%1 bytes) and identity verify key into the shared preview spool.")
+                .arg(static_cast<qulonglong>(bundle.size())));
       } catch (const std::exception& ex) {
         QMessageBox::warning(&window, QStringLiteral("Prekey Error"), QString::fromUtf8(ex.what()));
       }
@@ -919,6 +1065,11 @@ int main(int argc, char** argv) {
       try {
         if (!core->unlocked()) throw std::runtime_error("Unlock vault first");
         auto peer = parse_hex32(dm_peer_edit->text().toStdString());
+        try {
+          (void)core->compute_peer_safety_number(peer);
+        } catch (const std::exception&) {
+          ensure_peer_pinned_from_spool(peer);
+        }
         QMessageBox::information(&window, QStringLiteral("60-Digit Safety Number"),
                                  QString::fromStdString(core->compute_peer_safety_number(peer)));
       } catch (const std::exception& ex) {
@@ -931,8 +1082,7 @@ int main(int argc, char** argv) {
         auto peer = parse_hex32(dm_peer_edit->text().toStdString());
         const auto text = dm_msg_edit->text().toStdString();
         if (text.empty()) throw std::runtime_error("Message cannot be empty");
-        QString out_p = QFileDialog::getSaveFileName(&window, QStringLiteral("Save Encrypted D2b Wire"));
-        if (out_p.isEmpty()) return;
+        ensure_peer_pinned_from_spool(peer);
         std::optional<sealed::crypto::Bytes> bundle_buf;
         std::optional<sealed::crypto::View> bundle_view;
         bool have_session = false;
@@ -940,23 +1090,31 @@ int main(int argc, char** argv) {
           if (s.peer_device == peer && !s.terminated) have_session = true;
         }
         if (!have_session) {
-          QString bp = QFileDialog::getOpenFileName(&window, QStringLiteral("Select Peer SLPK1 Prekey Bundle"));
-          if (bp.isEmpty()) return;
-          std::ifstream in(bp.toStdString(), std::ios::binary);
-          bundle_buf.emplace((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-          bundle_view = *bundle_buf;
+          const auto peer_hex = device_hex64(peer);
+          const auto spool_prekey = spool_root / peer_hex / "prekey.slpk1";
+          if (std::filesystem::exists(spool_prekey)) {
+            bundle_buf = read_entire_file(spool_prekey);
+            bundle_view = *bundle_buf;
+          } else {
+            QString bp = QFileDialog::getOpenFileName(&window, QStringLiteral("Select Peer SLPK1 Prekey Bundle"));
+            if (bp.isEmpty()) return;
+            bundle_buf = read_entire_file(bp.toStdString());
+            bundle_view = *bundle_buf;
+          }
         }
         auto res = core->d2b_send_message(
             peer, {reinterpret_cast<const sealed::crypto::Byte*>(text.data()), text.size()},
             bundle_view);
-        sealed::platform::write_private_file_atomic(out_p.toStdString(), res.wire);
+        const auto peer_hex = device_hex64(peer);
+        const auto wire_name =
+            "dm-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
+            ".wire";
+        write_spool_file(spool_root / peer_hex / "inbox" / wire_name, res.wire);
         dm_msg_edit->clear();
-        dm_timeline->clear();
-        for (const auto& m : core->d2b_conversation_messages(peer)) {
-          std::string body(reinterpret_cast<const char*>(m.body.view().data()), m.body.view().size());
-          dm_timeline->addItem(QString::fromStdString(
-              (m.direction == sealed::client::DirectMessageDirection::outgoing ? "[OUT] " : "[IN] ") + body));
-        }
+        refresh_dm_timeline(peer);
+        dm_spool_status->setText(
+            QStringLiteral("Sent encrypted D2b wire into peer spool inbox (%1 bytes).")
+                .arg(static_cast<qulonglong>(res.wire.size())));
       } catch (const std::exception& ex) {
         QMessageBox::warning(&window, QStringLiteral("Direct Send Error"), QString::fromUtf8(ex.what()));
       }
@@ -966,15 +1124,9 @@ int main(int argc, char** argv) {
         if (!core->unlocked()) throw std::runtime_error("Unlock vault first");
         QString in_p = QFileDialog::getOpenFileName(&window, QStringLiteral("Import Encrypted D2b Wire or ACK"));
         if (in_p.isEmpty()) return;
-        std::ifstream in(in_p.toStdString(), std::ios::binary);
-        sealed::crypto::Bytes wire((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        auto wire = read_entire_file(in_p.toStdString());
         auto res = core->d2b_receive_wire(wire);
-        dm_timeline->clear();
-        for (const auto& m : core->d2b_conversation_messages(res.peer_device)) {
-          std::string body(reinterpret_cast<const char*>(m.body.view().data()), m.body.view().size());
-          dm_timeline->addItem(QString::fromStdString(
-              (m.direction == sealed::client::DirectMessageDirection::outgoing ? "[OUT] " : "[IN] ") + body));
-        }
+        refresh_dm_timeline(res.peer_device);
       } catch (const std::exception& ex) {
         QMessageBox::warning(&window, QStringLiteral("Direct Receive Error"), QString::fromUtf8(ex.what()));
       }
