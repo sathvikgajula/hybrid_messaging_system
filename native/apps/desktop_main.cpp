@@ -206,6 +206,15 @@ CleansedSecret read_stdin_passphrase() {
   return out;
 }
 
+std::string humanize_vault_error(const std::exception& ex) {
+  const std::string msg = ex.what();
+  if (msg.find("GCM authentication failed") != std::string::npos) {
+    return "Incorrect passphrase (vault key unwrap failed). "
+           "Development preview passphrase is preview-passphrase-change-me unless you chose another.";
+  }
+  return msg;
+}
+
 CleansedSecret prompt_gui_passphrase(QWidget* parent, const QString& title, const QString& label) {
   bool ok = false;
   QString entered =
@@ -726,7 +735,8 @@ int main(int argc, char** argv) {
         }
         refresh();
       } catch (const std::exception& ex) {
-        QMessageBox::warning(&window, QStringLiteral("Vault Error"), QString::fromUtf8(ex.what()));
+        QMessageBox::warning(&window, QStringLiteral("Vault Error"),
+                             QString::fromStdString(humanize_vault_error(ex)));
       }
     });
 
@@ -1664,12 +1674,34 @@ int main(int argc, char** argv) {
       }
     });
 
+    // Preview convenience: publish identity/prekey once so peers can message without a manual step.
+    try {
+      if (prefer_mailbox && mailbox_endpoint()) {
+        const auto gen = publish_identity_to_mailbox();
+        dm_spool_status->setText(
+            QStringLiteral("Mailbox ready — published identity/prekey generation %1")
+                .arg(static_cast<qulonglong>(gen)));
+      } else if (!allow_spool) {
+        dm_spool_status->setText(
+            QStringLiteral("Mailbox-only mode: configure a mailbox endpoint (preview launcher does this)."));
+      } else {
+        dm_spool_status->setText(QStringLiteral("Spool transport enabled (development fallback)."));
+      }
+    } catch (const std::exception& ex) {
+      dm_spool_status->setText(
+          QStringLiteral("Identity auto-publish deferred: %1").arg(QString::fromUtf8(ex.what())));
+    }
+
     refresh();
     window.resize(740, 560);
     window.show();
     return app.exec();
   } catch (const std::exception& ex) {
-    std::cerr << "error: " << ex.what() << '\n';
+    const auto msg = humanize_vault_error(ex);
+    std::cerr << "error: " << msg << '\n';
+    if (!smoke) {
+      QMessageBox::critical(nullptr, QStringLiteral("Sealed Preview"), QString::fromStdString(msg));
+    }
     return 1;
   }
 }

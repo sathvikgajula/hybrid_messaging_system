@@ -5,24 +5,34 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 BIN="${SEALED_BIN_DIR:-$ROOT/build/native-v3}"
-PREVIEW_HOME="${SEALED_PREVIEW_HOME:-$ROOT/build/preview-live}"
+# Stable owner-testing home (persists across restarts). Prior preview-live/ is preserved untouched.
+PREVIEW_HOME="${SEALED_PREVIEW_HOME:-$ROOT/build/preview-owner}"
 CLUSTER="${SEALED_PREVIEW_CLUSTER:-$PREVIEW_HOME/cluster}"
 SPOOL="$PREVIEW_HOME/sealed-preview-spool"
 ALICE="$PREVIEW_HOME/alice"
 BOB="$PREVIEW_HOME/bob"
 PASS="${SEALED_PREVIEW_PASS:-preview-passphrase-change-me}"
 BASE_PORT="${SEALED_PREVIEW_BASE_PORT:-19440}"
-DESKTOP="$BIN/sealed-desktop"
 CLI="$BIN/sealed-cli"
+PKG_APP="$ROOT/build/preview-package/Sealed-V3-Preview.app/Contents/MacOS/Sealed-V3-Preview"
+if [[ -x "$PKG_APP" ]]; then
+  DESKTOP="$PKG_APP"
+elif [[ -x "$BIN/sealed-desktop" ]]; then
+  DESKTOP="$BIN/sealed-desktop"
+else
+  echo "FAIL: missing sealed-desktop / Sealed-V3-Preview.app" >&2
+  exit 1
+fi
 
 if [[ "${1:-}" == "--stop" ]]; then
   bash "$ROOT/deploy/controlled/run_local_cluster.sh" --stop "$CLUSTER" || true
+  pkill -f "Sealed-V3-Preview.*$PREVIEW_HOME" 2>/dev/null || true
   pkill -f "sealed-desktop.*$PREVIEW_HOME" 2>/dev/null || true
-  echo "Preview stack stopped."
+  echo "Preview stack stopped (account data preserved in $PREVIEW_HOME)."
   exit 0
 fi
 
-for need in sealed-desktop sealed-cli sealed-mailbox-node sealed-authority-node sealed-witness-node; do
+for need in sealed-cli sealed-mailbox-node sealed-authority-node; do
   [[ -x "$BIN/$need" ]] || { echo "FAIL: missing $BIN/$need" >&2; exit 1; }
 done
 
@@ -33,7 +43,10 @@ if [[ ! -f "$CLUSTER/pki/ca.crt" ]]; then
   bash "$ROOT/deploy/controlled/provision_cluster.sh" "$CLUSTER"
 fi
 
-# Restart cluster cleanly.
+# Stop prior preview desktops for these vaults so CLI can open them, then restart cluster.
+pkill -f "Sealed-V3-Preview.*$PREVIEW_HOME" 2>/dev/null || true
+pkill -f "sealed-desktop.*$PREVIEW_HOME" 2>/dev/null || true
+sleep 0.5
 bash "$ROOT/deploy/controlled/run_local_cluster.sh" --stop "$CLUSTER" >/dev/null 2>&1 || true
 bash "$ROOT/deploy/controlled/run_local_cluster.sh" "$BIN" "$CLUSTER" "$BASE_PORT"
 
@@ -48,6 +61,13 @@ ensure_account() {
       rmdir "$vault" 2>/dev/null || true
     fi
     printf '%s\n' "$PASS" | "$CLI" --passphrase-stdin "$vault" create "$label" >/dev/null
+  else
+    # Verify passphrase unwraps without regenerating the account.
+    if ! printf '%s\n' "$PASS" | "$CLI" --passphrase-stdin "$vault" status >/dev/null 2>&1; then
+      echo "FAIL: cannot unlock existing vault $vault with SEALED_PREVIEW_PASS." >&2
+      echo "Account data was preserved. Fix the passphrase or set SEALED_PREVIEW_HOME to a new directory." >&2
+      exit 1
+    fi
   fi
 }
 ensure_account "$ALICE" "Alice"
@@ -56,7 +76,6 @@ ensure_account "$BOB" "Bob"
 alice_id="$(printf '%s\n' "$PASS" | "$CLI" --passphrase-stdin "$ALICE" identity-export "$PREVIEW_HOME/alice.vk" | sed -n 's/.*device=\([0-9a-fA-F]\{64\}\).*/\1/p')"
 bob_id="$(printf '%s\n' "$PASS" | "$CLI" --passphrase-stdin "$BOB" identity-export "$PREVIEW_HOME/bob.vk" | sed -n 's/.*device=\([0-9a-fA-F]\{64\}\).*/\1/p')"
 
-# Configure mailbox endpoint + cross-pin identities as local-verified contacts.
 for vault in "$ALICE" "$BOB"; do
   printf '%s\n' "$PASS" | "$CLI" --passphrase-stdin "$vault" net-set mailbox "$MB_PORT" 0 "$CA" "$MB_PIN" >/dev/null
 done
@@ -65,37 +84,34 @@ printf '%s\n' "$PASS" | "$CLI" --passphrase-stdin "$BOB" peer-pin "$alice_id" "$
 printf '%s\n' "$PASS" | "$CLI" --passphrase-stdin "$ALICE" contact-add "$bob_id" Bob local >/dev/null || true
 printf '%s\n' "$PASS" | "$CLI" --passphrase-stdin "$BOB" contact-add "$alice_id" Alice local >/dev/null || true
 
-# Publish prekeys into mailbox-1 via a tiny CLI helper using sealed-cli file + desktop will also publish.
-printf '%s\n' "$PASS" | "$CLI" --passphrase-stdin "$ALICE" prekey-export "$PREVIEW_HOME/alice.slpk1" >/dev/null
-printf '%s\n' "$PASS" | "$CLI" --passphrase-stdin "$BOB" prekey-export "$PREVIEW_HOME/bob.slpk1" >/dev/null
-
-# Spool copies are intentionally not used for delivery (ALLOW_SPOOL=0).
-# Identity/prekeys are published from the desktop Publish Identity action over the mailbox.
-
 cat >"$PREVIEW_HOME/preview.env" <<EOF
 SEALED_PREVIEW_SPOOL=$SPOOL
 SEALED_PREVIEW_CLUSTER=$CLUSTER
 SEALED_PREVIEW_MAILBOX_PORT=$MB_PORT
 SEALED_PREVIEW_TRANSPORT=mailbox
 SEALED_PREVIEW_ALLOW_SPOOL=0
+SEALED_PREVIEW_PASS=$PASS
 EOF
 
 cat <<EOF
 === Sealed V3 Preview Stack Ready ===
+Desktop:  $DESKTOP
 Cluster:  $CLUSTER  (mailbox h2=$MB_PORT)
 Alice:    $ALICE
 Bob:      $BOB
 Pass:     $PASS
 Alice ID: $alice_id
 Bob ID:   $bob_id
-Spool:    DISABLED (mailbox-only; SEALED_PREVIEW_ALLOW_SPOOL=0)
+Spool:    DISABLED (mailbox-only)
 
-Opening two desktop windows. Publish Identity on each, then Send / Audio Call / Video Call.
+Opening Alice and Bob (auto-unlock with development passphrase).
+Stop later with: bash deploy/preview/run_preview_stack.sh --stop
 EOF
 
 export SEALED_PREVIEW_SPOOL="$SPOOL"
 export SEALED_PREVIEW_TRANSPORT=mailbox
 export SEALED_PREVIEW_ALLOW_SPOOL=0
-"$DESKTOP" "$ALICE" &
-"$DESKTOP" "$BOB" &
+# Separate stdin pipes — shared stdin would race and cause wrong/empty passphrase → GCM auth fail.
+printf '%s\n' "$PASS" | "$DESKTOP" --passphrase-stdin "$ALICE" >"$PREVIEW_HOME/alice-app.log" 2>&1 &
+printf '%s\n' "$PASS" | "$DESKTOP" --passphrase-stdin "$BOB" >"$PREVIEW_HOME/bob-app.log" 2>&1 &
 wait
