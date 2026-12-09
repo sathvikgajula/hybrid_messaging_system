@@ -22,19 +22,22 @@ An untrusted or compromised directory operator may attempt:
 | **OPRF / Unbalanced PSI** | **Classical RFC 9497 VOPRF is NOT PQ!** Lattice/isogeny PQ-OPRF is early unstandardized research | Single server | Low upload for RLWE-PSI; higher for generic PQ-OPRF | Moderate–High (RLWE poly ops) | Private set intersection; still leaks intersection cardinality & query timing | **Do NOT use classical Ristretto/P-256 OPRF**; monitor PQ-PSI standardization |
 | **FHE-based Discovery** | Yes (RLWE/LWE) | Single server (**vulnerable to CCA1/reaction attacks without vFHE**) | High (ciphertext expansion) | Very High (homomorphic equality/circuit) | Requires vFHE (P12) against malicious server | **Strictly dominated** by SimplePIR/DoublePIR for lookup queries |
 
-## 3. Isolated Local Benchmark Measurements
+## 3. Isolated Local Benchmark Measurements (V3 Corrected Scope & Anti-DCE)
 
-Measured on Apple M1 (macOS 15.5 arm64, Apple Clang 17 Release, OpenSSL 3.6.2) via isolated `native/research/contact_discovery/discovery_bench.cpp` (`-DSEALED_RESEARCH_DISCOVERY=ON`, raw CSV [`native/bench/v2-04-contact-discovery-macos-arm64.csv`](../../native/bench/v2-04-contact-discovery-macos-arm64.csv)) over `N = 1,000`, `10,000`, and `100,000` 64-byte directory records:
+Measured on Apple M1 (macOS 15.5 arm64, Apple Clang 17 Release, OpenSSL 3.6.2) via isolated `native/research/contact_discovery/discovery_bench.cpp` (`-DSEALED_RESEARCH_DISCOVERY=ON`, raw CSV [`native/bench/v2-04-contact-discovery-macos-arm64.csv`](../../native/bench/v2-04-contact-discovery-macos-arm64.csv)):
 
-| Scheme | Records ($N$) | DB Size | Offline Hint | Online Wire | Server Scan / Verify Time | Throughput |
-|---|---:|---:|---:|---:|---:|---:|
-| Local QR/Invite (`ML-DSA-65` + handle) | — | 0 B | 0 B | 0 B | 127.09 µs (client) | — |
-| 2-Server XOR-PIR (non-colluding) | 1,000 | 64 KB | 0 B | 384 B | 1.49 µs | 42.94 GB/s |
-| Single-Server SimplePIR LWE scan | 1,000 | 64 KB | 504 KiB | 1,012 B | 1.99 µs | 32.14 GB/s |
-| 2-Server XOR-PIR (non-colluding) | 10,000 | 640 KB | 0 B | 2,640 B | 13.72 µs | 46.65 GB/s |
-| Single-Server SimplePIR LWE scan | 10,000 | 640 KB | 1,600 KiB | 3,200 B | 14.76 µs | 43.35 GB/s |
-| 2-Server XOR-PIR (non-colluding) | 100,000 | 6.4 MB | 0 B | 25,136 B | 348.90 µs | 18.34 GB/s |
-| Single-Server SimplePIR LWE scan | 100,000 | 6.4 MB | 5,060 KiB | 10,120 B | 134.44 µs | 47.61 GB/s |
+> **Scope Honesty Correction (V3):** Earlier V2.1 numbers labeled a `u32` matrix-vector multiply as `"SimplePIR LWE scan"` and folded only `ans[0]` into the anti-DCE sink. V3 separates (a) a **complete cryptographic SimplePIR LWE round-trip** (`simplepir_lwe_full_roundtrip_n128` — real random `A`, secret `s`, bounded noise `e`, hint `H = D*A`, online query `q = A*s + e + Delta*e_col`, server `ans = D*q`, and client LWE decryption asserting exact byte recovery) from (b) the **server `u32` matrix-vector memory-bandwidth arithmetic kernel** (`u32_matvec_bandwidth_kernel_not_full_pir`, anti-DCE full-vector checksum, explicitly NOT a complete cryptographic PIR protocol).
+
+| Scheme | Scope Honesty | Records ($N$) | DB Size | Offline Hint | Online Wire | Server Scan / Verify Time | Throughput |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Local QR/Invite (`ML-DSA-65` + handle) | Complete PQ default | — | 0 B | 0 B | 0 B | 197.64 µs (client) | — |
+| SimplePIR LWE Full Round-Trip (`n_lwe=128`) | Complete LWE query+scan+decrypt | 1,000 | 64 KB | 126.5 KiB | 2,024 B | 4.85 µs (q=2.16 µs, dec=0.04 µs) | 13.19 GB/s |
+| 2-Server XOR-PIR (non-colluding) | Complete 2-server IT-PIR | 1,000 | 64 KB | 0 B | 384 B | 1.11 µs | 57.42 GB/s |
+| `u32` MatVec Bandwidth Kernel | Arithmetic kernel ONLY (not full PIR) | 1,000 | 64 KB | 504 KiB (modeled) | 1,012 B (modeled) | 1.52 µs | 42.09 GB/s |
+| 2-Server XOR-PIR (non-colluding) | Complete 2-server IT-PIR | 10,000 | 640 KB | 0 B | 2,640 B | 18.92 µs | 33.82 GB/s |
+| `u32` MatVec Bandwidth Kernel | Arithmetic kernel ONLY (not full PIR) | 10,000 | 640 KB | 1,600 KiB (modeled) | 3,200 B (modeled) | 14.82 µs | 43.18 GB/s |
+| 2-Server XOR-PIR (non-colluding) | Complete 2-server IT-PIR | 100,000 | 6.4 MB | 0 B | 25,136 B | 528.42 µs | 12.11 GB/s |
+| `u32` MatVec Bandwidth Kernel | Arithmetic kernel ONLY (not full PIR) | 100,000 | 6.4 MB | 5,060 KiB (modeled) | 10,120 B (modeled) | 205.17 µs | 31.20 GB/s |
 
 ## 4. Architectural Conclusion (V2.1 P11)
 

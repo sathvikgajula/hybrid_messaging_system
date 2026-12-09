@@ -1,0 +1,8 @@
+[package]
+name = "sealed_pq_stark_admission"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+
+[dependencies]
+winterfell = "0.13.1"
