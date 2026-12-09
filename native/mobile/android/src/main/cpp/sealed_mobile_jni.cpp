@@ -273,4 +273,90 @@ Java_app_sealed_mobile_NativeVaultClient_nativeFileOpen(JNIEnv* env, jclass, jst
                                  no_clobber == JNI_TRUE ? 1 : 0);
 }
 
+JNIEXPORT jbyteArray JNICALL
+Java_app_sealed_mobile_NativeVaultClient_nativeExportRootVk(JNIEnv* env, jclass, jlong handle) {
+  std::vector<uint8_t> buf(2048);
+  size_t len = 0;
+  if (sealed_mobile_vault_export_root_vk(reinterpret_cast<const sealed_mobile_vault*>(handle),
+                                         buf.data(), buf.size(), &len) != SEALED_MOBILE_OK) {
+    return nullptr;
+  }
+  jbyteArray out = env->NewByteArray(static_cast<jsize>(len));
+  if (out) env->SetByteArrayRegion(out, 0, static_cast<jsize>(len), reinterpret_cast<const jbyte*>(buf.data()));
+  return out;
+}
+
+JNIEXPORT jint JNICALL
+Java_app_sealed_mobile_NativeVaultClient_nativePinPeer(JNIEnv* env, jclass, jlong handle,
+                                                       jstring peer_hex, jbyteArray root_vk,
+                                                       jstring label) {
+  if (!peer_hex || !root_vk || !label) return SEALED_MOBILE_ERR_ARGS;
+  JniUtf p(env, peer_hex);
+  JniUtf l(env, label);
+  const jsize len = env->GetArrayLength(root_vk);
+  jbyte* ptr = env->GetByteArrayElements(root_vk, nullptr);
+  if (!ptr || len <= 0) {
+    if (ptr) env->ReleaseByteArrayElements(root_vk, ptr, JNI_ABORT);
+    return SEALED_MOBILE_ERR_ARGS;
+  }
+  const int rc = sealed_mobile_vault_pin_peer(reinterpret_cast<sealed_mobile_vault*>(handle),
+                                              p.c_str(), reinterpret_cast<const uint8_t*>(ptr),
+                                              static_cast<size_t>(len), l.c_str());
+  env->ReleaseByteArrayElements(root_vk, ptr, JNI_ABORT);
+  return rc;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_app_sealed_mobile_NativeVaultClient_nativeExportPrekeyBundle(JNIEnv* env, jclass, jlong handle) {
+  std::vector<uint8_t> buf(32768);
+  size_t len = 0;
+  if (sealed_mobile_vault_export_prekey_bundle(reinterpret_cast<sealed_mobile_vault*>(handle),
+                                               buf.data(), buf.size(), &len) != SEALED_MOBILE_OK) {
+    return nullptr;
+  }
+  jbyteArray out = env->NewByteArray(static_cast<jsize>(len));
+  if (out) env->SetByteArrayRegion(out, 0, static_cast<jsize>(len), reinterpret_cast<const jbyte*>(buf.data()));
+  return out;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_app_sealed_mobile_NativeVaultClient_nativeDmSend(JNIEnv* env, jclass, jlong handle,
+                                                      jstring peer_hex, jbyteArray pt_arr,
+                                                      jbyteArray opt_bundle) {
+  if (!peer_hex || !pt_arr) return nullptr;
+  JniUtf p(env, peer_hex);
+  const jsize pt_len = env->GetArrayLength(pt_arr);
+  jbyte* pt_ptr = env->GetByteArrayElements(pt_arr, nullptr);
+  jbyte* b_ptr = opt_bundle ? env->GetByteArrayElements(opt_bundle, nullptr) : nullptr;
+  const jsize b_len = opt_bundle ? env->GetArrayLength(opt_bundle) : 0;
+
+  std::vector<uint8_t> wire(static_cast<size_t>(pt_len) + 65536);
+  size_t wire_len = 0;
+  const int rc = sealed_mobile_vault_dm_send(
+      reinterpret_cast<sealed_mobile_vault*>(handle), p.c_str(),
+      reinterpret_cast<const uint8_t*>(pt_ptr), static_cast<size_t>(pt_len),
+      reinterpret_cast<const uint8_t*>(b_ptr), static_cast<size_t>(b_len),
+      wire.data(), wire.size(), &wire_len);
+
+  if (pt_ptr) env->ReleaseByteArrayElements(pt_arr, pt_ptr, JNI_ABORT);
+  if (b_ptr) env->ReleaseByteArrayElements(opt_bundle, b_ptr, JNI_ABORT);
+  if (rc != SEALED_MOBILE_OK) return nullptr;
+  jbyteArray out = env->NewByteArray(static_cast<jsize>(wire_len));
+  if (out) env->SetByteArrayRegion(out, 0, static_cast<jsize>(wire_len), reinterpret_cast<const jbyte*>(wire.data()));
+  return out;
+}
+
+JNIEXPORT jstring JNICALL
+Java_app_sealed_mobile_NativeVaultClient_nativeDmHistoryJson(JNIEnv* env, jclass, jlong handle,
+                                                             jstring peer_hex) {
+  if (!peer_hex) return nullptr;
+  JniUtf p(env, peer_hex);
+  char* json = nullptr;
+  if (sealed_mobile_vault_dm_history_json(reinterpret_cast<const sealed_mobile_vault*>(handle),
+                                          p.c_str(), &json) != SEALED_MOBILE_OK) {
+    return nullptr;
+  }
+  return to_jstring_and_free(env, json);
+}
+
 }  // extern "C"

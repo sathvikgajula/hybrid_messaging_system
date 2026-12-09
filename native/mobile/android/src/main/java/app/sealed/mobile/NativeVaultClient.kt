@@ -21,6 +21,14 @@ class NativeVaultClient private constructor(private var handle: Long) : AutoClos
     fun statusJson(): String? = if (handle != 0L) nativeStatusJson(handle) else null
     fun contactsJson(): String? = if (handle != 0L) nativeContactsJson(handle) else null
     fun devicesJson(): String? = if (handle != 0L) nativeDevicesJson(handle) else null
+    fun exportRootVk(): ByteArray? = if (handle != 0L) nativeExportRootVk(handle) else null
+    fun pinPeer(peerHex64: String, rootVk: ByteArray, label: String): Boolean =
+        handle != 0L && nativePinPeer(handle, peerHex64, rootVk, label) == 0
+    fun exportPrekeyBundle(): ByteArray? = if (handle != 0L) nativeExportPrekeyBundle(handle) else null
+    fun dmSend(peerHex64: String, plaintext: ByteArray, optionalBundle: ByteArray? = null): ByteArray? =
+        if (handle != 0L) nativeDmSend(handle, peerHex64, plaintext, optionalBundle) else null
+    fun dmHistoryJson(peerHex64: String): String? =
+        if (handle != 0L) nativeDmHistoryJson(handle, peerHex64) else null
 
     fun upsertContact(peerHex64: String, label: String, locallyMarked: Boolean): Boolean =
         handle != 0L && nativeUpsertContact(handle, peerHex64, label, locallyMarked) == 0
@@ -87,5 +95,10 @@ class NativeVaultClient private constructor(private var handle: Long) : AutoClos
         @JvmStatic private external fun nativeSetPrivacy(handle: Long, retentionDays: Int, autoLockMin: Int, hidePreviews: Boolean, noClobber: Boolean): Int
         @JvmStatic private external fun nativeFileSeal(inFile: String, objDir: String, keyOut: String): Int
         @JvmStatic private external fun nativeFileOpen(shardsDir: String, manifest: String, keyIn: String, outFile: String, noClobber: Boolean): Int
+        @JvmStatic private external fun nativeExportRootVk(handle: Long): ByteArray?
+        @JvmStatic private external fun nativePinPeer(handle: Long, peerHex: String, rootVk: ByteArray, label: String): Int
+        @JvmStatic private external fun nativeExportPrekeyBundle(handle: Long): ByteArray?
+        @JvmStatic private external fun nativeDmSend(handle: Long, peerHex: String, pt: ByteArray, bundle: ByteArray?): ByteArray?
+        @JvmStatic private external fun nativeDmHistoryJson(handle: Long, peerHex: String): String?
     }
 }

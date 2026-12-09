@@ -105,6 +105,22 @@ struct SealedMobileSmokeMain {
             let dec = try OpaqueNotification.decode(enc)
             try check(dec == token, "swift opaque wakeup roundtrip")
 
+            // 7. End-to-end Swift-to-Swift D2b direct messaging (dev candidate, zero private key export).
+            let bobPath = root.appendingPathComponent("bob-ios").path
+            let bobVault = try SealedVaultClient.create(rootPath: bobPath, passphrase: pass, label: "bob-ios")
+            let bobSt = try bobVault.status()
+            let aliceVk = try vault.exportRootVerifyKey()
+            let bobVk = try bobVault.exportRootVerifyKey()
+            try vault.pinPeer(deviceHex64: bobSt.device, rootVerifyKey: bobVk, label: "Bob")
+            try bobVault.pinPeer(deviceHex64: st0.device, rootVerifyKey: aliceVk, label: "Alice")
+            let bobBundle = try bobVault.exportPrekeyBundle()
+            let wire0 = try vault.sendDirectMessage(peerHex64: bobSt.device, plaintext: Data("Hello Bob from Swift!".utf8), peerBundle: bobBundle)
+            let recv0 = try bobVault.receiveDirectWire(wire0)
+            try check(String(data: recv0.plaintext, encoding: .utf8) == "Hello Bob from Swift!", "swift D2b DM0 decrypted")
+            _ = try vault.receiveDirectWire(recv0.ackWire)
+            let hist = try vault.directHistory(peerHex64: bobSt.device)
+            try check(hist.count == 1 && hist[0].status == "acked", "swift D2b ACK transitioned to acked")
+
             print("swift-mobile-smoke-ok")
         } catch {
             fputs("ERROR: \(error)\n", stderr)
