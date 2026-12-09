@@ -1,10 +1,10 @@
-# Gate D decision: no operational direct-session protocol selected
+# Gate D decision: Option D2b selected for development & verification (production activation remains gated)
 
-**Gate D status: CLOSED (blocked pending owner requirement decision and independent protocol/composition review).**
+**Gate D status:**
+- **Protocol direction:** **OWNER-SELECTED — Option D2b** (`sealed.v3.d2b.v1`, pure-PQ `ML-DSA-65` session setup + `ML-KEM-768` SPK/OPK + continuous `ML-KEM-768` PCS ratchet + symmetric-only `AES-256-GCM` ordinary DMs). Preserves **P1–P7** strictly; explicitly scopes out **P8** (handshake-participation deniability).
+- **Production activation:** **REMAINS GATED** pending independent external cryptographic/systems review and explicit production release authorization. Implementation and E2E verification proceed under explicit development-candidate isolation.
 
-> **V2.1 P03 Owner Decision Dossier:** See [GATE_D_OWNER_DOSSIER.md](GATE_D_OWNER_DOSSIER.md) for the exact candidate protocol specifications (D2b & D2a), complete 15-dimension security/failure analysis, unexecuted ProVerif/Tamarin symbolic models (`native/research/formal/gate_d_d2b.pv`, `gate_d_d2b.spthy`, `gate_d_d2a.pv`), and measured primitive/wire-overhead feasibility benchmarks (`native/bench/v2-05-gate-d-feasibility-macos-arm64.csv`). Package **P05** remains explicitly blocked until owner approval and independent review complete.
-
-Direct messaging activation remains disabled across `sealed-client`, `sealed-cli`, `sealed-desktop`, and `sealed-mobile`. No custom handshake protocol, unreviewed AKE-to-ratchet composition, stateless signed DM envelope, two-party MLS substitute, or classical/hybrid fallback has been implemented.
+> **Authoritative V3 Specification:** See [../v3/D2B_PROTOCOL_SPEC.md](../v3/D2B_PROTOCOL_SPEC.md) for the complete wire-exact D2b specification and [GATE_D_OWNER_DOSSIER.md](GATE_D_OWNER_DOSSIER.md) for the comparative P1–P8 analysis and measured primitive benchmarks (`native/bench/v2-05-gate-d-feasibility-macos-arm64.csv`). Symbolic ProVerif verification (`gate_d_d2b.pv`, `gate_d_d2b_pcs.pv`, `gate_d_d2b_kci.pv`) is executed automatically in CI. No hybrid/classical fallback, stateless signed DM envelope, or two-party MLS substitute is used.
 
 ---
 

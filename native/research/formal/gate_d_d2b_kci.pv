@@ -1,0 +1,95 @@
+(* Sealed V3 — D2b Key Compromise Impersonation (KCI) ProVerif Model (sealed.v3.d2b.v1)
+ *
+ * Models full compromise of Responder Bob's secrets (skB, spkB_sk, opkB_sk) leaked
+ * to the active attacker on channel c, while Initiator Alice's skA remains honest.
+ *
+ * Proves:
+ *   1. Non-vacuity: BobAcceptInit is reachable (FALSE)
+ *   2. KCI Resistance: Even knowing all of Bob's keys (skB, spkB_sk, opkB_sk), the
+ *      attacker CANNOT impersonate honest Alice to Bob:
+ *      inj-event(BobAcceptInit) ==> inj-event(AliceInit) holds (TRUE)!
+ *)
+
+free c : channel.
+
+type sk_dsa.
+type pk_dsa.
+type sk_kem.
+type pk_kem.
+type kem_ct.
+type key.
+type dev_id.
+
+fun pk_of_dsa(sk_dsa) : pk_dsa.
+fun dsa_sign(bitstring, bitstring, sk_dsa) : bitstring.
+reduc forall m:bitstring, ctx:bitstring, sk:sk_dsa;
+  dsa_verify(m, ctx, dsa_sign(m, ctx, sk), pk_of_dsa(sk)) = true.
+
+fun pk_of_kem(sk_kem) : pk_kem.
+fun kem_encap_ct(pk_kem, bitstring) : kem_ct.
+fun kem_encap_ss(pk_kem, bitstring) : key.
+reduc forall sk:sk_kem, r:bitstring;
+  kem_decap(kem_encap_ct(pk_of_kem(sk), r), sk) = kem_encap_ss(pk_of_kem(sk), r).
+
+fun hkdf(bitstring, bitstring) : key.
+fun kdf_chain(key, bitstring) : key.
+fun aead_enc(key, bitstring, bitstring) : bitstring.
+reduc forall k:key, ad:bitstring, pt:bitstring;
+  aead_dec(k, ad, aead_enc(k, ad, pt)) = pt.
+
+const CTX_PREKEY : bitstring.
+const CTX_INIT   : bitstring.
+const INFO_RK0   : bitstring.
+const INFO_DM0   : bitstring.
+
+event AliceInit(dev_id, dev_id, pk_kem, pk_kem, key).
+event BobAcceptInit(dev_id, dev_id, pk_kem, pk_kem, key).
+
+free dm0_payload : bitstring.
+
+(* 1. Reachability: MUST evaluate to FALSE *)
+query a:dev_id, b:dev_id, spk:pk_kem, opk:pk_kem, rk:key;
+  event(BobAcceptInit(a, b, spk, opk, rk)).
+
+(* 2. KCI Resistance under full responder key compromise: MUST evaluate to TRUE *)
+query a:dev_id, b:dev_id, spk:pk_kem, opk:pk_kem, rk:key;
+  inj-event(BobAcceptInit(a, b, spk, opk, rk)) ==> inj-event(AliceInit(a, b, spk, opk, rk)).
+
+let Alice(idA:dev_id, skA:sk_dsa, idB:dev_id, pkB:pk_dsa) =
+  in(c, (spkB:pk_kem, opkB:pk_kem, sigBundle:bitstring));
+  if dsa_verify((idB, spkB, opkB), CTX_PREKEY, sigBundle, pkB) = true then
+  new r1:bitstring; new r2:bitstring; new ekA:sk_kem;
+  let ct1 = kem_encap_ct(spkB, r1) in
+  let ss1 = kem_encap_ss(spkB, r1) in
+  let ct2 = kem_encap_ct(opkB, r2) in
+  let ss2 = kem_encap_ss(opkB, r2) in
+  let transcript = (idA, idB, pk_of_dsa(skA), pkB, spkB, opkB, ct1, ct2, pk_of_kem(ekA)) in
+  let sigInit = dsa_sign(transcript, CTX_INIT, skA) in
+  let rk0 = hkdf((ss1, ss2), (INFO_RK0, transcript)) in
+  let mk0 = kdf_chain(rk0, INFO_DM0) in
+  event AliceInit(idA, idB, spkB, opkB, rk0);
+  out(c, (idA, ct1, ct2, pk_of_kem(ekA), sigInit, aead_enc(mk0, (idA, idB, INFO_DM0, transcript), dm0_payload))).
+
+let Bob(idB:dev_id, skB:sk_dsa, spkB_sk:sk_kem, opkB_sk:sk_kem, idA:dev_id, pkA:pk_dsa) =
+  let spkB = pk_of_kem(spkB_sk) in
+  let opkB = pk_of_kem(opkB_sk) in
+  let sigBundle = dsa_sign((idB, spkB, opkB), CTX_PREKEY, skB) in
+  out(c, (spkB, opkB, sigBundle));
+
+  in(c, (=idA, ct1:kem_ct, ct2:kem_ct, ekA_pk:pk_kem, sigInit:bitstring, ct_dm0:bitstring));
+  let transcript = (idA, idB, pkA, pk_of_dsa(skB), spkB, opkB, ct1, ct2, ekA_pk) in
+  if dsa_verify(transcript, CTX_INIT, sigInit, pkA) = true then
+  let ss1 = kem_decap(ct1, spkB_sk) in
+  let ss2 = kem_decap(ct2, opkB_sk) in
+  let rk0 = hkdf((ss1, ss2), (INFO_RK0, transcript)) in
+  let mk0 = kdf_chain(rk0, INFO_DM0) in
+  let pt0 = aead_dec(mk0, (idA, idB, INFO_DM0, transcript), ct_dm0) in
+  event BobAcceptInit(idA, idB, spkB, opkB, rk0).
+
+process
+  new idA:dev_id; new idB:dev_id;
+  new skA:sk_dsa; new skB:sk_dsa;
+  new spkB_sk:sk_kem; new opkB_sk:sk_kem;
+  (* Full compromise of Responder Bob's signing key and prekeys *)
+  out(c, (idA, pk_of_dsa(skA), idB, pk_of_dsa(skB), skB, spkB_sk, opkB_sk));
+  (Alice(idA, skA, idB, pk_of_dsa(skB)) | Bob(idB, skB, spkB_sk, opkB_sk, idA, pk_of_dsa(skA)))
