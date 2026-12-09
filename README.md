@@ -1,8 +1,8 @@
-# Sealed V2 — Native Pure-Post-Quantum Messaging Architecture
+# Sealed V3 — Native Pure-Post-Quantum Messaging Architecture
 
-Sealed V2 is a native **C++23** pure-post-quantum communication system built on finalized NIST post-quantum standards (**FIPS 203 `ML-KEM-768`**, **FIPS 204 `ML-DSA-65`**), **OpenSSL 3.5+**, **SQLCipher 4.21.0**, **libnghttp2 / libnghttp3** (HTTP/2 & HTTP/3 over pure-PQ TLS 1.3 / QUIC), **Tink `AES256_GCM_HKDF_1MB`** streaming files with 3-of-5 striped Reed-Solomon erasure coding, **Qt 6** desktop UI, and native **iOS (SwiftUI/SwiftPM)** & **Android (Gradle/JNI/Compose)** shells over a zero-key-export C ABI.
+Sealed is a native **C++23** pure-post-quantum communication system built on finalized NIST post-quantum standards (**FIPS 203 `ML-KEM-768`**, **FIPS 204 `ML-DSA-65`**, **FIPS 205 `SLH-DSA-SHAKE-192s`**), **OpenSSL 3.5+**, **SQLCipher 4.21.0** (Schema v7), **libnghttp2 / libnghttp3** (HTTP/2 & HTTP/3 over pure-PQ TLS 1.3 / QUIC), **Tink `AES256_GCM_HKDF_1MB`** streaming files with 3-of-5 striped Reed-Solomon erasure coding, **Qt 6** desktop UI, and native **iOS (SwiftUI/SwiftPM/Xcode Simulator)** & **Android (Gradle/NDK/JNI/Compose APK)** clients over a zero-key-export C ABI.
 
-> **Pre-release status & activation gates:** Sealed V2 is under active engineering and is **not yet authorized for public deployment or live user messaging**. Direct messaging (**Gate D**), group messaging (**Gate G**), operational media calls (**V2-12**), and permissionless anonymous admission (**V2-13**) remain explicitly closed pending owner protocol decisions, external standardization, and independent cryptographic review. See [V2 Status](docs/v2/STATUS.md) and [Release Gate](docs/v2/RELEASE_GATE.md).
+> **Authoritative V3 Status & Activation Gates:** See the single authoritative **[Sealed V3 Product Completion Ledger](docs/v3/COMPLETION_LEDGER.md)** and **[Independent Review Package](docs/v3/INDEPENDENT_REVIEW_PACKAGE.md)**. Per Owner decision, **`sealed.v3.d2b.v1` (Option D2b)** is implemented end-to-end across `sealed-direct-session`, SQLCipher v7, CLI, Qt 6 Desktop, iOS SwiftPM, and Android JNI/APK with **ProVerif 2.05 (18/18 PASS)** in CI and **30/30 E2E scenarios**. Production live-messaging activation (**Gate D**, **Gate G**, **Media**, and **Permissionless Admission**) remains explicitly **closed** pending independent external cryptographic/systems review, physical mobile hardware tests, owner offline signing keys, and deployment authorization.
 
 > **Legacy Python V1 Archive:** Python was retired from active development in V2.1 P01 (zero Python runtime, build, test, or CI dependency). The complete verified V1 Python baseline (`300 passed, 6 subtests passed`) is preserved permanently in the immutable Git tag [`archive/v1-python-baseline`](https://github.com/sathvikgajula/hybrid_messaging_system/tree/archive/v1-python-baseline). See [Python Retirement & Parity Audit](docs/v2/PYTHON_RETIREMENT_PARITY.md).
 
@@ -56,27 +56,31 @@ cmake --install build/native --prefix build/stage
 ### Opt-In Isolated Research Targets (`OFF` by default in product builds)
 
 - `-DSEALED_RESEARCH_MLS=ON` — Isolated experimental OpenMLS `0x0021` Rust/C ABI adapter (requires Rust 1.96.1; never linked into product binaries).
-- `-DSEALED_RESEARCH_MEDIA=ON` — Isolated RFC 9605 `AES_256_GCM_SHA512_128` SFrame harness, multi-process loopback UDP key-less SFU relay, and optional `-DSEALED_CISCO_SFRAME_DIR=...` interop test.
+- `-DSEALED_RESEARCH_MEDIA=ON` — Isolated RFC 9605 `AES_256_GCM_SHA512_128` SFrame harness, D2b-keyed `libopus` + video call pipeline (`sealed-media-call`), multi-process loopback UDP key-less SFU relay, and optional `-DSEALED_CISCO_SFRAME_DIR=...` interop test.
 - `-DSEALED_RESEARCH_TINK=ON` — Isolated pipe-keyed `tink-cc` v2.4.0 OpenSSL helper process.
-- `-DSEALED_FUZZ_FRAMING=ON` — Clang libFuzzer targets (`sealed-framing-fuzz`, `sealed-network-fuzz`).
+- `-DSEALED_FUZZ_FRAMING=ON` — Clang libFuzzer targets (`sealed-framing-fuzz`, `sealed-network-fuzz`, `sealed-direct-session-fuzz`, `sealed-update-manifest-fuzz`).
+- `native/research/pq_zk_admission/` — Isolated Winterfell 0.13.1 transparent PQ STARK relay-admission PoC (Cargo-only; never linked into product).
 
 ---
 
 ## Platform Matrix & Limitations
 
-| Platform | Verified Components | Current Limitations |
+| Platform | Verified Components (7/7 Active CI Jobs) | Remaining External Gates |
 |---|---|---|
-| **Linux (Ubuntu 24.04 x86_64)** | Full native core, SQLCipher vault/mailbox/client/services, H2/H3, CLI, 3 loopback daemons, Tink helper, OpenMLS research, ASan/UBSan + dual 50k libFuzzer, packaging audit | WAN soak, signed release packages, and PQ update chain open. |
-| **macOS 15 (arm64)** | Full native core, SQLCipher, H2/H3, CLI, Qt 6 Desktop (`sealed-desktop`), 3 loopback daemons, SwiftPM `SealedMobile` + `SealedMobileSmoke` (Swift 6.1.2), packaging audit | Physical Secure Enclave hardware & full Xcode UI tests open. |
-| **Windows 2022 (MSVC x64)** | `sealed-crypto`, `sealed-framing`, `sealed-transport`, `sealed-quic`, `sealed-network`, `sealed-streaming-files`, `sealed-sbom-gen` | SQLCipher POSIX vault/mailbox/client/daemons, `nghttp2`/`nghttp3`, and Qt 6 desktop are currently `OFF` on Windows (explicitly printed by CMake). |
-| **iOS & Android (`native/mobile/`)** | Zero-key-export `sealed-mobile` C ABI, SwiftPM/SwiftUI iOS shell (built & tested on macOS), Android Gradle/NDK/JNI/Compose project | Android SDK/NDK APK compilation, physical Secure Enclave / StrongBox, and battery/push measurements open. |
+| **Formal Verification (`formal-verification-proverif`)** | Pinned **ProVerif 2.05** running 4 D2b symbolic models (**18/18 assertions PASSED**) | Computational proof & independent human crypto audit |
+| **Linux (Ubuntu 24.04 x86_64)** | Full native core, SQLCipher v7 vault/mailbox/client/services, D2b (30 E2E), 4-role PQ TUF verifier, H2/H3, CLI, 3 daemons, Tink helper, `libopus` media research, ASan/UBSan + **4×50k libFuzzer**, `packaging-install-audit`, `python-free-product-verify` | Multi-host WAN soak, owner-signed packages, external audit |
+| **macOS 15 (arm64)** | Full native core, SQLCipher v7, D2b, H2/H3, CLI, Qt 6 Desktop (`sealed-desktop` with `Direct Messages (Dev)`), 3 daemons, `libopus` media research, `packaging-install-audit` | Owner-signed notarized `.dmg`, external audit |
+| **Windows 2022 (MSVC x64)** | `sealed-crypto`, `sealed-framing`, `sealed-transport`, `sealed-quic`, `sealed-network`, `sealed-recovery`, `sealed-update-manifest` (15/15), `sealed-direct-session` (30/30 E2E), `sealed-streaming-files`, `sealed-sbom-gen` | Windows SQLCipher + `nghttp2`/`nghttp3` + Qt 6 desktop installer packaging |
+| **iOS (`ios-mobile-build`, macOS 15 CI)** | Zero-key-export `sealed-mobile` C ABI, SwiftPM `SealedMobile` + `SealedApp` + `SealedMobileSmoke` (17/17 incl. Swift-to-Swift D2b) + Xcode `generic/platform=iOS Simulator` build | Physical iPhone Secure Enclave, background push & battery profiling, Apple signing |
+| **Android (`android-apk-build`, Ubuntu CI)** | Cross-compiled pinned OpenSSL 3.5.10 + SQLCipher 4.21.0 + full C++23 JNI (`libsealed-mobile-jni.so`, 9.1 MiB) + Kotlin/Compose D2b shell packaged into verified **17 MiB `app-debug.apk`** | Physical Android StrongBox, instrumented UI/battery tests, release keystore |
 
 ---
 
 ## Key Documentation
 
-- [V2.1 Repository State Audit & Package Map](docs/v2/V2_1_STATE_AUDIT.md)
-- [Architecture](docs/v2/ARCHITECTURE.md) · [Threat Model](docs/v2/THREAT_MODEL.md) · [Security Decisions & Gates](docs/v2/DECISIONS.md)
-- [Implementation Status](docs/v2/STATUS.md) · [Release Gate & Independent Review Dossier](docs/v2/RELEASE_GATE.md)
+- **[V3 Authoritative Product Completion Ledger](docs/v3/COMPLETION_LEDGER.md)** · **[Independent Review Package](docs/v3/INDEPENDENT_REVIEW_PACKAGE.md)**
+- **[D2b Wire Protocol Specification](docs/v3/D2B_PROTOCOL_SPEC.md)** · **[ProVerif 2.05 Formal Verification Log](docs/v3/FORMAL_VERIFICATION_LOG.md)** · **[SBOM & Dependency Assurance](docs/v3/SBOM_AND_DEPENDENCY_ASSURANCE.md)**
+- **[Controlled Multi-Host Deployment Kit (Zero Python)](deploy/controlled/README.md)**
+- [Architecture](docs/v2/ARCHITECTURE.md) · [Threat Model](docs/v2/THREAT_MODEL.md) · [Security Decisions & Gates](docs/v2/DECISIONS.md) · [V2 Historical Status](docs/v2/STATUS.md) · [Release Gate](docs/v2/RELEASE_GATE.md)
 - [Gate D (Direct Session)](docs/v2/DIRECT_GATE.md) · [Gate G (MLS Groups)](docs/v2/GROUP_GATE.md) · [Files Gate](docs/v2/FILES_GATE.md) · [Transport Gate](docs/v2/TRANSPORT_GATE.md) · [Media Gate](docs/v2/MEDIA_GATE.md) · [Admission & Privacy Routing Gate](docs/v2/ADMISSION_GATE.md)
 - [Python Retirement & Test Parity Audit](docs/v2/PYTHON_RETIREMENT_PARITY.md) · [COR Traceability](docs/v2/TRACEABILITY.md) · [COR Disposition](docs/v2/COR_DISPOSITION.md)

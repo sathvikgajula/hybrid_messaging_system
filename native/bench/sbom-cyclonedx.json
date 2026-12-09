@@ -3,23 +3,25 @@
   "specVersion": "1.5",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-08T19:18:00Z",
+    "timestamp": "2026-12-09T02:08:34Z",
     "tools": [
-      {"vendor": "Sealed", "name": "native/tools/sbom_gen.cpp", "version": "2.1.0"}
+      {"vendor": "Sealed", "name": "native/tools/sbom_gen.cpp", "version": "3.0.0"}
     ],
     "component": {
       "type": "application",
-      "name": "sealed-v2-native",
-      "version": "2.1.0-dev",
-      "description": "Sealed V2 pure-post-quantum native C++23 core (zero Python runtime/build; Gates D/G closed)"
+      "name": "sealed-v3-native",
+      "version": "3.0.0-dev",
+      "description": "Sealed V3 pure-post-quantum native C++23 core (zero Python runtime/build; D2b dev candidate; production activation gated)"
     },
     "properties": [
-      {"name": "sealed:manifest_sha256:.github/workflows/test.yml", "value": "3cab63f05255b5a5c92b69e4a25167191e8cdeb94bef84b06c87db6a6fd0ff31"},
-      {"name": "sealed:manifest_sha256:native/CMakeLists.txt", "value": "209a07937f8a0514ab21db82f414a87c4658d0ceaec67239359fb5800e78bd16"},
+      {"name": "sealed:manifest_sha256:.github/workflows/test.yml", "value": "cc2e6658e4b70d43c4b7f1c6915a8cbec54cf05e0a70e7bdb5a4d424c0e9f46e"},
+      {"name": "sealed:manifest_sha256:native/CMakeLists.txt", "value": "01bc83f8fa231b26e1e0d6fc2ca86c0e11e8f6868654f73e27a12e8e3b4da760"},
       {"name": "sealed:manifest_sha256:native/research/openmls/Cargo.lock", "value": "cb9aab097c0c028a0605dcce2753788a825ac5a8c0141d9c1b3582ab5126b541"},
+      {"name": "sealed:manifest_sha256:native/research/pq_zk_admission/Cargo.lock", "value": "840cdc052b9ff6e82d5430ac0da0dbce4d14ad827c3fd62ed9ce419e43af285f"},
       {"name": "sealed:manifest_sha256:native/research/tink_helper/CMakeLists.txt", "value": "ed6fa3b78809041bfd3d8344ec98abaf5e218720ac3bf86aec2491f24d9192aa"},
       {"name": "sealed:product_component_count", "value": "6"},
-      {"name": "sealed:research_cargo_crate_count", "value": "250"},
+      {"name": "sealed:research_openmls_crate_count", "value": "250"},
+      {"name": "sealed:research_pq_stark_crate_count", "value": "38"},
       {"name": "sealed:python_runtime_dependency", "value": "none"}
     ]
   },
@@ -93,6 +95,30 @@
       "properties": [
         {"name": "sealed:role", "value": "isolated-helper-process-streaming-aead"},
         {"name": "sealed:source_url", "value": "https://github.com/tink-crypto/tink-cc/archive/refs/tags/v2.4.0.zip"}
+      ]
+    },
+    {
+      "type": "application",
+      "name": "proverif",
+      "version": "2.05",
+      "scope": "excluded",
+      "licenses": [{"license": {"id": "GPL-2.0-or-later"}}],
+      "hashes": [{"alg": "SHA-256", "content": "4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4"}],
+      "properties": [
+        {"name": "sealed:role", "value": "ci-formal-verifier-not-shipped"},
+        {"name": "sealed:product_linkage", "value": "none"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libopus",
+      "version": "1.6.1",
+      "scope": "excluded",
+      "licenses": [{"license": {"id": "BSD-3-Clause"}}],
+      "purl": "pkg:github/xiph/opus",
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-media-call-pipeline"},
+        {"name": "sealed:product_linkage", "value": "none"}
       ]
     },
     {
@@ -3083,6 +3109,461 @@
       "properties": [
         {"name": "sealed:role", "value": "research-only-openmls"},
         {"name": "sealed:source_manifest", "value": "native/research/openmls/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "arrayvec",
+      "version": "0.7.9",
+      "scope": "excluded",
+      "purl": "pkg:cargo/arrayvec@0.7.9",
+      "hashes": [{"alg": "SHA-256", "content": "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "blake3",
+      "version": "1.8.9",
+      "scope": "excluded",
+      "purl": "pkg:cargo/blake3@1.8.9",
+      "hashes": [{"alg": "SHA-256", "content": "68fe79e887dd9b3d00ffb29973ff39df3d99b81e6fefbde49636989bd56264d6"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "block-buffer",
+      "version": "0.10.4",
+      "scope": "excluded",
+      "purl": "pkg:cargo/block-buffer@0.10.4",
+      "hashes": [{"alg": "SHA-256", "content": "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "cc",
+      "version": "1.13.0",
+      "scope": "excluded",
+      "purl": "pkg:cargo/cc@1.13.0",
+      "hashes": [{"alg": "SHA-256", "content": "53b4e5299ae8fd0d9e848f3efafd5b4feed729b8c731df9d62375cb1efdc3f4e"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "cfg-if",
+      "version": "1.0.5",
+      "scope": "excluded",
+      "purl": "pkg:cargo/cfg-if@1.0.5",
+      "hashes": [{"alg": "SHA-256", "content": "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "constant_time_eq",
+      "version": "0.6.2",
+      "scope": "excluded",
+      "purl": "pkg:cargo/constant_time_eq@0.6.2",
+      "hashes": [{"alg": "SHA-256", "content": "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "cpufeatures",
+      "version": "0.2.17",
+      "scope": "excluded",
+      "purl": "pkg:cargo/cpufeatures@0.2.17",
+      "hashes": [{"alg": "SHA-256", "content": "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "cpufeatures",
+      "version": "0.3.1",
+      "scope": "excluded",
+      "purl": "pkg:cargo/cpufeatures@0.3.1",
+      "hashes": [{"alg": "SHA-256", "content": "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "crypto-common",
+      "version": "0.1.7",
+      "scope": "excluded",
+      "purl": "pkg:cargo/crypto-common@0.1.7",
+      "hashes": [{"alg": "SHA-256", "content": "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "digest",
+      "version": "0.10.7",
+      "scope": "excluded",
+      "purl": "pkg:cargo/digest@0.10.7",
+      "hashes": [{"alg": "SHA-256", "content": "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "find-msvc-tools",
+      "version": "0.1.17",
+      "scope": "excluded",
+      "purl": "pkg:cargo/find-msvc-tools@0.1.17",
+      "hashes": [{"alg": "SHA-256", "content": "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "generic-array",
+      "version": "0.14.7",
+      "scope": "excluded",
+      "purl": "pkg:cargo/generic-array@0.14.7",
+      "hashes": [{"alg": "SHA-256", "content": "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "keccak",
+      "version": "0.1.6",
+      "scope": "excluded",
+      "purl": "pkg:cargo/keccak@0.1.6",
+      "hashes": [{"alg": "SHA-256", "content": "cb26cec98cce3a3d96cbb7bced3c4b16e3d13f27ec56dbd62cbc8f39cfb9d653"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libc",
+      "version": "0.2.191",
+      "scope": "excluded",
+      "purl": "pkg:cargo/libc@0.2.191",
+      "hashes": [{"alg": "SHA-256", "content": "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libm",
+      "version": "0.2.16",
+      "scope": "excluded",
+      "purl": "pkg:cargo/libm@0.2.16",
+      "hashes": [{"alg": "SHA-256", "content": "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "pin-project-lite",
+      "version": "0.2.19",
+      "scope": "excluded",
+      "purl": "pkg:cargo/pin-project-lite@0.2.19",
+      "hashes": [{"alg": "SHA-256", "content": "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "proc-macro2",
+      "version": "1.0.107",
+      "scope": "excluded",
+      "purl": "pkg:cargo/proc-macro2@1.0.107",
+      "hashes": [{"alg": "SHA-256", "content": "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "quote",
+      "version": "1.0.47",
+      "scope": "excluded",
+      "purl": "pkg:cargo/quote@1.0.47",
+      "hashes": [{"alg": "SHA-256", "content": "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "rustversion",
+      "version": "1.0.23",
+      "scope": "excluded",
+      "purl": "pkg:cargo/rustversion@1.0.23",
+      "hashes": [{"alg": "SHA-256", "content": "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "sealed_pq_stark_admission",
+      "version": "0.1.0",
+      "scope": "excluded",
+      "purl": "pkg:cargo/sealed_pq_stark_admission@0.1.0",
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "sha3",
+      "version": "0.10.9",
+      "scope": "excluded",
+      "purl": "pkg:cargo/sha3@0.10.9",
+      "hashes": [{"alg": "SHA-256", "content": "77fd7028345d415a4034cf8777cd4f8ab1851274233b45f84e3d955502d93874"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "shlex",
+      "version": "2.0.1",
+      "scope": "excluded",
+      "purl": "pkg:cargo/shlex@2.0.1",
+      "hashes": [{"alg": "SHA-256", "content": "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "syn",
+      "version": "2.0.119",
+      "scope": "excluded",
+      "purl": "pkg:cargo/syn@2.0.119",
+      "hashes": [{"alg": "SHA-256", "content": "872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "tracing",
+      "version": "0.1.44",
+      "scope": "excluded",
+      "purl": "pkg:cargo/tracing@0.1.44",
+      "hashes": [{"alg": "SHA-256", "content": "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "tracing-attributes",
+      "version": "0.1.31",
+      "scope": "excluded",
+      "purl": "pkg:cargo/tracing-attributes@0.1.31",
+      "hashes": [{"alg": "SHA-256", "content": "7490cfa5ec963746568740651ac6781f701c9c5ea257c58e057f3ba8cf69e8da"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "tracing-core",
+      "version": "0.1.36",
+      "scope": "excluded",
+      "purl": "pkg:cargo/tracing-core@0.1.36",
+      "hashes": [{"alg": "SHA-256", "content": "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "typenum",
+      "version": "1.20.1",
+      "scope": "excluded",
+      "purl": "pkg:cargo/typenum@1.20.1",
+      "hashes": [{"alg": "SHA-256", "content": "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "unicode-ident",
+      "version": "1.0.27",
+      "scope": "excluded",
+      "purl": "pkg:cargo/unicode-ident@1.0.27",
+      "hashes": [{"alg": "SHA-256", "content": "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "version_check",
+      "version": "0.9.5",
+      "scope": "excluded",
+      "purl": "pkg:cargo/version_check@0.9.5",
+      "hashes": [{"alg": "SHA-256", "content": "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "winter-air",
+      "version": "0.13.1",
+      "scope": "excluded",
+      "purl": "pkg:cargo/winter-air@0.13.1",
+      "hashes": [{"alg": "SHA-256", "content": "ef01227f23c7c331710f43b877a8333f5f8d539631eea763600f1a74bf018c7c"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "winter-crypto",
+      "version": "0.13.1",
+      "scope": "excluded",
+      "purl": "pkg:cargo/winter-crypto@0.13.1",
+      "hashes": [{"alg": "SHA-256", "content": "1cdb247bc142438798edb04067ab72a22cf815f57abbd7b78a6fa986fc101db8"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "winter-fri",
+      "version": "0.13.1",
+      "scope": "excluded",
+      "purl": "pkg:cargo/winter-fri@0.13.1",
+      "hashes": [{"alg": "SHA-256", "content": "fd592b943f9d65545683868aaf1b601eb66e52bfd67175347362efff09101d3a"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "winter-math",
+      "version": "0.13.1",
+      "scope": "excluded",
+      "purl": "pkg:cargo/winter-math@0.13.1",
+      "hashes": [{"alg": "SHA-256", "content": "7aecfb48ee6a8b4746392c8ff31e33e62df8528a3b5628c5af27b92b14aef1ea"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "winter-maybe-async",
+      "version": "0.13.1",
+      "scope": "excluded",
+      "purl": "pkg:cargo/winter-maybe-async@0.13.1",
+      "hashes": [{"alg": "SHA-256", "content": "6d31a19dae58475d019850e25b0170e94b16d382fbf6afee9c0e80fdc935e73e"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "winter-prover",
+      "version": "0.13.1",
+      "scope": "excluded",
+      "purl": "pkg:cargo/winter-prover@0.13.1",
+      "hashes": [{"alg": "SHA-256", "content": "84cc631ed56cd39b78ef932c1ec4060cc6a44d114474291216c32f56655b3048"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "winter-utils",
+      "version": "0.13.1",
+      "scope": "excluded",
+      "purl": "pkg:cargo/winter-utils@0.13.1",
+      "hashes": [{"alg": "SHA-256", "content": "9951263ef5317740cd0f49e618db00c72fabb70b75756ea26c4d5efe462c04dd"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "winter-verifier",
+      "version": "0.13.1",
+      "scope": "excluded",
+      "purl": "pkg:cargo/winter-verifier@0.13.1",
+      "hashes": [{"alg": "SHA-256", "content": "0425ea81f8f703a1021810216da12003175c7974a584660856224df04b2e2fdb"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
+      ]
+    },
+    {
+      "type": "library",
+      "name": "winterfell",
+      "version": "0.13.1",
+      "scope": "excluded",
+      "purl": "pkg:cargo/winterfell@0.13.1",
+      "hashes": [{"alg": "SHA-256", "content": "43f824ddd5aec8ca6a54307f20c115485a8a919ea94dd26d496d856ca6185f4f"}],
+      "properties": [
+        {"name": "sealed:role", "value": "research-only-pq-stark"},
+        {"name": "sealed:source_manifest", "value": "native/research/pq_zk_admission/Cargo.lock"}
       ]
     }
   ]
