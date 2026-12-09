@@ -2,6 +2,11 @@
 
 // Private V3 preview helpers: deterministic mailbox object IDs + HTTP/2 put/get of
 // opaque D2b wires. Production Gate D remains closed; this is development-candidate only.
+//
+// Prekey objects are generation-scoped: each Publish Identity increments the generation and
+// puts a fresh SLPK1. Mailbox GET consumes that object (one-time transport). Cryptographic
+// one-time prekey use remains inside D2b (OPK consumed on session init). Identity VK uses a
+// stable object id; after a successful GET the local vault pin is authoritative.
 
 #include "sealed/client.hpp"
 #include "sealed/crypto.hpp"
@@ -23,10 +28,8 @@
 namespace sealed::preview_transport {
 
 inline constexpr std::string_view kDmTag = "sealed.v3.preview.dm.v1";
-inline constexpr std::string_view kPrekeyTag = "sealed.v3.preview.prekey.v1";
+inline constexpr std::string_view kPrekeyTag = "sealed.v3.preview.prekey.v2";
 inline constexpr std::string_view kVkTag = "sealed.v3.preview.vk.v1";
-inline constexpr std::string_view kCallSigTag = "sealed.v3.preview.callsig.v1";
-
 inline mailbox::ObjectId oid16(std::string_view tag, crypto::View a,
                                crypto::View b = {}, std::uint64_t seq = 0) {
   std::vector<crypto::Byte> buf;
@@ -49,18 +52,13 @@ inline mailbox::ObjectId dm_oid(const std::array<crypto::Byte, 32>& recipient,
   return oid16(kDmTag, recipient, sender, seq);
 }
 
-inline mailbox::ObjectId prekey_oid(const std::array<crypto::Byte, 32>& device) {
-  return oid16(kPrekeyTag, device);
+inline mailbox::ObjectId prekey_oid(const std::array<crypto::Byte, 32>& device,
+                                    std::uint64_t generation) {
+  return oid16(kPrekeyTag, device, {}, generation);
 }
 
 inline mailbox::ObjectId vk_oid(const std::array<crypto::Byte, 32>& device) {
   return oid16(kVkTag, device);
-}
-
-inline mailbox::ObjectId call_sig_oid(const std::array<crypto::Byte, 32>& recipient,
-                                      const std::array<crypto::Byte, 32>& sender,
-                                      std::uint64_t seq) {
-  return oid16(kCallSigTag, recipient, sender, seq);
 }
 
 inline std::uint64_t load_seq(const std::filesystem::path& path) {
@@ -103,6 +101,8 @@ inline void mailbox_put_bytes(services::ServiceClient& cli, const mailbox::Objec
   const auto scopes = static_cast<std::uint8_t>(mailbox::Scope::put) |
                       static_cast<std::uint8_t>(mailbox::Scope::get) |
                       static_cast<std::uint8_t>(mailbox::Scope::receipt);
+  // put_budget=1 with exact-ciphertext retry on the issuer capability. Objects remain readable
+  // via fresh GET capabilities until GC/expiry; one-time prekey semantics use generation oids.
   auto cap = cli.mailbox_issue(oid, scopes, 3600, wire.size(), 1, 4);
   (void)cli.mailbox_put(cap, oid, wire);
 }

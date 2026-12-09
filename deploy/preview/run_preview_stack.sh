@@ -26,7 +26,8 @@ for need in sealed-desktop sealed-cli sealed-mailbox-node sealed-authority-node 
   [[ -x "$BIN/$need" ]] || { echo "FAIL: missing $BIN/$need" >&2; exit 1; }
 done
 
-mkdir -p "$PREVIEW_HOME" "$SPOOL" "$ALICE" "$BOB"
+mkdir -p "$PREVIEW_HOME" "$SPOOL"
+# Do not pre-create vault roots — sealed-cli create requires exclusive mkdir.
 
 if [[ ! -f "$CLUSTER/pki/ca.crt" ]]; then
   bash "$ROOT/deploy/controlled/provision_cluster.sh" "$CLUSTER"
@@ -43,6 +44,9 @@ CA="$CLUSTER/pki/ca.crt"
 ensure_account() {
   local vault="$1" label="$2"
   if [[ ! -f "$vault/keys/wrapped.bin" ]]; then
+    if [[ -e "$vault" ]]; then
+      rmdir "$vault" 2>/dev/null || true
+    fi
     printf '%s\n' "$PASS" | "$CLI" --passphrase-stdin "$vault" create "$label" >/dev/null
   fi
 }
@@ -65,18 +69,15 @@ printf '%s\n' "$PASS" | "$CLI" --passphrase-stdin "$BOB" contact-add "$alice_id"
 printf '%s\n' "$PASS" | "$CLI" --passphrase-stdin "$ALICE" prekey-export "$PREVIEW_HOME/alice.slpk1" >/dev/null
 printf '%s\n' "$PASS" | "$CLI" --passphrase-stdin "$BOB" prekey-export "$PREVIEW_HOME/bob.slpk1" >/dev/null
 
-# Seed spool copies as fallback and for first-contact without mailbox get races.
-mkdir -p "$SPOOL/$alice_id" "$SPOOL/$bob_id"
-cp "$PREVIEW_HOME/alice.slpk1" "$SPOOL/$alice_id/prekey.slpk1"
-cp "$PREVIEW_HOME/alice.vk" "$SPOOL/$alice_id/identity.vk"
-cp "$PREVIEW_HOME/bob.slpk1" "$SPOOL/$bob_id/prekey.slpk1"
-cp "$PREVIEW_HOME/bob.vk" "$SPOOL/$bob_id/identity.vk"
+# Spool copies are intentionally not used for delivery (ALLOW_SPOOL=0).
+# Identity/prekeys are published from the desktop Publish Identity action over the mailbox.
 
 cat >"$PREVIEW_HOME/preview.env" <<EOF
 SEALED_PREVIEW_SPOOL=$SPOOL
 SEALED_PREVIEW_CLUSTER=$CLUSTER
 SEALED_PREVIEW_MAILBOX_PORT=$MB_PORT
 SEALED_PREVIEW_TRANSPORT=mailbox
+SEALED_PREVIEW_ALLOW_SPOOL=0
 EOF
 
 cat <<EOF
@@ -87,12 +88,14 @@ Bob:      $BOB
 Pass:     $PASS
 Alice ID: $alice_id
 Bob ID:   $bob_id
+Spool:    DISABLED (mailbox-only; SEALED_PREVIEW_ALLOW_SPOOL=0)
 
-Opening two desktop windows. Select contact Bob/Alice on the Messenger tab, Send, or Call.
+Opening two desktop windows. Publish Identity on each, then Send / Audio Call / Video Call.
 EOF
 
 export SEALED_PREVIEW_SPOOL="$SPOOL"
 export SEALED_PREVIEW_TRANSPORT=mailbox
+export SEALED_PREVIEW_ALLOW_SPOOL=0
 "$DESKTOP" "$ALICE" &
 "$DESKTOP" "$BOB" &
 wait

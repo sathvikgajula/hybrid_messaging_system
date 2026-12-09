@@ -25,14 +25,14 @@ This will:
 3. Type a message → **Send**
 4. The peer receives it automatically over the PQ mailbox (HTTP/2)
 
-### Audio call
+### Audio / video call
 
-1. Select contact → **Audio Call**
-2. Peer clicks **Accept Call**
-3. Speak (use headphones to avoid feedback on one Mac)
+1. Select contact → **Audio Call** or **Video Call**
+2. Peer clicks **Accept** (or **Reject**)
+3. Speak (use headphones to avoid feedback on one Mac); video shows remote JPEG frames when a camera is available
 4. **Mute** / **End Call** as needed
 
-Video button is present but camera encode/render is not integrated yet.
+Transport is **mailbox-only** (`SEALED_PREVIEW_ALLOW_SPOOL=0`). Spool files are not used for delivery.
 
 ### Stop
 

@@ -36,8 +36,8 @@ cat >"$APP/Contents/Info.plist" <<EOF
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
-  <key>NSMicrophoneUsageDescription</key><string>Sealed preview may use the microphone for future call evaluation.</string>
-  <key>NSCameraUsageDescription</key><string>Sealed preview may use the camera for future call evaluation.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Sealed preview uses the microphone for encrypted audio calls.</string>
+  <key>NSCameraUsageDescription</key><string>Sealed preview uses the camera for encrypted video calls.</string>
 </dict>
 </plist>
 EOF
@@ -74,34 +74,69 @@ copy_dylib() {
   fi
 }
 
-# Resolve linked Homebrew libs from the executable.
-while IFS= read -r lib; do
-  case "$lib" in
-    /opt/homebrew/*|/usr/local/*)
-      copy_dylib "$lib"
-      ;;
-  esac
-done < <(otool -L "$APP/Contents/MacOS/Sealed-V3-Preview" | awk 'NR>1 {print $1}')
+# Resolve linked Homebrew libs from the executable + recursively from Frameworks.
+collect_homebrew_deps() {
+  local target="$1"
+  while IFS= read -r lib; do
+    case "$lib" in
+      /opt/homebrew/*|/usr/local/*)
+        copy_dylib "$lib"
+        ;;
+    esac
+  done < <(otool -L "$target" 2>/dev/null | awk 'NR>1 {print $1}')
+}
 
-# Relink non-Qt Homebrew dylibs into @executable_path/../Frameworks
-for lib in libssl.3.dylib libcrypto.3.dylib libnghttp2.14.dylib libnghttp3.9.dylib; do
-  if [[ -f "$APP/Contents/Frameworks/$lib" ]]; then
-    install_name_tool -change "/opt/homebrew/opt/openssl@3/lib/$lib" "@executable_path/../Frameworks/$lib" \
-      "$APP/Contents/MacOS/Sealed-V3-Preview" 2>/dev/null || true
-    install_name_tool -change "/opt/homebrew/opt/libnghttp2/lib/$lib" "@executable_path/../Frameworks/$lib" \
-      "$APP/Contents/MacOS/Sealed-V3-Preview" 2>/dev/null || true
-    install_name_tool -change "/opt/homebrew/opt/libnghttp3/lib/$lib" "@executable_path/../Frameworks/$lib" \
-      "$APP/Contents/MacOS/Sealed-V3-Preview" 2>/dev/null || true
-    install_name_tool -id "@executable_path/../Frameworks/$lib" "$APP/Contents/Frameworks/$lib" 2>/dev/null || true
-  fi
+collect_homebrew_deps "$APP/Contents/MacOS/Sealed-V3-Preview"
+# Two passes over Frameworks to pull transitive deps (brotli, etc.).
+for _pass in 1 2 3; do
+  for f in "$APP/Contents/Frameworks"/*.dylib; do
+    [[ -f "$f" ]] || continue
+    collect_homebrew_deps "$f"
+  done
 done
 
-# Fix nested OpenSSL references inside copied dylibs.
-if [[ -f "$APP/Contents/Frameworks/libssl.3.dylib" && -f "$APP/Contents/Frameworks/libcrypto.3.dylib" ]]; then
-  install_name_tool -change "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib" \
-    "@executable_path/../Frameworks/libcrypto.3.dylib" \
-    "$APP/Contents/Frameworks/libssl.3.dylib" 2>/dev/null || true
-fi
+# Also grab common transitive libs macdeployqt leaves unresolved.
+for extra in \
+  /opt/homebrew/opt/brotli/lib/libbrotlicommon.1.dylib \
+  /opt/homebrew/opt/brotli/lib/libbrotlidec.1.dylib \
+  /opt/homebrew/opt/brotli/lib/libbrotlienc.1.dylib \
+  /opt/homebrew/lib/libopus.0.dylib \
+  /opt/homebrew/opt/opus/lib/libopus.0.dylib; do
+  [[ -f "$extra" ]] && copy_dylib "$extra"
+done
+
+# Relink Homebrew dylibs into @executable_path/../Frameworks (binary + nested).
+rewire_dylib_refs() {
+  local target="$1"
+  [[ -f "$target" ]] || return 0
+  while IFS= read -r lib; do
+    case "$lib" in
+      /opt/homebrew/*|/usr/local/*)
+        local base
+        base="$(basename "$lib")"
+        if [[ -f "$APP/Contents/Frameworks/$base" ]]; then
+          install_name_tool -change "$lib" "@executable_path/../Frameworks/$base" "$target" 2>/dev/null || true
+        fi
+        ;;
+      @rpath/lib*.dylib)
+        local base="${lib#@rpath/}"
+        if [[ -f "$APP/Contents/Frameworks/$base" ]]; then
+          install_name_tool -change "$lib" "@executable_path/../Frameworks/$base" "$target" 2>/dev/null || true
+        fi
+        ;;
+    esac
+  done < <(otool -L "$target" 2>/dev/null | awk 'NR>1 {print $1}')
+}
+
+rewire_dylib_refs "$APP/Contents/MacOS/Sealed-V3-Preview"
+for f in "$APP/Contents/Frameworks"/*.dylib; do
+  [[ -f "$f" ]] || continue
+  install_name_tool -id "@executable_path/../Frameworks/$(basename "$f")" "$f" 2>/dev/null || true
+  rewire_dylib_refs "$f"
+done
+
+cp "$ROOT/deploy/preview/OWNER_LAUNCH.md" "$APP/Contents/Resources/OWNER_LAUNCH.md"
+cp "$ROOT/deploy/preview/OWNER_LAUNCH.md" "$OUT/OWNER_LAUNCH.md"
 
 # Ad-hoc sign so Gatekeeper can launch a local unsigned preview on Apple Silicon.
 codesign --force --deep --sign - "$APP" >/dev/null
