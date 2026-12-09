@@ -850,9 +850,7 @@ int main(int argc, char** argv) {
       }
       const auto a = core->account();
       const bool is_root = core->has_root_authority();
-      acct_label->setText(QString::fromStdString(
-          "Account " + short_hex(a.account) + " / Device " + short_hex(a.device) + " (" +
-          (is_root ? "root" : "linked") + ") — " + a.label));
+      acct_label->setText(QString::fromStdString(a.label.empty() ? "Signed in" : a.label));
       lock_state->setText(QStringLiteral("State: UNLOCKED (SLWK v2 Argon2id + SQLCipher v6)"));
 
       contacts_list->clear();
