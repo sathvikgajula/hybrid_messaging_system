@@ -273,7 +273,42 @@ void migrate(sqlite3* db, int role) {
         exec(db, "PRAGMA user_version=6");
         version = 6;
     }
-    need(version == 6, "unsupported vault schema");
+    if (version == 6) {
+        if (role == active_role) {
+            exec(db,
+                "CREATE TABLE IF NOT EXISTS d2b_prekeys("
+                " singleton INTEGER PRIMARY KEY CHECK(singleton=1),"
+                " store_blob BLOB NOT NULL);"
+                "CREATE TABLE IF NOT EXISTS d2b_peer_roots("
+                " peer_device_id BLOB PRIMARY KEY CHECK(length(peer_device_id)=32),"
+                " account_id BLOB NOT NULL CHECK(length(account_id)=32),"
+                " root_vk BLOB NOT NULL CHECK(length(root_vk)=1952)) WITHOUT ROWID;"
+                "CREATE TABLE IF NOT EXISTS d2b_sessions("
+                " peer_device_id BLOB PRIMARY KEY CHECK(length(peer_device_id)=32),"
+                " session_id BLOB NOT NULL CHECK(length(session_id)=32),"
+                " state_blob BLOB NOT NULL,"
+                " revision INTEGER NOT NULL CHECK(revision>=1)) WITHOUT ROWID;"
+                "CREATE INDEX IF NOT EXISTS d2b_sessions_sid ON d2b_sessions(session_id);"
+                "CREATE TABLE IF NOT EXISTS d2b_messages("
+                " seq INTEGER PRIMARY KEY AUTOINCREMENT,"
+                " msg_id BLOB NOT NULL UNIQUE CHECK(length(msg_id)=16),"
+                " peer_device_id BLOB NOT NULL CHECK(length(peer_device_id)=32),"
+                " direction INTEGER NOT NULL CHECK(direction IN(0,1)),"
+                " epoch INTEGER NOT NULL CHECK(epoch>=0),"
+                " msg_index INTEGER NOT NULL CHECK(msg_index>=0),"
+                " status INTEGER NOT NULL CHECK(status IN(0,1,2)),"
+                " timestamp_s INTEGER NOT NULL,"
+                " body BLOB NOT NULL,"
+                " wire_blob BLOB NOT NULL);"
+                "CREATE INDEX IF NOT EXISTS d2b_messages_peer ON d2b_messages(peer_device_id, seq);"
+                "CREATE TABLE IF NOT EXISTS d2b_peer_revocations("
+                " device_id BLOB PRIMARY KEY CHECK(length(device_id)=32),"
+                " rev_blob BLOB NOT NULL) WITHOUT ROWID;");
+        }
+        exec(db, "PRAGMA user_version=7");
+        version = 7;
+    }
+    need(version == 7, "unsupported vault schema");
     tx.commit();
 }
 crypto::Bytes pair_id(sqlite3* db) {
@@ -1406,6 +1441,252 @@ std::vector<NetworkEndpointRecord> Vault::network_endpoints() {
         rec.ca_cert_path = std::string(q.text(3));
         rec.spki_pin_hex = std::string(q.text(4));
         out.push_back(std::move(rec));
+    }
+    return out;
+}
+
+void Vault::store_d2b_prekeys(View slks1_blob) {
+    bounded(slks1_blob);
+    std::lock_guard lock(db_->mutex);
+    Tx tx(db_->active.get());
+    Query q(db_->active.get(),
+            "INSERT INTO d2b_prekeys(singleton,store_blob) VALUES(1,?) "
+            "ON CONFLICT(singleton) DO UPDATE SET store_blob=excluded.store_blob");
+    q.blob(1, slks1_blob);
+    q.done();
+    tx.commit();
+}
+
+std::optional<crypto::Secret> Vault::load_d2b_prekeys() {
+    std::lock_guard lock(db_->mutex);
+    Query q(db_->active.get(), "SELECT store_blob FROM d2b_prekeys WHERE singleton=1");
+    if (!q.row()) return std::nullopt;
+    auto b = q.bytes(0);
+    crypto::Secret out(b.size());
+    std::copy(b.begin(), b.end(), out.writable().begin());
+    return out;
+}
+
+void Vault::upsert_d2b_peer_root(const D2bPeerRootRecord& rec) {
+    need(rec.root_vk.size() == 1952, "d2b peer root_vk must be 1952 bytes");
+    std::lock_guard lock(db_->mutex);
+    Tx tx(db_->active.get());
+    Query q(db_->active.get(),
+            "INSERT INTO d2b_peer_roots(peer_device_id,account_id,root_vk) VALUES(?,?,?) "
+            "ON CONFLICT(peer_device_id) DO UPDATE SET "
+            "account_id=excluded.account_id,root_vk=excluded.root_vk");
+    q.blob(1, rec.peer_device_id);
+    q.blob(2, rec.account_id);
+    q.blob(3, rec.root_vk);
+    q.done();
+    tx.commit();
+}
+
+std::optional<D2bPeerRootRecord> Vault::d2b_peer_root(const std::array<crypto::Byte, 32>& peer_device_id) {
+    std::lock_guard lock(db_->mutex);
+    Query q(db_->active.get(),
+            "SELECT account_id,root_vk FROM d2b_peer_roots WHERE peer_device_id=?");
+    q.blob(1, peer_device_id);
+    if (!q.row()) return std::nullopt;
+    D2bPeerRootRecord out{};
+    out.peer_device_id = peer_device_id;
+    auto acct = q.bytes(0);
+    auto rvk = q.bytes(1);
+    need(acct.size() == 32 && rvk.size() == 1952, "corrupt d2b_peer_roots row");
+    std::copy_n(acct.begin(), 32, out.account_id.begin());
+    out.root_vk.assign(rvk.begin(), rvk.end());
+    return out;
+}
+
+std::vector<D2bPeerRootRecord> Vault::d2b_peer_roots() {
+    std::lock_guard lock(db_->mutex);
+    Query q(db_->active.get(), "SELECT peer_device_id,account_id,root_vk FROM d2b_peer_roots");
+    std::vector<D2bPeerRootRecord> out;
+    while (q.row()) {
+        D2bPeerRootRecord r{};
+        auto pd = q.bytes(0);
+        auto acct = q.bytes(1);
+        auto rvk = q.bytes(2);
+        need(pd.size() == 32 && acct.size() == 32 && rvk.size() == 1952, "corrupt d2b_peer_roots row");
+        std::copy_n(pd.begin(), 32, r.peer_device_id.begin());
+        std::copy_n(acct.begin(), 32, r.account_id.begin());
+        r.root_vk.assign(rvk.begin(), rvk.end());
+        out.push_back(std::move(r));
+    }
+    return out;
+}
+
+void Vault::store_d2b_session_atomic(const D2bSessionRecord& session,
+                                     const D2bMessageRecord* msg,
+                                     std::optional<View> updated_prekeys_blob) {
+    bounded(session.state_blob.view());
+    need(session.revision >= 1, "session revision must be >= 1");
+    std::lock_guard lock(db_->mutex);
+    Tx tx(db_->active.get());
+    if (updated_prekeys_blob.has_value()) {
+        bounded(*updated_prekeys_blob);
+        Query pq(db_->active.get(),
+                 "INSERT INTO d2b_prekeys(singleton,store_blob) VALUES(1,?) "
+                 "ON CONFLICT(singleton) DO UPDATE SET store_blob=excluded.store_blob");
+        pq.blob(1, *updated_prekeys_blob);
+        pq.done();
+    }
+    {
+        Query sq(db_->active.get(),
+                 "INSERT INTO d2b_sessions(peer_device_id,session_id,state_blob,revision) VALUES(?,?,?,?) "
+                 "ON CONFLICT(peer_device_id) DO UPDATE SET "
+                 "session_id=excluded.session_id,state_blob=excluded.state_blob,revision=excluded.revision");
+        sq.blob(1, session.peer_device_id);
+        sq.blob(2, session.session_id);
+        sq.blob(3, session.state_blob.view());
+        sq.integer(4, session.revision);
+        sq.done();
+    }
+    if (msg != nullptr) {
+        Query mq(db_->active.get(),
+                 "INSERT INTO d2b_messages(msg_id,peer_device_id,direction,epoch,msg_index,status,timestamp_s,body,wire_blob) "
+                 "VALUES(?,?,?,?,?,?,?,?,?)");
+        mq.blob(1, msg->msg_id);
+        mq.blob(2, msg->peer_device_id);
+        mq.integer(3, msg->direction);
+        mq.integer(4, static_cast<std::int64_t>(msg->epoch));
+        mq.integer(5, static_cast<std::int64_t>(msg->msg_index));
+        mq.integer(6, msg->status);
+        mq.integer(7, msg->timestamp_s);
+        mq.blob(8, msg->body.view());
+        mq.blob(9, msg->wire_blob);
+        mq.done();
+    }
+    tx.commit();
+}
+
+std::optional<D2bSessionRecord> Vault::load_d2b_session(const std::array<crypto::Byte, 32>& peer_device_id) {
+    std::lock_guard lock(db_->mutex);
+    Query q(db_->active.get(),
+            "SELECT session_id,state_blob,revision FROM d2b_sessions WHERE peer_device_id=?");
+    q.blob(1, peer_device_id);
+    if (!q.row()) return std::nullopt;
+    D2bSessionRecord out{};
+    out.peer_device_id = peer_device_id;
+    auto sid = q.bytes(0);
+    auto st = q.bytes(1);
+    need(sid.size() == 32, "corrupt d2b_sessions session_id");
+    std::copy_n(sid.begin(), 32, out.session_id.begin());
+    out.state_blob = crypto::Secret(st.size());
+    std::copy(st.begin(), st.end(), out.state_blob.writable().begin());
+    out.revision = q.number(2);
+    return out;
+}
+
+std::optional<D2bSessionRecord> Vault::load_d2b_session_by_id(const std::array<crypto::Byte, 32>& session_id) {
+    std::lock_guard lock(db_->mutex);
+    Query q(db_->active.get(),
+            "SELECT peer_device_id,state_blob,revision FROM d2b_sessions WHERE session_id=?");
+    q.blob(1, session_id);
+    if (!q.row()) return std::nullopt;
+    D2bSessionRecord out{};
+    out.session_id = session_id;
+    auto pd = q.bytes(0);
+    auto st = q.bytes(1);
+    need(pd.size() == 32, "corrupt d2b_sessions peer_device_id");
+    std::copy_n(pd.begin(), 32, out.peer_device_id.begin());
+    out.state_blob = crypto::Secret(st.size());
+    std::copy(st.begin(), st.end(), out.state_blob.writable().begin());
+    out.revision = q.number(2);
+    return out;
+}
+
+std::vector<D2bSessionRecord> Vault::list_d2b_sessions() {
+    std::lock_guard lock(db_->mutex);
+    Query q(db_->active.get(), "SELECT peer_device_id,session_id,state_blob,revision FROM d2b_sessions");
+    std::vector<D2bSessionRecord> out;
+    while (q.row()) {
+        D2bSessionRecord r{};
+        auto pd = q.bytes(0);
+        auto sid = q.bytes(1);
+        auto st = q.bytes(2);
+        need(pd.size() == 32 && sid.size() == 32, "corrupt d2b_sessions row");
+        std::copy_n(pd.begin(), 32, r.peer_device_id.begin());
+        std::copy_n(sid.begin(), 32, r.session_id.begin());
+        r.state_blob = crypto::Secret(st.size());
+        std::copy(st.begin(), st.end(), r.state_blob.writable().begin());
+        r.revision = q.number(3);
+        out.push_back(std::move(r));
+    }
+    return out;
+}
+
+bool Vault::mark_d2b_message_acked(const std::array<crypto::Byte, 32>& peer_device_id,
+                                   std::uint64_t epoch, std::uint64_t msg_index) {
+    std::lock_guard lock(db_->mutex);
+    Tx tx(db_->active.get());
+    Query q(db_->active.get(),
+            "UPDATE d2b_messages SET status=1, wire_blob=X'' "
+            "WHERE peer_device_id=? AND direction=0 AND epoch=? AND msg_index=? AND status=0");
+    q.blob(1, peer_device_id);
+    q.integer(2, static_cast<std::int64_t>(epoch));
+    q.integer(3, static_cast<std::int64_t>(msg_index));
+    q.done();
+    const bool updated = sqlite3_changes(db_->active.get()) > 0;
+    tx.commit();
+    return updated;
+}
+
+std::vector<D2bMessageRecord> Vault::list_d2b_messages(const std::array<crypto::Byte, 32>& peer_device_id,
+                                                       std::size_t limit) {
+    std::lock_guard lock(db_->mutex);
+    Query q(db_->active.get(),
+            "SELECT msg_id,direction,epoch,msg_index,status,timestamp_s,body,wire_blob "
+            "FROM d2b_messages WHERE peer_device_id=? ORDER BY seq ASC LIMIT ?");
+    q.blob(1, peer_device_id);
+    q.integer(2, static_cast<std::int64_t>(limit));
+    std::vector<D2bMessageRecord> out;
+    while (q.row()) {
+        D2bMessageRecord m{};
+        auto mid = q.bytes(0);
+        need(mid.size() == 16, "corrupt d2b_messages msg_id");
+        std::copy_n(mid.begin(), 16, m.msg_id.begin());
+        m.peer_device_id = peer_device_id;
+        m.direction = static_cast<std::uint8_t>(q.number(1));
+        m.epoch = static_cast<std::uint64_t>(q.number(2));
+        m.msg_index = static_cast<std::uint64_t>(q.number(3));
+        m.status = static_cast<std::uint8_t>(q.number(4));
+        m.timestamp_s = q.number(5);
+        auto body = q.bytes(6);
+        m.body = crypto::Secret(body.size());
+        std::copy(body.begin(), body.end(), m.body.writable().begin());
+        auto wb = q.bytes(7);
+        m.wire_blob.assign(wb.begin(), wb.end());
+        out.push_back(std::move(m));
+    }
+    return out;
+}
+
+void Vault::store_d2b_peer_revocation(const D2bRevocationRecord& rec) {
+    bounded(rec.rev_blob);
+    std::lock_guard lock(db_->mutex);
+    Tx tx(db_->active.get());
+    Query q(db_->active.get(),
+            "INSERT INTO d2b_peer_revocations(device_id,rev_blob) VALUES(?,?) "
+            "ON CONFLICT(device_id) DO UPDATE SET rev_blob=excluded.rev_blob");
+    q.blob(1, rec.device_id);
+    q.blob(2, rec.rev_blob);
+    q.done();
+    tx.commit();
+}
+
+std::vector<D2bRevocationRecord> Vault::list_d2b_peer_revocations() {
+    std::lock_guard lock(db_->mutex);
+    Query q(db_->active.get(), "SELECT device_id,rev_blob FROM d2b_peer_revocations");
+    std::vector<D2bRevocationRecord> out;
+    while (q.row()) {
+        D2bRevocationRecord r{};
+        auto did = q.bytes(0);
+        auto rb = q.bytes(1);
+        need(did.size() == 32, "corrupt d2b_peer_revocations row");
+        std::copy_n(did.begin(), 32, r.device_id.begin());
+        r.rev_blob.assign(rb.begin(), rb.end());
+        out.push_back(std::move(r));
     }
     return out;
 }

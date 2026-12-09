@@ -132,6 +132,36 @@ struct NetworkEndpointRecord {
     std::string spki_pin_hex;  // 64-hex SHA-256 SPKI pin
 };
 
+struct D2bPeerRootRecord {
+    std::array<crypto::Byte, 32> peer_device_id{};
+    std::array<crypto::Byte, 32> account_id{};
+    crypto::Bytes root_vk;  // 1952 B ML-DSA-65
+};
+
+struct D2bSessionRecord {
+    std::array<crypto::Byte, 32> peer_device_id{};
+    std::array<crypto::Byte, 32> session_id{};
+    crypto::Secret state_blob{0};  // SLDS1 snapshot
+    std::int64_t revision = 0;
+};
+
+struct D2bMessageRecord {
+    Id msg_id{};
+    std::array<crypto::Byte, 32> peer_device_id{};
+    std::uint8_t direction = 0;  // 0 = outgoing, 1 = incoming
+    std::uint64_t epoch = 0;
+    std::uint64_t msg_index = 0;
+    std::uint8_t status = 0;     // 0 = queued, 1 = acked, 2 = received
+    std::int64_t timestamp_s = 0;
+    crypto::Secret body{0};
+    crypto::Bytes wire_blob;     // exact outbox wire for idempotent retry (cleared on ack)
+};
+
+struct D2bRevocationRecord {
+    std::array<crypto::Byte, 32> device_id{};
+    crypto::Bytes rev_blob;
+};
+
 // Local development component. No session algorithm, file importer or network.
 // The caller authenticates and prepares state transitions. Supply independently
 // generated 32-byte keys, and an owner-controlled parent directory.
@@ -239,6 +269,25 @@ public:
     void upsert_network_endpoint(const NetworkEndpointRecord& endpoint);
     void remove_network_endpoint(std::string_view role);
     std::vector<NetworkEndpointRecord> network_endpoints();
+
+    // Schema v7 encrypted D2b direct-session persistence (strictly inside active.db).
+    void store_d2b_prekeys(View slks1_blob);
+    std::optional<crypto::Secret> load_d2b_prekeys();
+    void upsert_d2b_peer_root(const D2bPeerRootRecord& rec);
+    std::optional<D2bPeerRootRecord> d2b_peer_root(const std::array<crypto::Byte, 32>& peer_device_id);
+    std::vector<D2bPeerRootRecord> d2b_peer_roots();
+    void store_d2b_session_atomic(const D2bSessionRecord& session,
+                                  const D2bMessageRecord* msg,
+                                  std::optional<View> updated_prekeys_blob = std::nullopt);
+    std::optional<D2bSessionRecord> load_d2b_session(const std::array<crypto::Byte, 32>& peer_device_id);
+    std::optional<D2bSessionRecord> load_d2b_session_by_id(const std::array<crypto::Byte, 32>& session_id);
+    std::vector<D2bSessionRecord> list_d2b_sessions();
+    bool mark_d2b_message_acked(const std::array<crypto::Byte, 32>& peer_device_id,
+                                std::uint64_t epoch, std::uint64_t msg_index);
+    std::vector<D2bMessageRecord> list_d2b_messages(const std::array<crypto::Byte, 32>& peer_device_id,
+                                                    std::size_t limit = 200);
+    void store_d2b_peer_revocation(const D2bRevocationRecord& rec);
+    std::vector<D2bRevocationRecord> list_d2b_peer_revocations();
 
 private:
     struct Impl;

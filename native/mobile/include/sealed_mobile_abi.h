@@ -123,6 +123,31 @@ int sealed_mobile_safety_number(const char* acct_a_hex64, const uint8_t* root_vk
 
 int sealed_mobile_verify_recovery_anchor(const uint8_t* slra1_wire, size_t slra1_len);
 
+/* --- D2b Direct Messaging Dev-Candidate API (zero private key export across C ABI) --- */
+
+int sealed_mobile_vault_export_root_vk(const sealed_mobile_vault* vault, uint8_t* out_vk,
+                                       size_t vk_cap, size_t* out_len);
+
+int sealed_mobile_vault_pin_peer(sealed_mobile_vault* vault, const char* peer_dev_hex64,
+                                 const uint8_t* peer_root_vk, size_t peer_root_vk_len,
+                                 const char* label_utf8);
+
+int sealed_mobile_vault_export_prekey_bundle(sealed_mobile_vault* vault, uint8_t* out_buf,
+                                             size_t out_cap, size_t* out_len);
+
+int sealed_mobile_vault_dm_send(sealed_mobile_vault* vault, const char* peer_dev_hex64,
+                                const uint8_t* plaintext, size_t plaintext_len,
+                                const uint8_t* optional_bundle, size_t optional_bundle_len,
+                                uint8_t* wire_out, size_t wire_cap, size_t* wire_len_out);
+
+int sealed_mobile_vault_dm_recv(sealed_mobile_vault* vault, const uint8_t* wire, size_t wire_len,
+                                uint8_t* plaintext_out, size_t plaintext_cap,
+                                size_t* plaintext_len_out, uint8_t* ack_out, size_t ack_cap,
+                                size_t* ack_len_out);
+
+int sealed_mobile_vault_dm_history_json(const sealed_mobile_vault* vault,
+                                        const char* peer_dev_hex64, char** out_json);
+
 #ifdef __cplusplus
 }
 #endif

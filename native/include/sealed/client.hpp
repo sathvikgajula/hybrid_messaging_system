@@ -6,6 +6,7 @@
 // and import provenance live inside the encrypted SQLCipher vault and require an unlocked session.
 
 #include "sealed/crypto.hpp"
+#include "sealed/direct_session.hpp"
 #include "sealed/platform.hpp"
 #include "sealed/vault.hpp"
 
@@ -46,7 +47,7 @@ struct ProtocolStatus {
   Availability network = Availability::development_only;
   Availability platform = Availability::development_only;
   std::string direct_reason =
-      "gate D closed: P1-P8 vs Owner C13 decision & independent pure-PQ AKE+ratchet review open";
+      "gate D production review open; owner-selected D2b dev candidate available via explicit d2b_* APIs";
   std::string group_reason =
       "gate G open: isolated durable OpenMLS 0x0021 research adapter only; 2nd-impl interop & review open";
   std::string transport_reason =
@@ -182,6 +183,59 @@ VerifiedDeviceCredential verify_device_credential(View wire, std::int64_t now_s 
 VerifiedDeviceRevocation verify_device_revocation(View wire,
                                                   std::optional<AccountId> expected_account = std::nullopt);
 
+struct DirectSendResult {
+  Id msg_id{};
+  direct::SessionId session_id{};
+  std::uint64_t epoch = 0;
+  std::uint64_t msg_index = 0;
+  bool initiated_new_session = false;
+  Bytes wire;
+};
+
+enum class DirectWireEvent : std::uint8_t {
+  received_init = 0,
+  received_message = 1,
+  received_ack = 2,
+};
+
+struct DirectReceiveResult {
+  DirectWireEvent kind = DirectWireEvent::received_message;
+  DeviceId peer_device{};
+  direct::SessionId session_id{};
+  std::uint64_t epoch = 0;
+  std::uint64_t msg_index = 0;
+  crypto::Secret plaintext{0};
+  Bytes ack_wire;  // non-empty for received_init and received_message
+  bool key_confirmed_now = false;
+  bool kem_ratcheted_now = false;
+};
+
+enum class DirectMessageDirection : std::uint8_t { outgoing = 0, incoming = 1 };
+enum class DirectMessageStatus : std::uint8_t { queued = 0, acked = 1, received = 2 };
+
+struct DirectMessage {
+  Id msg_id{};
+  DeviceId peer_device{};
+  DirectMessageDirection direction = DirectMessageDirection::outgoing;
+  std::uint64_t epoch = 0;
+  std::uint64_t msg_index = 0;
+  DirectMessageStatus status = DirectMessageStatus::queued;
+  std::int64_t timestamp_s = 0;
+  crypto::Secret body{0};
+};
+
+struct DirectSessionInfo {
+  DeviceId peer_device{};
+  direct::SessionId session_id{};
+  bool is_initiator = false;
+  bool key_confirmed = false;
+  bool terminated = false;
+  std::uint64_t send_epoch = 0;
+  std::uint64_t recv_epoch = 0;
+  std::uint64_t send_msg_index = 0;
+  std::uint64_t recv_msg_index = 0;
+};
+
 class Core {
 public:
   // Argon2id-wrapped vault keys via sealed-platform (SLWK v2, >=64 MiB/t=3/p=4);
@@ -295,7 +349,25 @@ public:
   void remove_network_endpoint(std::string_view role);
   std::vector<NetworkEndpoint> network_endpoints() const;
 
-  // Messaging paths refuse transmission while gates remain blocked.
+  // Owner-selected D2b direct-messaging development-candidate APIs (Gate D production review
+  // remains open; all state, prekeys, sessions, and messages live strictly in encrypted active.db).
+  Bytes export_root_verify_key() const;
+  void pin_peer_identity(const DeviceId& peer_device_id, View peer_root_vk, std::string_view label,
+                         Trust trust = Trust::locally_marked);
+  std::string compute_peer_safety_number(const DeviceId& peer_device_id) const;
+  Bytes d2b_export_prekey_bundle(std::size_t replenish_batch = 16,
+                                 std::int64_t ttl_seconds = 7 * 86400,
+                                 std::int64_t now_s_override = 0);
+  DirectSendResult d2b_send_message(const DeviceId& peer_device_id, View plaintext,
+                                    std::optional<View> peer_bundle_wire = std::nullopt,
+                                    std::int64_t now_s_override = 0);
+  DirectReceiveResult d2b_receive_wire(View wire, std::int64_t now_s_override = 0);
+  void d2b_import_peer_revocation(const DeviceId& peer_device_id, View slrv1_wire);
+  std::vector<DirectMessage> d2b_conversation_messages(const DeviceId& peer_device_id,
+                                                       std::size_t limit = 200) const;
+  std::vector<DirectSessionInfo> d2b_sessions() const;
+
+  // Production messaging paths remain false while independent Gate D/G reviews remain open.
   bool can_send_direct() const noexcept;
   bool can_send_group() const noexcept;
 

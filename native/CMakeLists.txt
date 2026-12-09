@@ -187,7 +187,7 @@ if(SEALED_SQLCIPHER_DIR)
   add_library(sealed-client STATIC src/client.cpp)
   target_include_directories(sealed-client PUBLIC include)
   target_compile_features(sealed-client PUBLIC cxx_std_23)
-  target_link_libraries(sealed-client PUBLIC sealed-vault sealed-platform sealed-recovery sealed-crypto)
+  target_link_libraries(sealed-client PUBLIC sealed-vault sealed-platform sealed-recovery sealed-direct-session sealed-crypto)
   if(SEALED_RESEARCH_MLS AND BUILD_TESTING)
     add_library(sealed-mls-durable STATIC research/openmls/durable_adapter.cpp)
     target_include_directories(sealed-mls-durable PUBLIC research/openmls include)
@@ -302,6 +302,11 @@ if(SEALED_SQLCIPHER_DIR)
     target_link_libraries(sealed-client-test PRIVATE sealed-client)
     add_test(NAME shared-client-core COMMAND sealed-client-test
              "${CMAKE_BINARY_DIR}/client-harness-run")
+    add_executable(sealed-client-dm-e2e-test tests/direct_messaging_client_e2e_test.cpp)
+    target_link_libraries(sealed-client-dm-e2e-test PRIVATE sealed-client sealed-mobile)
+    add_test(NAME direct-messaging-client-e2e COMMAND sealed-client-dm-e2e-test
+             "${CMAKE_BINARY_DIR}/client-dm-e2e-run")
+    set_tests_properties(direct-messaging-client-e2e PROPERTIES TIMEOUT 120)
     add_test(NAME cli-passphrase-smoke
              COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_smoke.sh"
                      "$<TARGET_FILE:sealed-cli>" "${CMAKE_BINARY_DIR}/cli-smoke-run")

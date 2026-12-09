@@ -131,7 +131,16 @@ void usage() {
             << "  file-repair <shards-dir> <manifest-bin> <key-in>\n"
             << "  file-open <shards-dir> <manifest-bin> <key-in> <out-file> [--overwrite]\n"
             << "  handle-check <raw-handle>\n"
-            << "  recovery-anchor-verify <slra1-file>\n";
+            << "  recovery-anchor-verify <slra1-file>\n"
+            << "  identity-export <root-vk-out>\n"
+            << "  peer-pin <peer-dev-hex64> <peer-root-vk-in> <label>\n"
+            << "  safety-number <peer-dev-hex64>\n"
+            << "  prekey-export <slpk1-out> [ttl-sec]\n"
+            << "  dm-send <peer-dev-hex64> <wire-out> <message> [slpk1-in]\n"
+            << "  dm-recv <wire-in> [ack-out]\n"
+            << "  dm-revoke-peer <peer-dev-hex64> <slrv1-in>\n"
+            << "  dm-history <peer-dev-hex64>\n"
+            << "  dm-sessions\n";
 }
 
 std::string full_hex(sealed::crypto::View v) {
@@ -551,6 +560,106 @@ int main(int argc, char** argv) {
           std::filesystem::path{pos[5]}, opts);
       std::cout << "file-opened bytes=" << manifest.plaintext_size
                 << " sha256=" << full_hex(manifest.plaintext_sha256) << '\n';
+      return 0;
+    }
+    if (cmd == "identity-export" && pos.size() > 2) {
+      auto vk = core.export_root_verify_key();
+      sealed::platform::write_private_file_atomic(std::filesystem::path{pos[2]}, vk);
+      std::cout << "identity-exported bytes=" << vk.size()
+                << " device=" << full_hex(core.account().device) << '\n';
+      return 0;
+    }
+    if (cmd == "peer-pin" && pos.size() > 4) {
+      auto peer_dev = parse_hex32(pos[2]);
+      std::ifstream in(std::filesystem::path{pos[3]}, std::ios::binary);
+      if (!in) throw std::runtime_error("cannot read peer root_vk file");
+      sealed::crypto::Bytes vk((std::istreambuf_iterator<char>(in)),
+                               std::istreambuf_iterator<char>());
+      core.pin_peer_identity(peer_dev, vk, pos[4], sealed::client::Trust::locally_marked);
+      std::cout << "peer-pinned device=" << hex32(peer_dev) << " label=" << pos[4] << '\n';
+      return 0;
+    }
+    if (cmd == "safety-number" && pos.size() > 2) {
+      auto peer_dev = parse_hex32(pos[2]);
+      std::cout << core.compute_peer_safety_number(peer_dev) << '\n';
+      return 0;
+    }
+    if (cmd == "prekey-export" && pos.size() > 2) {
+      const std::int64_t ttl = (pos.size() > 3) ? std::stoll(std::string(pos[3])) : 7 * 86400;
+      auto bundle = core.d2b_export_prekey_bundle(16, ttl);
+      sealed::platform::write_private_file_atomic(std::filesystem::path{pos[2]}, bundle);
+      std::cout << "prekey-exported bytes=" << bundle.size() << '\n';
+      return 0;
+    }
+    if (cmd == "dm-send" && pos.size() > 4) {
+      auto peer_dev = parse_hex32(pos[2]);
+      std::optional<sealed::crypto::Bytes> bundle_buf;
+      std::optional<sealed::crypto::View> bundle_view;
+      if (pos.size() > 5) {
+        std::ifstream in(std::filesystem::path{pos[5]}, std::ios::binary);
+        if (!in) throw std::runtime_error("cannot read SLPK1 prekey bundle");
+        bundle_buf.emplace((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        bundle_view = *bundle_buf;
+      }
+      sealed::crypto::View pt{reinterpret_cast<const sealed::crypto::Byte*>(pos[4].data()),
+                              pos[4].size()};
+      auto res = core.d2b_send_message(peer_dev, pt, bundle_view);
+      sealed::platform::write_private_file_atomic(std::filesystem::path{pos[3]}, res.wire);
+      std::cout << "dm-sent epoch=" << res.epoch << " index=" << res.msg_index
+                << " init=" << (res.initiated_new_session ? "yes" : "no")
+                << " bytes=" << res.wire.size() << '\n';
+      return 0;
+    }
+    if (cmd == "dm-recv" && pos.size() > 2) {
+      std::ifstream in(std::filesystem::path{pos[2]}, std::ios::binary);
+      if (!in) throw std::runtime_error("cannot read direct wire file");
+      sealed::crypto::Bytes wire((std::istreambuf_iterator<char>(in)),
+                                 std::istreambuf_iterator<char>());
+      auto res = core.d2b_receive_wire(wire);
+      if (res.kind == sealed::client::DirectWireEvent::received_ack) {
+        std::cout << "dm-ack peer=" << hex32(res.peer_device) << " epoch=" << res.epoch
+                  << " index=" << res.msg_index << '\n';
+        return 0;
+      }
+      if (pos.size() > 3 && !res.ack_wire.empty()) {
+        sealed::platform::write_private_file_atomic(std::filesystem::path{pos[3]}, res.ack_wire);
+      }
+      std::string text(reinterpret_cast<const char*>(res.plaintext.view().data()),
+                       res.plaintext.view().size());
+      std::cout << "dm-recv peer=" << hex32(res.peer_device) << " epoch=" << res.epoch
+                << " index=" << res.msg_index << " text=" << text << '\n';
+      return 0;
+    }
+    if (cmd == "dm-revoke-peer" && pos.size() > 3) {
+      auto peer_dev = parse_hex32(pos[2]);
+      std::ifstream in(std::filesystem::path{pos[3]}, std::ios::binary);
+      if (!in) throw std::runtime_error("cannot read SLRV1 revocation file");
+      sealed::crypto::Bytes rev((std::istreambuf_iterator<char>(in)),
+                                std::istreambuf_iterator<char>());
+      core.d2b_import_peer_revocation(peer_dev, rev);
+      std::cout << "dm-peer-revoked device=" << hex32(peer_dev) << '\n';
+      return 0;
+    }
+    if (cmd == "dm-history" && pos.size() > 2) {
+      auto peer_dev = parse_hex32(pos[2]);
+      for (const auto& m : core.d2b_conversation_messages(peer_dev)) {
+        const char* dir = (m.direction == sealed::client::DirectMessageDirection::outgoing) ? "out" : "in";
+        const char* st = (m.status == sealed::client::DirectMessageStatus::queued)   ? "queued"
+                         : (m.status == sealed::client::DirectMessageStatus::acked)  ? "acked"
+                                                                                     : "received";
+        std::string body(reinterpret_cast<const char*>(m.body.view().data()), m.body.view().size());
+        std::cout << dir << " [" << st << "] e=" << m.epoch << " i=" << m.msg_index << " " << body
+                  << '\n';
+      }
+      return 0;
+    }
+    if (cmd == "dm-sessions") {
+      for (const auto& s : core.d2b_sessions()) {
+        std::cout << "peer=" << hex32(s.peer_device) << " sid=" << hex32(s.session_id)
+                  << " confirmed=" << (s.key_confirmed ? "yes" : "no")
+                  << " terminated=" << (s.terminated ? "yes" : "no")
+                  << " send_e=" << s.send_epoch << " recv_e=" << s.recv_epoch << '\n';
+      }
       return 0;
     }
     usage();
