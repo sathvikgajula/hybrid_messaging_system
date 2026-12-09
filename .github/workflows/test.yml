@@ -245,3 +245,121 @@ jobs:
         build/san/sealed-framing-fuzz -runs=50000 -max_len=8192 -seed=9420
         build/san/sealed-network-fuzz -runs=50000 -max_len=16384 -seed=9420
         build/san/sealed-direct-session-fuzz -runs=50000 -max_len=16384 -seed=9420
+
+  ios-mobile-build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        persist-credentials: false
+    - name: Restore pinned static OpenSSL crypto/ssl build
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      id: crypto-cache
+      with:
+        path: build/provider
+        key: native-crypto-ssl-v1-macos-15-${{ runner.arch }}-938b2b47eb2a7c2d12fd0f23aa14b560249883ca
+    - name: Check out OpenSSL 3.5.10 release source
+      if: steps.crypto-cache.outputs.cache-hit != 'true'
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        repository: openssl/openssl
+        ref: 938b2b47eb2a7c2d12fd0f23aa14b560249883ca
+        path: build/openssl
+        persist-credentials: false
+    - name: Build pinned macOS OpenSSL 3.5.10 (if cache miss)
+      if: steps.crypto-cache.outputs.cache-hit != 'true'
+      working-directory: build/openssl
+      run: |
+        perl Configure no-shared no-tests no-docs
+        make -j3 build_generated
+        make -j3 libcrypto.a libssl.a
+        mkdir -p ../provider/lib ../provider/include
+        cp -RL include/openssl ../provider/include/openssl
+        cp libcrypto.a libssl.a ../provider/lib/
+    - name: Build native sealed-mobile static libraries (zero Python)
+      run: |
+        curl --fail --location --retry 2 -o build/sqlcipher-4.21.0.tgz \
+          https://api.github.com/repos/sqlcipher/sqlcipher/tarball/367f8d64f4252a7c1dd478a56ebe4b31c66b1867
+        bash native/tools/sqlcipher_amalgamation.sh build/sqlcipher-4.21.0.tgz build/vault-dep
+        prefix="$(cd build/provider && pwd)"
+        cmake -S native -B build/mobile-native -DCMAKE_BUILD_TYPE=Release -DOPENSSL_USE_STATIC_LIBS=TRUE \
+          -DSEALED_HTTP2=OFF -DSEALED_HTTP3=OFF -DSEALED_RESEARCH_MEDIA=OFF -DSEALED_RESEARCH_MLS=OFF \
+          "-DOPENSSL_INCLUDE_DIR=$prefix/include" \
+          "-DOPENSSL_CRYPTO_LIBRARY=$prefix/lib/libcrypto.a" \
+          "-DOPENSSL_SSL_LIBRARY=$prefix/lib/libssl.a" \
+          "-DSEALED_SQLCIPHER_DIR=$PWD/build/vault-dep"
+        cmake --build build/mobile-native --target sealed-mobile --parallel 3
+    - name: Build & execute SwiftPM SealedMobile + SealedApp + SealedMobileSmoke (with D2b)
+      run: |
+        mkdir -p build/swift-smoke-run
+        prefix="$(cd build/provider && pwd)"
+        swift build --package-path native/mobile/ios \
+          -Xcc "-I$PWD/native/mobile/include" \
+          -Xlinker "-L$PWD/build/mobile-native" \
+          -Xlinker "-L$prefix/lib" \
+          -Xlinker -lsealed-mobile -Xlinker -lsealed-client -Xlinker -lsealed-direct-session \
+          -Xlinker -lsealed-vault -Xlinker -lsealed-platform -Xlinker -lsealed-recovery \
+          -Xlinker -lsealed-streaming-files -Xlinker -lsealed-crypto -Xlinker -lsealed-sqlcipher \
+          -Xlinker -lcrypto -Xlinker -lc++ \
+          -Xlinker -framework -Xlinker Security -Xlinker -framework -Xlinker CoreFoundation
+        native/mobile/ios/.build/debug/SealedMobileSmoke "$PWD/build/swift-smoke-run"
+    - name: Compile SealedMobile library for iOS Simulator SDK (Xcode arm64-apple-ios16.0-simulator)
+      run: |
+        cd native/mobile/ios
+        xcodebuild build -scheme SealedMobile \
+          -destination 'generic/platform=iOS Simulator' \
+          OTHER_CFLAGS="-I$GITHUB_WORKSPACE/native/mobile/include" \
+          CODE_SIGNING_ALLOWED=NO
+
+  android-apk-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        persist-credentials: false
+    - name: Restore cached pinned Android arm64-v8a OpenSSL 3.5.10 build
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      id: android-openssl-cache
+      with:
+        path: build/android-openssl
+        key: android-arm64-openssl-3.5.10-api26-v1-938b2b47eb2a7c2d12fd0f23aa14b560249883ca
+    - name: Check out OpenSSL 3.5.10 release source
+      if: steps.android-openssl-cache.outputs.cache-hit != 'true'
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        repository: openssl/openssl
+        ref: 938b2b47eb2a7c2d12fd0f23aa14b560249883ca
+        path: build/openssl-android
+        persist-credentials: false
+    - name: Cross-compile pinned OpenSSL 3.5.10 for Android arm64-v8a (API 26)
+      if: steps.android-openssl-cache.outputs.cache-hit != 'true'
+      working-directory: build/openssl-android
+      run: |
+        ndk_dir="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_ROOT:-$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -n 1)}}"
+        export ANDROID_NDK_ROOT="$ndk_dir"
+        export PATH="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+        perl Configure android-arm64 -D__ANDROID_API__=26 no-shared no-tests no-docs
+        make -j3 build_generated
+        make -j3 libcrypto.a
+        mkdir -p ../android-openssl/lib ../android-openssl/include
+        cp -RL include/openssl ../android-openssl/include/openssl
+        cp libcrypto.a ../android-openssl/lib/
+    - name: Generate SQLCipher amalgamation and build real Android arm64-v8a APK
+      run: |
+        curl --fail --location --retry 2 -o build/sqlcipher-4.21.0.tgz \
+          https://api.github.com/repos/sqlcipher/sqlcipher/tarball/367f8d64f4252a7c1dd478a56ebe4b31c66b1867
+        bash native/tools/sqlcipher_amalgamation.sh build/sqlcipher-4.21.0.tgz build/vault-dep
+        gradle --version
+        gradle -p native/mobile/android --no-daemon :app:assembleDebug \
+          -PsealedAbi=arm64-v8a \
+          -PsealedOpensslDir="$PWD/build/android-openssl" \
+          -PsealedSqlcipherDir="$PWD/build/vault-dep"
+        apk="native/mobile/android/app/build/outputs/apk/debug/app-debug.apk"
+        test -f "$apk"
+        ls -lh "$apk"
+        sha256sum "$apk"
+        unzip -l "$apk" | grep -E 'classes\.dex|AndroidManifest\.xml|lib/arm64-v8a/libsealed-mobile-jni\.so'
+        unzip -l "$apk" | grep -q 'lib/arm64-v8a/libsealed-mobile-jni\.so'
+        echo "PASS: Verified Android arm64-v8a APK with native C++23 PQ+SQLCipher JNI library"

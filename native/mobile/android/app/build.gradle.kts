@@ -16,11 +16,24 @@ android {
         versionName = "2.0.0-dev"
 
         ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            val abiProp = project.findProperty("sealedAbi")?.toString()
+            if (!abiProp.isNullOrBlank()) {
+                abiFilters += abiProp.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+            } else {
+                abiFilters += listOf("arm64-v8a", "x86_64")
+            }
         }
         externalNativeBuild {
             cmake {
                 cppFlags += "-std=c++23"
+                val opensslDir = project.findProperty("sealedOpensslDir")?.toString()
+                val sqlcipherDir = project.findProperty("sealedSqlcipherDir")?.toString()
+                if (!opensslDir.isNullOrBlank()) {
+                    arguments += "-DSEALED_ANDROID_OPENSSL_DIR=$opensslDir"
+                }
+                if (!sqlcipherDir.isNullOrBlank()) {
+                    arguments += "-DSEALED_SQLCIPHER_DIR=$sqlcipherDir"
+                }
             }
         }
     }

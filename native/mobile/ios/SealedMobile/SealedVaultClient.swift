@@ -32,6 +32,19 @@ public struct MobileDevice: Codable, Equatable, Identifiable {
     public let is_self: Bool
 }
 
+public struct MobileDirectMessage: Codable, Equatable {
+    public let dir: String
+    public let status: String
+    public let epoch: UInt64
+    public let index: UInt64
+    public let body: String
+}
+
+public struct MobileDirectReceiveResult: Equatable {
+    public let plaintext: Data
+    public let ackWire: Data
+}
+
 /// High-level Swift client over `sealed_mobile_vault` (SQLCipher v6 + SLWK v2 Argon2id).
 /// Raw vault keys and ML-DSA-65 private keys remain strictly inside native C++.
 public final class SealedVaultClient {
@@ -291,6 +304,105 @@ public final class SealedVaultClient {
             }
         }
         try check(rc)
+    }
+
+    // --- Owner-selected D2b direct-messaging dev candidate (zero private key export) ---
+
+    public func exportRootVerifyKey() throws -> Data {
+        guard let h = handle else { throw MobileSessionError.locked }
+        var buf = Data(count: 2048)
+        var outLen: Int = 0
+        let rc: Int32 = buf.withUnsafeMutableBytes { ptr in
+            sealed_mobile_vault_export_root_vk(h, ptr.bindMemory(to: UInt8.self).baseAddress, ptr.count, &outLen)
+        }
+        try Self.check(rc)
+        return buf.prefix(outLen)
+    }
+
+    public func pinPeer(deviceHex64: String, rootVerifyKey: Data, label: String) throws {
+        guard let h = handle else { throw MobileSessionError.locked }
+        let rc: Int32 = deviceHex64.withCString { dptr in
+            label.withCString { lptr in
+                rootVerifyKey.withUnsafeBytes { rbuf in
+                    sealed_mobile_vault_pin_peer(h, dptr, rbuf.bindMemory(to: UInt8.self).baseAddress, rootVerifyKey.count, lptr)
+                }
+            }
+        }
+        try Self.check(rc)
+    }
+
+    public func exportPrekeyBundle() throws -> Data {
+        guard let h = handle else { throw MobileSessionError.locked }
+        var buf = Data(count: 32768)
+        var outLen: Int = 0
+        let rc: Int32 = buf.withUnsafeMutableBytes { ptr in
+            sealed_mobile_vault_export_prekey_bundle(h, ptr.bindMemory(to: UInt8.self).baseAddress, ptr.count, &outLen)
+        }
+        try Self.check(rc)
+        return buf.prefix(outLen)
+    }
+
+    public func sendDirectMessage(peerHex64: String, plaintext: Data, peerBundle: Data? = nil) throws -> Data {
+        guard let h = handle else { throw MobileSessionError.locked }
+        var wire = Data(count: max(65536, plaintext.count + 32768))
+        var wireLen: Int = 0
+        let rc: Int32 = peerHex64.withCString { pptr in
+            plaintext.withUnsafeBytes { ptBuf in
+                wire.withUnsafeMutableBytes { wBuf in
+                    if let b = peerBundle {
+                        return b.withUnsafeBytes { bBuf in
+                            sealed_mobile_vault_dm_send(
+                                h, pptr,
+                                ptBuf.bindMemory(to: UInt8.self).baseAddress, plaintext.count,
+                                bBuf.bindMemory(to: UInt8.self).baseAddress, b.count,
+                                wBuf.bindMemory(to: UInt8.self).baseAddress, wBuf.count, &wireLen
+                            )
+                        }
+                    } else {
+                        return sealed_mobile_vault_dm_send(
+                            h, pptr,
+                            ptBuf.bindMemory(to: UInt8.self).baseAddress, plaintext.count,
+                            nil, 0,
+                            wBuf.bindMemory(to: UInt8.self).baseAddress, wBuf.count, &wireLen
+                        )
+                    }
+                }
+            }
+        }
+        try Self.check(rc)
+        return wire.prefix(wireLen)
+    }
+
+    public func receiveDirectWire(_ wire: Data) throws -> MobileDirectReceiveResult {
+        guard let h = handle else { throw MobileSessionError.locked }
+        var pt = Data(count: max(4096, wire.count))
+        var ack = Data(count: 256)
+        var ptLen: Int = 0
+        var ackLen: Int = 0
+        let rc: Int32 = wire.withUnsafeBytes { wBuf in
+            pt.withUnsafeMutableBytes { ptBuf in
+                ack.withUnsafeMutableBytes { ackBuf in
+                    sealed_mobile_vault_dm_recv(
+                        h, wBuf.bindMemory(to: UInt8.self).baseAddress, wire.count,
+                        ptBuf.bindMemory(to: UInt8.self).baseAddress, ptBuf.count, &ptLen,
+                        ackBuf.bindMemory(to: UInt8.self).baseAddress, ackBuf.count, &ackLen
+                    )
+                }
+            }
+        }
+        try Self.check(rc)
+        return MobileDirectReceiveResult(plaintext: pt.prefix(ptLen), ackWire: ack.prefix(ackLen))
+    }
+
+    public func directHistory(peerHex64: String) throws -> [MobileDirectMessage] {
+        guard let h = handle else { throw MobileSessionError.locked }
+        var cstr: UnsafeMutablePointer<CChar>?
+        try Self.check(peerHex64.withCString { sealed_mobile_vault_dm_history_json(h, $0, &cstr) })
+        defer { sealed_mobile_free_string(cstr) }
+        guard let ptr = cstr, let data = String(cString: ptr).data(using: .utf8) else {
+            throw MobileSessionError.internalError
+        }
+        return try JSONDecoder().decode([MobileDirectMessage].self, from: data)
     }
 
     private static func check(_ rc: Int32) throws {

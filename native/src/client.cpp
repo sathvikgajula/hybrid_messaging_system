@@ -205,7 +205,7 @@ void rename_dir_exclusive(const std::filesystem::path& from, const std::filesyst
   if (::renameatx_np(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_EXCL) != 0) {
     fail("exclusive backup publish failed");
   }
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(__ANDROID__)
   if (::renameat2(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE) != 0) {
     fail("exclusive backup publish failed");
   }
