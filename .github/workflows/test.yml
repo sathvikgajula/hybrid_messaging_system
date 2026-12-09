@@ -28,7 +28,7 @@ jobs:
       if: steps.proverif-cache.outputs.cache-hit != 'true'
       run: |
         sudo apt-get update
-        sudo apt-get install -y ocaml-nox
+        sudo apt-get install -y ocaml-nox ocaml-findlib
         mkdir -p build/proverif-src build/proverif-bin
         curl --fail --location --retry 3 -o build/proverif2.05.tar.gz \
           https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz
