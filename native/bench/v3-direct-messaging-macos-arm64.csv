@@ -1,0 +1,6 @@
+operation,wire_bytes,overhead_bytes,samples,p50_us,p95_us,p99_us
+d2b_initiate_sld2i_1kib,15256,14232,200,1032.75,2309.17,2944.46
+d2b_accept_sld2i_1kib,15256,14232,200,572.33,813.33,1157.00
+d2b_ordinary_dm_encrypt_1kib,1110,86,800,5.92,6.29,6.54
+d2b_ordinary_dm_decrypt_1kib,1110,86,800,7.04,7.42,7.71
+d2b_pcs_kem_turn_roundtrip_1kib,3382,2358,200,248.08,338.58,779.92
