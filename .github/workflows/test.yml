@@ -168,10 +168,11 @@ jobs:
       run: |
         if [[ "$RUNNER_OS" == Linux ]]; then
           sudo apt-get update
-          sudo apt-get install -y libnghttp2-dev libnghttp3-dev pkg-config
+          sudo apt-get install -y libnghttp2-dev libnghttp3-dev libopus-dev pkg-config
         elif [[ "$RUNNER_OS" == macOS ]]; then
           brew list nghttp2 >/dev/null 2>&1 || brew install nghttp2
           brew list libnghttp3 >/dev/null 2>&1 || brew install libnghttp3
+          brew list opus >/dev/null 2>&1 || brew install opus
           brew list qt >/dev/null 2>&1 || brew install qt
         fi
     - name: Restore cached pinned Tink C++ streaming helper (Linux)

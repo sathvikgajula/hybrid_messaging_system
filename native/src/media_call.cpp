@@ -1,0 +1,309 @@
+#include "sealed/media_call.hpp"
+
+#include <openssl/crypto.h>
+
+#if defined(SEALED_HAVE_OPUS)
+#include <opus.h>
+#endif
+
+#include <algorithm>
+#include <cstring>
+#include <stdexcept>
+
+namespace sealed::media_call {
+namespace {
+
+void put_u16(Bytes& out, std::uint16_t v) {
+  out.push_back(static_cast<Byte>((v >> 8) & 0xffU));
+  out.push_back(static_cast<Byte>(v & 0xffU));
+}
+
+void put_u32(Bytes& out, std::uint32_t v) {
+  for (int i = 3; i >= 0; --i) {
+    out.push_back(static_cast<Byte>((v >> (i * 8)) & 0xffU));
+  }
+}
+
+std::uint16_t get_u16(View in, std::size_t off) {
+  return static_cast<std::uint16_t>((static_cast<std::uint16_t>(in[off]) << 8) | in[off + 1]);
+}
+
+std::uint32_t get_u32(View in, std::size_t off) {
+  std::uint32_t v = 0;
+  for (int i = 0; i < 4; ++i) {
+    v = (v << 8) | static_cast<std::uint32_t>(in[off + static_cast<std::size_t>(i)]);
+  }
+  return v;
+}
+
+}  // namespace
+
+Secret derive_sframe_base_key(View pq_epoch_secret, const CallKeyContext& ctx) {
+  if (pq_epoch_secret.size() < 32) {
+    throw media::MediaError("pq_epoch_secret must be at least 32 bytes");
+  }
+  Bytes info;
+  const char* label = "sealed.v3.media.sframe0005.v1";
+  info.insert(info.end(), reinterpret_cast<const Byte*>(label),
+              reinterpret_cast<const Byte*>(label) + std::strlen(label));
+  info.insert(info.end(), ctx.call_id.begin(), ctx.call_id.end());
+  info.insert(info.end(), ctx.session_id.begin(), ctx.session_id.end());
+  info.insert(info.end(), ctx.sender_device_id.begin(), ctx.sender_device_id.end());
+  put_u32(info, ctx.epoch);
+  info.push_back(static_cast<Byte>(ctx.track));
+  return crypto::hkdf_sha384(pq_epoch_secret, ctx.call_id, info, 32);
+}
+
+media::KeyId compute_sframe_key_id(std::uint16_t sender_slot, std::uint32_t epoch,
+                                   TrackKind track) {
+  return (static_cast<media::KeyId>(sender_slot) << 20) |
+         ((static_cast<media::KeyId>(epoch) & 0xFFFFULL) << 4) |
+         (static_cast<media::KeyId>(track) & 0xFULL);
+}
+
+Bytes encode_media_header(const MediaPacketHeader& h) {
+  Bytes out;
+  out.reserve(kMediaHeaderBytes);
+  out.push_back(h.version);
+  out.push_back(static_cast<Byte>(h.track));
+  put_u16(out, h.sender_slot);
+  put_u32(out, h.epoch);
+  put_u32(out, h.seq);
+  put_u32(out, h.timestamp_ms);
+  out.push_back(h.flags);
+  return out;
+}
+
+MediaPacketHeader decode_media_header(View wire) {
+  if (wire.size() < kMediaHeaderBytes) {
+    throw media::MediaError("truncated media packet header");
+  }
+  MediaPacketHeader h{};
+  h.version = wire[0];
+  if (h.version != 1) throw media::MediaError("unsupported media packet version");
+  if (wire[1] != static_cast<Byte>(TrackKind::audio) &&
+      wire[1] != static_cast<Byte>(TrackKind::video)) {
+    throw media::MediaError("invalid media track kind");
+  }
+  h.track = static_cast<TrackKind>(wire[1]);
+  h.sender_slot = get_u16(wire, 2);
+  h.epoch = get_u32(wire, 4);
+  h.seq = get_u32(wire, 8);
+  h.timestamp_ms = get_u32(wire, 12);
+  h.flags = wire[16];
+  return h;
+}
+
+struct OpusCodec::Impl {
+#if defined(SEALED_HAVE_OPUS)
+  OpusEncoder* enc = nullptr;
+  OpusDecoder* dec = nullptr;
+  ~Impl() {
+    if (enc) opus_encoder_destroy(enc);
+    if (dec) opus_decoder_destroy(dec);
+  }
+#endif
+};
+
+bool OpusCodec::available() noexcept {
+#if defined(SEALED_HAVE_OPUS)
+  return true;
+#else
+  return false;
+#endif
+}
+
+OpusCodec::OpusCodec(int bitrate_bps) : impl_(std::make_unique<Impl>()) {
+#if defined(SEALED_HAVE_OPUS)
+  int err = OPUS_OK;
+  impl_->enc = opus_encoder_create(kSampleRate, kChannels, OPUS_APPLICATION_VOIP, &err);
+  if (err != OPUS_OK || !impl_->enc) throw media::MediaError("opus_encoder_create failed");
+  (void)opus_encoder_ctl(impl_->enc, OPUS_SET_BITRATE(bitrate_bps));
+  (void)opus_encoder_ctl(impl_->enc, OPUS_SET_INBAND_FEC(1));
+  (void)opus_encoder_ctl(impl_->enc, OPUS_SET_PACKET_LOSS_PERC(10));
+
+  impl_->dec = opus_decoder_create(kSampleRate, kChannels, &err);
+  if (err != OPUS_OK || !impl_->dec) throw media::MediaError("opus_decoder_create failed");
+#else
+  (void)bitrate_bps;
+#endif
+}
+
+OpusCodec::~OpusCodec() = default;
+OpusCodec::OpusCodec(OpusCodec&&) noexcept = default;
+OpusCodec& OpusCodec::operator=(OpusCodec&&) noexcept = default;
+
+Bytes OpusCodec::encode_frame(const std::array<std::int16_t, kFrameSamples>& pcm) {
+#if defined(SEALED_HAVE_OPUS)
+  Bytes out(1275);
+  const opus_int32 n =
+      opus_encode(impl_->enc, pcm.data(), kFrameSamples, out.data(), static_cast<opus_int32>(out.size()));
+  if (n <= 0) throw media::MediaError("opus_encode failed");
+  out.resize(static_cast<std::size_t>(n));
+  return out;
+#else
+  Bytes out(pcm.size() * 2);
+  std::memcpy(out.data(), pcm.data(), out.size());
+  return out;
+#endif
+}
+
+std::array<std::int16_t, OpusCodec::kFrameSamples> OpusCodec::decode_frame(View opus_packet) {
+  std::array<std::int16_t, kFrameSamples> pcm{};
+#if defined(SEALED_HAVE_OPUS)
+  const int n = opus_decode(impl_->dec, opus_packet.data(), static_cast<opus_int32>(opus_packet.size()),
+                            pcm.data(), kFrameSamples, 0);
+  if (n != kFrameSamples) throw media::MediaError("opus_decode failed");
+#else
+  if (opus_packet.size() != pcm.size() * 2) throw media::MediaError("PCM fallback frame length mismatch");
+  std::memcpy(pcm.data(), opus_packet.data(), opus_packet.size());
+#endif
+  return pcm;
+}
+
+std::array<std::int16_t, OpusCodec::kFrameSamples> OpusCodec::decode_plc() {
+  std::array<std::int16_t, kFrameSamples> pcm{};
+#if defined(SEALED_HAVE_OPUS)
+  const int n = opus_decode(impl_->dec, nullptr, 0, pcm.data(), kFrameSamples, 0);
+  if (n != kFrameSamples) throw media::MediaError("opus_decode PLC failed");
+#endif
+  return pcm;
+}
+
+JitterBuffer::JitterBuffer(std::size_t max_buffered, std::uint32_t initial_seq)
+    : max_buffered_(max_buffered), expected_seq_(initial_seq) {}
+
+bool JitterBuffer::push(std::uint32_t seq, Bytes payload) {
+  if (seq < expected_seq_) return false;  // late / duplicate
+  if (buf_.size() >= max_buffered_ && !buf_.contains(seq)) {
+    return false;  // bounded memory protection
+  }
+  buf_[seq] = std::move(payload);
+  return true;
+}
+
+std::optional<Bytes> JitterBuffer::pop_next() {
+  auto it = buf_.find(expected_seq_);
+  if (it == buf_.end()) return std::nullopt;
+  Bytes out = std::move(it->second);
+  buf_.erase(it);
+  ++expected_seq_;
+  return out;
+}
+
+void JitterBuffer::skip_lost() { ++expected_seq_; }
+
+CallParticipant::CallParticipant(CallId call_id, SessionId session_id, DeviceId local_device,
+                                 std::uint16_t local_slot)
+    : call_id_(call_id),
+      session_id_(session_id),
+      local_device_(local_device),
+      local_slot_(local_slot) {
+  sframe_.set_replay_window(256);
+}
+
+CallParticipant::~CallParticipant() { end_call(); }
+
+void CallParticipant::install_local_epoch(std::uint32_t epoch, View pq_epoch_secret) {
+  if (ended_) throw media::MediaError("call already ended");
+  if (epoch < local_epoch_) throw media::MediaError("monotonic call epoch regression refused");
+  auto audio_key = derive_sframe_base_key(
+      pq_epoch_secret, {call_id_, session_id_, local_device_, epoch, TrackKind::audio});
+  auto video_key = derive_sframe_base_key(
+      pq_epoch_secret, {call_id_, session_id_, local_device_, epoch, TrackKind::video});
+  sframe_.add_send_key(compute_sframe_key_id(local_slot_, epoch, TrackKind::audio),
+                       audio_key.view());
+  sframe_.add_send_key(compute_sframe_key_id(local_slot_, epoch, TrackKind::video),
+                       video_key.view());
+  local_epoch_ = epoch;
+}
+
+void CallParticipant::install_peer_epoch(std::uint16_t peer_slot, const DeviceId& peer_device,
+                                         std::uint32_t epoch, View pq_epoch_secret) {
+  if (ended_) throw media::MediaError("call already ended");
+  auto audio_key = derive_sframe_base_key(
+      pq_epoch_secret, {call_id_, session_id_, peer_device, epoch, TrackKind::audio});
+  auto video_key = derive_sframe_base_key(
+      pq_epoch_secret, {call_id_, session_id_, peer_device, epoch, TrackKind::video});
+  sframe_.add_recv_key(compute_sframe_key_id(peer_slot, epoch, TrackKind::audio), audio_key.view());
+  sframe_.add_recv_key(compute_sframe_key_id(peer_slot, epoch, TrackKind::video), video_key.view());
+}
+
+void CallParticipant::end_call() noexcept {
+  ended_ = true;
+  // Resetting sframe_ drops and cleanses all Derived key/salt buffers and Secret base keys.
+  sframe_ = media::Context(media::cipher_suite_aes_256_gcm_sha512);
+}
+
+EncryptedMediaPacket CallParticipant::encrypt_audio_frame(View encoded_audio,
+                                                          std::uint32_t timestamp_ms) {
+  if (ended_) throw media::MediaError("call ended");
+  MediaPacketHeader h{};
+  h.version = 1;
+  h.track = TrackKind::audio;
+  h.sender_slot = local_slot_;
+  h.epoch = local_epoch_;
+  h.seq = audio_seq_++;
+  h.timestamp_ms = timestamp_ms;
+  h.flags = 0;
+
+  Bytes hdr = encode_media_header(h);
+  const auto kid = compute_sframe_key_id(local_slot_, local_epoch_, TrackKind::audio);
+  auto ct = sframe_.encrypt(kid, hdr, encoded_audio);
+
+  Bytes wire;
+  wire.reserve(hdr.size() + ct.size());
+  wire.insert(wire.end(), hdr.begin(), hdr.end());
+  wire.insert(wire.end(), ct.begin(), ct.end());
+  return {h, std::move(wire)};
+}
+
+std::vector<EncryptedMediaPacket> CallParticipant::encrypt_video_frame(View encoded_video,
+                                                                       std::uint32_t timestamp_ms,
+                                                                       bool is_keyframe) {
+  if (ended_) throw media::MediaError("call ended");
+  if (encoded_video.empty() || encoded_video.size() > 256 * 1024) {
+    throw media::MediaError("video frame exceeds bounded size");
+  }
+  std::vector<EncryptedMediaPacket> pkts;
+  const auto kid = compute_sframe_key_id(local_slot_, local_epoch_, TrackKind::video);
+  for (std::size_t off = 0; off < encoded_video.size(); off += kMaxVideoFragmentBytes) {
+    const std::size_t n = std::min(kMaxVideoFragmentBytes, encoded_video.size() - off);
+    const bool is_last = (off + n == encoded_video.size());
+    MediaPacketHeader h{};
+    h.version = 1;
+    h.track = TrackKind::video;
+    h.sender_slot = local_slot_;
+    h.epoch = local_epoch_;
+    h.seq = video_seq_++;
+    h.timestamp_ms = timestamp_ms;
+    h.flags = (is_keyframe ? kVideoFlagKeyframe : 0U) | (is_last ? kVideoFlagEndOfFrame : 0U);
+
+    Bytes hdr = encode_media_header(h);
+    auto ct = sframe_.encrypt(kid, hdr, encoded_video.subspan(off, n));
+    Bytes wire;
+    wire.reserve(hdr.size() + ct.size());
+    wire.insert(wire.end(), hdr.begin(), hdr.end());
+    wire.insert(wire.end(), ct.begin(), ct.end());
+    pkts.push_back({h, std::move(wire)});
+  }
+  return pkts;
+}
+
+std::optional<CallParticipant::DecryptedMedia> CallParticipant::decrypt_packet(View wire) {
+  if (ended_) return std::nullopt;
+  if (wire.size() <= kMediaHeaderBytes) return std::nullopt;
+  MediaPacketHeader h{};
+  try {
+    h = decode_media_header(wire.subspan(0, kMediaHeaderBytes));
+  } catch (const std::exception&) {
+    return std::nullopt;
+  }
+  View hdr = wire.subspan(0, kMediaHeaderBytes);
+  View ct = wire.subspan(kMediaHeaderBytes);
+  auto pt = sframe_.decrypt(hdr, ct);
+  if (!pt.has_value()) return std::nullopt;
+  return DecryptedMedia{h, std::move(*pt)};
+}
+
+}  // namespace sealed::media_call
