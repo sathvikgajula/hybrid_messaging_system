@@ -1,5 +1,7 @@
 # Migration status
 
+**2026-12-14 development profile.** [Volatile terminal and recovery](VOLATILE_TERMINAL.md) adds a Linux loopback text application, authenticated in-memory shard reconstruction and a local guarded identity transition. Desktop persistence, device testing, distributed enforcement, hardware and quantum dependencies remain open. Earlier checkpoints below are historical.
+
 **Acceptance checkpoint: 2026-12-07.** See the [consolidation PR](https://github.com/sathvikgajula/hybrid_messaging_system/pull/66) for the exact reviewed head, merge commit and CI. The six source tips below are historical inputs, not six active branches. `main` before integration was `6b364f5608bff374cdbfbb99c5b69199435a4bc5`.
 
 | Stream | Branch | Tip |

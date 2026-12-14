@@ -1,5 +1,17 @@
 # Requirements traceability (corrective)
 
+## Volatile profile, 2026-12-14
+
+| Requirement | Implementation | Regression check | Remaining work |
+|---|---|---|---|
+| Ephemeral text | Linux sealed-volatile-terminal | volatile-terminal, direct-session-e2e | Trusted display, encrypted hardware memory, mobile and media integration |
+| Volatile assembly | reconstruct_in_memory | streaming-files-engine | Remote shard supply and committee refresh |
+| Social and anchor approval, seven-day veto | GuardedRecovery | identity-recovery-freshness | Hardware custody, delivery service, durable distributed policy enforcement |
+
+All three are partial. See [scope and research boundaries](VOLATILE_TERMINAL.md).
+
+## Earlier evidence
+
 Combined-tree acceptance evidence. The [consolidation PR](https://github.com/sathvikgajula/hybrid_messaging_system/pull/66) records local and CI results; [migration status](MIGRATION_STATUS.md) distinguishes integrated features from unmet release requirements.
 
 | Requirement | Milestone | Implementation | Sources | Tests | Evidence | Gap | Issue | Status |
