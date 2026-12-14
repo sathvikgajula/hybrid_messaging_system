@@ -43,6 +43,16 @@ class Group {
             BN_mod_exp(v.get(),integer().get(),e.get(),modulus(),ctx()));
     return Group(v.get());
   }
+  // Research hash-to-subgroup for threshold exponentiation. Map a hash,
+  // not a known power of g (which would make g^key sufficient to predict it).
+  static Group base(View context) {
+    auto h=crypto::sha384(context);
+    auto x=number(),e=number(),v=number();
+    require(BN_bin2bn(h.data(),static_cast<int>(h.size()),x.get()) &&
+            BN_set_word(e.get(),336) && BN_mod_exp(v.get(),x.get(),e.get(),modulus(),ctx()) &&
+            !BN_is_one(v.get()) && !BN_is_zero(v.get()));
+    return Group(v.get());
+  }
   static Group commit(const F& x) {
     auto g=number();
     require(BN_set_bit(g.get(),336));
