@@ -14,7 +14,7 @@ This is a reference bill of materials, pending physical qualification. Confirm r
 
 ## 1. Stage the software
 
-Build from the tagged source on a development host with C++23, CMake 3.25+, OpenSSL 3.5+, pkg-config, libsodium 1.0.18+, tpm2-tss 4.x, its libtpms TCTI and libtpms. Ubuntu 24.04 needs a staged OpenSSL 3.5 provider. Prepare dependencies before isolation. Use a dedicated volatile lab image with swap, hibernation and crash capture disabled and adequate locked memory.
+Build from the tagged source on a development host with C++23, CMake 3.25+, OpenSSL 3.5+, pkg-config, libsodium 1.0.18+, tpm2-tss 4.x and libtpms 0.9.2+ development packages (`libtss2-dev libtpms-dev libsodium-dev` on Ubuntu). Ubuntu 24.04 needs a staged OpenSSL 3.5 provider. Prepare dependencies before isolation. Use a dedicated volatile lab image with swap, hibernation and crash capture disabled and adequate locked memory.
 
 ```sh
 cmake -S native -B build/alpha -DBUILD_TESTING=ON -DSEALED_ALPHA_LINUX=ON \
