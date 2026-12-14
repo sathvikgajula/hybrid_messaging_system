@@ -250,11 +250,34 @@ if(SEALED_SQLCIPHER_DIR)
   option(SEALED_DESKTOP "Build the optional Qt 6 desktop shell on top of sealed-client" OFF)
   if(SEALED_DESKTOP)
     find_package(Qt6 REQUIRED COMPONENTS Widgets)
+    find_package(Qt6 COMPONENTS Multimedia Network QUIET)
+    option(SEALED_PRIVATE_LAN_REQUIRED "Require desktop preview media and network dependencies" OFF)
+    if(SEALED_PRIVATE_LAN_REQUIRED AND NOT (Qt6Multimedia_FOUND AND Qt6Network_FOUND AND SEALED_HAVE_OPUS AND SEALED_HAVE_NGHTTP2 AND SEALED_RESEARCH_MEDIA))
+      message(FATAL_ERROR "Private calls require Qt6 Multimedia and Network, Opus, nghttp2 and media support")
+    endif()
     add_executable(sealed-desktop apps/desktop_main.cpp)
+    # Presentation helpers live under apps/messenger/*.hpp (included by desktop_main.cpp).
+    target_include_directories(sealed-desktop PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/apps")
     target_link_libraries(sealed-desktop PRIVATE sealed-client sealed-streaming-files Qt6::Widgets)
+    # Force rebuild provenance whenever messenger presentation headers change.
+    set_property(SOURCE apps/desktop_main.cpp APPEND PROPERTY OBJECT_DEPENDS
+      "${CMAKE_CURRENT_SOURCE_DIR}/apps/messenger/main_shell.hpp"
+      "${CMAKE_CURRENT_SOURCE_DIR}/apps/messenger/widgets.hpp"
+      "${CMAKE_CURRENT_SOURCE_DIR}/apps/messenger/theme.hpp"
+      "${CMAKE_CURRENT_SOURCE_DIR}/apps/messenger/icons.hpp"
+      "${CMAKE_CURRENT_SOURCE_DIR}/apps/messenger/call_views.hpp"
+      "${CMAKE_CURRENT_SOURCE_DIR}/apps/preview_call.hpp")
     if(SEALED_HAVE_NGHTTP2)
       target_link_libraries(sealed-desktop PRIVATE sealed-services)
       target_compile_definitions(sealed-desktop PRIVATE SEALED_HAVE_SERVICES=1)
+    endif()
+    if(SEALED_RESEARCH_MEDIA)
+      target_link_libraries(sealed-desktop PRIVATE sealed-media-call)
+      target_compile_definitions(sealed-desktop PRIVATE SEALED_HAVE_MEDIA_CALL=1)
+    endif()
+    if(Qt6Multimedia_FOUND AND Qt6Network_FOUND)
+      target_link_libraries(sealed-desktop PRIVATE Qt6::Multimedia Qt6::Network)
+      target_compile_definitions(sealed-desktop PRIVATE SEALED_HAVE_QT_MULTIMEDIA=1)
     endif()
     set_target_properties(sealed-desktop PROPERTIES WIN32_EXECUTABLE TRUE MACOSX_BUNDLE FALSE)
   endif()
@@ -303,7 +326,7 @@ if(SEALED_SQLCIPHER_DIR)
              "${CMAKE_BINARY_DIR}/controlled-e2e-run")
     if(SEALED_HAVE_NGHTTP2)
       add_executable(sealed-services-e2e-test tests/services_e2e_test.cpp)
-      target_link_libraries(sealed-services-e2e-test PRIVATE sealed-services sealed-streaming-files)
+      target_link_libraries(sealed-services-e2e-test PRIVATE sealed-services sealed-streaming-files sealed-client)
       add_test(NAME controlled-network-services COMMAND sealed-services-e2e-test
                "${CMAKE_BINARY_DIR}/services-e2e-run"
                "$<TARGET_FILE:sealed-authority-node>"
@@ -439,6 +462,13 @@ if(BUILD_TESTING)
     add_executable(sealed-media-call-test tests/media_call_e2e_test.cpp)
     target_link_libraries(sealed-media-call-test PRIVATE sealed-media-call sealed-direct-session)
     add_test(NAME research-media-pq-call COMMAND sealed-media-call-test)
+    if(UNIX AND SEALED_HAVE_OPUS)
+      add_executable(sealed-preview-lan-test tests/preview_lan_test.cpp)
+      target_link_libraries(sealed-preview-lan-test PRIVATE sealed-media-call)
+      add_test(NAME preview-lan-udp COMMAND sealed-preview-lan-test)
+      add_test(NAME preview-lan-contacts COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/preview_contacts.sh")
+      set_tests_properties(preview-lan-udp PROPERTIES TIMEOUT 30)
+    endif()
     set_tests_properties(research-media-pq-call PROPERTIES TIMEOUT 60)
     if(UNIX)
       add_executable(sealed-media-relay-test research/media_relay/media_relay_test.cpp)

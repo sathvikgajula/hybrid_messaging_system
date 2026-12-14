@@ -6,17 +6,30 @@ set -euo pipefail
 # Requires OpenSSL >= 3.5 (no Python).
 
 OUT_DIR="${1:?usage: provision_cluster.sh <cluster-state-dir> [openssl-bin]}"
-OPENSSL_BIN="${2:-openssl}"
+# Prefer Homebrew OpenSSL 3.5+ (Apple /usr/bin/openssl is LibreSSL and lacks ML-DSA).
+if [[ -n "${2:-}" ]]; then
+  OPENSSL_BIN="$2"
+elif [[ -x /opt/homebrew/opt/openssl@3/bin/openssl ]]; then
+  OPENSSL_BIN=/opt/homebrew/opt/openssl@3/bin/openssl
+elif [[ -x /usr/local/opt/openssl@3/bin/openssl ]]; then
+  OPENSSL_BIN=/usr/local/opt/openssl@3/bin/openssl
+else
+  OPENSSL_BIN=openssl
+fi
 
-if ! command -v "$OPENSSL_BIN" >/dev/null 2>&1; then
+if ! command -v "$OPENSSL_BIN" >/dev/null 2>&1 && [[ ! -x "$OPENSSL_BIN" ]]; then
   echo "FAIL: OpenSSL binary not found: $OPENSSL_BIN" >&2
   exit 1
 fi
+"$OPENSSL_BIN" list -public-key-algorithms 2>/dev/null | grep -qi 'ml-dsa-65\|mldsa65' || {
+  echo "FAIL: $OPENSSL_BIN lacks ML-DSA-65 (need OpenSSL >= 3.5)" >&2
+  exit 1
+}
 
 umask 077
-mkdir -p "$OUT_DIR/pki" "$OUT_DIR/authority" "$OUT_DIR/logs" "$OUT_DIR/pids"
-for i in 1 2 3 4; do mkdir -p "$OUT_DIR/witness-$i"; done
-for i in 1 2 3; do mkdir -p "$OUT_DIR/mailbox-$i"; done
+# Only create PKI/log/pid scaffolding here. Daemon data dirs are created by the
+# node binaries on first start (Directory/Mailbox refuse pre-existing empty roots).
+mkdir -p "$OUT_DIR/pki" "$OUT_DIR/logs" "$OUT_DIR/pids"
 
 # 1. Pure-PQ ML-DSA-65 Cluster CA
 "$OPENSSL_BIN" genpkey -algorithm mldsa65 -out "$OUT_DIR/pki/ca.key"

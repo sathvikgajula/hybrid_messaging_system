@@ -104,7 +104,7 @@ int main(int argc, char** argv) {
     CallParticipant carol(call_id, acc.session.session_id(), carol_id.dev, 3);
 
     alice.install_local_epoch(1, call_secret_e1.view());
-    bob.install_peer_epoch(1, alice_id.dev, 1, call_secret_e1.view());
+    bob.install_peer_epoch(1, alice_id.dev, 1, acc.dm0_plaintext.view());
     carol.install_peer_epoch(1, alice_id.dev, 1, call_secret_e1.view());
 
     sealed::media::SyntheticSfu sfu(256, 4 * 1024 * 1024);  // ZERO media keys!
@@ -208,14 +208,48 @@ int main(int argc, char** argv) {
     check(sealed::crypto::ct_equal(alice_dec_r1.plaintext.view(), call_secret_e2.view()),
           "PCS Epoch 1 delivered rekey secret");
 
-    alice.install_local_epoch(2, call_secret_e2.view());
+    const auto delayed_audio = alice.encrypt_audio_frame(opus_enc.encode_frame(synth_sine_pcm(199)), 3980);
+    const auto delayed_video = alice.encrypt_video_frame(video_keyframe, 3980, true);
+    alice.install_local_epoch(2, alice_dec_r1.plaintext.view());
     bob.install_peer_epoch(1, alice_id.dev, 2, call_secret_e2.view());
+    check(!bob.decrypt_packet(delayed_audio.wire), "retired audio rejected");
+    check(!bob.decrypt_packet(delayed_video.front().wire), "retired video rejected");
+    auto refused = [](auto operation) {
+      try { operation(); } catch (const sealed::media::MediaError&) { return true; }
+      return false;
+    };
+    check(refused([&] { alice.install_local_epoch(2, call_secret_e2.view()); }), "duplicate send epoch");
+    check(refused([&] { bob.install_peer_epoch(1, alice_id.dev, 1, call_secret_e1.view()); }),
+          "peer epoch rollback");
+    check(refused([&] { bob.install_peer_epoch(1, carol_id.dev, 3, call_secret_e2.view()); }),
+          "slot reassignment");
+    check(refused([&] { bob.install_peer_epoch(1, alice_id.dev, 3, {}); }), "invalid rekey");
     // Carol NEVER receives call_secret_e2!
     auto post_rekey_audio = alice.encrypt_audio_frame(opus_enc.encode_frame(synth_sine_pcm(200)), 4000);
     check(bob.decrypt_packet(post_rekey_audio.wire).has_value(),
           "authorized Bob decrypted post-rekey Epoch 2 audio");
     check(!carol.decrypt_packet(post_rekey_audio.wire).has_value(),
           "removed participant Carol CANNOT decrypt post-rekey Epoch 2 audio");
+
+    bob.install_local_epoch(2, call_secret_e2.view());
+    alice.install_peer_epoch(2, bob_id.dev, 2, alice_dec_r1.plaintext.view());
+    alice.install_peer_epoch(3, carol_id.dev, 1, call_secret_e1.view());
+    carol.install_local_epoch(1, call_secret_e1.view());
+    const auto old_peer = carol.encrypt_audio_frame(opus_enc.encode_frame(synth_sine_pcm(201)), 4020);
+    alice.retire_peer(3);
+    check(!alice.decrypt_packet(old_peer.wire), "retired sender rejected");
+    check(refused([&] { alice.install_peer_epoch(3, carol_id.dev, 2, call_secret_e2.view()); }),
+          "retired sender cannot return");
+    const auto reply = bob.encrypt_audio_frame(opus_enc.encode_frame(synth_sine_pcm(202)), 4040);
+    check(alice.decrypt_packet(reply.wire).has_value(), "return audio after peer removal");
+    check(!alice.decrypt_packet(reply.wire), "return audio replay refused");
+    Bytes received;
+    for (const auto& part : bob.encrypt_video_frame(video_keyframe, 4060, true)) {
+      const auto decoded = alice.decrypt_packet(part.wire);
+      check(decoded.has_value(), "return video fragment");
+      received.insert(received.end(), decoded->payload.begin(), decoded->payload.end());
+    }
+    check(received == video_keyframe, "return video bytes");
 
     // 6. Call end erases all keys & refuses further decrypts
     bob.end_call();

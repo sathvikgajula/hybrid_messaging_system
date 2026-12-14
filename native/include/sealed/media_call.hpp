@@ -49,7 +49,7 @@ struct CallKeyContext {
 // Strictly binds (call_id, session_id, sender_device_id, epoch, track) via HKDF-SHA-384.
 Secret derive_sframe_base_key(View pq_epoch_secret, const CallKeyContext& ctx);
 
-// Deterministic collision-free SFrame KeyId packing (sender_tag[16] || epoch[16] || track[4]).
+// KeyId uses low 16 epoch bits. Check full epoch before decryption (sender_tag[16] || epoch[16] || track[4]).
 media::KeyId compute_sframe_key_id(std::uint16_t sender_slot, std::uint32_t epoch, TrackKind track);
 
 // Authenticated media frame metadata (transmitted in cleartext for SFU routing, bound in SFrame AAD!).
@@ -139,7 +139,10 @@ class CallParticipant {
   void install_peer_epoch(std::uint16_t peer_slot, const DeviceId& peer_device,
                           std::uint32_t epoch, View pq_epoch_secret);
 
-  // Removes/revokes a participant by dropping all their keys (forces fresh epoch for remaining peers).
+  // Permanently retire a known sender slot for this call. Rekey outbound media separately.
+  void retire_peer(std::uint16_t peer_slot);
+
+  // Drop all local and remote keys.
   void end_call() noexcept;
   bool is_ended() const noexcept { return ended_; }
   std::uint32_t current_epoch() const noexcept { return local_epoch_; }
@@ -164,6 +167,14 @@ class CallParticipant {
   std::uint32_t audio_seq_ = 0;
   std::uint32_t video_seq_ = 0;
   bool ended_ = false;
+  struct Receiver {
+    DeviceId device;
+    std::uint32_t epoch;
+    media::Context keys;
+    bool retired = false;
+  };
+  std::map<std::uint16_t, Receiver> receivers_;
+  bool sending_ = false;
   media::Context sframe_{media::cipher_suite_aes_256_gcm_sha512};
 };
 

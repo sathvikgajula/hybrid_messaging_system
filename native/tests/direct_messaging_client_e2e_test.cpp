@@ -1,3 +1,4 @@
+#include "sealed/call_signal.hpp"
 #include "sealed/client.hpp"
 #include "sealed_mobile_abi.h"
 
@@ -164,6 +165,15 @@ int main(int argc, char** argv) {
       check(as_str(recv_post.plaintext.view()) == "Post-restart PCS Epoch 2 DM",
             "Bob decrypted post-restart PCS Epoch 2 DM");
 
+      sealed::preview_call::CallSignal offer;
+      offer.secret.fill(0x5a);
+      offer.call_id[0] = 1;
+      offer.udp_port = 46000;
+      auto live = sealed::preview_call::encode_signal(offer);
+      auto call = alice.d2b_send_message(bob_dev, live);
+      auto received = bob.d2b_receive_wire(call.wire);
+      check(sealed::crypto::ct_equal(received.plaintext.view(), live), "intact call signaling");
+
       // 8. Linked device D2b session + root-signed SLRV1 revocation terminates & blocks peer!
       const fs::path bob_tab_dir = root / "bob_tablet";
       const fs::path req_p = root / "bob_tab.slrq1";
@@ -188,6 +198,25 @@ int main(int argc, char** argv) {
         send_to_revoked_blocked = true;
       }
       check(send_to_revoked_blocked, "send to revoked linked device blocked");
+    }
+
+    // No desktop cleanup callback runs during this test.
+    {
+      auto alice = sealed::client::Core::open_with_passphrase(alice_dir, pass_a);
+      auto bob = sealed::client::Core::open_with_passphrase(bob_dir, pass_b);
+      auto verify_history = [](const auto& records) {
+        unsigned found = 0;
+        for (const auto& record : records) {
+          if (auto event = sealed::preview_call::decode_signal(record.body.view())) {
+            check(event->secret == decltype(event->secret){} && event->udp_port == 46000,
+                  "persisted call history omitted key");
+            ++found;
+          }
+        }
+        check(found == 1, "one persisted call record");
+      };
+      verify_history(alice.d2b_conversation_messages(bob_dev));
+      verify_history(bob.d2b_conversation_messages(alice_dev));
     }
 
     // 9. Zero-key-export Mobile C ABI full D2b messaging round-trip!
