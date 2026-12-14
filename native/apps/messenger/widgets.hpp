@@ -293,13 +293,14 @@ class ComposerEdit : public QTextEdit {
   explicit ComposerEdit(QWidget* parent = nullptr) : QTextEdit(parent) {
     setPlaceholderText(QStringLiteral("Type a message"));
     setAcceptRichText(false);
-    setMinimumHeight(42);
+    document()->setDocumentMargin(2);
+    setMinimumHeight(40);
     setMaximumHeight(112);
-    setFixedHeight(42);
-    setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    setFixedHeight(40);
+    setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     setStyleSheet(QStringLiteral(
         "QTextEdit{background:#2A3942;border:1px solid #32434D;border-radius:12px;"
-        "padding:8px 14px;font-size:14.5px;color:#E9EDEF;}"
+        "padding:7px 14px;font-size:14.5px;color:#E9EDEF;}"
         "QTextEdit:focus{border:1px solid #00A884;}"));
     connect(this, &QTextEdit::textChanged, this, [this]() { adjust_height(); });
   }
@@ -321,8 +322,10 @@ class ComposerEdit : public QTextEdit {
 
  private:
   void adjust_height() {
-    const int doc_h = static_cast<int>(document()->size().height()) + 16;
-    setFixedHeight(qBound(42, doc_h, 112));
+    const int doc_h = static_cast<int>(document()->size().height()) + 18;
+    const int h = qBound(40, doc_h, 112);
+    setFixedHeight(h);
+    setVerticalScrollBarPolicy(doc_h > 112 ? Qt::ScrollBarAsNeeded : Qt::ScrollBarAlwaysOff);
   }
 
   std::function<void()> send_;
