@@ -4,6 +4,9 @@
 #include <linux/magic.h>
 #include <sys/vfs.h>
 #include <unistd.h>
+#include <type_traits>
+#include <libtpms/tpm_library.h>
+#include <libtpms/tpm_memory.h>
 using namespace sealed::research::tpm;
 
 namespace {
@@ -18,6 +21,7 @@ struct Scratch {
     require(mkdtemp(path)!=nullptr);
     dir=path;
     std::filesystem::current_path(dir);
+    require(!setenv("TPM_PATH",dir.c_str(),1));
   }
   ~Scratch() {
     std::error_code ec;
@@ -25,15 +29,63 @@ struct Scratch {
     std::filesystem::remove_all(dir,ec);
   }
 };
+// The 4.0.1 libtpms plugin returns an empty SHA-256 PCR selection with
+// some emulator builds. Pass ESAPI commands straight to libtpms instead.
+// This test transport neither interprets TPM commands nor fabricates replies.
+struct LocalTpm {
+  TSS2_TCTI_CONTEXT_COMMON_V1 api{};
+  unsigned char* reply=nullptr;
+  uint32_t length=0,capacity=0;
+  bool pending=false;
+  TSS2_TCTI_CONTEXT* get() { return reinterpret_cast<TSS2_TCTI_CONTEXT*>(&api); }
+  LocalTpm() {
+    api.magic=0x5345414c54504d31ULL;
+    api.version=1;
+    api.transmit=[](TSS2_TCTI_CONTEXT* c,size_t n,const uint8_t* data)->TSS2_RC {
+      auto& self=*reinterpret_cast<LocalTpm*>(c);
+      if (self.pending) return TSS2_TCTI_RC_BAD_SEQUENCE;
+      std::array<uint8_t,8192> command{};
+      if (!data || n<10 || n>command.size()) return TSS2_TCTI_RC_BAD_VALUE;
+      std::copy_n(data,n,command.begin());
+      auto rc=TPMLIB_Process(&self.reply,&self.length,&self.capacity,command.data(),
+                             static_cast<uint32_t>(n));
+      OPENSSL_cleanse(command.data(),n);
+      if (rc || !self.reply || self.length<10 || self.length>self.capacity)
+        return TSS2_TCTI_RC_IO_ERROR;
+      self.pending=true;
+      return TSS2_RC_SUCCESS;
+    };
+    api.receive=[](TSS2_TCTI_CONTEXT* c,size_t* size,uint8_t* data,int32_t)->TSS2_RC {
+      auto& self=*reinterpret_cast<LocalTpm*>(c);
+      if (!self.pending) return TSS2_TCTI_RC_BAD_SEQUENCE;
+      if (!size) return TSS2_TCTI_RC_BAD_REFERENCE;
+      auto n=self.length;
+      if (!data) { *size=n; return TSS2_RC_SUCCESS; }
+      if (*size<n) { *size=n; return TSS2_TCTI_RC_INSUFFICIENT_BUFFER; }
+      *size=n;
+      std::copy_n(self.reply,n,data);
+      OPENSSL_cleanse(self.reply,n);
+      self.pending=false;
+      return TSS2_RC_SUCCESS;
+    };
+    require(TPMLIB_ChooseTPMVersion(TPMLIB_TPM_VERSION_2)==0 && TPMLIB_MainInit()==0);
+  }
+  LocalTpm(const LocalTpm&)=delete;
+  ~LocalTpm() {
+    if (reply) TPM_Free(reply);
+    TPMLIB_Terminate();
+  }
+};
+static_assert(std::is_standard_layout_v<LocalTpm>);
+
 // Test provisioning has exactly one destination, an in-process volatile
 // libtpms instance. There is no CLI, environment or physical device fallback.
 struct Simulator:Rig {
-  TSS2_TCTI_CONTEXT* t=nullptr;
+  LocalTpm local;
 
   Simulator() {
     credential=challenge();
-    ok(Tss2_TctiLdr_Initialize("libtpms",&t));
-    ok(Esys_Initialize(&ctx,t,nullptr));
+    ok(Esys_Initialize(&ctx,local.get(),nullptr));
     ok(Esys_Startup(ctx,TPM2_SU_CLEAR));
     TPM2B_PUBLIC pub{};
     auto& p=pub.publicArea;
@@ -79,7 +131,6 @@ struct Simulator:Rig {
       (void)Esys_FlushContext(ctx,parent);
       Esys_Finalize(&ctx);
     }
-    Tss2_TctiLdr_Finalize(&t);
   }
   void after_tests(Backend& hw,const Blob& blob) {
     extend(ctx,ESYS_TR_PCR7,challenge());
