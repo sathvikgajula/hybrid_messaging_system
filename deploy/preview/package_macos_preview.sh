@@ -7,8 +7,13 @@ BIN="${SEALED_BIN_DIR:-$ROOT/build/native-v3}"
 OUT="${SEALED_PREVIEW_OUT:-$ROOT/build/preview-package}"
 APP_NAME="${SEALED_APP_NAME:-Sealed}"
 APP="$OUT/$APP_NAME.app"
-REV="$(git -C "$ROOT" rev-parse HEAD)"
-DIRTY="$(git -C "$ROOT" status --porcelain | wc -l | tr -d ' ')"
+if [[ -e "$ROOT/.git" ]]; then
+  REV="$(git -C "$ROOT" rev-parse HEAD)"
+  DIRTY="$(git -C "$ROOT" status --porcelain | wc -l | tr -d " ")"
+else
+  REV="$(shasum -a 256 "$BIN/sealed-desktop" | cut -d" " -f1)"
+  DIRTY=1
+fi
 BUILD_ID="${REV}"
 if [[ "$DIRTY" != "0" ]]; then
   BUILD_ID="${REV}-dirty"
@@ -69,6 +74,7 @@ cat >"$APP/Contents/Info.plist" <<EOF
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSLocalNetworkUsageDescription</key><string>Sealed uses the private network for encrypted calls to paired devices.</string>
   <key>NSMicrophoneUsageDescription</key><string>Sealed preview uses the microphone for encrypted audio calls.</string>
   <key>NSCameraUsageDescription</key><string>Sealed preview uses the camera for encrypted video calls.</string>
 </dict>
@@ -115,20 +121,7 @@ bundle_qtdbus() {
   return 1
 }
 if ! bundle_qtdbus "$QT_LIB/QtDBus.framework"; then
-  PRE_BUNDLED=""
-  for cand in \
-    "$ROOT/build/preview-package-cursor-bf2cbf8/Sealed.app/Contents/Frameworks/QtDBus.framework" \
-    "$ROOT/build/preview-package-before-ui-rebuild/Sealed.app/Contents/Frameworks/QtDBus.framework" \
-    "$ROOT/build/preview-package-checkpoint-3dd0125/Sealed-V3-Preview.app/Contents/Frameworks/QtDBus.framework"; do
-    if [[ -e "$cand/Versions/A/QtDBus" || -e "$cand/QtDBus" ]]; then
-      PRE_BUNDLED="$cand"
-      break
-    fi
-  done
-  if [[ -n "$PRE_BUNDLED" ]]; then
-    rm -rf "$APP/Contents/Frameworks/QtDBus.framework"
-    cp -a "$PRE_BUNDLED" "$APP/Contents/Frameworks/QtDBus.framework"
-  elif [[ -e "$QT_LIB/QtDBus.framework/Versions/A/QtDBus" ]]; then
+  if [[ -e "$QT_LIB/QtDBus.framework/Versions/A/QtDBus" ]]; then
     # Minimal binary-only bundle when full framework copy is blocked.
     mkdir -p "$APP/Contents/Frameworks/QtDBus.framework/Versions/A"
     cp "$QT_LIB/QtDBus.framework/Versions/A/QtDBus" \
@@ -166,7 +159,8 @@ collect_homebrew_deps() {
 }
 
 collect_homebrew_deps "$APP/Contents/MacOS/Sealed"
-# Two passes over Frameworks to pull transitive deps (brotli, etc.).
+collect_homebrew_deps "$APP/Contents/Helpers/sealed-cli"
+# Passes over Frameworks to pull transitive deps (brotli, opus, etc.).
 for _pass in 1 2 3; do
   for f in "$APP/Contents/Frameworks"/*.dylib; do
     [[ -f "$f" ]] || continue
@@ -208,10 +202,21 @@ rewire_dylib_refs() {
 }
 
 rewire_dylib_refs "$APP/Contents/MacOS/Sealed"
+rewire_dylib_refs "$APP/Contents/Helpers/sealed-cli"
 for f in "$APP/Contents/Frameworks"/*.dylib; do
   [[ -f "$f" ]] || continue
   install_name_tool -id "@executable_path/../Frameworks/$(basename "$f")" "$f" 2>/dev/null || true
   rewire_dylib_refs "$f"
+done
+
+# Fail if any bundled binary still links against external Homebrew/local dylibs.
+for chk in "$APP/Contents/MacOS/Sealed" "$APP/Contents/Helpers/sealed-cli" "$APP/Contents/Frameworks"/*.dylib; do
+  [[ -f "$chk" ]] || continue
+  if otool -L "$chk" 2>/dev/null | awk 'NR>1 {print $1}' | grep -E '^(/opt/homebrew/|/usr/local/)' >/dev/null; then
+    echo "FAIL: unresolved Homebrew/local dylib reference in $chk:" >&2
+    otool -L "$chk" >&2
+    exit 1
+  fi
 done
 
 cp "$ROOT/deploy/preview/OWNER_LAUNCH.md" "$APP/Contents/Resources/OWNER_LAUNCH.md"
@@ -237,15 +242,33 @@ rm -f "$ZIP"
   ditto -c -k --sequesterRsrc --keepParent "$APP_NAME.app" "$(basename "$ZIP")"
 )
 
+DMG="$OUT/${APP_NAME}-macOS-arm64-Preview.dmg"
+rm -f "$DMG"
+if command -v hdiutil >/dev/null 2>&1; then
+  DMG_STAGE="$OUT/.dmg-stage"
+  rm -rf "$DMG_STAGE"
+  mkdir -p "$DMG_STAGE"
+  cp -a "$APP" "$DMG_STAGE/$APP_NAME.app"
+  ln -s /Applications "$DMG_STAGE/Applications"
+  hdiutil create -volname "Sealed Preview" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG" >/dev/null || rm -f "$DMG"
+  rm -rf "$DMG_STAGE"
+fi
+
 SIZE="$(du -h "$APP" | awk '{print $1}')"
 ZIP_SIZE="$(du -h "$ZIP" | awk '{print $1}')"
 SHA="$(shasum -a 256 "$ZIP" | awk '{print $1}')"
+DMG_SHA=""
+if [[ -f "$DMG" ]]; then
+  DMG_SHA="$(shasum -a 256 "$DMG" | awk '{print $1}')"
+fi
 ARCH="$(file "$APP/Contents/MacOS/Sealed" | sed 's/.*: //')"
 
 cat >"$OUT/CHECKSUMS.txt" <<EOF
 artifact=$(basename "$ZIP")
 sha256=$SHA
-app_path=$APP
+${DMG_SHA:+dmg=$(basename "$DMG")
+dmg_sha256=$DMG_SHA
+}app_path=$APP
 zip_path=$ZIP
 revision=$REV
 build_id=$BUILD_ID

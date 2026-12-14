@@ -1,6 +1,8 @@
+> For the two-Mac private preview, use [PRIVATE_LAN.md](PRIVATE_LAN.md).
+
 # Sealed — Owner Launch Guide (Private Development Preview)
 
-Unaudited **private development preview** for macOS Apple Silicon (`arm64`).  
+Unaudited **private development preview** for macOS Apple Silicon (`arm64`).
 Production Gate D / Gate G / public deployment remain closed. Ad-hoc signed only (not Developer ID / not notarized).
 
 ## 1. Open Sealed (Personal Username-Only Account)
@@ -8,7 +10,6 @@ Production Gate D / Gate G / public deployment remain closed. Ad-hoc signed only
 Double-click **`Open-Sealed-Preview.command`** in `build/preview-package/`, or run:
 
 ```bash
-cd "/Users/max/Desktop/PHd courses/practical aspects of modern cryptography/hybrid_messaging_system"
 bash deploy/preview/run_preview_stack.sh
 ```
 
@@ -45,6 +46,6 @@ Stops the owned Sealed preview windows and loopback cluster daemons while preser
 
 ## 5. Known Preview Limitations
 
-- **Loopback media only:** Audio/video UDP SFrame streams bind to `127.0.0.1` (same-Mac loopback preview; no internet NAT/STUN/TURN traversal). Use headphones when testing audio calls between two windows on the same Mac.
+- **Default media route:** Audio/video UDP SFrame streams bind to `127.0.0.1` (same-Mac loopback preview; no internet NAT/STUN/TURN traversal). Use headphones when testing audio calls between two windows on the same Mac.
 - **Local preview discovery only:** `@username` lookup uses a local development index (`build/preview-owner/username-index`) storing public device IDs and root verify keys (not a remote authoritative directory). Newly discovered contacts start as unverified until you compare their 60-digit safety number.
 - **Unaudited cryptography:** `sealed.v3.d2b.v1` and `sealed-media-call` remain development candidates pending independent external cryptographic and systems review.
