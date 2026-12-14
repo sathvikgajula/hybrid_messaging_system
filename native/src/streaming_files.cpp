@@ -557,30 +557,9 @@ void tink_encrypt_openssl(const std::filesystem::path& in_plain,
   if (out_ct_size) *out_ct_size = ct_written;
 }
 
-void tink_decrypt_openssl(const std::filesystem::path& in_ct,
-                          const std::filesystem::path& out_plain, View object_key,
-                          View associated_data, Digest* out_plain_sha256,
-                          Digest* out_ct_sha256, std::uint64_t* out_plain_size) {
-  need(object_key.size() == 32, "object_key must be 32 bytes");
-  std::uint64_t ct_size = 0;
-  auto in_file = open_regular_readonly(in_ct, ct_size);
-  need(ct_size >= kTinkHeaderBytes + kTinkTagBytes, "ciphertext truncated below Tink header+tag");
-
-  auto out_file = open_exclusive_write(out_plain);
-  bool success = false;
-  struct Cleanup {
-    const std::filesystem::path& p;
-    ScopedFile& f;
-    bool& ok;
-    ~Cleanup() {
-      if (!ok) {
-        f.close_quiet();
-        std::error_code ec;
-        std::filesystem::remove(p, ec);
-      }
-    }
-  } cleanup{out_plain, out_file, success};
-
+void decrypt_segments(auto& in_file, auto& out_file, std::uint64_t ct_size, View object_key,
+                      View associated_data, Digest* out_plain_sha256, Digest* out_ct_sha256,
+                      std::uint64_t* out_plain_size) {
   MdCtxPtr p_hash = out_plain_sha256 ? make_sha256() : nullptr;
   MdCtxPtr c_hash = out_ct_sha256 ? make_sha256() : nullptr;
 
@@ -603,7 +582,8 @@ void tink_decrypt_openssl(const std::filesystem::path& in_ct,
        "gcm key failed");
 
   Bytes ct_buf(kTinkCiphertextSegmentBytes);
-  Bytes plain_buf(kTinkPlaintextSegmentBytes);
+  crypto::Secret scratch(kTinkPlaintextSegmentBytes);
+  auto plain_buf = scratch.writable();
 
   std::uint64_t ct_remaining = ct_size - kTinkHeaderBytes;
   std::uint64_t plain_total = 0;
@@ -662,11 +642,39 @@ void tink_decrypt_openssl(const std::filesystem::path& in_ct,
   need(in_file.read_some(&probe, 1) == 0, "trailing unauthenticated bytes after final segment");
 
   out_file.sync_and_close();
-  success = true;
 
   if (out_plain_sha256) *out_plain_sha256 = sha256_final(p_hash.get());
   if (out_ct_sha256) *out_ct_sha256 = sha256_final(c_hash.get());
   if (out_plain_size) *out_plain_size = plain_total;
+}
+
+void tink_decrypt_openssl(const std::filesystem::path& in_ct,
+                          const std::filesystem::path& out_plain, View object_key,
+                          View associated_data, Digest* out_plain_sha256,
+                          Digest* out_ct_sha256, std::uint64_t* out_plain_size) {
+  need(object_key.size() == 32, "object_key must be 32 bytes");
+  std::uint64_t ct_size = 0;
+  auto in_file = open_regular_readonly(in_ct, ct_size);
+  need(ct_size >= kTinkHeaderBytes + kTinkTagBytes, "ciphertext truncated below Tink header+tag");
+
+  auto out_file = open_exclusive_write(out_plain);
+  bool success = false;
+  struct Cleanup {
+    const std::filesystem::path& p;
+    ScopedFile& f;
+    bool& ok;
+    ~Cleanup() {
+      if (!ok) {
+        f.close_quiet();
+        std::error_code ec;
+        std::filesystem::remove(p, ec);
+      }
+    }
+  } cleanup{out_plain, out_file, success};
+
+  decrypt_segments(in_file, out_file, ct_size, object_key, associated_data,
+                   out_plain_sha256, out_ct_sha256, out_plain_size);
+  success = true;
 }
 
 struct HelperDigestReport {
@@ -1058,11 +1066,11 @@ void stripe_encode_shards(const std::filesystem::path& ct_path,
   success = true;
 }
 
-// Reconstructs ciphertext in O(1) bounded memory from 3 verified shards into `out_ct_path`.
-void stripe_reconstruct_ciphertext(const std::filesystem::path& shard_dir,
-                                   const ObjectManifest& manifest,
-                                   std::span<const int, kShardNeed> available_shards,
-                                   const std::filesystem::path& out_ct_path) {
+// Reconstructs ciphertext in O(1) bounded memory from 3 verified shards into the supplied sink.
+void reconstruct_to(auto open_shard,
+                    const ObjectManifest& manifest,
+                    std::span<const int, kShardNeed> available_shards,
+                    auto& ct_out) {
   const auto inv = invert_rs_submatrix(available_shards);
   const std::uint32_t chunk = manifest.stripe_chunk_bytes;
   need(chunk >= kMinStripeChunkBytes && chunk <= kMaxStripeChunkBytes,
@@ -1074,33 +1082,17 @@ void stripe_reconstruct_ciphertext(const std::filesystem::path& shard_dir,
                manifest.stripe_count * static_cast<std::uint64_t>(chunk) * kShardNeed,
        "manifest stripe layout invalid");
 
-  std::array<ScopedFile, kShardNeed> in_files{};
+  std::uint64_t sz = 0;
+  std::array<decltype(open_shard(0, 0, sz)), kShardNeed> in_files{};
   std::array<MdCtxPtr, kShardNeed> in_hashes{};
   for (int k = 0; k < kShardNeed; ++k) {
     const int idx = available_shards[static_cast<std::size_t>(k)];
-    auto p = shard_file_path(shard_dir, idx);
-    std::uint64_t sz = 0;
-    in_files[static_cast<std::size_t>(k)] = open_regular_readonly(p, sz);
+    in_files[static_cast<std::size_t>(k)] = open_shard(k, idx, sz);
     need(sz == expected_shard_size &&
              sz == manifest.shard_sizes[static_cast<std::size_t>(idx)],
          "shard size mismatch");
     in_hashes[static_cast<std::size_t>(k)] = make_sha256();
   }
-
-  auto ct_out = open_exclusive_write(out_ct_path);
-  bool success = false;
-  struct Cleanup {
-    const std::filesystem::path& p;
-    ScopedFile& f;
-    bool& ok;
-    ~Cleanup() {
-      if (!ok) {
-        f.close_quiet();
-        std::error_code ec;
-        std::filesystem::remove(p, ec);
-      }
-    }
-  } cleanup{out_ct_path, ct_out, success};
 
   MdCtxPtr ct_hash = make_sha256();
   std::array<Bytes, kShardNeed> in_bufs = {Bytes(chunk), Bytes(chunk), Bytes(chunk)};
@@ -1153,6 +1145,31 @@ void stripe_reconstruct_ciphertext(const std::filesystem::path& shard_dir,
        "reconstructed ciphertext SHA-256 mismatch");
 
   ct_out.sync_and_close();
+}
+
+void stripe_reconstruct_ciphertext(const std::filesystem::path& shard_dir,
+                                   const ObjectManifest& manifest,
+                                   std::span<const int, kShardNeed> available_shards,
+                                   const std::filesystem::path& out_ct_path) {
+  auto ct_out = open_exclusive_write(out_ct_path);
+  bool success = false;
+  struct Cleanup {
+    const std::filesystem::path& p;
+    ScopedFile& f;
+    bool& ok;
+    ~Cleanup() {
+      if (!ok) {
+        f.close_quiet();
+        std::error_code ec;
+        std::filesystem::remove(p, ec);
+      }
+    }
+  } cleanup{out_ct_path, ct_out, success};
+
+  auto open_shard = [&](int, int index, std::uint64_t& size) {
+    return open_regular_readonly(shard_file_path(shard_dir, index), size);
+  };
+  reconstruct_to(open_shard, manifest, available_shards, ct_out);
   success = true;
 }
 
@@ -1823,6 +1840,60 @@ ObjectManifest open_sealed(const std::filesystem::path& object_dir, View object_
   decrypt_to_staged_and_publish(object_dir / "object.ct", manifest, object_key, dest_path,
                                 options);
   return manifest;
+}
+
+// Complete authentication precedes release. No destination or staging file is opened.
+crypto::Secret reconstruct_in_memory(std::span<const View, kShardNeed> shards,
+                                     const ObjectManifest& manifest, View object_key,
+                                     std::span<const int, kShardNeed> available_shards) {
+  need(object_key.size() == 32, "object_key must be 32 bytes");
+  verify_manifest(manifest, object_key);
+  need(manifest.ciphertext_size >= kTinkHeaderBytes + kTinkTagBytes &&
+       manifest.ciphertext_size <= crypto::record_limit &&
+       manifest.plaintext_size <= crypto::record_limit, "volatile object size");
+  struct Buffer {
+    crypto::Secret data;
+    std::size_t used = 0, offset = 0;
+    void write_all(const Byte* p, std::size_t n) {
+      need(n <= data.view().size() - used, "volatile output overflow");
+      std::copy_n(p, n, data.writable().data() + used);
+      used += n;
+    }
+    std::size_t read_some(Byte* p, std::size_t n) {
+      n = std::min(n, used - offset);
+      std::copy_n(data.view().data() + offset, n, p);
+      offset += n;
+      return n;
+    }
+    void sync_and_close() { need(used == data.view().size(), "volatile output incomplete"); }
+  };
+  const auto stripe = static_cast<std::uint64_t>(manifest.stripe_chunk_bytes) * kShardNeed;
+  need(stripe != 0 && manifest.stripe_count == 1 + (manifest.ciphertext_size - 1) / stripe,
+       "volatile stripe layout");
+  Buffer ciphertext{crypto::Secret(static_cast<std::size_t>(manifest.ciphertext_size))};
+  struct Reader {
+    View unread;
+    std::size_t read_some(Byte* p, std::size_t n) {
+      n = std::min(n, unread.size());
+      std::copy_n(unread.begin(), n, p);
+      unread = unread.subspan(n);
+      return n;
+    }
+  };
+  auto open_shard = [&](int k, int, std::uint64_t& size) {
+    const auto v = shards[static_cast<std::size_t>(k)];
+    size = v.size();
+    return Reader{v};
+  };
+  reconstruct_to(open_shard, manifest, available_shards, ciphertext);
+  Buffer plaintext{crypto::Secret(static_cast<std::size_t>(manifest.plaintext_size))};
+  Digest plain{}, cipher{};
+  std::uint64_t size = 0;
+  decrypt_segments(ciphertext, plaintext, manifest.ciphertext_size, object_key,
+                   object_associated_data(manifest.object_id), &plain, &cipher, &size);
+  need(size == manifest.plaintext_size && crypto::ct_equal(plain, manifest.plaintext_sha256) &&
+       crypto::ct_equal(cipher, manifest.ciphertext_sha256), "volatile object mismatch");
+  return std::move(plaintext.data);
 }
 
 ObjectManifest reconstruct_and_open(const std::filesystem::path& shard_dir,
