@@ -74,7 +74,7 @@ inline F normalized_product(const Points& known,const F& x) {
 inline std::vector<Sample> probe(const Public& pub, const Poly& trace_key,
                                  Index f, Index count, const Oracle& box) {
   check(pub);
-  require(trace_key.size()==pub.members && f && f<pub.threshold && count>f && count<=64);
+  require((trace_key.empty() || trace_key.size()==pub.members) && f && f<pub.threshold && count>f && count<=64);
   Points forbidden=pub.auxiliary;
   for (auto& x : trace_key) forbidden.push_back({x,F()});
   distinct(forbidden);

@@ -6,7 +6,7 @@ Sealed is a self-hosted messaging preview for one-to-one text, audio and video. 
 
 **Linux volatile text preview.** [Build and pair two terminals](docs/VOLATILE_TERMINAL.md) with fresh identities and no application history. The same guide covers in-memory attachment recovery and the opt-in guardian and anchor policy. These library APIs are separate from the desktop client. Hardware isolation and quantum services remain open.
 
-**Off-grid research.** The [six-layer specification](docs/ARCHITECTURE.md) and [transport guide](deploy/preview/PRIVATE_LAN.md) describe committee handoff, guardian tracing and the hardware boundaries. Two isolated native tests exercise the software with disposable identities, synthetic media and test drivers. They do not enable physical or quantum services.
+**Off-grid research.** The [six-layer specification](docs/ARCHITECTURE.md) and [transport guide](deploy/preview/PRIVATE_LAN.md) describe committee handoff, guardian tracing and the hardware boundaries. The [implementation checklist](docs/ARCHITECTURE.md#implementation-checklist) distinguishes the scalar DPSS path, tracing proofs and device requirements. The Linux [Meshtastic veto drill](deploy/preview/PRIVATE_LAN.md#meshtastic-veto-drill) uses disposable identities over USB serial or BlueZ BLE. Hardware testing is pending. Keep real accounts and keys out of these research targets.
 
 ## Try the desktop preview
 

@@ -2,7 +2,7 @@
 
 ## Strict off-grid target
 
-The [architecture](../../docs/ARCHITECTURE.md) specifies six linked layers. The [TransportHAL](../../native/research/off_grid.hpp) currently runs only in research tests. No physical driver ships here. The macOS instructions below start a separate development preview with persistent state and private IP networking.
+The [architecture](../../docs/ARCHITECTURE.md) specifies six linked layers. The [TransportHAL](../../native/research/off_grid.hpp) has a separate Linux Meshtastic packet driver for the disposable veto drill below. Only the test board supplies a complete strict physical lease. The macOS instructions below start a separate development preview with persistent state and private IP networking.
 
 | Plane | Required hardware | Traffic and checks |
 |---|---|---|
@@ -19,7 +19,58 @@ Use no public IP route, internet gateway, third-party relay, cellular service, p
 2. The driver binds a link to one protected session. Each send and receive checks health and the lease. No code falls back to public networking. Only the encrypted data plane is exercised. Physical bootstrap, beam control, quantum state transfer and routing remain provider responsibilities.
 3. Fragment overhead is 36 bytes per frame. A 120-byte test MTU leaves 84 bytes. A single 3,309-byte ML-DSA signature alone spans at least 40 such fragments. The MTU is a fixture input. Real budgets depend on routing overhead and duty cycle. The receiver buffers one record up to 65,535 bytes per circuit for 60 seconds. It handles reordering and exact duplicates. D2b authenticates the completed record. Flooding and loss can still deny service.
 4. Recovery retries use the original encrypted notice. A queue acceptance cannot guarantee arrival. A deployed system must prioritize veto delivery, authenticate acknowledgments, resolve partitions and prevent rotation without the required evidence. The existing local gate starts its seven-day clock after all enqueues. Reaching the strict target requires stronger distributed semantics.
-5. Reproduce the two CTest targets in the [architecture guide](../../docs/ARCHITECTURE.md#reproduce-the-software-checks). They need no radio, laser or internet connection at execution time.
+5. Reproduce the CTest targets in the [architecture guide](../../docs/ARCHITECTURE.md#reproduce-the-software-checks). They need no radio, laser or internet connection at execution time.
+
+## Meshtastic veto drill
+
+This opt-in Linux research executable uses disposable identities, a generated recovery proposal and an immediate signed device veto. It cannot approve a rotation. The initiator must verify the returning signature and observe the terminal vetoed state. The responder only reports that its local radio accepted the fragments. No desktop data is read. The USB and BLE drivers still need tests on actual radios.
+
+### Build and local checks
+
+Use Linux with C++23, CMake 3.25+, OpenSSL 3.5+ and a pseudoterminal for the test. The BLE adapter uses BlueZ and the local libsystemd runtime. Stage dependencies before disconnecting.
+
+```sh
+cmake -S native -B build/grid -DBUILD_TESTING=ON -DSEALED_HTTP2=OFF -DSEALED_HTTP3=OFF
+cmake --build build/grid --target sealed-mesh sealed-mesh-test
+ctest --test-dir build/grid -R '^research-meshtastic$' --output-on-failure
+```
+
+The test uses a Linux pseudoterminal, malformed and valid protobufs, synthetic configuration and queue replies, and two in-memory peers running the D2b handshake and real signed veto. It emits no RF. The separate off-grid contract test carries a signed scalar offer over a confirmed D2b channel and reassembles its reversed fragments.
+
+### Two radios
+
+1. Use two authorized US-region Meshtastic units with compatible modem settings, firmware and a private channel. Manually verify the hardware, allowed operation, identities and local channel indices. The US region chooses a channel in the regional band. It does not force exactly 915.000 MHz. No region, power, channel, duty-cycle or antenna setting is changed by this program.
+2. On each device disable radio Wi-Fi, Ethernet, MQTT, MQTT client proxy and channel uplink/downlink. Enable Ignore MQTT and disable OK to MQTT. Use no frequency offset, override or duty-cycle bypass. The driver requires full configuration access, a matching node ID, active channel and transmit-enabled US LoRa configuration. Redacted or missing required fields can block startup. Device reports cannot attest physical isolation.
+3. Both hosts need non-loopback network interfaces down, no swap, a terminal and sufficient locked-memory allowance. The executable rejects active interfaces, disables process dumps and requests locked memory. Host network namespaces, external radios, telemetry, persistent firmware configuration, logs, memory encryption and display security need separate controls. Do not use sensitive data.
+4. Replace the illustrative node IDs, channel indices and device paths on both machines. Each host lists its own ID first, in hexadecimal without a prefix. The final channel index is local and decimal. Run the configuration check first. It requests the radio's configuration without sending an application packet. A powered radio may still beacon independently.
+
+```sh
+build/grid/sealed-mesh check a1b2c3d4 b1c2d3e4 0 serial /dev/ttyACM0
+build/grid/sealed-mesh check b1c2d3e4 a1b2c3d4 0 serial /dev/ttyUSB0
+```
+
+5. For BLE, pair and connect locally with BlueZ, verify the peer in person and wait for ServicesResolved. Inspect the service and characteristic paths with `busctl --system tree org.bluez`. Replace the serial arguments with `ble TO_PATH FROM_PATH`, supplying full D-Bus object paths under the same device and service. The driver checks pairing, connection, resolution and UUIDs, writes ToRadio and polls FromRadio. Use a negotiated MTU supporting the radio's full responses.
+
+| GATT object | UUID |
+|---|---|
+| Mesh service | `6ba1b218-15a8-461f-9fa8-5dcae273eafd` |
+| ToRadio | `f75c76d2-129e-4dad-a1dd-7866124401e7` |
+| FromRadio | `2c55e69e-4993-11ed-b878-0242ac120002` |
+
+6. Start the answering machine first. Wait for the configuration check to pass, then start the initiator. Compare the entire displayed safety number in person. Enter `MATCH` on both terminals only after it matches. Stop both processes on any mismatch, timeout or radio change. A new run uses fresh keys.
+
+```sh
+# Answering host
+build/grid/sealed-mesh answer-veto-drill b1c2d3e4 a1b2c3d4 0 serial /dev/ttyUSB0
+# Initiating host
+build/grid/sealed-mesh start-veto-drill a1b2c3d4 b1c2d3e4 0 serial /dev/ttyACM0
+```
+
+### Wire and failure boundaries
+
+[Client API](https://meshtastic.org/docs/development/device/client-api/), [pinned schemas](https://github.com/meshtastic/protobufs/tree/c8508268472f083a155b939e6babc9f7c49f8306/meshtastic), [firmware queue handling](https://github.com/meshtastic/firmware/blob/ca22ccb31a82adc0a566f3bddb49dd9388093d86/src/mesh/MeshService.cpp) and [BlueZ GATT](https://bluez.readthedocs.io/en/latest/gatt-api/) are the protocol references. Serial uses raw 115200 baud, magic 94 C3 and a two-byte big-endian size up to 512. BLE carries unframed protobufs. The driver checks a fresh configuration cookie and uses unicast PRIVATE_APP 256 with a 192-byte application MTU. Each frame carries 156 data bytes after the grouping header. A single 3,309-byte signature needs at least 22 fragments. Five seconds between submissions is a pacing floor, never evidence of legal compliance or delivery. Expect a slow handshake. A lost fragment can fail the exercise. The process exits after one hour and assembly expires after twenty minutes.
+
+[Control](../../native/research/mesh.hpp) accepts signed handoff offers only through its roster-bound offer helpers. D2b authenticates complete records before dispatch. Treat all outer radio metadata as untrusted and visible. The separate seven-day delay is tested with controlled clocks. This drill vetoes immediately and cannot test seven days of connectivity. A two-host link exercises only one committee edge. Fault tolerance for one Byzantine member requires at least four enrolled members. Multi-peer agreement, private share repair, acknowledgments and field testing under loss remain open. No media, internet routing, MeshCore compatibility, QKD, Rydberg reception or protected display is enabled by this driver.
 
 ## Existing private LAN preview
 

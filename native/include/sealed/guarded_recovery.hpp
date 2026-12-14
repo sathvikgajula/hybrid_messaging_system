@@ -15,11 +15,23 @@ namespace sealed::recovery {
 // One pending transition in a trusted, single-writer coordinator. Destruction
 // abandons the attempt. A new coordinator always generates a fresh challenge.
 // No legacy wire format or peer policy is silently upgraded.
+// All clauses must pass. Unit-weight OR clauses encode monotone CNF.
+// Indices are zero-based, sorted by the map and bound into the challenge.
+struct GuardianClause {
+  std::uint32_t minimum;
+  std::map<std::size_t,std::uint16_t> weights;
+  bool satisfied(const std::set<std::size_t>& voters) const {
+    std::uint64_t count=0;
+    for (auto [i,weight]:weights) if (voters.contains(i)) count+=weight;
+    return count>=minimum;
+  }
+};
 struct GuardianPolicy {
   std::vector<Bytes> guardians;        // verified ML-DSA-65 public keys, in enrollment order
   std::size_t threshold = 0;
   Bytes anchor;                        // separate signing key, custody checked out of band
   std::vector<Bytes> alert_devices;    // trusted roster of owner device verification keys
+  std::vector<GuardianClause> clauses{};
 };
 
 enum class Decision { approve, anchor, veto, device_veto };
@@ -60,6 +72,25 @@ inline Bytes recovery_challenge(const GuardianPolicy& policy, const RootRecovery
   for (const auto& guardian : policy.guardians) key(guardian);
   codec::append_u64(out, policy.alert_devices.size());
   for (const auto& device : policy.alert_devices) key(device);
+  if (!policy.clauses.empty()) {
+    if (policy.clauses.size()>64) throw Error("too many guardian clauses");
+    // Fixed-sized digest avoids enlarging radio alerts for complex policies.
+    Bytes rules{'G','C','N','1'};
+    codec::append_u64(rules,policy.clauses.size());
+    for (const auto& clause:policy.clauses) {
+      codec::append_u64(rules,clause.minimum);
+      codec::append_u64(rules,clause.weights.size());
+      std::uint64_t total=0;
+      for (auto [i,weight]:clause.weights) {
+        if (!weight || i>=policy.guardians.size()) throw Error("invalid guardian weight");
+        total+=weight;
+        codec::append_u64(rules,i);
+        codec::append_u64(rules,weight);
+      }
+      if (!clause.minimum || clause.minimum>total) throw Error("unsatisfiable guardian clause");
+    }
+    add(crypto::sha384(rules));
+  }
   // Do not distribute a transferable SLRR1 authorization in an alert.
   add(tr.account_id);
   codec::append_u64(out, tr.recovery_epoch);
@@ -147,6 +178,8 @@ class GuardedRecovery {
     if (state_ != State::pending || !anchor_ || votes_.size() < policy_.threshold ||
         now < earliest_ || Clock::now() - start_ < std::chrono::seconds(delay))
       throw Error("recovery authorization incomplete");
+    for (const auto& clause:policy_.clauses)
+      if (!clause.satisfied(votes_)) throw Error("guardian access rule incomplete");
     pin_.apply_recovery(tr_, now);
     state_ = State::applied;
   }

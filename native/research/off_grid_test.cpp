@@ -1,4 +1,5 @@
-#include "off_grid.hpp"
+#include "epoch_security.hpp"
+#include "mesh.hpp"
 #include <deque>
 #include <iostream>
 using namespace sealed::research;
@@ -18,6 +19,7 @@ struct Board final : HardwareHAL, Verifier, TransportHAL {
   Assurance verify(const Binding& b,View quote) override {
     require(sealed::crypto::ct_equal(quote,b.nonce));
     Assurance a{b,true,true,true,true,true,true,true,panel,true,true,true,true,true};
+    a.graphics={true,true,true,PeerFabric::absent,DisplayLink::hdcp23_displayport,panel,true,true};
     if (!bound) a.bound.nonce={};
     return a;
   }
@@ -146,6 +148,63 @@ void exercise() {
     p.accept(p.sign(side,1,side==Side::source?alice:bob));
     p.accept(p.sign(side,2,g1)); p.accept(p.sign(side,3,g2));
   }
+  NvidiaPath gpu{true,true,true,PeerFabric::nvlink_authenticated_encrypted,
+                 DisplayLink::hdcp23_displayport,true,true,true};
+  require(gpu.complete());
+  gpu.protected_scanout=false;
+  require(!gpu.complete());
+  gpu.protected_scanout=true; gpu.fabric=PeerFabric::unknown;
+  require(!gpu.complete());
+  struct ToyCircuit final:PublicCircuit {
+    Index preimage_bytes() const override { return 2; }
+    Digest evaluate(View x) const override { return crypto::sha256(x); }
+  } crs;
+  Bytes sig{128,7};
+  require(verify_bit(crs,crs.evaluate(sig),1,sig) && !verify_bit(crs,crs.evaluate(sig),0,sig));
+  AffineRelation rel{{1},{{1,1,0}},{{0,1,1}},{1,0,1},{1}};
+  require(rel.verify({1},Bytes{0},Bytes{0,0,0}));
+  require(!rel.verify({1},Bytes{1},Bytes{0,0,0}) && !rel.verify({2},Bytes{0},Bytes{0,0,0}));
+  rel.B=rel.A;
+  require(!rel.verify({1},Bytes{0},Bytes{1,0,1}));
+  struct TestState final:QuantumState {
+    Bytes measure(const Digest&) override { throw std::runtime_error("measurement failed"); }
+  } state;
+  struct TestRatchet final:RatchetHardware {
+    std::uint64_t counter=1;
+    bool attest_tip(const Transition&,std::uint64_t c,View) override { return c==counter; }
+    RatchetResult advance(const Transition& t,std::uint64_t c,View) override {
+      require(c==counter);
+      return {authorization(t),++counter,{5}};
+    }
+  } chip;
+  HardwareRatchet once(p,sig),race(p,sig);
+  rejects([&]{ state.sign_once(once.binding()); });
+  rejects([&]{ state.sign_once(once.binding()); });
+  require(once.advance(chip,sig,sig)==Handle{5});
+  rejects([&]{ once.advance(chip,sig,sig); });
+  rejects([&]{ race.advance(chip,sig,sig); });
+  struct Queue final:TransportHAL::MeshPort {
+    std::deque<Bytes> pending;
+    void send_fragment(View v) override { pending.emplace_back(v.begin(),v.end()); }
+    std::optional<Bytes> read_fragment() override {
+      require(!pending.empty());
+      auto v=std::move(pending.back()); pending.pop_back(); return v;
+    }
+  } radio;
+  mesh915::Control left(radio,tx),right(radio,rx);
+  auto round=research::fast::Round::handoff(p);
+  research::fast::Share old{epoch.id(),1,F(37)};
+  research::fast::Dealer donor(round,1,alice,&old);
+  research::fast::Recipient recipient(round,1);
+  rejects([&]{ left.offer(round,donor.send(2)); });
+  left.offer(round,donor.send(1));
+  bool got=false;
+  while (!radio.pending.empty()) right.poll([&](Flow flow,View msg) {
+    require(flow==Flow::handoff && !got);
+    right.receive_offer(round,recipient,msg);
+    got=true;
+  });
+  require(got);
   Handoff h(p,1);
   auto packet=reduce(p,{epoch.id(),1,Poly{F(1),F(2),F(3)}},1,alice);
   require(send_packet(out,p,packet) && board.frames.size()>32);
