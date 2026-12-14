@@ -1,3 +1,4 @@
+#include "sealed/call_signal.hpp"
 #include "sealed/client.hpp"
 #include "sealed/recovery.hpp"
 
@@ -1642,8 +1643,7 @@ DirectSendResult Core::d2b_send_message(const DeviceId& peer_device_id, View pla
     mrec.msg_index = idx;
     mrec.status = 0;  // queued
     mrec.timestamp_s = now_s;
-    mrec.body = crypto::Secret(plaintext.size());
-    std::copy(plaintext.begin(), plaintext.end(), mrec.body.writable().begin());
+    mrec.body = preview_call::history_body(plaintext);
     mrec.wire_blob = wire;
 
     impl_->vault->store_d2b_session_atomic(srec, &mrec);
@@ -1680,8 +1680,7 @@ DirectSendResult Core::d2b_send_message(const DeviceId& peer_device_id, View pla
   mrec.msg_index = 0;
   mrec.status = 0;  // queued
   mrec.timestamp_s = now_s;
-  mrec.body = crypto::Secret(plaintext.size());
-  std::copy(plaintext.begin(), plaintext.end(), mrec.body.writable().begin());
+  mrec.body = preview_call::history_body(plaintext);
   mrec.wire_blob = init_res.init_wire;
 
   impl_->vault->store_d2b_session_atomic(srec, &mrec);
@@ -1756,9 +1755,7 @@ DirectReceiveResult Core::d2b_receive_wire(View wire, std::int64_t now_s_overrid
     mrec.msg_index = 0;
     mrec.status = 2;  // received
     mrec.timestamp_s = now_s;
-    mrec.body = crypto::Secret(acc.dm0_plaintext.view().size());
-    std::copy(acc.dm0_plaintext.view().begin(), acc.dm0_plaintext.view().end(),
-              mrec.body.writable().begin());
+    mrec.body = preview_call::history_body(acc.dm0_plaintext.view());
 
     impl_->vault->store_d2b_session_atomic(srec, &mrec, updated_ks.view());
     return DirectReceiveResult{
@@ -1811,9 +1808,7 @@ DirectReceiveResult Core::d2b_receive_wire(View wire, std::int64_t now_s_overrid
     mrec.msg_index = dec.msg_index;
     mrec.status = 2;  // received
     mrec.timestamp_s = now_s;
-    mrec.body = crypto::Secret(dec.plaintext.view().size());
-    std::copy(dec.plaintext.view().begin(), dec.plaintext.view().end(),
-              mrec.body.writable().begin());
+    mrec.body = preview_call::history_body(dec.plaintext.view());
 
     impl_->vault->store_d2b_session_atomic(updated, &mrec);
     return DirectReceiveResult{

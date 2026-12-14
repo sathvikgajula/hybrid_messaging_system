@@ -206,31 +206,57 @@ CallParticipant::~CallParticipant() { end_call(); }
 
 void CallParticipant::install_local_epoch(std::uint32_t epoch, View pq_epoch_secret) {
   if (ended_) throw media::MediaError("call already ended");
-  if (epoch < local_epoch_) throw media::MediaError("monotonic call epoch regression refused");
+  if (sending_ && epoch <= local_epoch_) throw media::MediaError("monotonic call epoch regression refused");
+  media::Context next;
   auto audio_key = derive_sframe_base_key(
       pq_epoch_secret, {call_id_, session_id_, local_device_, epoch, TrackKind::audio});
   auto video_key = derive_sframe_base_key(
       pq_epoch_secret, {call_id_, session_id_, local_device_, epoch, TrackKind::video});
-  sframe_.add_send_key(compute_sframe_key_id(local_slot_, epoch, TrackKind::audio),
+  next.add_send_key(compute_sframe_key_id(local_slot_, epoch, TrackKind::audio),
                        audio_key.view());
-  sframe_.add_send_key(compute_sframe_key_id(local_slot_, epoch, TrackKind::video),
+  next.add_send_key(compute_sframe_key_id(local_slot_, epoch, TrackKind::video),
                        video_key.view());
+  sframe_ = std::move(next);
+  sending_ = true;
   local_epoch_ = epoch;
 }
 
 void CallParticipant::install_peer_epoch(std::uint16_t peer_slot, const DeviceId& peer_device,
                                          std::uint32_t epoch, View pq_epoch_secret) {
   if (ended_) throw media::MediaError("call already ended");
+  const auto existing = receivers_.find(peer_slot);
+  for (const auto& [slot, receiver] : receivers_) {
+    if (slot != peer_slot && receiver.device == peer_device)
+      throw media::MediaError("peer already assigned to another slot");
+  }
+  if (peer_slot == local_slot_ || peer_device == local_device_ ||
+      (existing != receivers_.end() && (existing->second.retired ||
+                                        existing->second.device != peer_device ||
+                                        epoch <= existing->second.epoch))) {
+    throw media::MediaError("invalid peer or stale epoch");
+  }
+  media::Context next;
+  next.set_replay_window(256);
   auto audio_key = derive_sframe_base_key(
       pq_epoch_secret, {call_id_, session_id_, peer_device, epoch, TrackKind::audio});
   auto video_key = derive_sframe_base_key(
       pq_epoch_secret, {call_id_, session_id_, peer_device, epoch, TrackKind::video});
-  sframe_.add_recv_key(compute_sframe_key_id(peer_slot, epoch, TrackKind::audio), audio_key.view());
-  sframe_.add_recv_key(compute_sframe_key_id(peer_slot, epoch, TrackKind::video), video_key.view());
+  next.add_recv_key(compute_sframe_key_id(peer_slot, epoch, TrackKind::audio), audio_key.view());
+  next.add_recv_key(compute_sframe_key_id(peer_slot, epoch, TrackKind::video), video_key.view());
+  // Publish both tracks together. Retire the old keys and replay state immediately.
+  receivers_.insert_or_assign(peer_slot, Receiver{peer_device, epoch, std::move(next)});
+}
+
+void CallParticipant::retire_peer(std::uint16_t peer_slot) {
+  auto peer = receivers_.find(peer_slot);
+  if (peer == receivers_.end()) throw media::MediaError("unknown peer");
+  peer->second.keys = media::Context{};
+  peer->second.retired = true;
 }
 
 void CallParticipant::end_call() noexcept {
   ended_ = true;
+  receivers_.clear();
   // Resetting sframe_ drops and cleanses all Derived key/salt buffers and Secret base keys.
   sframe_ = media::Context(media::cipher_suite_aes_256_gcm_sha512);
 }
@@ -301,7 +327,15 @@ std::optional<CallParticipant::DecryptedMedia> CallParticipant::decrypt_packet(V
   }
   View hdr = wire.subspan(0, kMediaHeaderBytes);
   View ct = wire.subspan(kMediaHeaderBytes);
-  auto pt = sframe_.decrypt(hdr, ct);
+  const auto peer = receivers_.find(h.sender_slot);
+  if (peer == receivers_.end() || peer->second.retired || peer->second.epoch != h.epoch) return std::nullopt;
+  try {
+    if (media::parse_ciphertext(ct).kid != compute_sframe_key_id(h.sender_slot, h.epoch, h.track))
+      return std::nullopt;
+  } catch (const media::MediaError&) {
+    return std::nullopt;
+  }
+  auto pt = peer->second.keys.decrypt(hdr, ct);
   if (!pt.has_value()) return std::nullopt;
   return DecryptedMedia{h, std::move(*pt)};
 }
