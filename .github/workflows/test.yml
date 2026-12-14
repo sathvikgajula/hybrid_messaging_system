@@ -168,7 +168,7 @@ jobs:
       run: |
         if [[ "$RUNNER_OS" == Linux ]]; then
           sudo apt-get update
-          sudo apt-get install -y libnghttp2-dev libnghttp3-dev libopus-dev pkg-config
+          sudo apt-get install -y libnghttp2-dev libnghttp3-dev libopus-dev pkg-config libsodium-dev libtss2-dev libtss2-tcti-libtpms0t64 libtpms0
         elif [[ "$RUNNER_OS" == macOS ]]; then
           brew list nghttp2 >/dev/null 2>&1 || brew install nghttp2
           brew list libnghttp3 >/dev/null 2>&1 || brew install libnghttp3
@@ -205,7 +205,7 @@ jobs:
         if [[ "$RUNNER_OS" == Linux ]]; then
           rustup toolchain install 1.96.1 --profile minimal
           export RUSTUP_TOOLCHAIN=1.96.1
-          vault+=("-DSEALED_RESEARCH_MLS=ON")
+          vault+=("-DSEALED_RESEARCH_MLS=ON" "-DSEALED_ALPHA_LINUX=ON")
           build/tink-bin/sealed-tink-stream-helper probe
           export SEALED_TINK_HELPER_BIN="$PWD/build/tink-bin/sealed-tink-stream-helper"
         fi
