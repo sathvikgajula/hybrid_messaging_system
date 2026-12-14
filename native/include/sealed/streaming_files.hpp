@@ -227,6 +227,12 @@ private:
   std::unique_ptr<Impl> impl_;
 };
 
+// Authenticated read from three encrypted buffers in available_shards order. No file I/O.
+// Both plaintext and ciphertext must fit crypto::record_limit. Caller controls page locking.
+crypto::Secret reconstruct_in_memory(std::span<const View, kShardNeed> shards,
+                                     const ObjectManifest& manifest, View object_key,
+                                     std::span<const int, kShardNeed> available_shards);
+
 // Opens object_dir/object.ct directly (verifying manifest + ciphertext SHA-256 + Tink auth)
 // into a private staging path, then atomically publishes to dest_path according to PublishPolicy.
 // Existing dest_path is NEVER modified or truncated on error (and refused under NoClobber).
