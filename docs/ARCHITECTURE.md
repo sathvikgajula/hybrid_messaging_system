@@ -4,22 +4,24 @@
 
 The target is an off-grid terminal that reconstructs data only while needed and protects capture, computation and rendering through the display panel. The normal macOS preview still uses a vault. The [Linux text terminal](VOLATILE_TERMINAL.md) locks process memory and disables dumps. Neither client qualifies as this profile. No switch enables the research code in either client.
 
+## Implementation checklist
+
 | Layer | Executable scope | Release blocker |
 |---|---|---|
-| A · Dynamic committees | Signed plans, bivariate handoff and one receiver state machine per successor | Byzantine agreement, verifiable dealing, recovery and rollback protection |
-| B · Social accountability | Enrollment, bottom-up interpolation, bounded reconstruction-box tracing and signed conflict evidence | Private setup, non-imputability and any claim about an unobserved threshold coalition |
-| C · Erasure-free refresh | Single-attempt transition and provider contract | Quantum one-shot authorization, extractable witness encryption and external atomic state |
-| D · Terminal | Attestation policy, health checks and protected surface handles | Verified boot, attested memory, sensors, GPU, panel and hardware countermeasures |
-| E · Transport | Link selection, bounded fragmentation, D2b control records and SFrame data over an in-memory driver | RF, optical and quantum hardware, peer discovery, link bootstrap, calibration and permission to operate |
+| A · Dynamic committees | Signed plans, bivariate handoff, scalar offers, Merkle paths and public commitment recovery | Byzantine agreement, verifiable dealing, recovery and rollback protection |
+| B · Social accountability | NITBUSS openings, synthetic NISKR recovery, weighted rules and small-set projection tracing | Private setup, non-imputability and any claim about an unobserved threshold coalition |
+| C · Erasure-free refresh | One-bit and affine verification relations, one-use state and separate hardware ratchet contract | Quantum one-shot authorization, extractable witness encryption and external atomic state |
+| D · Terminal | NVIDIA transport, VRAM, protected scanout and HDCP evidence policy | Verified boot, attested memory, sensors, GPU, panel and hardware countermeasures |
+| E · Transport | Linux Meshtastic serial and BLE adapters, disposable D2b veto drill, simulated media path | Radio interoperability, reliable delivery, optical and quantum hardware, calibration and site approval |
 | F · Blind delegation | Client sequencing, job binding, trap gate and cleanup | An audited quantum client, remote executor and soundness model |
 
 ## Trust and data lifetime
 
 The strict profile requires a measured read-only boot image, volatile working storage, no swap, hibernation, crash capture, shell history, persistent logs or recovery files, and locked, hardware-encrypted memory. Generate the boot memory key within the memory controller, bind it to fresh entropy and the PUF, then discard it on shutdown, loss of trust or tamper. Protect DMA, GPU buffers, camera, microphone, input, audio and the display path. Require measured evidence **before** processing user material. Clear temporary copies on exit. Power loss, remanence and physical tamper response need board-level validation.
 
-Existing [D2b](v3/D2B_PROTOCOL_SPEC.md), SFrame, [in-memory attachment reconstruction](../native/include/sealed/streaming_files.hpp) and [guarded recovery](../native/include/sealed/guarded_recovery.hpp) retain their existing formats. Erasure-coded shards contain ciphertext. The target requires committee shares to control key access. A production design must perform threshold use inside protected components without exporting a master secret. The synthetic arithmetic fixtures can hold secrets in one process and must never receive user data. Their OpenSSL BIGNUM operations are variable-time.
+Existing [D2b](v3/D2B_PROTOCOL_SPEC.md), SFrame, [in-memory attachment reconstruction](../native/include/sealed/streaming_files.hpp) and [guarded recovery](../native/include/sealed/guarded_recovery.hpp) retain their existing default formats. Weighted recovery adds a signed clause digest to the opt-in challenge. Erasure-coded shards contain ciphertext. The target requires committee shares to control key access. A production design must perform threshold use inside protected components without exporting a master secret. The synthetic arithmetic fixtures can hold secrets in one process and must never receive user data. Their OpenSSL BIGNUM operations are variable-time.
 
-The [research code](../native/research/) builds only as test executables. No public IP, DNS, cloud, cellular or ISP transport is available in those interfaces. Blocking egress on a real host requires independent hardware and OS policy. The current test establishes D2b peers before testing hardware admission and cannot certify a stateless machine.
+The [research code](../native/research/) is isolated under BUILD_TESTING, including an explicit Linux radio executable. No public IP, DNS, cloud, cellular or ISP transport is available in those interfaces. Blocking egress on a real host requires independent hardware and OS policy. The current test establishes D2b peers before testing hardware admission and cannot certify a stateless machine.
 
 ## A · Asynchronous committee transitions
 
@@ -32,6 +34,25 @@ The [research code](../native/research/) builds only as test executables. No pub
 5. Check the diagonal and all available extra evaluations. Accept out-of-order or duplicate records, report missing senders for retry, reject a stale plan or wrong recipient and stop on inconsistent evaluations. Two valid signatures on different commitments for the same slot constitute checkable equivocation evidence. No timeout proves misconduct.
 
 The optimistic path needs eventual delivery, enough honest and consistent points, and every selected dealer. An unavailable selected dealer stalls it. Never switch dealer sets locally. [Optimistic asynchronous DPSS](https://opencryptology.org/2025/880/text) adds provable sharing, agreement and on-demand recovery. The current core lacks those protocols, verifiable zero constraints, a persistent common epoch tip and proof of convergence under Byzantine scheduling. Dual quorums alone cannot supply them. Old packets fail epoch checks. A copied threshold of old values can still reconstruct the old secret, and an attacker can operate outside the API. There is no unconditional liveness or physical invalidation guarantee.
+
+### Scalar handoff and public commitment repair
+
+[Hu et al.](https://opencryptology.org/2025/880/text) distinguish two communication budgets. The setup-assisted scheme achieves optimistic $O(\lambda n^2)$ bits. Their transparent variant uses Merkle vector commitments, Bulletproofs polynomial commitments and logarithmic multisignatures, costing $O(\lambda n^2\log n)$ optimistic bits and $O(\lambda n^3)$ worst-case bits. The latter is a bound for their complete protocol. Its discrete-log components do not establish a post-quantum result.
+
+- [x] [Independent contributions and scalar handoff](../native/research/optimistic.hpp). At genesis sum contributions from an agreed $n-t$ dealers. Each dealer chooses an independent random degree-at-most-$t$ polynomial. No central dealer samples the aggregate secret. On transfer, each old dealer $i$ sets $f_i(0)=s_i$ and sends a single $f_i(j)$ to successor $j$. For a common set $I$ of $t+1$ old dealers, compute $s'_j=\sum_{i\in I} f_i(j)\prod_{k\in I, k\ne i} k/(k-i)$. Only test code reconstructs the secret to compare epochs.
+- [x] Sign a Merkle root over the ordered public evaluations, round, sender and destinations. Verify each opening locally. Echo the hash of the selected roots, require $n'-t'$ distinct successor votes and permit one vote per live receiver. Source indices in this choice are distinct from the successor refresh indices in the existing bivariate plan. A signed retry returns only the original slot to its designated peer. The shared threshold parameter is fixed in this implementation.
+- [x] [GetNewCom algebra](../native/research/new_commitments.hpp). Interpolate signed successor commitments in the exponent. A bad constant, inconsistent point or error switches to auxiliary openings. Validate Merkle paths, interpolate each selected dealer's column against the pinned parent commitment and combine in the exponent. Require a matching local share. A caller must pin the old vector, roots and common result. The [small test group](../native/research/commitment.hpp) uses $q=336(2^{521}-1)+1$ with generator $2^{336}$. It is unsuitable for real secrets.
+- [ ] Implement and review the complete wpACSS proofs of degree and old-share linkage, distributed PRF and masked batched recovery, externally valid MVBA with fallback coin, durable vote locks and authenticated certification of the next vector. Agreement on a root does not prove a correct dealing. Missing private shares can still stall progress. The public fault path cannot repair those shares. Only use synthetic data.
+
+Measured encoded offers in one replacement, excluding votes, NEWCOM, AUX, repair, D2b and radio framing. Each offer has 104 bytes of fields including one 66-byte scalar, 3,309 signature bytes and 32 bytes per tree level.
+
+| Old and new size | Offers | Total offer bytes |
+|---|---|---|
+| 4 | 16 | 55,632 |
+| 7 | 49 | 171,941 |
+| 10 | 100 | 354,100 |
+
+There are $nn'$ offers. Proof bytes grow logarithmically. A full multicast of individual AUX paths could add another logarithmic factor to cubic traffic. No end-to-end asymptotic or benchmark claim follows from these counts.
 
 ## B · Guardians, recovery and tracing
 
@@ -46,7 +67,16 @@ z(x)=\frac{\delta}{\Delta}\prod_{a\in K}\frac{a}{a-x}
 =\prod_{i\in I}\frac{x_i-x}{x_i}.
 $$
 
-The implementation enumerates registered subsets for at most 12 guardians and up to 64 observations. Accept a single consistent set only when $M>f+2e$ for an error budget $e$. Two different degree-$f$ candidates agree at at most $f$ distinct coordinates. Reject repeated probes, singular responses, excessive error or no unique candidate. This bounded search differs from the paper's general list decoder. The harness assumes known $f$ and a stable oracle. It has no publicly verifiable proof of non-imputability.
+The original bottom-up fixture enumerates registered subsets for at most 12 guardians and up to 64 observations. Accept a single consistent set only when $M>f+2e$ for an error budget $e$. Two different degree-$f$ candidates agree at at most $f$ distinct coordinates. Reject repeated probes, singular responses, excessive error or no unique candidate. This bounded search differs from the paper's general list decoder. The harness assumes known $f$ and a stable oracle. It has no publicly verifiable proof of non-imputability.
+
+### Non-imputability and general policies
+
+- [x] [NITBUSS](../native/research/nitbuss.hpp) follows [Hajra et al.](https://opencryptology.org/2025/2089/versions/20260428T172000Z.pdf). Pin the enrolled roster independently of the accuser. Each guardian signs its one-way image, index and public helper transcript. The tracer holds SHA-384 images of roster-bound coordinates. It interpolates the unknown normalized polynomial with Berlekamp–Welch unique decoding, factors it with Cantor–Zassenhaus, and verifies an ordered list of distinct index/preimage pairs. This fixture supports $1\le f<k$, at most ten roots and eight erroneous paired samples. It rejects singular probes. Full list decoding and adversarial oracle models remain open.
+- [x] NISKR-style backup and recovery round-trip a disposable ML-DSA seed and check the restored public key. No production device seed may enter this code. Use a fresh roster ceremony for every backup. Openings reveal the coordinate and are reusable.
+- [ ] Prevent the owner and verifier from learning or retaining raw coordinates during setup and recovery. The test explicitly demonstrates that a retained coordinate passes verification. The proof establishes knowledge of a registered preimage. It cannot establish who used it or when. A private distributed ceremony, authenticated policy and controlled key use remain essential.
+- [x] GuardedRecovery signs a digest of an ordered conjunction of positive weighted clauses. Members are zero-based in the recovery policy. A clause with minimum 2 over two unit-weight family keys and one with minimum 1 over neighbor keys requires both groups. The independent anchor, overall threshold, time checks and unilateral veto still apply. These rules govern approval. They do not change the NITBUSS polynomial.
+- [x] [Projection fixture](../native/research/projection.hpp) follows [Farràs and Guiot, Section 5.2, Figures 9–11](https://opencryptology.org/2025/1120/versions/20260428T172000Z.pdf#page=40). The paper is ePrint 2025/1120. [2025/1980](https://opencryptology.org/2025/1980) is a separate tracing paper. Monotone DNF defines the minimal sets. For each unauthorized set, find the smallest extension, add dummy parties and encode a randomly selected contributor's split identifier in additive shares. Project by level, supply padded pseudoshare queries and use bit majorities to obtain an index and private-verifier proof. This bounded adaptation uses two 64-bit words, a single randomly positioned secret arm, random padding and rejection of ambiguous markers. Tests enumerate all 31 nonempty sets for two of three family members plus a neighbor and a token.
+- [ ] Scale beyond six parties, prove security for the precise encoding, support full-share boxes and compose tracing with non-imputable private enrollment. The projection fixture assumes a known coalition size and aims to identify one member. Its dealer knows the identifiers. It must not be used as evidence against a person.
 
 **Exact-subset requirement.** Two different authorized subsets produce the same secret. Its bytes cannot distinguish them. A full threshold coalition can return the same answer without consuming any probe. The tracer can identify the fixed roots of a cooperating reconstruction program within the stated model. Signed conflicts prove contradictory key use. Neither result identifies every person who copied a share. PUFs, beam shaping and display protection cannot supply missing observations. A marked output would require a separate design that forces every decryption through an accountable device and resists mark removal. No such enforcement is claimed.
 
@@ -58,6 +88,13 @@ Guarded recovery separately requires verified guardian approvals, a distinct anc
 
 [Proactive Secret Sharing without Erasures](https://opencryptology.org/2026/1072) relies on one-shot signatures and post-quantum extractable witness encryption. No provider exists in this tree. Classical signatures, later hardware key destruction or a time delay cannot make an already copied plaintext share unreadable. A protected bus cannot undo an earlier disclosure. If the quantum prerequisites are unavailable the strict profile stops.
 
+### Classical predicates and the hardware alternative
+
+- [x] [Epoch security code](../native/research/epoch_security.hpp) checks a message bit against a preimage prefix and a supplied public circuit against the pinned image. [Shmueli and Zhandry, Theorems 3–4](https://arxiv.org/pdf/2507.12456) use permutable PRPs in a construction requiring subexponential iO and one-way functions plus LWE with a subexponential noise ratio. The separation yields classically binding, **non-collapse-binding** commitments. Replacing it with an ordinary collapse-binding commitment would change the construction.
+- [x] Implement [equation 3.66](https://arxiv.org/pdf/2606.23612) over binary vectors. Check $\sigma+b_n+B(m+b_\ell)\in\mathrm{Im}(A)$ by elimination with shape, bit and independence checks. Matrices are private circuit internals. Publishing them would allow signatures to be fabricated. The fixture has no obfuscator. A noncopyable signing interface consumes one attempt even on failure.
+- [x] Separate classical hardware policy. Bind a fresh challenge, both epochs and object digest. Require attested expected state, atomic compare-and-advance, a successor counter and a bound nonexportable handle. A test double rejects a racing stale request. No automatic downgrade from EpochRelease.
+- [ ] Supply actual quantum state preparation, secure public circuits, extractable witness encryption and an attested rollback-resistant TEE with crash-safe key retirement. A signature verifies an authorization. It cannot certify destruction of a physical state or every earlier copy.
+
 ## D · Protected capture, memory and rendering
 
 HardwareHAL requests fresh evidence bound to the D2b session, peer and nonce. A separately trusted verifier must validate measurement roots, revocation, freshness, device capabilities and the complete path. ProtectedSession rejects missing evidence or capabilities, checks health at use and destroys the session on failure. Only an opaque surface handle crosses the presentation boundary.
@@ -66,11 +103,13 @@ HardwareHAL requests fresh evidence bound to the D2b session, peer and nonce. A 
 - Require hardware-encrypted RAM and confidential GPU surfaces, protected input, trusted composition and scanout, and an authenticated encrypted final link using HDCP 2.3 or a reviewed DisplayPort protection profile. Authenticate the panel controller. [GPU isolation](https://docs.nvidia.com/confidential-computing/virtual-machines/v1.0.0/threat-model) and display-link encryption cover different boundaries. Host-readable copies would break the chain before the panel.
 - Require reviewed constant-time PQ implementations, randomized jitter, active 3D shielding and leakage evaluation on the actual target. [Physical leakage](https://pubmed.ncbi.nlm.nih.gov/42981314/) depends on the device. Noise and shielding cannot guarantee immunity.
 
+The NVIDIA evidence profile requires production CC, separately protected host traffic, independently verified VRAM encryption and either an absent peer fabric or authenticated encrypted NVLink. Follow the [NVIDIA threat model](https://docs.nvidia.com/confidential-computing/bare-metal/dev/threat-model) and [PPCIE verifier](https://docs.nvidia.com/attestation/attestation-client-tools-ppcie-sdk-cpp/latest/ppcie_introduction.html). A GPU quote cannot substitute for protected composition, blocked capture or continuous output protection. Verify [HDCP 2.3 on DisplayPort](https://www.digital-cp.com/sites/default/files/specifications/HDCP%20on%20DisplayPort%20Specification%20Rev2_3.pdf) or HDCP 2.3 on HDMI and the authenticated sink separately. Abort if any path is unknown or revoked.
+
 **Photon-to-eye gap.** In the target model the last trusted component is the panel controller. After emission a camera or observer can record the displayed light. Audio has a corresponding speaker-to-ear boundary. Current commodity endpoints also have earlier capture points. This specification does not move the actual security boundary by declaration.
 
 ## E · Off-grid physical links
 
-See the [private LAN and off-grid guide](../deploy/preview/PRIVATE_LAN.md) for the routing table. A PhysicalLease binds a specific peer and session to an approved link, authenticated UV-C key handle, finite-key acceptance, and RF or optical requirements. A stale lease closes the protected session. No secret hopping key is exported. Driver assertions are test inputs until corroborated by hardware evidence. No network fallback, public discovery, real radio transmission or light source is implemented.
+See the [private LAN and off-grid guide](../deploy/preview/PRIVATE_LAN.md) for the routing table. A PhysicalLease binds a specific peer and session to an approved link, authenticated UV-C key handle, finite-key acceptance, and RF or optical requirements. A stale lease closes the protected session. No secret hopping key is exported. Driver assertions are test inputs until corroborated by hardware evidence. The separate Linux Meshtastic drill uses TransportHAL::MeshPort. It cannot mint a PhysicalLease. Strict optical and quantum hardware are still absent.
 
 - [Self-curving THz links](https://www.nature.com/articles/s44172-024-00206-3), [Bessel beams](https://pmc.ncbi.nlm.nih.gov/articles/PMC13139571/) and [LWIR meta-optics](https://doi.org/10.1038/s41467-024-45904-w) motivate the optical requirements. Finite apertures, blockage and atmospheric loss constrain coverage. Water absorption cannot enforce a geographic access policy.
 - [OAM signaling](https://dspace.mit.edu/entities/publication/9935c214-aec8-494d-84c0-4860b18d2995) is a physical diversity mechanism. Preserve end-to-end authentication and confidentiality against observers on and off axis.
@@ -89,11 +128,11 @@ Use a development machine with CMake 3.25+, OpenSSL 3.5+ and C++23. No physical 
 
 ```sh
 cmake -S native -B build/grid -DBUILD_TESTING=ON -DSEALED_RESEARCH_MEDIA=ON -DSEALED_HTTP2=OFF -DSEALED_HTTP3=OFF
-cmake --build build/grid --target sealed-committee-test sealed-off-grid-test
-ctest --test-dir build/grid -R '^research-(committee-handoff|off-grid-contracts)$' --output-on-failure
+cmake --build build/grid --target sealed-committee-test sealed-guardian-test sealed-off-grid-test
+ctest --test-dir build/grid -R '^research-(committee-handoff|guardian-algebra|off-grid-contracts)$' --output-on-failure
 ```
 
-The tests exercise two complete committee replacements, old-node dropout after voting, duplicate and reordered events, signed equivocation, changed keys, mixed epochs, oracle tracing, bounded corruption, D2b replay rejection and encrypted SFrame audio/video payloads. The board, verifier, proof provider, optics, radio and quantum services are test doubles. No device call, live network, secret erasure or physical protection has been validated.
+The tests exercise two complete committee replacements, old-node dropout after voting, duplicate and reordered events, signed equivocation, changed keys, mixed epochs, oracle tracing, bounded corruption, D2b replay rejection and encrypted SFrame audio/video payloads. The board, verifier, proof provider, optics and quantum services are test doubles. Linux radio tests use a pseudoterminal, synthetic configuration replies and a paired in-memory channel. See the [radio guide](../deploy/preview/PRIVATE_LAN.md#meshtastic-veto-drill). No device call, live network, secret erasure or physical protection has been validated.
 
 ---
 

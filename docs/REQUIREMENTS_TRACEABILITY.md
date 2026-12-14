@@ -4,11 +4,11 @@
 
 | Module | Source under native/research | CTest | Unmet acceptance requirement |
 |---|---|---|---|
-| A | committee.hpp | research-committee-handoff | Agreed subsets, verifiable dealing, asynchronous recovery under faults |
-| B | bottom_up.hpp, committee.hpp | research-committee-handoff | Distributed setup, attribution outside the oracle model, non-imputability |
-| C | off_grid.hpp | research-off-grid-contracts | One-shot authorization, extractable witness encryption and external epoch state |
+| A | committee.hpp, optimistic.hpp, commitment.hpp, new_commitments.hpp | research-committee-handoff, research-guardian-algebra | MVBA, verifiable dealing, masked batched recovery and common vector finality |
+| B | bottom_up.hpp, nitbuss.hpp, projection.hpp and the guarded recovery policy | research-guardian-algebra, identity-recovery-freshness | Private setup and non-imputability against owners retaining inputs, composition of projection and NITBUSS |
+| C | epoch_security.hpp, off_grid.hpp | research-off-grid-contracts | One-shot authorization, extractable witness encryption and external epoch state |
 | D | off_grid.hpp | research-off-grid-contracts | Real boot, memory, capture, display, leakage and tamper evidence |
-| E | off_grid.hpp | research-off-grid-contracts | Physical drivers, independent offline bootstrap and field measurements |
+| E | mesh.hpp, mesh_linux.hpp, mesh_drill.hpp, mesh_cli.cpp | research-meshtastic, research-off-grid-contracts | Physical serial/BLE interoperability, multi-peer reliable control, quantum and optical drivers |
 | F | off_grid.hpp | research-off-grid-contracts | Real blinded execution, route binding and soundness parameters |
 
 All entries are research-only. [Full scope and references](ARCHITECTURE.md).

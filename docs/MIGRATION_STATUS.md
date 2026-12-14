@@ -1,6 +1,6 @@
 # Migration status
 
-**2026-12-14 off-grid research.** [Architecture](ARCHITECTURE.md) covers modules A–F. New isolated targets exercise committee rotation, bounded oracle tracing, D2b and SFrame over an in-memory link, and rejection of missing provider evidence. No product activation. Asynchronous Byzantine recovery, accountable threshold use, erasure-free refresh, verified devices and quantum providers remain open.
+**2026-12-14 off-grid research.** [Architecture](ARCHITECTURE.md) covers modules A–F. The isolated targets exercise scalar and bivariate transfers, public commitment repair, NITBUSS openings, projected tracing, guarded weighted votes, classical verification relations and protected path checks. The Linux Meshtastic driver supports serial and BlueZ packet I/O for the [disposable veto drill](../deploy/preview/PRIVATE_LAN.md#meshtastic-veto-drill). Only simulated links and a pseudoterminal have been tested. The complete Byzantine protocol, non-imputable private setup and hardware-backed ratchet remain unverified. No product activation. Asynchronous Byzantine recovery, accountable threshold use, erasure-free refresh, verified devices and quantum providers remain open.
 
 **2026-12-14 development profile.** [Volatile terminal and recovery](VOLATILE_TERMINAL.md) adds a Linux loopback text application, authenticated in-memory shard reconstruction and a local guarded identity transition. Desktop persistence, device testing, distributed enforcement, hardware and quantum dependencies remain open. Earlier checkpoints below are historical.
 
