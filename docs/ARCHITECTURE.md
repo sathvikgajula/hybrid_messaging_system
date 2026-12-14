@@ -1,4 +1,105 @@
-# Architecture (verified)
+# Zero-persistence, off-grid, quantum-resilient architecture
+
+**Engineering specification · 14 December 2026 · research profile**
+
+The target is an off-grid terminal that reconstructs data only while needed and protects capture, computation and rendering through the display panel. The normal macOS preview still uses a vault. The [Linux text terminal](VOLATILE_TERMINAL.md) locks process memory and disables dumps. Neither client qualifies as this profile. No switch enables the research code in either client.
+
+| Layer | Executable scope | Release blocker |
+|---|---|---|
+| A · Dynamic committees | Signed plans, bivariate handoff and one receiver state machine per successor | Byzantine agreement, verifiable dealing, recovery and rollback protection |
+| B · Social accountability | Enrollment, bottom-up interpolation, bounded reconstruction-box tracing and signed conflict evidence | Private setup, non-imputability and any claim about an unobserved threshold coalition |
+| C · Erasure-free refresh | Single-attempt transition and provider contract | Quantum one-shot authorization, extractable witness encryption and external atomic state |
+| D · Terminal | Attestation policy, health checks and protected surface handles | Verified boot, attested memory, sensors, GPU, panel and hardware countermeasures |
+| E · Transport | Link selection, bounded fragmentation, D2b control records and SFrame data over an in-memory driver | RF, optical and quantum hardware, peer discovery, link bootstrap, calibration and permission to operate |
+| F · Blind delegation | Client sequencing, job binding, trap gate and cleanup | An audited quantum client, remote executor and soundness model |
+
+## Trust and data lifetime
+
+The strict profile requires a measured read-only boot image, volatile working storage, no swap, hibernation, crash capture, shell history, persistent logs or recovery files, and locked, hardware-encrypted memory. Generate the boot memory key within the memory controller, bind it to fresh entropy and the PUF, then discard it on shutdown, loss of trust or tamper. Protect DMA, GPU buffers, camera, microphone, input, audio and the display path. Require measured evidence **before** processing user material. Clear temporary copies on exit. Power loss, remanence and physical tamper response need board-level validation.
+
+Existing [D2b](v3/D2B_PROTOCOL_SPEC.md), SFrame, [in-memory attachment reconstruction](../native/include/sealed/streaming_files.hpp) and [guarded recovery](../native/include/sealed/guarded_recovery.hpp) retain their existing formats. Erasure-coded shards contain ciphertext. The target requires committee shares to control key access. A production design must perform threshold use inside protected components without exporting a master secret. The synthetic arithmetic fixtures can hold secrets in one process and must never receive user data. Their OpenSSL BIGNUM operations are variable-time.
+
+The [research code](../native/research/) builds only as test executables. No public IP, DNS, cloud, cellular or ISP transport is available in those interfaces. Blocking egress on a real host requires independent hardware and OS policy. The current test establishes D2b peers before testing hardware admission and cannot certify a stateless machine.
+
+## A · Asynchronous committee transitions
+
+[Committee code](../native/research/committee.hpp) implements the polynomial switch described in [CHURP](https://www2.eecs.berkeley.edu/Pubs/TechRpts/2019/Archive/EECS-2019-62.pdf#page=24). It uses a fixed fault parameter $t$, $n\ge 3t+1$, up to 32 members and a synthetic field of order $2^{521}-1$. Member positions are nonzero, one-based coordinates in an ordered, enrolled roster. Independent random bivariate contributions initialize one local row per member.
+
+1. Bind the account, parent, next epoch, ordered roster and selected refresh dealers to a plan digest. Collect distinct ML-DSA votes from at least $n-t$ members of **each** committee using its own size. A vote for one side or parent cannot be counted on another. The host must prevent double voting across restarts.
+2. A resident holds $B(i,Y)$ of bidegree $(t,2t)$ and sends only $B(i,j)$ to successor $j$. The successor interpolates $B(X,j)$ from $t+1$ matching source evaluations.
+3. Each selected successor dealer independently samples $Q_d(X,Y)$ with $Q_d(0,0)=0$. Successor $j$ adds all agreed $Q_d(X,j)$ to its column. Require at least $t+1$ dealers. One honest, independently randomized contribution is essential.
+4. Successor $j$ sends the refreshed column evaluated at $i$ to successor $i$. With $2t+1$ columns, $i$ recovers its refreshed row. The aggregate constant stays unchanged. Handoff never interpolates the secret at the origin.
+5. Check the diagonal and all available extra evaluations. Accept out-of-order or duplicate records, report missing senders for retry, reject a stale plan or wrong recipient and stop on inconsistent evaluations. Two valid signatures on different commitments for the same slot constitute checkable equivocation evidence. No timeout proves misconduct.
+
+The optimistic path needs eventual delivery, enough honest and consistent points, and every selected dealer. An unavailable selected dealer stalls it. Never switch dealer sets locally. [Optimistic asynchronous DPSS](https://opencryptology.org/2025/880/text) adds provable sharing, agreement and on-demand recovery. The current core lacks those protocols, verifiable zero constraints, a persistent common epoch tip and proof of convergence under Byzantine scheduling. Dual quorums alone cannot supply them. Old packets fail epoch checks. A copied threshold of old values can still reconstruct the old secret, and an attacker can operate outside the API. There is no unconditional liveness or physical invalidation guarantee.
+
+## B · Guardians, recovery and tracing
+
+Require in-person verification of each device and the owner, a fresh ceremony identifier, owner authorization and device proof of possession. The roster rejects duplicate device keys. The pairing signatures bind the ceremony and both keys. There is no DHT admission. Multiple keys may belong to one person. Record and review independent custody out of band.
+
+[Bottom-up code](../native/research/bottom_up.hpp) follows the algebra in [Hajra et al., Figures 3 and 4](https://opencryptology.org/2025/2089/versions/20260428T172000Z.pdf#page=13). With $m$ guardians and a $k$-of-$m$ policy, interpolate a degree-at-most-$m$ polynomial through the secret at zero and $m$ private device points. Publish $m+1-k$ auxiliary points. Any $k$ consistent guardian points suffice. The test derives two field coordinates by domain-separated HKDF from a generated device seed and roster digest. It creates no separate guardian files. Real device seeds must remain non-exportable. A reviewed hardware derivation and distributed setup are required before operational use.
+
+For a reconstruction program with $f$ fixed hidden points, $1\le f<k$, supply $k-f$ additional points. Vary the final ordinate by a fresh nonzero $\delta$ at coordinate $x$. Let $\Delta$ be the observed change in the answer and $K$ the public and other probe coordinates. The normalized sample is
+
+$$
+z(x)=\frac{\delta}{\Delta}\prod_{a\in K}\frac{a}{a-x}
+=\prod_{i\in I}\frac{x_i-x}{x_i}.
+$$
+
+The implementation enumerates registered subsets for at most 12 guardians and up to 64 observations. Accept a single consistent set only when $M>f+2e$ for an error budget $e$. Two different degree-$f$ candidates agree at at most $f$ distinct coordinates. Reject repeated probes, singular responses, excessive error or no unique candidate. This bounded search differs from the paper's general list decoder. The harness assumes known $f$ and a stable oracle. It has no publicly verifiable proof of non-imputability.
+
+**Exact-subset requirement.** Two different authorized subsets produce the same secret. Its bytes cannot distinguish them. A full threshold coalition can return the same answer without consuming any probe. The tracer can identify the fixed roots of a cooperating reconstruction program within the stated model. Signed conflicts prove contradictory key use. Neither result identifies every person who copied a share. PUFs, beam shaping and display protection cannot supply missing observations. A marked output would require a separate design that forces every decryption through an accountable device and resists mark removal. No such enforcement is claimed.
+
+Guarded recovery separately requires verified guardian approvals, a distinct anchor signature, a valid SLH-DSA root transition, D2b notifications to the entire owner roster, and seven days of elapsed wall and steady time after enqueue. The root or any enrolled owner device can veto before application. A physical PUF-backed NFC or air-gapped anchor, authenticated delivery receipts, distributed veto ordering and universal enforcement across legacy peers remain open. The committee and tracing fixtures never override the gate. Existing identity recovery cannot unlock past message keys.
+
+## C · Erasure-free transition boundary
+
+[EpochRelease](../native/research/off_grid.hpp) binds the predecessor and successor, encrypted-share digest and fresh nonce. The attempt is consumed even on rejection. The provider must validate agreement, quantum one-shot authorization and the witness relation before atomically checking and advancing the external current tip and unwrapping to an enclave-only handle. Parallel attempts and restart rollback must be resolved by that external authority. A local flag cannot do this.
+
+[Proactive Secret Sharing without Erasures](https://opencryptology.org/2026/1072) relies on one-shot signatures and post-quantum extractable witness encryption. No provider exists in this tree. Classical signatures, later hardware key destruction or a time delay cannot make an already copied plaintext share unreadable. A protected bus cannot undo an earlier disclosure. If the quantum prerequisites are unavailable the strict profile stops.
+
+## D · Protected capture, memory and rendering
+
+HardwareHAL requests fresh evidence bound to the D2b session, peer and nonce. A separately trusted verifier must validate measurement roots, revocation, freshness, device capabilities and the complete path. ProtectedSession rejects missing evidence or capabilities, checks health at use and destroys the session on failure. Only an opaque surface handle crosses the presentation boundary.
+
+- Require on-die SRAM or photonic PUF derivation, boot entropy, controlled helper data, measured tamper response and zeroization. [SRAM PUFs](https://www.synopsys.com/articles/sram-puf-secure-silicon-fingerprint.html) and [photonic fingerprints](https://arxiv.org/abs/2611.26079) cannot by themselves certify irreversible destruction on every probe.
+- Require hardware-encrypted RAM and confidential GPU surfaces, protected input, trusted composition and scanout, and an authenticated encrypted final link using HDCP 2.3 or a reviewed DisplayPort protection profile. Authenticate the panel controller. [GPU isolation](https://docs.nvidia.com/confidential-computing/virtual-machines/v1.0.0/threat-model) and display-link encryption cover different boundaries. Host-readable copies would break the chain before the panel.
+- Require reviewed constant-time PQ implementations, randomized jitter, active 3D shielding and leakage evaluation on the actual target. [Physical leakage](https://pubmed.ncbi.nlm.nih.gov/42981314/) depends on the device. Noise and shielding cannot guarantee immunity.
+
+**Photon-to-eye gap.** In the target model the last trusted component is the panel controller. After emission a camera or observer can record the displayed light. Audio has a corresponding speaker-to-ear boundary. Current commodity endpoints also have earlier capture points. This specification does not move the actual security boundary by declaration.
+
+## E · Off-grid physical links
+
+See the [private LAN and off-grid guide](../deploy/preview/PRIVATE_LAN.md) for the routing table. A PhysicalLease binds a specific peer and session to an approved link, authenticated UV-C key handle, finite-key acceptance, and RF or optical requirements. A stale lease closes the protected session. No secret hopping key is exported. Driver assertions are test inputs until corroborated by hardware evidence. No network fallback, public discovery, real radio transmission or light source is implemented.
+
+- [Self-curving THz links](https://www.nature.com/articles/s44172-024-00206-3), [Bessel beams](https://pmc.ncbi.nlm.nih.gov/articles/PMC13139571/) and [LWIR meta-optics](https://doi.org/10.1038/s41467-024-45904-w) motivate the optical requirements. Finite apertures, blockage and atmospheric loss constrain coverage. Water absorption cannot enforce a geographic access policy.
+- [OAM signaling](https://dspace.mit.edu/entities/publication/9935c214-aec8-494d-84c0-4860b18d2995) is a physical diversity mechanism. Preserve end-to-end authentication and confidentiality against observers on and off axis.
+- [NIST vapor-cell measurements](https://www.nist.gov/publications/effect-vapor-cell-geometry-rydberg-atom-based-radio-frequency-electric-field) show cell geometry affects the RF field. Require independently calibrated optical readout. No claim of zero scattering, undetectability or simultaneous DC-to-THz coverage is justified.
+- The [2026 UV-C QKD study](https://pure.strath.ac.uk/ws/portalfiles/portal/343086231/Liu-etal-OQ-2026-UV-C-free-space-quantum-key-distribution.pdf) motivates daylight operation. Require an authenticated classical channel, detector characterization, a finite-key analysis, privacy amplification and an explicit session binding. Signal suppression does not imply zero background or security under all attacks. No QKD secret enters the existing D2b key schedule.
+
+## F · Delegated computation
+
+Use a local trusted BlindClient and an untrusted Remote. Bind a fresh job nonce, padded circuit commitment, session and security target. The client owns the quantum one-time pad, topology hiding and randomized trap layout. The remote receives only a blinded handle and random token. Require trap acceptance before unblinding inside the enclave. Destroy local job state on success, rejection or exception. A remote implementation must use the approved off-grid transport and authenticate routing separately. This remains a provider obligation.
+
+The [classical-client UVCQC proposal](https://eprint.iacr.org/2025/734) and [noise-aware VBQC](https://arxiv.org/abs/2606.28139) have different client and soundness assumptions. A quantum pad alone cannot hide arbitrary topology. A failed trap must abort, while a passing test has a protocol-specific residual error probability. Loss or delay can prevent completion. No quantum protocol, inference service or mathematical soundness result ships here.
+
+## Reproduce the software checks
+
+Use a development machine with CMake 3.25+, OpenSSL 3.5+ and C++23. No physical equipment is required. The fixtures generate disposable identities.
+
+```sh
+cmake -S native -B build/grid -DBUILD_TESTING=ON -DSEALED_RESEARCH_MEDIA=ON -DSEALED_HTTP2=OFF -DSEALED_HTTP3=OFF
+cmake --build build/grid --target sealed-committee-test sealed-off-grid-test
+ctest --test-dir build/grid -R '^research-(committee-handoff|off-grid-contracts)$' --output-on-failure
+```
+
+The tests exercise two complete committee replacements, old-node dropout after voting, duplicate and reordered events, signed equivocation, changed keys, mixed epochs, oracle tracing, bounded corruption, D2b replay rejection and encrypted SFrame audio/video payloads. The board, verifier, proof provider, optics, radio and quantum services are test doubles. No device call, live network, secret erasure or physical protection has been validated.
+
+---
+
+## Archived V1 architecture
+
+The following text describes the retired Python implementation. It is retained for historical context only.
 
 ## Components
 

@@ -1,6 +1,29 @@
-# Sealed private LAN preview
+# Sealed private LAN and off-grid transport
 
-This source build combines PR #146 at 36f8b7a, the recovered desktop corrections and local media changes. Use disposable accounts on a trusted private network. No cloud registration or external calling provider is required at runtime. Building needs dependencies. Do not use this preview for sensitive communications.
+## Strict off-grid target
+
+The [architecture](../../docs/ARCHITECTURE.md) specifies six linked layers. The [TransportHAL](../../native/research/off_grid.hpp) currently runs only in research tests. No physical driver ships here. The macOS instructions below start a separate development preview with persistent state and private IP networking.
+
+| Plane | Required hardware | Traffic and checks |
+|---|---|---|
+| Long-range control | Region-approved 868 or 915 MHz LoRa with MeshCore and enrolled peer routes | Epoch heartbeats, signed committee packets, encrypted recovery notices, trace alerts and vetoes. Require an authenticated path to each owner device. |
+| Local high rate | 220–330 GHz J-band or 8–12 µm LWIR, programmable metasurface, Airy or Bessel profile | Text, call setup, SFrame audio and video, and blinded work. Bind microsecond OAM mode changes to the active session. |
+| RF reception | Calibrated Rydberg atomic receiver, cesium or rubidium vapor cell and optical laser readout | Validate the selected RF band and calibration. LWIR needs a separate optical detector. DC to THz is a research range across configurations. |
+| Daylight key exchange | Solar-blind UV-C free-space QKD in the 200–280 nm range | Authenticate the classical exchange and verify a finite-key result before accepting an opaque link-key handle. Refuse loss of the binding. |
+
+Use no public IP route, internet gateway, third-party relay, cellular service, public DHT or online control service. Provision trusted peer, device and anchor identities in person. Building dependencies and distributing updates require a separately reviewed offline process. Hardware authorization, spectrum coordination, optical exposure controls, antenna and beam calibration and independent test evidence must precede physical use. No universal frequency authorization, distance, invisibility, wall penetration or atmospheric perimeter is assumed.
+
+### What the tests exercise
+
+1. The harness pairs disposable D2b sessions in memory. A test board supplies synthetic measurements. A verifier binds them to a peer, session and fresh nonce. It checks boot PUF memory, locked volatile execution, protected input and output, CPU and GPU isolation, shielding, power and timing defenses, panel protection and network isolation. Real admission must happen before user secrets enter the endpoint.
+2. The driver binds a link to one protected session. Each send and receive checks health and the lease. No code falls back to public networking. Only the encrypted data plane is exercised. Physical bootstrap, beam control, quantum state transfer and routing remain provider responsibilities.
+3. Fragment overhead is 36 bytes per frame. A 120-byte test MTU leaves 84 bytes. A single 3,309-byte ML-DSA signature alone spans at least 40 such fragments. The MTU is a fixture input. Real budgets depend on routing overhead and duty cycle. The receiver buffers one record up to 65,535 bytes per circuit for 60 seconds. It handles reordering and exact duplicates. D2b authenticates the completed record. Flooding and loss can still deny service.
+4. Recovery retries use the original encrypted notice. A queue acceptance cannot guarantee arrival. A deployed system must prioritize veto delivery, authenticate acknowledgments, resolve partitions and prevent rotation without the required evidence. The existing local gate starts its seven-day clock after all enqueues. Reaching the strict target requires stronger distributed semantics.
+5. Reproduce the two CTest targets in the [architecture guide](../../docs/ARCHITECTURE.md#reproduce-the-software-checks). They need no radio, laser or internet connection at execution time.
+
+## Existing private LAN preview
+
+Use disposable accounts on a trusted private network. No cloud registration or external calling provider is required at runtime. Building needs dependencies. Do not use this preview for sensitive communications.
 
 ## Build on each Mac
 

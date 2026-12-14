@@ -6,6 +6,8 @@ Sealed is a self-hosted messaging preview for one-to-one text, audio and video. 
 
 **Linux volatile text preview.** [Build and pair two terminals](docs/VOLATILE_TERMINAL.md) with fresh identities and no application history. The same guide covers in-memory attachment recovery and the opt-in guardian and anchor policy. These library APIs are separate from the desktop client. Hardware isolation and quantum services remain open.
 
+**Off-grid research.** The [six-layer specification](docs/ARCHITECTURE.md) and [transport guide](deploy/preview/PRIVATE_LAN.md) describe committee handoff, guardian tracing and the hardware boundaries. Two isolated native tests exercise the software with disposable identities, synthetic media and test drivers. They do not enable physical or quantum services.
+
 ## Try the desktop preview
 
 Start at the repository root on an Apple Silicon Mac with Xcode command line tools and Homebrew. Building downloads dependencies. The build script checks the SQLCipher source archive, builds the client and services, runs selected tests and packages an ad hoc signed app.

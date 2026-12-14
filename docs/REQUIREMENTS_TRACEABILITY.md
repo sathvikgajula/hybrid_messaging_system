@@ -1,5 +1,18 @@
 # Requirements traceability (corrective)
 
+## Off-grid research, 2026-12-14
+
+| Module | Source under native/research | CTest | Unmet acceptance requirement |
+|---|---|---|---|
+| A | committee.hpp | research-committee-handoff | Agreed subsets, verifiable dealing, asynchronous recovery under faults |
+| B | bottom_up.hpp, committee.hpp | research-committee-handoff | Distributed setup, attribution outside the oracle model, non-imputability |
+| C | off_grid.hpp | research-off-grid-contracts | One-shot authorization, extractable witness encryption and external epoch state |
+| D | off_grid.hpp | research-off-grid-contracts | Real boot, memory, capture, display, leakage and tamper evidence |
+| E | off_grid.hpp | research-off-grid-contracts | Physical drivers, independent offline bootstrap and field measurements |
+| F | off_grid.hpp | research-off-grid-contracts | Real blinded execution, route binding and soundness parameters |
+
+All entries are research-only. [Full scope and references](ARCHITECTURE.md).
+
 ## Volatile profile, 2026-12-14
 
 | Requirement | Implementation | Regression check | Remaining work |

@@ -423,6 +423,15 @@ if(BUILD_TESTING)
   target_link_libraries(sealed-network-test PRIVATE sealed-network)
   add_test(NAME controlled-network COMMAND sealed-network-test
            "${CMAKE_BINARY_DIR}/network-harness-run")
+  # Isolated algebra and hardware contract checks. No product linkage.
+  add_executable(sealed-committee-test research/committee_test.cpp)
+  target_link_libraries(sealed-committee-test PRIVATE sealed-direct-session)
+  add_test(NAME research-committee-handoff COMMAND sealed-committee-test)
+  if(SEALED_RESEARCH_MEDIA)
+    add_executable(sealed-off-grid-test research/off_grid_test.cpp)
+    target_link_libraries(sealed-off-grid-test PRIVATE sealed-direct-session sealed-media-call)
+    add_test(NAME research-off-grid-contracts COMMAND sealed-off-grid-test)
+  endif()
   add_executable(sealed-recovery-test tests/recovery_test.cpp)
   target_link_libraries(sealed-recovery-test PRIVATE sealed-recovery sealed-network sealed-direct-session)
   add_test(NAME identity-recovery-freshness COMMAND sealed-recovery-test
