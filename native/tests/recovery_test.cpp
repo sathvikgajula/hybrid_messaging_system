@@ -1,3 +1,4 @@
+#include "sealed/guarded_recovery.hpp"
 // Tests for FIPS 205 SLH-DSA-SHAKE-192s offline account recovery (SLRA1/SLRR1),
 // anti-confusable handle normalization, symmetric safety numbers, and Byzantine
 // witness operator-diversity quorum verification (V2-04 / V2.1 P04).
@@ -20,6 +21,10 @@ namespace fs = std::filesystem;
 using namespace sealed;
 
 namespace {
+struct TestClock : std::chrono::steady_clock {
+  static inline time_point time{};
+  static time_point now() noexcept { return time; }
+};
 
 void expect(bool ok, const char* msg) {
   if (!ok) throw std::runtime_error(std::string("identity-recovery-freshness FAIL: ") + msg);
@@ -85,6 +90,94 @@ int main(int argc, char** argv) {
 
     // 3. PeerIdentityPin + authenticated SLH-DSA root replacement (SLRR1).
     auto peer_pin = recovery::PeerIdentityPin::from_anchor(anchor_dec);
+    {
+      using namespace sealed::recovery;
+      using Gate = GuardedRecovery<TestClock>;
+      auto g1 = crypto::SigningKey::generate(), g2 = crypto::SigningKey::generate();
+      auto token = crypto::SigningKey::generate();
+      auto owner1 = crypto::SigningKey::generate(), owner2 = crypto::SigningKey::generate();
+      auto make_channel = [](crypto::SigningKey& receiver) {
+        using namespace sealed::direct;
+        auto root = crypto::SigningKey::generate(), sender = crypto::SigningKey::generate();
+        auto root_vk = root.export_public();
+        auto certificate = [&](const auto& public_key) {
+          const auto id = derive_device_id(public_key);
+          return issue_device_credential(derive_account_id(root_vk), id, {}, id, 0, 0,
+                                         1000, 3000, {}, root_vk, public_key, root);
+        };
+        const auto peer = derive_device_id(receiver.export_public());
+        const auto cert = certificate(receiver.export_public());
+        PrekeyStore keys;
+        (void)keys.generate_spk(1);
+        (void)keys.generate_opks(1, 1);
+        auto bundle = keys.export_bundle(peer, cert, receiver, 1, 1000, 3000);
+        auto tx = DirectSession::initiate(derive_device_id(sender.export_public()),
+            certificate(sender.export_public()), sender, bundle, root_vk, {}, Bytes{1}, 2000);
+        auto rx = DirectSession::accept(peer, cert, keys, tx.init_wire, root_vk, {}, 2000);
+        return std::make_pair(std::move(tx.session), std::move(rx.session));
+      };
+      auto a = make_channel(owner1), b = make_channel(owner2);
+      auto route = [&](const Digest& d) {
+        return d == a.first.peer_device_id() ? &a.first : &b.first;
+      };
+      GuardianPolicy policy{{g1.export_public(), g2.export_public(), root3.export_public()},
+                            2, token.export_public(), {owner1.export_public(), owner2.export_public()}};
+      auto proposal = create_root_recovery(acct, 1, root1.export_public(), root2, rec_key,
+                                           2000, 2000 + 10 * 86400, "guarded");
+      auto duplicate = policy;
+      duplicate.anchor = duplicate.guardians.front();
+      expect_throw([&]{ Gate bad(peer_pin, duplicate, proposal, 2000); }, "no role overlap");
+      Gate gate(peer_pin, policy, proposal, 2000);
+      unsigned alerts = 0;
+      Bytes failed;
+      auto enqueue = [&](const Digest& d, crypto::View message) {
+        if (++alerts == 1) {
+          failed.assign(message.begin(), message.end());
+          return false;
+        }
+        if (alerts == 3) expect(crypto::ct_equal(failed, message), "same record retried");
+        auto& rx = d == a.first.peer_device_id() ? a.second : b.second;
+        auto notice = rx.decrypt_message(message);
+        expect(crypto::ct_equal(notice.plaintext.view(), gate.challenge()), "encrypted alert payload");
+        return true;
+      };
+      gate.notify(route, enqueue, 2000);
+      expect(gate.state() == Gate::State::notifying, "partial alert blocks recovery");
+      gate.notify(route, enqueue, 2001);
+      expect(alerts == 3 && gate.state() == Gate::State::pending, "only failed route retried");
+      auto approve = decision_context(Decision::approve);
+      auto vote = g1.sign(gate.challenge(), approve);
+      gate.submit(Decision::approve, 0, vote, 2001);
+      gate.submit(Decision::approve, 0, vote, 2001);
+      const auto due = 2001 + 7 * 86400;
+      gate.submit(Decision::anchor, 0, token.sign(gate.challenge(), decision_context(Decision::anchor)), due);
+      expect_throw([&]{ gate.apply(due); }, "wall clock cannot skip seven days");
+      TestClock::time += std::chrono::days(7);
+      expect_throw([&]{ gate.apply(due); }, "duplicate guardian insufficient");
+      gate.submit(Decision::approve, 1, g2.sign(gate.challenge(), approve), due);
+      gate.apply(due);
+      expect(gate.identity().active_root_verify_key == root2.export_public(), "authorized rotation");
+      expect_throw([&]{ gate.apply(due); }, "rotation cannot repeat");
+      Gate missing(peer_pin, policy, proposal, 2001);
+      missing.notify(route, [](auto&, auto){return true;}, 2001);
+      missing.submit(Decision::approve, 0, g1.sign(missing.challenge(), approve), 2001);
+      missing.submit(Decision::approve, 1, g2.sign(missing.challenge(), approve), 2001);
+      TestClock::time += std::chrono::days(7);
+      expect_throw([&]{ missing.apply(due); }, "anchor required");
+      Gate retry(peer_pin, policy, proposal, 2001);
+      retry.notify(route, [](auto&, auto){return true;}, 2001);
+      expect_throw([&]{ retry.submit(Decision::approve, 0, vote, 2001); }, "old attempt rejected");
+      retry.submit(Decision::veto, 0, root1.sign(retry.challenge(), decision_context(Decision::veto)), 2002);
+      expect(retry.state() == Gate::State::vetoed, "owner veto");
+      expect_throw([&]{ retry.apply(due); }, "veto terminal");
+      Gate device(peer_pin, policy, proposal, 2001);
+      device.submit(Decision::device_veto, 1, owner2.sign(device.challenge(),
+                    decision_context(Decision::device_veto)), 2001);
+      expect(device.state() == Gate::State::vetoed, "owner device veto before last alert");
+      Gate rollback(peer_pin, policy, proposal, 2001);
+      expect_throw([&]{ rollback.apply(2000); }, "clock rollback");
+      expect(rollback.state() == Gate::State::expired, "rollback terminal");
+    }
     const auto tr1 = recovery::create_root_recovery(
         acct, 1, root1.export_public(), root2, rec_key, 2000, 3000, "device-loss-root-replace");
     const auto tr1_wire = recovery::encode_root_recovery_wire(tr1);

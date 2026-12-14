@@ -319,6 +319,23 @@ int main(int argc, char** argv) {
     fs::remove(obj_dir / "shards" / "shard-0.bin");
     fs::remove(obj_dir / "shards" / "shard-2.bin");
     const std::array<int, 3> survivors = {1, 3, 4};
+    {
+      auto one = read_all_bytes(obj_dir / "shards" / "shard-1.bin");
+      auto three = read_all_bytes(obj_dir / "shards" / "shard-3.bin");
+      auto four = read_all_bytes(obj_dir / "shards" / "shard-4.bin");
+      const std::array<View, 3> buffers{one, three, four};
+      auto ram = reconstruct_in_memory(buffers, manifest, key, survivors);
+      check(sealed::crypto::sha256(ram.view()) == src_hash, "volatile read verified");
+      auto changed = manifest;
+      changed.plaintext_size--;
+      expect_throw([&] { (void)reconstruct_in_memory(buffers, changed, key, survivors); },
+                   "modified manifest refused in memory");
+      expect_throw([&] { (void)reconstruct_in_memory(buffers, manifest, wrong_key, survivors); },
+                   "incorrect volatile key refused");
+      three.at(0) ^= 1;
+      expect_throw([&] { (void)reconstruct_in_memory(buffers, manifest, key, survivors); },
+                   "corrupted volatile shard refused");
+    }
     repair_missing_shards(obj_dir / "shards", obj_dir / "manifest.bin", key, survivors);
     check(hash_file_streaming(obj_dir / "shards" / "shard-0.bin") == s0_orig, "repaired shard 0");
     check(hash_file_streaming(obj_dir / "shards" / "shard-2.bin") == s2_orig, "repaired shard 2");
