@@ -2,10 +2,11 @@
 
 // Sealed private-preview audio/video call session:
 // - D2b-signaled call context + RFC 9605 SFrame + libopus 48 kHz VoIP + JPEG-over-SFrame video.
-// - Loopback UDP transport only (127.0.0.1); not an internet NAT/TURN calling stack.
+// - Loopback by default, optional pinned private IPv4 routes; not an internet NAT/TURN calling stack.
 // - Requires SEALED_HAVE_MEDIA_CALL and SEALED_HAVE_QT_MULTIMEDIA.
 
 #include "sealed/media_call.hpp"
+#include "sealed/call_signal.hpp"
 
 #include <openssl/crypto.h>
 
@@ -20,6 +21,9 @@
 #include <QHostAddress>
 #include <QIODevice>
 #include <QImage>
+#include <QImageReader>
+#include <cstdlib>
+#include "sealed/preview_lan.hpp"
 #include <QMediaCaptureSession>
 #include <QMediaDevices>
 #include <QObject>
@@ -30,6 +34,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -40,77 +45,6 @@
 #include <vector>
 
 namespace sealed::preview_call {
-
-inline constexpr char kSignalMagic[8] = {'S', 'C', 'A', 'L', 'L', '1', 0, 0};
-inline constexpr std::size_t kSignalWireSize = 8 + 1 + 16 + 2 + 32 + 1;  // 60 bytes
-inline constexpr std::size_t kMaxVideoFrameBytes = 256 * 1024;
-inline constexpr std::size_t kMaxPcmBufferSamples = 48000;  // 1 second bounded cap
-
-enum class SignalKind : std::uint8_t { offer = 1, accept = 2, reject = 3, end = 4 };
-
-struct CallSignal {
-  SignalKind kind = SignalKind::offer;
-  std::array<std::uint8_t, 16> call_id{};
-  std::uint16_t udp_port = 0;
-  std::array<std::uint8_t, 32> secret{};
-  bool video = false;
-
-  void cleanse() noexcept {
-    OPENSSL_cleanse(secret.data(), secret.size());
-  }
-};
-
-inline sealed::crypto::Bytes encode_signal(const CallSignal& s) {
-  sealed::crypto::Bytes out;
-  out.reserve(kSignalWireSize);
-  out.insert(out.end(), kSignalMagic, kSignalMagic + 8);
-  out.push_back(static_cast<sealed::crypto::Byte>(s.kind));
-  out.insert(out.end(), s.call_id.begin(), s.call_id.end());
-  out.push_back(static_cast<sealed::crypto::Byte>((s.udp_port >> 8) & 0xff));
-  out.push_back(static_cast<sealed::crypto::Byte>(s.udp_port & 0xff));
-  out.insert(out.end(), s.secret.begin(), s.secret.end());
-  out.push_back(static_cast<sealed::crypto::Byte>(s.video ? 1 : 0));
-  return out;
-}
-
-inline std::optional<CallSignal> decode_signal(sealed::crypto::View wire) {
-  // Reject malformed or trailing payloads strictly.
-  if (wire.size() != kSignalWireSize && wire.size() != kSignalWireSize - 1) {
-    return std::nullopt;
-  }
-  if (std::memcmp(wire.data(), kSignalMagic, 8) != 0) {
-    return std::nullopt;
-  }
-  const std::uint8_t raw_kind = wire[8];
-  if (raw_kind < 1 || raw_kind > 4) {
-    return std::nullopt;
-  }
-  CallSignal s{};
-  s.kind = static_cast<SignalKind>(raw_kind);
-  std::copy_n(wire.begin() + 9, 16, s.call_id.begin());
-  bool all_zero_id = true;
-  for (auto b : s.call_id) {
-    if (b != 0) {
-      all_zero_id = false;
-      break;
-    }
-  }
-  if (all_zero_id) {
-    return std::nullopt;
-  }
-  s.udp_port = static_cast<std::uint16_t>((wire[25] << 8) | wire[26]);
-  std::copy_n(wire.begin() + 27, 32, s.secret.begin());
-  if (wire.size() == kSignalWireSize) {
-    if (wire[59] > 1) return std::nullopt;
-    s.video = wire[59] != 0;
-  }
-  return s;
-}
-
-inline bool is_call_signal_wire(sealed::crypto::View wire) {
-  return wire.size() >= 8 && std::memcmp(wire.data(), kSignalMagic, 8) == 0 &&
-         decode_signal(wire).has_value();
-}
 
 class AudioCallSession : public QObject {
  public:
@@ -130,20 +64,42 @@ class AudioCallSession : public QObject {
         peer_dev_(peer_dev),
         participant_(call_id, session_id, local_dev, local_slot),
         peer_slot_(peer_slot),
-        video_enabled_(enable_video),
-        devices_(std::move(devices)) {
-    secret_.assign(secret.begin(), secret.end());
-    participant_.install_local_epoch(1, secret_);
-    participant_.install_peer_epoch(peer_slot_, peer_dev_, 1, secret_);
-
+        devices_(std::move(devices)),
+        negotiated_video_(enable_video),
+        video_enabled_(enable_video) {
+    route_ = preview_lan::route(std::getenv("SEALED_LAN_IP"), std::getenv("SEALED_PREVIEW_HOME"), peer_dev_);
+    participant_.install_local_epoch(1, secret);
+    participant_.install_peer_epoch(peer_slot_, peer_dev_, 1, secret);
     sock_ = new QUdpSocket(this);
-    if (!sock_->bind(QHostAddress::LocalHost, 0)) {
-      last_error_ = "Unable to bind loopback media UDP socket";
-    } else {
-      local_port_ = sock_->localPort();
-      connect(sock_, &QUdpSocket::readyRead, this, &AudioCallSession::on_datagram);
-    }
+    if (!sock_->bind(QHostAddress(route_.local), 0, QAbstractSocket::DontShareAddress))
+      throw std::runtime_error("Unable to bind the configured media address");
+    local_port_ = sock_->localPort();
+    connect(sock_, &QUdpSocket::readyRead, this, &AudioCallSession::on_datagram);
 
+
+  }
+
+  ~AudioCallSession() override { hangup(); }
+
+  quint16 local_port() const { return local_port_; }
+  bool video_enabled() const { return negotiated_video_; }
+  bool connected_to_peer() const { return peer_ready_; }
+  bool has_audio_input() const { return source_ != nullptr && mic_ != nullptr; }
+  bool has_audio_output() const { return sink_ != nullptr && speaker_ != nullptr; }
+  bool has_camera() const { return camera_ != nullptr; }
+  const std::string& last_error() const { return last_error_; }
+
+  void set_remote_video_callback(std::function<void(const QImage&)> cb) {
+    on_remote_frame_ = std::move(cb);
+  }
+  void set_local_video_callback(std::function<void(const QImage&)> cb) {
+    on_local_frame_ = std::move(cb);
+  }
+
+  void set_peer_endpoint(quint16 port) {
+    if (ended_ || peer_ready_ || !port) return;
+    peer_port_ = port;
+    peer_ready_ = true;
     start_audio_input(devices_.audio_input.isNull() ? QMediaDevices::defaultAudioInput()
                                                     : devices_.audio_input);
     start_audio_output(devices_.audio_output.isNull() ? QMediaDevices::defaultAudioOutput()
@@ -163,53 +119,38 @@ class AudioCallSession : public QObject {
     }
   }
 
-  ~AudioCallSession() override { hangup(); }
-
-  quint16 local_port() const { return local_port_; }
-  bool video_enabled() const { return video_enabled_; }
-  bool has_audio_input() const { return source_ != nullptr && mic_ != nullptr; }
-  bool has_audio_output() const { return sink_ != nullptr && speaker_ != nullptr; }
-  bool has_camera() const { return camera_ != nullptr; }
-  const std::string& last_error() const { return last_error_; }
-
-  void set_remote_video_callback(std::function<void(const QImage&)> cb) {
-    on_remote_frame_ = std::move(cb);
+  void set_muted(bool m) {
+    if (mic_) (void)mic_->readAll();
+    pcm_in_buf_.clear();
+    muted_ = m;
   }
-  void set_local_video_callback(std::function<void(const QImage&)> cb) {
-    on_local_frame_ = std::move(cb);
-  }
-
-  void set_peer_endpoint(quint16 port) {
-    peer_port_ = port;
-    peer_ready_ = port != 0;
-  }
-
-  void set_muted(bool m) { muted_ = m; }
   bool is_muted() const { return muted_; }
 
   void set_audio_input_device(const QAudioDevice& dev) {
     if (ended_) return;
     devices_.audio_input = dev;
-    start_audio_input(dev);
+    if (peer_ready_) start_audio_input(dev);
   }
 
   void set_audio_output_device(const QAudioDevice& dev) {
     if (ended_) return;
     devices_.audio_output = dev;
-    start_audio_output(dev);
+    if (peer_ready_) start_audio_output(dev);
   }
 
   void set_camera_device(const QCameraDevice& dev) {
     if (ended_) return;
     devices_.video_input = dev;
-    if (video_enabled_) {
+    if (peer_ready_ && video_enabled_) {
       start_camera(dev);
     }
   }
 
   void set_camera_enabled(bool on) {
     if (ended_) return;
+    if (!negotiated_video_) return;
     video_enabled_ = on;
+    if (!peer_ready_) return;
     if (on) {
       if (!camera_) {
         const auto cams = QMediaDevices::videoInputs();
@@ -242,10 +183,6 @@ class AudioCallSession : public QObject {
     pcm_in_buf_.clear();
     video_reasm_.clear();
     participant_.end_call();
-    if (!secret_.empty()) {
-      OPENSSL_cleanse(secret_.data(), secret_.size());
-      secret_.clear();
-    }
   }
 
  private:
@@ -451,7 +388,7 @@ class AudioCallSession : public QObject {
   void send_wire(const sealed::crypto::Bytes& wire) {
     if (!peer_ready_ || !sock_) return;
     QByteArray dg(reinterpret_cast<const char*>(wire.data()), static_cast<int>(wire.size()));
-    sock_->writeDatagram(dg, QHostAddress::LocalHost, peer_port_);
+    sock_->writeDatagram(dg, QHostAddress(route_.peer), peer_port_);
   }
 
   void on_encode_tick() {
@@ -504,7 +441,7 @@ class AudioCallSession : public QObject {
     if (img.isNull()) return;
 
     if (on_local_frame_) {
-      on_local_frame_(img.flipped(Qt::Horizontal));
+      on_local_frame_(img.mirrored(true, false));
     }
     if (!peer_ready_) return;
 
@@ -531,9 +468,18 @@ class AudioCallSession : public QObject {
 
   void on_datagram() {
     while (sock_ && sock_->hasPendingDatagrams()) {
-      QByteArray dg;
-      dg.resize(static_cast<int>(sock_->pendingDatagramSize()));
-      sock_->readDatagram(dg.data(), dg.size());
+      const auto size = sock_->pendingDatagramSize();
+      if (size < 0) return;
+      if (!peer_ready_ || ended_ || size == 0 || size > 1500) {
+        char discard;
+        if (sock_->readDatagram(&discard, 1) < 0) return;
+        continue;
+      }
+      QByteArray dg(static_cast<int>(size), char(0));
+      QHostAddress source;
+      quint16 port = 0;
+      if (sock_->readDatagram(dg.data(), size, &source, &port) != size ||
+          !route_.accepts(source.toIPv4Address(), port, peer_port_)) continue;
       try {
         auto dec = participant_.decrypt_packet(
             {reinterpret_cast<const sealed::crypto::Byte*>(dg.constData()),
@@ -545,27 +491,19 @@ class AudioCallSession : public QObject {
           }
           auto pcm = opus_->decode_frame(dec->payload);
           play_opus_pcm(pcm);
-        } else if (dec->header.track == sealed::media_call::TrackKind::video && on_remote_frame_) {
-          // Bounded timestamp-scoped video fragment reassembly (never mixes unrelated frames).
-          if (!video_reasm_.empty() && dec->header.timestamp_ms != video_reasm_ts_) {
-            video_reasm_.clear();
-          }
-          video_reasm_ts_ = dec->header.timestamp_ms;
-          if (video_reasm_.size() + dec->payload.size() > kMaxVideoFrameBytes) {
-            video_reasm_.clear();
+        } else if (negotiated_video_ && on_remote_frame_) {
+          auto jpeg = video_reasm_.push(*dec);
+          if (!jpeg) continue;
+          QBuffer input;
+          input.setData(reinterpret_cast<const char*>(jpeg->data()), static_cast<int>(jpeg->size()));
+          if (!input.open(QIODevice::ReadOnly)) continue;
+          QImageReader reader(&input, "JPG");
+          reader.setAutoDetectImageFormat(false);
+          const auto dimensions = reader.size();
+          if (dimensions.isEmpty() || dimensions.width() > 480 || dimensions.height() > 360)
             continue;
-          }
-          video_reasm_.insert(video_reasm_.end(), dec->payload.begin(), dec->payload.end());
-          if (dec->header.flags & sealed::media_call::kVideoFlagEndOfFrame) {
-            QImage img = QImage::fromData(
-                QByteArray(reinterpret_cast<const char*>(video_reasm_.data()),
-                           static_cast<int>(video_reasm_.size())),
-                "JPG");
-            video_reasm_.clear();
-            if (!img.isNull()) {
-              on_remote_frame_(img);
-            }
-          }
+          const auto image = reader.read();
+          if (!image.isNull()) on_remote_frame_(image);
         }
       } catch (...) {
       }
@@ -576,7 +514,7 @@ class AudioCallSession : public QObject {
   sealed::media_call::DeviceId peer_dev_{};
   sealed::media_call::CallParticipant participant_;
   std::uint16_t peer_slot_ = 0;
-  sealed::crypto::Bytes secret_;
+  preview_lan::Route route_;
   DeviceConfig devices_;
   std::string last_error_;
 
@@ -586,6 +524,7 @@ class AudioCallSession : public QObject {
   bool peer_ready_ = false;
   bool muted_ = false;
   bool ended_ = false;
+  const bool negotiated_video_;
   bool video_enabled_ = false;
   std::uint32_t ts_ms_ = 0;
   std::uint32_t video_ts_ms_ = 0;
@@ -606,8 +545,7 @@ class AudioCallSession : public QObject {
   QMediaCaptureSession* capture_ = nullptr;
   std::function<void(const QImage&)> on_remote_frame_;
   std::function<void(const QImage&)> on_local_frame_;
-  sealed::crypto::Bytes video_reasm_;
-  std::uint32_t video_reasm_ts_ = 0;
+  preview_lan::JpegReceiver video_reasm_;
 };
 
 }  // namespace sealed::preview_call
