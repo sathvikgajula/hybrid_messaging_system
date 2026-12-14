@@ -6,7 +6,7 @@ Sealed is a self-hosted messaging preview for one-to-one text, audio and video. 
 
 **Linux volatile text preview.** [Build and pair two terminals](docs/VOLATILE_TERMINAL.md) with fresh identities and no application history. The same guide covers in-memory attachment recovery and the opt-in guardian and anchor policy. These library APIs are separate from the desktop client. Hardware isolation and quantum services remain open.
 
-**Off-grid research.** The [six-layer specification](docs/ARCHITECTURE.md) and [transport guide](deploy/preview/PRIVATE_LAN.md) describe committee handoff, guardian tracing and the hardware boundaries. The [implementation checklist](docs/ARCHITECTURE.md#implementation-checklist) distinguishes the scalar DPSS path, tracing proofs and device requirements. The Linux [Meshtastic veto drill](deploy/preview/PRIVATE_LAN.md#meshtastic-veto-drill) uses disposable identities over USB serial or BlueZ BLE. Hardware testing is pending. Keep real accounts and keys out of these research targets.
+**v1.0-alpha · off-grid research.** Start with the [physical validation bench guide](docs/PHYSICAL_VALIDATION.md) for the two-radio setup, Linux build, TPM checks and display requirements. The [architecture checklist](docs/ARCHITECTURE.md#implementation-checklist) covers all six modules. The [Meshtastic veto drill](deploy/preview/PRIVATE_LAN.md#meshtastic-veto-drill) uses disposable identities over USB serial or BlueZ BLE. The committee and guardian tests run in a simulator, and the TPM tests use libtpms. Physical validation is pending. Keep real accounts and keys out of these research targets.
 
 ## Try the desktop preview
 
