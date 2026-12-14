@@ -1,3 +1,5 @@
+#include "sealed/preview_transport.hpp"
+#include "sealed/call_signal.hpp"
 // Multi-process controlled-network integration test (V2-07 / V2-08 / V2-13):
 // Launches 10 independent OS daemon processes over 127.0.0.1 loopback:
 //   1 x sealed-authority-node
@@ -318,6 +320,40 @@ int run_test(int argc, char** argv) {
     auto got = mb_cli.mailbox_get(mb_cap, mb_oid);
     expect(std::string(reinterpret_cast<const char*>(got.data()), got.size()) == opaque_msg,
            "mailbox-0 get returned exact opaque payload");
+  }
+
+  // Two independent vaults and network connections, using the desktop mailbox helpers.
+  {
+    using namespace sealed::preview_transport;
+    auto ap = sealed::crypto::random_secret(32), bp = sealed::crypto::random_secret(32);
+    auto a = sealed::client::Core::create_with_passphrase(root / "alice", ap.view(), "@alice");
+    auto b = sealed::client::Core::create_with_passphrase(root / "bob", bp.view(), "@bob");
+    const auto ad = a.account().device, bd = b.account().device;
+    a.pin_peer_identity(bd, b.export_root_verify_key(), "@bob");
+    b.pin_peer_identity(ad, a.export_root_verify_key(), "@alice");
+    ServiceClient left(Protocol::Http2, mb_procs[1].h2_port, ca_cert, m_spkis[1]);
+    ServiceClient right(Protocol::Http2, mb_procs[1].h2_port, ca_cert, m_spkis[1]);
+    auto exchange = [](ServiceClient& tx, ServiceClient& rx, auto oid, sealed::crypto::View bytes) {
+      mailbox_put_bytes(tx, oid, bytes);
+      auto got = mailbox_fetch(rx, oid);
+      expect(got.status == FetchStatus::ok && sealed::crypto::ct_equal(got.bytes, bytes),
+             "preview mailbox received exact wire");
+      return got.bytes;
+    };
+    auto bundle = exchange(right, left, prekey_oid(bd, 1), b.d2b_export_prekey_bundle());
+    const sealed::crypto::Bytes text{'h','i'};
+    auto first = a.d2b_send_message(bd, text, bundle);
+    auto received = b.d2b_receive_wire(exchange(left, right, dm_oid(bd, ad, 0), first.wire));
+    expect(sealed::crypto::ct_equal(received.plaintext.view(), text), "preview text decrypted");
+    auto ack = a.d2b_receive_wire(exchange(right, left, dm_oid(ad, bd, 0), received.ack_wire));
+    expect(ack.kind == sealed::client::DirectWireEvent::received_ack, "preview ACK verified");
+    sealed::preview_call::CallSignal offer;
+    offer.secret.fill(23); offer.call_id[0] = 42; offer.video = true; offer.udp_port = 45000;
+    auto body = sealed::preview_call::encode_signal(offer);
+    auto reply = b.d2b_send_message(ad, body);
+    auto call = a.d2b_receive_wire(exchange(right, left, dm_oid(ad, bd, 1), reply.wire));
+    expect(sealed::crypto::ct_equal(call.plaintext.view(), body), "preview video offer decrypted");
+    std::cout << "PASS preview mailbox text, authenticated ACK and video offer\n";
   }
 
   // 7. Bounded chunked (<= 64 KiB) encrypted 3-of-5 RS shard upload across all 5 mailbox nodes,
