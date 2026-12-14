@@ -1,24 +1,7 @@
 #include "bottom_up.hpp"
 #include <iostream>
-using namespace sealed::research;
+#include "test_team.hpp"
 namespace {
-template<class Fn> void rejects(Fn f) {
-  try { f(); } catch (const std::exception&) { return; }
-  throw std::runtime_error("expected rejection");
-}
-struct Team {
-  std::vector<Key> keys;
-  std::vector<Enrollment> receipts;
-  Digest ceremony;
-  Team(Key& owner,Index n,Byte tag):ceremony{tag} {
-    for (Index i=0;i<n;++i) {
-      keys.push_back(Key::generate());
-      receipts.push_back(pair(owner,keys.back(),ceremony));
-    }
-  }
-  Key& key(Index i) { return keys.at(i-1); }
-  Roster roster(const Key& owner) { return {owner.export_public(),ceremony,receipts}; }
-};
 std::vector<Row> genesis(const Epoch& e) {
   std::vector<Row> rows;
   for (Index i=1;i<=e.roster.size();++i) rows.push_back({e.id(),i,Poly(2*e.t+1)});

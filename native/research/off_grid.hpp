@@ -63,6 +63,20 @@ struct Binding {
   Digest session, peer, nonce;
   bool operator==(const Binding&) const = default;
 };
+enum class PeerFabric { unknown, absent, nvlink_authenticated_encrypted };
+enum class DisplayLink { unknown, hdcp23_displayport, hdcp23_hdmi };
+struct NvidiaPath {
+  bool production_cc=false, protected_pcie=false, verified_vram_encryption=false;
+  PeerFabric fabric=PeerFabric::unknown;
+  DisplayLink link=DisplayLink::unknown;
+  bool authenticated_sink=false, protected_scanout=false, capture_blocked=false;
+  bool complete() const {
+    return production_cc && protected_pcie && verified_vram_encryption &&
+      (fabric==PeerFabric::absent || fabric==PeerFabric::nvlink_authenticated_encrypted) &&
+      (link==DisplayLink::hdcp23_displayport || link==DisplayLink::hdcp23_hdmi) &&
+      authenticated_sink && protected_scanout && capture_blocked;
+  }
+};
 struct Assurance {
   Binding bound;
   bool read_only_tmpfs=false, no_swap_or_hibernate=false, locked_no_dump=false;
@@ -70,12 +84,13 @@ struct Assurance {
   bool isolated_capture_and_scanout=false, protected_panel_link=false;
   bool constant_time_pq=false, randomized_jitter=false, active_3d_shield=false;
   bool no_public_network=false, off_grid_only=false;
+  NvidiaPath graphics{};
   bool complete() const {
     return read_only_tmpfs && no_swap_or_hibernate && locked_no_dump &&
            boot_puf_memory && tamper_response && confidential_gpu &&
            isolated_capture_and_scanout && protected_panel_link &&
            constant_time_pq && randomized_jitter && active_3d_shield &&
-           no_public_network && off_grid_only;
+           no_public_network && off_grid_only && graphics.complete();
   }
 };
 class HardwareHAL {
@@ -171,6 +186,13 @@ struct PhysicalLease {
 };
 class TransportHAL {
  public:
+  // Concrete low-bandwidth radios implement only this packet capability.
+  // They cannot create a PhysicalLease or satisfy the strict profile on their own.
+  struct MeshPort {
+    virtual ~MeshPort()=default;
+    virtual void send_fragment(View)=0;
+    virtual std::optional<Bytes> read_fragment()=0;
+  };
   virtual ~TransportHAL()=default;
   virtual bool permitted_and_isolated(const Binding&,const Link&)=0;
   // Bind a region-approved mesh or wavefront profile, session-keyed mode schedule,
@@ -207,6 +229,10 @@ class Assembly {
   Index received=0, stride=0;
   Clock::time_point expires{};
  public:
+  const std::chrono::seconds lifetime;
+  explicit Assembly(std::chrono::seconds ttl=std::chrono::seconds(60)):lifetime(ttl) {
+    require(ttl.count()>0 && ttl<=std::chrono::minutes(20));
+  }
   std::optional<Bytes> put(View frame,Index mtu,Clock::time_point now=Clock::now()) {
     require(mtu>=80 && mtu<=4096 && frame.size()>header && frame.size()<=mtu);
     const Index total=256u*frame[32]+frame[33], off=256u*frame[34]+frame[35], step=mtu-header;
@@ -215,7 +241,7 @@ class Assembly {
       std::copy_n(frame.begin(),32,id.begin());
       stride=step; received=0; buffer.assign(total,0);
       seen.assign((total+step-1)/step,false);
-      expires=now+std::chrono::seconds(60);
+      expires=now+lifetime;
     }
     require(stride==step && total==buffer.size() && crypto::ct_equal(id,frame.first(32)));
     auto part=frame.subspan(header);
