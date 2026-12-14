@@ -4,9 +4,9 @@
 
 | Module | Source under native/research | CTest | Unmet acceptance requirement |
 |---|---|---|---|
-| A | committee.hpp, optimistic.hpp, commitment.hpp, new_commitments.hpp | research-committee-handoff, research-guardian-algebra | MVBA, verifiable dealing, masked batched recovery and common vector finality |
-| B | bottom_up.hpp, nitbuss.hpp, projection.hpp and the guarded recovery policy | research-guardian-algebra, identity-recovery-freshness | Private setup and non-imputability against owners retaining inputs, composition of projection and NITBUSS |
-| C | epoch_security.hpp, off_grid.hpp | research-off-grid-contracts | One-shot authorization, extractable witness encryption and external epoch state |
+| A | committee.hpp, optimistic.hpp, commitment.hpp, new_commitments.hpp, masked_acss.hpp, mvba.hpp | research-committee-handoff, research-guardian-algebra, research-mvba-recovery | Distributed coin setup, durable votes, networked recovery and common vector finality |
+| B | bottom_up.hpp, nitbuss.hpp, projection.hpp, private_enrollment.hpp, collaborative.hpp and guarded recovery | research-guardian-algebra, research-private-cts, identity-recovery-freshness | Active MPC, binding of private inputs, oracle limits and independent review |
+| C | epoch_security.hpp, off_grid.hpp, tpm_ratchet.hpp, tpm_quote.hpp, tpm_drill.hpp, tpm_bench.cpp | research-off-grid-contracts, research-tpm-ratchet (emulator) | Physical counters, exclusive crash-safe state, one-shot authorization and extractable witness encryption |
 | D | off_grid.hpp | research-off-grid-contracts | Real boot, memory, capture, display, leakage and tamper evidence |
 | E | mesh.hpp, mesh_linux.hpp, mesh_drill.hpp, mesh_cli.cpp | research-meshtastic, research-off-grid-contracts | Physical serial/BLE interoperability, multi-peer reliable control, quantum and optical drivers |
 | F | off_grid.hpp | research-off-grid-contracts | Real blinded execution, route binding and soundness parameters |
