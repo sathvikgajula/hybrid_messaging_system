@@ -158,6 +158,23 @@ int main(int argc, char** argv) {
       gate.apply(due);
       expect(gate.identity().active_root_verify_key == root2.export_public(), "authorized rotation");
       expect_throw([&]{ gate.apply(due); }, "rotation cannot repeat");
+      auto restricted=policy;
+      restricted.clauses={{2,{{0,1},{1,1}}},{3,{{2,3}}}};
+      auto invalid=restricted;
+      invalid.clauses.front().minimum=3;
+      expect_throw([&]{ Gate bad(peer_pin,invalid,proposal,2001); }, "unreachable policy");
+      expect(recovery_challenge(restricted,proposal,{})!=recovery_challenge(policy,proposal,{}),
+             "access structure bound to votes");
+      Gate family(peer_pin,restricted,proposal,2001);
+      family.notify(route, [](auto&, auto){return true;}, 2001);
+      family.submit(Decision::approve,0,g1.sign(family.challenge(),approve),2001);
+      family.submit(Decision::approve,1,g2.sign(family.challenge(),approve),2001);
+      family.submit(Decision::anchor,0,token.sign(family.challenge(),decision_context(Decision::anchor)),2001);
+      TestClock::time += std::chrono::days(7);
+      expect_throw([&]{ family.apply(due); }, "neighbor required in addition to threshold");
+      family.submit(Decision::approve,2,root3.sign(family.challenge(),approve),due);
+      family.apply(due);
+      expect(family.state()==Gate::State::applied,"family plus neighbor plus anchor");
       Gate missing(peer_pin, policy, proposal, 2001);
       missing.notify(route, [](auto&, auto){return true;}, 2001);
       missing.submit(Decision::approve, 0, g1.sign(missing.challenge(), approve), 2001);
