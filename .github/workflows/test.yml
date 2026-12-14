@@ -168,7 +168,7 @@ jobs:
       run: |
         if [[ "$RUNNER_OS" == Linux ]]; then
           sudo apt-get update
-          sudo apt-get install -y libnghttp2-dev libnghttp3-dev libopus-dev pkg-config libsodium-dev libtss2-dev libtss2-tcti-libtpms0t64 libtpms0
+          sudo apt-get install -y libnghttp2-dev libnghttp3-dev libopus-dev pkg-config libsodium-dev libtss2-dev libtpms-dev
         elif [[ "$RUNNER_OS" == macOS ]]; then
           brew list nghttp2 >/dev/null 2>&1 || brew install nghttp2
           brew list libnghttp3 >/dev/null 2>&1 || brew install libnghttp3
