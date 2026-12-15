@@ -331,9 +331,10 @@ void run_isolated_handoff_demo() {
 
   // Demo step 4 & 5: Valid committed owner veto survives restart via AccountHeadStore,
   // AND a separate legal recovery succeeds end-to-end!
-  const auto demo_dir = std::filesystem::temp_directory_path() / "sealed_p1_isolated_demo";
-  std::filesystem::remove_all(demo_dir);
-  std::filesystem::create_directories(demo_dir);
+  std::random_device rd;
+  const auto demo_dir = std::filesystem::temp_directory_path() /
+      ("sealed_p1_isolated_demo_" + std::to_string(rd()) + "_" + std::to_string(rd()));
+  require(std::filesystem::create_directory(demo_dir));
 
   auto make_d2b = [&](const Key& receiver) {
     auto rvk = owner_root.export_public();
@@ -381,10 +382,10 @@ void run_isolated_handoff_demo() {
                       {dev_a_k.export_public(), dev_b_k.export_public()}};
   auto tr = create_root_recovery(acct, 1, owner_root.export_public(), new_root, rec_key, 2000,
                                  2000 + 10 * 86400, "demo-recovery");
-  AccountHeadStore head(demo_dir / "head.bin", state_k);
 
   // 4. Vetoed attempt: save pending snapshot -> commit veto -> restart MUST reject stale pending!
   {
+    AccountHeadStore head(demo_dir / "head.bin", state_k);
     GuardedRecovery<DemoClock> gv(pin, gpol, tr, 2001, &head);
     std::map<Digest, Bytes> wires;
     gv.notify(route, [&](const Digest& d, View w) { wires[d] = Bytes(w.begin(), w.end()); return true; }, 2001);
@@ -398,6 +399,10 @@ void run_isolated_handoff_demo() {
     device_a.set_recovery_alert_status(true, true);
     require(gv.state() == GuardedRecovery<DemoClock>::State::vetoed &&
             device_a.security_surface().recovery_vetoed);
+  }
+  {
+    // Reopen the durable head so an in-memory veto alone cannot satisfy the test.
+    AccountHeadStore head(demo_dir / "head.bin", state_k);
     rejects([&] {
       (void)GuardedRecovery<DemoClock>::load_after_reboot(
           demo_dir / "pending_vetoed.bin", pin, gpol, tr, state_k.export_public(), 2001 + 604800, &head);
@@ -406,6 +411,7 @@ void run_isolated_handoff_demo() {
 
   // 5. Separate legal recovery attempt succeeds cleanly at exact 604,800s boundary!
   {
+    AccountHeadStore head(demo_dir / "head.bin", state_k);
     GuardedRecovery<DemoClock> gl(pin, gpol, tr, 2010, &head);
     std::map<Digest, Bytes> wires;
     gl.notify(route, [&](const Digest& d, View w) { wires[d] = Bytes(w.begin(), w.end()); return true; }, 2010);
@@ -421,7 +427,8 @@ void run_isolated_handoff_demo() {
             head.is_parent_consumed(acct, 0));
   }
 
-  std::filesystem::remove_all(demo_dir);
+  // Release the exclusive writer handle before removing its lock file on Windows.
+  require(std::filesystem::remove_all(demo_dir) > 0);
   std::cout << "Handoff #4 isolated demo (2 devices identical certified workspace, wrong prediction 0 external effect, stale committee rejected, committed veto survives restart, legal recovery succeeds) PASS\n";
 }
 
