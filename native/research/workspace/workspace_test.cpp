@@ -4,6 +4,7 @@
 #include "../test_team.hpp"
 #include "sealed/guarded_recovery.hpp"
 
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <random>

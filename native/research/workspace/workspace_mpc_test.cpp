@@ -39,6 +39,14 @@ void run_mpc_suite(Index n, Index t) {
   constexpr std::size_t kIters = 5;
   auto [offline_bytes_total, offline_ms_total] = eng.preprocess_triples(48 * kIters);
   require(eng.available_triples() == 48 * kIters);
+  // Bind the model to the actual codec widths and this policy's one forbidden slot.
+  std::array<Byte, 66> scalar{};
+  F(1).encode(scalar);
+  const auto commitment = pedersen_G().bytes().size();
+  require(commitment == 67);
+  const auto pair_bytes = 2 * scalar.size();
+  const auto triple_bytes = 3 * (n * (pair_bytes + commitment) + commitment);
+  require(offline_bytes_total == 48 * kIters * triple_bytes);
 
   std::vector<double> online_ms_samples, verify_ms_samples;
   std::size_t online_bytes_per_op = 0, commit_bytes_per_op = 0, triples_per_op = 0;
@@ -49,6 +57,9 @@ void run_mpc_suite(Index n, Index t) {
     auto out = eng.evaluate_16slot_mpc(pol, state, in);
     require(out.old_commit != out.new_commit);
     require(out.metrics.triples_used == 48);
+    // 96 masked operands and 35 constraint checks (32 bits, two sums, one policy).
+    require(out.metrics.online_broadcast_bytes == (96 + 35) * n * pair_bytes);
+    require(out.metrics.commitment_bytes == kSlotCount * (n + 1) * commitment);
     state = std::move(out.next_state);
     init_slots[slot] = val;
     online_ms_samples.push_back(out.metrics.online_ms);
@@ -107,12 +118,12 @@ void run_mpc_suite(Index n, Index t) {
 
   std::cout << std::fixed << std::setprecision(2)
             << "P3 16-slot MPC (n=" << n << ", t=" << t << "): triples=" << triples_per_op
-            << ", batched_rounds=2, offline_ms/op=" << (offline_ms_total / kIters)
-            << ", offline_B/op=" << (offline_bytes_total / kIters)
+            << ", modeled_batches=" << MpcMetrics::modeled_opening_batches << ", offline_ms/op=" << (offline_ms_total / kIters)
+            << ", modeled_offline_B/op=" << (offline_bytes_total / kIters)
             << ", online_ms(p50/p95/p99)=" << pct(online_ms_samples, 0.50) << "/"
             << pct(online_ms_samples, 0.95) << "/" << pct(online_ms_samples, 0.99)
-            << ", online_B/op=" << online_bytes_per_op
-            << ", commit_B=" << commit_bytes_per_op
+            << ", modeled_online_B/op=" << online_bytes_per_op
+            << ", modeled_commit_B=" << commit_bytes_per_op
             << ", verify_ms(p50)=" << pct(verify_ms_samples, 0.50) << " PASS\n";
 }
 

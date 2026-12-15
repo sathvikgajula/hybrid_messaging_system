@@ -1,11 +1,12 @@
 // P2: Deterministic UI Baselines (B0, B1, B2) vs Small Latent Predictor (J1-sim)
-// with Sun et al. SADL (arXiv:2611.21596, Eqs. 3-10), Calibrated Abstention,
+// with Sun et al. SADL (arXiv:2611.21596, forward Eqs. 2-9), Calibrated Abstention,
 // Unfamiliar-Layout OOD Check, Animation-Disabled Check, and Identical Replay Check.
 #include "predictor_bench.hpp"
 #include "../test_team.hpp"
 
 #include <iomanip>
 #include <iostream>
+#include <limits>
 
 using namespace sealed;
 using namespace sealed::research;
@@ -19,8 +20,10 @@ void print_row(const BenchmarkReport& r) {
             << " | cov=" << std::fixed << std::setprecision(2) << r.coverage
             << " | hit=" << r.hit_rate_when_predicted << " | corr=" << r.correction_rate
             << " | ece=" << r.ece << " | p50/p95/p99_us=" << std::setprecision(1) << r.p50_infer_us
-            << "/" << r.p95_infer_us << "/" << r.p99_infer_us << " | ram=" << r.peak_ram_bytes
-            << "B";
+            << "/" << r.p95_infer_us << "/" << r.p99_infer_us << " | worker_est=" << r.worker_bytes
+            << "B | hits/corrections/abstentions=" << r.hits << "/" << r.corrections
+            << "/" << r.abstentions << " | default_utility=" << std::setprecision(2)
+            << r.preview_utility(PredictorFeatureConfig{});
   if (r.sadl) {
     std::cout << " | SADL(q=" << std::setprecision(3) << r.sadl->q << ",k=" << r.sadl->k
               << ",S=" << r.sadl->penalty_S << ")";
@@ -28,14 +31,60 @@ void print_row(const BenchmarkReport& r) {
   std::cout << "\n";
 }
 
+void check_sadl_forward() {
+  const auto near = [](double a, double b) { require(std::abs(a - b) < 1e-9); };
+  // Centered signed basis, identity covariance, and a cyclic permutation of Z.
+  std::vector<Latent> h(2 * kLatentDim), z(2 * kLatentDim);
+  for (std::size_t i = 0; i < h.size(); ++i) {
+    h[i][i / 2] = (i % 2 == 0 ? 1 : -1) * std::sqrt(double(kLatentDim));
+    z[i][(i / 2 + 1) % kLatentDim] = h[i][i / 2];
+  }
+  const auto aligned = compute_sadl_metrics(h, z);
+  near(aligned.k_exc, 1);
+  near(aligned.q_exc, 1);
+  near(aligned.k_tr, std::log1p(9.0 / (1.001 * 1.001)) / std::log(10.0));
+  require(aligned.q_reg > 0.5 && aligned.q_reg <= 1);
+  near(aligned.penalty_S, 0);
+  for (auto& row : h) row[0] += 32;
+  const auto shifted = compute_sadl_metrics(h, z);
+  near(shifted.q, aligned.q);
+  near(shifted.k_tr, aligned.k_tr);
+  near(shifted.k_exc, std::log1p(9.0 / (1.0 + 1024.0 / kLatentDim)) / std::log(10.0));
+  require(shifted.penalty_S > 0);
+  // Rank one, two observations, non-diagonal covariance. Only one mode counts.
+  h.resize(2);
+  h[0].fill(1);
+  h[1].fill(-1);
+  const auto rank_one = compute_sadl_metrics(h, h);
+  near(rank_one.q_exc, 1);
+  const double corr = kLatentDim / (kLatentDim + 0.001);
+  near(rank_one.k_tr, std::log1p(9.0 * corr * corr) / std::log(10.0));
+  const auto rejected = [](const auto& a, const auto& b) {
+    try { (void)compute_sadl_metrics(a, b); }
+    catch (const std::invalid_argument&) { return true; }
+    return false;
+  };
+  require(rejected(h, z));
+  h[0][0] = std::numeric_limits<double>::infinity();
+  require(rejected(h, h));
+  h.clear();
+  require(rejected(h, h));
+}
+
 }  // namespace
 
 int main() try {
+  check_sadl_forward();
   // 1. Default config MUST be feature-disabled!
   PredictorFeatureConfig default_cfg{};
   require(!default_cfg.enabled);
   require(std::abs(default_cfg.abstention_threshold() - 0.75) < 1e-9);
 
+  BenchmarkReport break_even{};
+  break_even.hits = 3;
+  break_even.corrections = 1;
+  break_even.predicted_steps = 4;
+  require(break_even.preview_utility(default_cfg) == 0);
   // Verify feature-disabled workers abstain 100% of the time.
   {
     DeterministicTransitionB1 b1_off(default_cfg);
@@ -110,8 +159,8 @@ int main() try {
   // B1/B2/J1-sim should all achieve strong accuracy on familiar layout!
   require(r_b1_fam.hit_rate_when_predicted >= 0.70 && r_b2_fam.hit_rate_when_predicted >= 0.70 &&
           r_j1_fam.hit_rate_when_predicted >= 0.70);
-  // Verify exact SADL metrics are finite, well-formed, and stop-gradient detached!
-  require(r_j1_fam.sadl.has_value() && r_j1_fam.sadl->stop_grad_endpoints &&
+  // Diagnostics run after inference, outside the controller and training loop.
+  require(r_j1_fam.sadl.has_value() &&
           r_j1_fam.sadl->q_exc > 0.2 && r_j1_fam.sadl->k_tr > 0.1 &&
           std::isfinite(r_j1_fam.sadl->penalty_S));
 
@@ -149,6 +198,7 @@ int main() try {
     std::vector<std::array<double, kLatentDim>> collapsed(32, std::array<double, kLatentDim>{});
     auto sm_col = compute_sadl_metrics(collapsed, collapsed);
     require(sm_col.q_exc < 1e-6 && sm_col.k_tr < 1e-6);
+    require(sm_col.q_reg == 0 && sm_col.k_exc == 0 && sm_col.penalty_S == 0);
   }
 
   std::cout << "ALL P2 BASELINE (B0/B1/B2/J1-sim) & SADL BENCHMARK TESTS PASSED\n";

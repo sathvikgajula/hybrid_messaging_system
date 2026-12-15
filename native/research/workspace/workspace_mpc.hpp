@@ -1,6 +1,6 @@
 #pragma once
 // P3: Secret-Shared 16-Slot Private Workspace MPC Backend over Shamir/Pedersen-VSS
-// Shares (F_{2^521 - 1}, P-521 Pedersen Commitments, Authenticated One-Time-Use
+// Shares (F_{2^521 - 1}, finite-field Pedersen commitments, Authenticated One-Time-Use
 // Beaver Triples, Identifiable Abort, and Exact Cost Accounting).
 //
 // Matches the proving system to the multi-party trust model:
@@ -14,8 +14,8 @@
 //     (per Dumbo-MPC preprocessing accounting).
 //   - Verifies Pedersen commitment continuity (`old_commit -> new_commit`) and
 //     catches Byzantine share tampering with identifiable abort (`accused_party`).
-//   - Honesty note: P-521 Pedersen commitments are CLASSICAL (discrete-log).
-//     Cross-party communication is modeled as exact serialized wire bytes inside
+//   - Honesty note: Finite-field Pedersen commitments are CLASSICAL (discrete-log).
+//     Cross-party payload sizes are estimated from the fixed encoding widths in
 //     this single-process benchmark/verifier; physical multi-host WAN/LAN network
 //     latency is separate and must be measured on real hosts.
 
@@ -53,7 +53,7 @@ inline Group pedersen_H() {
   return H;
 }
 
-inline Group pedersen_commit_p521(const F& val, const F& blind) {
+inline Group pedersen_commit_field(const F& val, const F& blind) {
   return pedersen_G().power(val).times(pedersen_H().power(blind));
 }
 
@@ -77,13 +77,13 @@ inline F lagrange_at_zero(const std::vector<Index>& xs, Index target_x) {
 }
 
 // Per-party share of a secret-shared wire [x] = (x_i, r_i) with public
-// per-party Pedersen commitments C_i = x_i*G + r_i*H and public secret
-// commitment C_0 = x*G + r*H (reconstructible homomorphically from C_i).
+// per-party Pedersen commitments C_i = G^x_i H^r_i and public secret
+// commitment C_0 = G^x H^r (reconstructible homomorphically from C_i).
 struct SharedWire {
   std::vector<F> val_shares;    // index i -> party (i+1)
   std::vector<F> blind_shares;  // index i -> party (i+1)
-  std::vector<Group> commits;   // C_i = val_shares[i]*G + blind_shares[i]*H
-  Group secret_commit;          // C_0 = x*G + r*H
+  std::vector<Group> commits;   // C_i = G^val_shares[i] H^blind_shares[i]
+  Group secret_commit;          // C_0 = G^x H^r
 
   SharedWire add(const SharedWire& o) const {
     require(val_shares.size() == o.val_shares.size());
@@ -162,7 +162,8 @@ struct MpcMetrics {
   Index n = 0;
   Index t = 0;
   std::size_t triples_used = 0;
-  std::size_t batched_online_rounds = 2;  // Round 1: 48 parallel Beaver opens; Round 2: zero-check opens
+  // Two hypothetical opening batches. The in-process harness runs sequentially.
+  static constexpr std::size_t modeled_opening_batches = 2;
   std::size_t offline_preproc_bytes = 0;
   std::size_t online_broadcast_bytes = 0;
   std::size_t commitment_bytes = 0;
@@ -187,7 +188,7 @@ class WorkspaceMpcEngine {
   double run_verify_ms_ = 0.0;
 
   static constexpr std::size_t kFieldBytes = 66;
-  static constexpr std::size_t kPointBytes = 133;  // uncompressed P-521 or 67 compressed
+  static constexpr std::size_t kCommitBytes = 67;  // fast::Group modulo 336p + 1
 
   SharedWire shamir_share_internal(const F& secret, const F& blind_secret) const {
     Poly pv;
@@ -209,9 +210,9 @@ class WorkspaceMpcEngine {
       F ri = eval_poly_horner(pr, F(i));
       w.val_shares.push_back(xi);
       w.blind_shares.push_back(ri);
-      w.commits.push_back(pedersen_commit_p521(xi, ri));
+      w.commits.push_back(pedersen_commit_field(xi, ri));
     }
-    w.secret_commit = pedersen_commit_p521(secret, blind_secret);
+    w.secret_commit = pedersen_commit_field(secret, blind_secret);
     return w;
   }
 
@@ -242,7 +243,7 @@ class WorkspaceMpcEngine {
   SharedWire share_secret(const F& secret) const { return shamir_share_internal(secret, F::random()); }
 
   // Offline preprocessing: generate `count` authenticated one-time-use Beaver triples
-  // bound to `ceremony_id_`. Returns exact serialized offline bytes & elapsed ms.
+  // bound to `ceremony_id_`. Returns modeled offline payload bytes and elapsed ms.
   std::pair<std::size_t, double> preprocess_triples(std::size_t count) {
     const auto t0 = std::chrono::steady_clock::now();
     Bytes batch_seed;
@@ -264,7 +265,7 @@ class WorkspaceMpcEngine {
     }
     const auto t1 = std::chrono::steady_clock::now();
     // Per triple: 3 wires * (n_ * (2 * 66B shares + 67B commit) + 67B secret_commit)
-    const std::size_t bytes_per_triple = 3 * (n_ * (2 * kFieldBytes + 67) + 67);
+    const std::size_t bytes_per_triple = 3 * (n_ * (2 * kFieldBytes + kCommitBytes) + kCommitBytes);
     return {count * bytes_per_triple, std::chrono::duration<double, std::milli>(t1 - t0).count()};
   }
 
@@ -301,12 +302,12 @@ class WorkspaceMpcEngine {
       vs[corrupt_party - 1] = vs[corrupt_party - 1] + F(1);
     }
 
-    // Account exact serialized broadcast opening bytes: n parties each broadcast (val_i, blind_i)
+    // Model the opening payload once per sender, excluding framing and fanout: n parties each broadcast (val_i, blind_i)
     run_online_bytes_ += n_ * (2 * kFieldBytes);
 
     // Every party's opening MUST match its Pedersen share commitment C_i!
     for (Index i = 1; i <= n_; ++i) {
-      const Group check = pedersen_commit_p521(vs[i - 1], rs[i - 1]);
+      const Group check = pedersen_commit_field(vs[i - 1], rs[i - 1]);
       if (!(check == w.commits[i - 1])) {
         last_abort_ = MpcAbort{i, "Pedersen share opening mismatch (identifiable abort)"};
         throw std::runtime_error("identifiable abort: Byzantine share opening from party " +
@@ -319,7 +320,7 @@ class WorkspaceMpcEngine {
       sec = sec + vs[i] * lagrange_at_zero_[i];
       blind = blind + rs[i] * lagrange_at_zero_[i];
     }
-    if (!(pedersen_commit_p521(sec, blind) == w.secret_commit)) {
+    if (!(pedersen_commit_field(sec, blind) == w.secret_commit)) {
       last_abort_ = MpcAbort{0, "reconstructed secret commitment mismatch"};
       throw std::runtime_error("reconstructed secret commitment mismatch");
     }
@@ -470,9 +471,8 @@ class WorkspaceMpcEngine {
     met.n = n_;
     met.t = t_;
     met.triples_used = run_triples_used_;
-    met.batched_online_rounds = 2;
     met.online_broadcast_bytes = run_online_bytes_;
-    met.commitment_bytes = kSlotCount * (n_ + 1) * 67;
+    met.commitment_bytes = kSlotCount * (n_ + 1) * kCommitBytes;
     met.online_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     met.verify_ms = run_verify_ms_;
     return {std::move(next), old_commit, new_commit, met};

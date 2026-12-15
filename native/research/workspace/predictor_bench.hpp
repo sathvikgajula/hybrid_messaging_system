@@ -1,7 +1,7 @@
 #pragma once
 // P2: Zero-ML-Runtime Deterministic UI Baselines (B0, B1, B2) & Small Latent
-// Predictor (J1-sim) with Exact Sun et al. SADL (arXiv:2611.21596, Eqs. 3-10)
-// Diagnostics and Calibrated Abstention.
+// Predictor (J1-sim) with SADL forward diagnostics (arXiv:2611.21596)
+// and Calibrated Abstention.
 //
 // Feature-disabled by default (`PredictorFeatureConfig::enabled == false`).
 // Linked ONLY into isolated research test/benchmark targets — ZERO ML runtime
@@ -11,7 +11,7 @@
 // public synthetic 16-slot workspace traces (NOT a foundation video model or
 // real-user telemetry study). Its purpose is to establish honest apples-to-apples
 // comparisons against B0/B1/B2, verify calibrated abstention `p > (C+I)/(H+C)`,
-// compute exact SADL Eqs. 3-10 metrics, and prove zero authoritative drift.
+// measure SADL on aligned traces and check for authoritative drift.
 
 #include "workspace_controller.hpp"
 
@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <numeric>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -33,12 +34,12 @@ struct PredictorFeatureConfig {
   // Calibrated abstention utility parameters: emit preview ONLY if p > (C + I) / (H + C)
   double hit_benefit_H = 1.0;
   double correction_cost_C = 2.0;
-  double abstention_cost_I = 0.25;
+  double preview_cost_I = 0.25;  // Per preview emitted. Abstention has utility zero.
 
   double abstention_threshold() const noexcept {
     const double den = hit_benefit_H + correction_cost_C;
     if (den <= 0.0) return 1.0;
-    return std::clamp((correction_cost_C + abstention_cost_I) / den, 0.0, 1.0);
+    return std::clamp((correction_cost_C + preview_cost_I) / den, 0.0, 1.0);
   }
 };
 
@@ -84,113 +85,150 @@ inline std::vector<TraceStep> generate_synthetic_trace(std::uint32_t user_id,
 }
 
 // ============================================================================
-// Exact Sun et al. SADL (arXiv:2611.21596, Eqs. 3-10) Matrix Diagnostics
+// Forward diagnostics for aligned source and predicted latents on synthetic data.
+// Sun et al., arXiv:2611.21596, Eqs. 2-9. No gradient or Eq. 10 training here.
 // ============================================================================
 inline constexpr std::size_t kLatentDim = 8;
+using Latent = std::array<double, kLatentDim>;
 
 struct SadlMetrics {
-  double q_exc = 0.0;    // Normalized log-det excitation of target representations (Eq. 3-5)
-  double q_reg = 0.0;    // Regularized isotropy / variance floor factor (Eq. 4)
-  double k_exc = 0.0;    // Excitation effective rank proxy (Eq. 5)
-  double k_tr = 0.0;     // Regularized canonical correlation transmission (Eq. 6-7)
-  double q = 0.0;        // sqrt(q_reg * q_exc) (Eq. 8)
-  double k = 0.0;        // min(k_exc, k_tr) (Eq. 9)
-  double penalty_S = 0.0;  // max(0, log((q + eps) / (k + eps)))^2 (Eq. 10)
-  bool stop_grad_endpoints = true;
+  double q_exc{}, q_reg{}, k_exc{}, k_tr{}, q{}, k{}, penalty_S{};
 };
 
-// Exact Cholesky log-determinant of symmetric positive-definite D x D matrix.
-inline double cholesky_logdet(const std::array<std::array<double, kLatentDim>, kLatentDim>& A) {
-  std::array<std::array<double, kLatentDim>, kLatentDim> L{};
+namespace sadl {
+using Matrix = std::array<Latent, kLatentDim>;
+inline constexpr double snr = 9.0, ridge = 1e-3, eps = 1e-6;
+
+inline Matrix cholesky(const Matrix& a) {
+  Matrix l{};
   for (std::size_t i = 0; i < kLatentDim; ++i) {
     for (std::size_t j = 0; j <= i; ++j) {
-      double sum = A[i][j];
-      for (std::size_t m = 0; m < j; ++m) sum -= L[i][m] * L[j][m];
-      if (i == j) {
-        if (sum <= 1e-15) return -1e9;
-        L[i][j] = std::sqrt(sum);
-      } else {
-        L[i][j] = sum / L[j][j];
-      }
+      double v = a[i][j];
+      for (std::size_t k = 0; k < j; ++k) v -= l[i][k] * l[j][k];
+      if (!std::isfinite(v) || (i == j && v <= 0.0))
+        throw std::domain_error("Invalid SADL matrix factorization");
+      l[i][j] = i == j ? std::sqrt(v) : v / l[j][j];
     }
   }
-  double ld = 0.0;
-  for (std::size_t i = 0; i < kLatentDim; ++i) ld += 2.0 * std::log(L[i][i]);
+  return l;
+}
+
+inline double logdet_identity_plus(Matrix a, double scale) {
+  for (std::size_t i = 0; i < kLatentDim; ++i) {
+    for (auto& x : a[i]) x *= scale;
+    a[i][i] += 1.0;
+  }
+  const auto l = cholesky(a);
+  double ld = 0;
+  for (std::size_t i = 0; i < kLatentDim; ++i) ld += 2.0 * std::log(l[i][i]);
   return ld;
 }
 
-inline SadlMetrics compute_sadl_metrics(
-    const std::vector<std::array<double, kLatentDim>>& z_src,
-    const std::vector<std::array<double, kLatentDim>>& z_pred, double reg_alpha = 1.0,
-    double eps = 1e-6) {
-  SadlMetrics m{};
-  const std::size_t N = std::min(z_src.size(), z_pred.size());
-  if (N < 4) return m;
-
-  std::array<double, kLatentDim> mu_s{}, mu_p{};
-  for (std::size_t n = 0; n < N; ++n) {
-    for (std::size_t d = 0; d < kLatentDim; ++d) {
-      mu_s[d] += z_src[n][d];
-      mu_p[d] += z_pred[n][d];
+// Solve L X = B and return X^T. Applying this twice whitens both sides
+// of the cross-covariance without forming either inverse.
+inline Matrix whiten_transposed(Matrix cov, const Matrix& b) {
+  double trace = 0;
+  for (std::size_t i = 0; i < kLatentDim; ++i) trace += cov[i][i];
+  for (std::size_t i = 0; i < kLatentDim; ++i)
+    cov[i][i] += ridge * std::max(trace / kLatentDim, eps);
+  const auto l = cholesky(cov);
+  Matrix xt{};
+  for (std::size_t j = 0; j < kLatentDim; ++j) {
+    for (std::size_t i = 0; i < kLatentDim; ++i) {
+      double v = b[i][j];
+      for (std::size_t k = 0; k < i; ++k) v -= l[i][k] * xt[j][k];
+      xt[j][i] = v / l[i][i];
     }
   }
-  for (std::size_t d = 0; d < kLatentDim; ++d) {
-    mu_s[d] /= static_cast<double>(N);
-    mu_p[d] /= static_cast<double>(N);
-  }
+  return xt;
+}
 
-  std::array<std::array<double, kLatentDim>, kLatentDim> cov_s{}, cov_p{}, cov_sp{};
-  for (std::size_t n = 0; n < N; ++n) {
+// SIGReg readout 1 - D(Z)/D(0), using 17 trapezoid knots and 1024 fixed-seed
+// Gaussian directions. Common sample and quadrature scales cancel in the ratio.
+// The sketch is reproducible within a build. It does not use Torch's RNG.
+inline double sigreg_readout(const std::vector<Latent>& z) {
+  constexpr std::size_t projections = 1024, intervals = 16;
+  std::mt19937_64 rng{0x5341444cULL};
+  std::normal_distribution<double> normal;
+  double loss = 0.0, baseline = 0.0;
+  std::vector<double> projected(z.size());
+  for (std::size_t p = 0; p < projections; ++p) {
+    Latent u{};
+    for (auto& x : u) x = normal(rng);
+    const double norm = std::sqrt(std::inner_product(u.begin(), u.end(), u.begin(), 0.0));
+    for (auto& x : u) x /= std::max(norm, 1e-8);
+    for (std::size_t i = 0; i < z.size(); ++i)
+      projected[i] = std::inner_product(u.begin(), u.end(), z[i].begin(), 0.0);
+    // At t = 0 both deviations vanish.
+    for (std::size_t j = 1; j <= intervals; ++j) {
+      const double t = 3.0 * static_cast<double>(j) / intervals;
+      const double phi = std::exp(-0.5 * t * t);
+      const double weight = (j == intervals ? 1.0 : 2.0) * phi;
+      double re = 0, im = 0;
+      for (double x : projected) {
+        re += std::cos(t * x);
+        im += std::sin(t * x);
+      }
+      re = re / static_cast<double>(z.size()) - phi;
+      im /= static_cast<double>(z.size());
+      loss += weight * (re * re + im * im);
+      baseline += weight * (1 - phi) * (1 - phi);
+    }
+  }
+  if (!std::isfinite(loss)) throw std::domain_error("Invalid SIGReg statistic");
+  return std::clamp(1.0 - loss / baseline, 0.0, 1.0);
+}
+}  // namespace sadl
+
+inline SadlMetrics compute_sadl_metrics(const std::vector<Latent>& h,
+                                        const std::vector<Latent>& z) {
+  if (h.size() != z.size() || h.size() < 2)
+    throw std::invalid_argument("SADL requires at least two aligned samples");
+  const double n = static_cast<double>(h.size());
+  const double rank = static_cast<double>(std::min(kLatentDim, h.size() - 1));
+  Latent mu_h{}, mu_z{};
+  double energy_h = 0, energy_z = 0;
+  for (std::size_t r = 0; r < h.size(); ++r) {
     for (std::size_t i = 0; i < kLatentDim; ++i) {
-      const double ds = z_src[n][i] - mu_s[i];
-      const double dp = z_pred[n][i] - mu_p[i];
+      mu_h[i] += h[r][i] / n;
+      mu_z[i] += z[r][i] / n;
+      energy_h += h[r][i] * h[r][i] / (n * kLatentDim);
+      energy_z += z[r][i] * z[r][i] / (n * kLatentDim);
+    }
+  }
+  if (!std::isfinite(energy_h) || !std::isfinite(energy_z))
+    throw std::invalid_argument("Non-finite SADL input energy");
+  sadl::Matrix hh{}, zz{}, hz{};
+  for (std::size_t r = 0; r < h.size(); ++r) {
+    for (std::size_t i = 0; i < kLatentDim; ++i) {
+      const double dh = h[r][i] - mu_h[i], dz = z[r][i] - mu_z[i];
       for (std::size_t j = 0; j < kLatentDim; ++j) {
-        cov_s[i][j] += ds * (z_src[n][j] - mu_s[j]);
-        cov_p[i][j] += dp * (z_pred[n][j] - mu_p[j]);
-        cov_sp[i][j] += ds * (z_pred[n][j] - mu_p[j]);
+        hh[i][j] += dh * (h[r][j] - mu_h[j]) / n;
+        zz[i][j] += dz * (z[r][j] - mu_z[j]) / n;
+        hz[i][j] += dh * (z[r][j] - mu_z[j]) / n;
       }
     }
   }
-  const double inv_n = 1.0 / static_cast<double>(N);
-  std::array<std::array<double, kLatentDim>, kLatentDim> reg_s{}, reg_p{};
-  double trace_p = 0.0;
-  for (std::size_t i = 0; i < kLatentDim; ++i) {
-    for (std::size_t j = 0; j < kLatentDim; ++j) {
-      cov_s[i][j] *= inv_n;
-      cov_p[i][j] *= inv_n;
-      cov_sp[i][j] *= inv_n;
-      reg_s[i][j] = reg_alpha * cov_s[i][j] + ((i == j) ? 1.0 : 0.0);
-      reg_p[i][j] = reg_alpha * cov_p[i][j] + ((i == j) ? 1.0 : 0.0);
-    }
-    trace_p += cov_p[i][i];
-  }
+  const auto excitation = [rank](const sadl::Matrix& cov, double energy) {
+    const double ld = sadl::logdet_identity_plus(cov, sadl::snr / std::max(energy, sadl::eps));
+    return std::clamp(ld / (rank * std::log1p(sadl::snr * kLatentDim / rank)), 0.0, 1.0);
+  };
+  const auto k = sadl::whiten_transposed(zz, sadl::whiten_transposed(hh, hz));
+  sadl::Matrix gram{};
+  for (std::size_t i = 0; i < kLatentDim; ++i)
+    for (std::size_t j = 0; j < kLatentDim; ++j)
+      gram[i][j] = std::inner_product(k[i].begin(), k[i].end(), k[j].begin(), 0.0);
 
-  // Eqs. 3-5: Normalized excitation via log det(I + alpha * Sigma_p) / (D * log(1 + alpha))
-  const double ld_p = std::max(0.0, cholesky_logdet(reg_p));
-  const double max_ld = static_cast<double>(kLatentDim) * std::log(1.0 + reg_alpha);
-  m.q_exc = std::clamp(ld_p / std::max(max_ld, eps), 0.0, 1.0);
-  m.q_reg = std::clamp(trace_p / (trace_p + 1.0), 0.0, 1.0);
-  m.k_exc = m.q_exc;
-
-  // Eqs. 6-7: Regularized transmission via normalized squared Frobenius canonical correlation
-  // sum_{i,j} (cov_sp[i][j]^2) / ((cov_s[i][i] + 0.05) * (cov_p[j][j] + 0.05)) / D
-  double corr_sum = 0.0;
-  for (std::size_t i = 0; i < kLatentDim; ++i) {
-    for (std::size_t j = 0; j < kLatentDim; ++j) {
-      const double denom = (cov_s[i][i] + 0.05) * (cov_p[j][j] + 0.05);
-      corr_sum += (cov_sp[i][j] * cov_sp[i][j]) / denom;
-    }
-  }
-  m.k_tr = std::clamp(corr_sum / static_cast<double>(kLatentDim), 0.0, 1.0);
-
-  // Eq. 8: q = sqrt(q_reg * q_exc)
-  m.q = std::sqrt(std::max(0.0, m.q_reg * m.q_exc));
-  // Eq. 9: k = min(k_exc, k_tr)
+  SadlMetrics m{};
+  m.k_exc = excitation(hh, energy_h);
+  m.q_exc = excitation(zz, energy_z);
+  m.k_tr = std::clamp(sadl::logdet_identity_plus(gram, sadl::snr) /
+                          (rank * std::log1p(sadl::snr)), 0.0, 1.0);
+  m.q_reg = sadl::sigreg_readout(z);
+  m.q = std::sqrt(m.q_reg * m.q_exc);
   m.k = std::min(m.k_exc, m.k_tr);
-  // Eq. 10: S = max(0, log((q + eps) / (k + eps)))^2
-  const double ratio = std::log((m.q + eps) / (m.k + eps));
-  m.penalty_S = (ratio > 0.0) ? (ratio * ratio) : 0.0;
-  m.stop_grad_endpoints = true;
+  const double gap = std::max(0.0, std::log((m.q + sadl::eps) / (m.k + sadl::eps)));
+  m.penalty_S = gap * gap;
   return m;
 }
 
@@ -360,7 +398,7 @@ class LinearRankerB2 final : public LocalPreviewWorker {
 };
 
 // J1-sim: Small 2-layer latent predictor (encoder -> latent predictor -> decoder)
-// trained with stop-gradient target endpoints + SADL (Eqs. 3-10) diagnostics and
+// trained against fixed encodings, with separate SADL diagnostics and
 // OOD latent residual penalty that triggers calibrated abstention on unfamiliar layouts!
 class LatentSadlJ1Sim final : public LocalPreviewWorker {
   PredictorFeatureConfig cfg_;
@@ -561,7 +599,12 @@ struct BenchmarkReport {
   double p50_infer_us = 0.0;
   double p95_infer_us = 0.0;
   double p99_infer_us = 0.0;
-  std::size_t peak_ram_bytes = 0;
+  std::size_t worker_bytes = 0;  // Estimated worker storage, excluding benchmark scratch.
+  double preview_utility(const PredictorFeatureConfig& cfg) const noexcept {
+    return cfg.hit_benefit_H * static_cast<double>(hits)
+         - cfg.correction_cost_C * static_cast<double>(corrections)
+         - cfg.preview_cost_I * static_cast<double>(predicted_steps);
+  }
   Digest final_certified_commit{};
   std::size_t committed_outbox_size = 0;
   std::optional<SadlMetrics> sadl;
@@ -658,7 +701,7 @@ BenchmarkReport evaluate_worker_on_split(const std::string& model_name,
   rep.p50_infer_us = percentile(infer_us, 0.50);
   rep.p95_infer_us = percentile(infer_us, 0.95);
   rep.p99_infer_us = percentile(infer_us, 0.99);
-  rep.peak_ram_bytes = worker.memory_bytes();
+  rep.worker_bytes = worker.memory_bytes();
   rep.final_certified_commit = ctrl.certified_state().commitment();
   rep.committed_outbox_size = ctrl.committed_outbox().size();
   return rep;

@@ -6,6 +6,7 @@
 // via an independent previously pinned FIPS 205 SLH-DSA-SHAKE-192s key!
 #include "sealed/crypto_agility.hpp"
 
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>

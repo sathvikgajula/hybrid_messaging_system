@@ -1,5 +1,13 @@
 # Requirements traceability (corrective)
 
+## PR #151 follow-up, 2026-12-15
+
+| Objective | CTest | Evidence boundary |
+|---|---|---|
+| Portable vectors and migration checks | `standards-kat-verification`, `crypto-agility-migration` | Selected ACVP cases and lifecycle fixtures. Verify actual MSVC and GNU builds in CI. |
+| Preview evaluation | `research-predictor-bench`, `research-workspace-p1` | Rank, covariance, collapse, shifts, invalid inputs, scoring and paired synthetic replay. No live inference or OS isolation claim. |
+| MPC payload model | `research-workspace-mpc` | Fixed-width field and group encodings, 131 openings per tested update. No packet capture or distributed preprocessing. |
+
 ## Off-grid research, 2026-12-14
 
 | Module | Source under native/research | CTest | Unmet acceptance requirement |

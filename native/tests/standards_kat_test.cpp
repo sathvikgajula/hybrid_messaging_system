@@ -257,6 +257,8 @@ void test_fips_203_204_205_standards() {
 
   // 6. Official NIST ACVP SLH-DSA-sigVer-FIPS205 (SLH-DSA-SHAKE-192s external pure, tgId=27: pass & fail)
   {
+    static_assert(sizeof(acvp_kats::kSlhDsa192sSigVerOkSig) - 1 == 2 * crypto::kSlhDsa192sSignatureBytes);
+    static_assert(sizeof(acvp_kats::kSlhDsa192sSigVerFailSig) - 1 == 2 * crypto::kSlhDsa192sSignatureBytes);
     auto ok_pk = codec::hex_decode(acvp_kats::kSlhDsa192sSigVerOkPk);
     auto ok_msg = codec::hex_decode(acvp_kats::kSlhDsa192sSigVerOkMsg);
     auto ok_ctx = codec::hex_decode(acvp_kats::kSlhDsa192sSigVerOkCtx);
