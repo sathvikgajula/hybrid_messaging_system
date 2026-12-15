@@ -1,0 +1,196 @@
+@import "tailwindcss";
+@import "@fontsource-variable/inter";
+@import "@fontsource-variable/jetbrains-mono";
+
+/*
+ * Sealed V3 — Editorial Paper & True Carbon Design System (Direction A, default)
+ * Plus Exploration B ("Swiss Signal & Terracotta") via [data-exploration="b"].
+ *
+ * Strictly zero WhatsApp teal/green styling, zero remote fonts, WCAG 2.2 AA contrast.
+ */
+
+:root,
+[data-theme="light"] {
+  color-scheme: light;
+  --bg-canvas: #faf9f6;
+  --bg-rail: #f3f1ec;
+  --bg-panel: #f6f4ef;
+  --bg-surface: #ffffff;
+  --bg-raised: #ffffff;
+  --bg-hover: #ece9e1;
+  --bg-selected: #eaeeff;
+
+  --border-subtle: #e6e3dc;
+  --border-strong: #d2cec4;
+
+  --ink-primary: #141518;
+  --ink-secondary: #484d58;
+  --ink-muted: #525866;
+
+  --accent: #3451c7;
+  --accent-hover: #2841ab;
+  --accent-ink: #ffffff;
+  --accent-soft: #eef2ff;
+  --accent-border: #c7d2fe;
+
+  --bubble-out-bg: #eef2ff;
+  --bubble-out-border: #d4ddff;
+  --bubble-out-ink: #14182b;
+  --bubble-out-meta: #3d4b80;
+
+  --bubble-in-bg: #ffffff;
+  --bubble-in-border: #e6e3dc;
+  --bubble-in-ink: #141518;
+  --bubble-in-meta: #525866;
+
+  --ok: #136c34;
+  --ok-soft: #ecfdf3;
+  --ok-border: #bbf7d0;
+  --warn: #92400e;
+  --warn-soft: #fffbeb;
+  --warn-border: #fde68a;
+  --danger: #b91c1c;
+  --danger-hover: #991b1b;
+  --danger-soft: #fef2f2;
+  --danger-border: #fecaca;
+
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-canvas: #0b0c0e;
+  --bg-rail: #0f1115;
+  --bg-panel: #111318;
+  --bg-surface: #171a21;
+  --bg-raised: #1e222b;
+  --bg-hover: #232833;
+  --bg-selected: #1d2336;
+
+  --border-subtle: #20242e;
+  --border-strong: #2e3442;
+
+  --ink-primary: #f2f4f8;
+  --ink-secondary: #aeb6c7;
+  --ink-muted: #949eb3;
+
+  --accent: #829eff;
+  --accent-hover: #98b0ff;
+  --accent-ink: #0a0c14;
+  --accent-soft: #1a2138;
+  --accent-border: #313e6b;
+
+  --bubble-out-bg: #1c2238;
+  --bubble-out-border: #2e3961;
+  --bubble-out-ink: #f2f4f8;
+  --bubble-out-meta: #b7c5f0;
+
+  --bubble-in-bg: #161920;
+  --bubble-in-border: #242936;
+  --bubble-in-ink: #f2f4f8;
+  --bubble-in-meta: #a1abc0;
+
+  --ok: #4ade80;
+  --ok-soft: #10261a;
+  --ok-border: #1e4630;
+  --warn: #fbbf24;
+  --warn-soft: #2b2110;
+  --warn-border: #523d18;
+  --danger: #f87171;
+  --danger-hover: #ef4444;
+  --danger-soft: #2d1618;
+  --danger-border: #5c2529;
+}
+
+/* Visual Exploration B — "Swiss Signal & Terracotta" (comparison route #/explore/b) */
+[data-exploration="b"][data-theme="light"] {
+  --bg-canvas: #f7f8fa;
+  --bg-rail: #eef0f4;
+  --bg-panel: #f2f4f7;
+  --accent: #d9480f;
+  --accent-hover: #be3e0b;
+  --accent-soft: #fff4ee;
+  --accent-border: #ffd1b8;
+  --bg-selected: #fff1e8;
+  --bubble-out-bg: #fff4ee;
+  --bubble-out-border: #ffd8c2;
+  --bubble-out-meta: #8a3a18;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+}
+
+[data-exploration="b"][data-theme="dark"] {
+  --bg-canvas: #0d0f12;
+  --bg-rail: #101318;
+  --bg-panel: #13171e;
+  --accent: #ff6b35;
+  --accent-hover: #ff8252;
+  --accent-ink: #120a07;
+  --accent-soft: #2c1810;
+  --accent-border: #592e1d;
+  --bg-selected: #281711;
+  --bubble-out-bg: #261712;
+  --bubble-out-border: #4d2a1c;
+  --bubble-out-meta: #e8aa90;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background-color: var(--bg-canvas);
+  color: var(--ink-primary);
+  font-family: "Inter Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 13.5px;
+  line-height: 1.48;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+.font-mono-code {
+  font-family: "JetBrains Mono Variable", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+/* Focus ring strictly accessible (WCAG 2.2 AA) */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Subtle custom scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

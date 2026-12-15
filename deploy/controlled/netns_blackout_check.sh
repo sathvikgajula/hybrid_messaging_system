@@ -39,9 +39,13 @@ for bin in sealed-blackout-acceptance-test sealed-mailbox-node sealed-services-e
 done
 
 NS="sealed-blackout-$$"
+NS_A="sealed-lan-a-$$"
+NS_B="sealed-lan-b-$$"
 cleanup() {
   ip netns exec "$NS" tc qdisc del dev lo root 2>/dev/null || true
   ip netns del "$NS" 2>/dev/null || true
+  ip netns del "$NS_A" 2>/dev/null || true
+  ip netns del "$NS_B" 2>/dev/null || true
   rm -rf "$WORK_DIR"
 }
 trap cleanup EXIT
@@ -50,7 +54,7 @@ mkdir -p "$WORK_DIR"
 ip netns add "$NS"
 ip netns exec "$NS" ip link set lo up
 
-echo "=== [1/4] Verifying strict zero-egress network namespace '$NS' ==="
+echo "=== [1/5] Verifying strict zero-egress network namespace '$NS' ==="
 UP_LINKS="$(ip netns exec "$NS" ip -brief link show up)"
 echo "$UP_LINKS"
 if echo "$UP_LINKS" | grep -vq '^lo[[:space:]]'; then
@@ -65,7 +69,7 @@ if [[ -n "$ROUTES" ]]; then
 fi
 echo "ok zero non-loopback interfaces and zero external routes confirmed"
 
-echo "=== [2/4] Applying tc netem impairment on loopback ($NETEM_ARGS) ==="
+echo "=== [2/5] Applying tc netem impairment on loopback ($NETEM_ARGS) ==="
 # shellcheck disable=SC2086
 if ip netns exec "$NS" tc qdisc add dev lo root netem $NETEM_ARGS 2>/dev/null; then
   ip netns exec "$NS" tc qdisc show dev lo
@@ -73,13 +77,13 @@ else
   echo "NOTE: sch_netem kernel module unavailable on this host kernel; continuing strict zero-egress ip-netns blackout verification without loopback netem."
 fi
 
-echo "=== [3/4] Running blackout-independence-acceptance inside air-gapped netns ==="
+echo "=== [3/5] Running blackout-independence-acceptance inside air-gapped netns ==="
 ip netns exec "$NS" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
   "$BIN_DIR/sealed-blackout-acceptance-test" \
   "$WORK_DIR/blackout-run" \
   "$BIN_DIR/sealed-mailbox-node"
 
-echo "=== [4/4] Running 10-daemon controlled-network-services inside air-gapped netns ==="
+echo "=== [4/5] Running 10-daemon controlled-network-services inside air-gapped netns ==="
 ip netns exec "$NS" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
   "$BIN_DIR/sealed-services-e2e-test" \
   "$WORK_DIR/services-run" \
@@ -95,4 +99,31 @@ if echo "$SOCKS" | grep -vE '^(Netid|tcp|udp)[[:space:]]+.*(127\.0\.0\.1|::1|\*)
   exit 1
 fi
 
-echo "PASS: Linux ip-netns + tc-netem zero-egress blackout qualification succeeded."
+echo "=== [5/5] Verifying two-namespace private veth LAN (zero default route, zero external egress) ==="
+ip netns add "$NS_A"
+ip netns add "$NS_B"
+ip link add "veth-a-$$" type veth peer name "veth-b-$$"
+ip link set "veth-a-$$" netns "$NS_A"
+ip link set "veth-b-$$" netns "$NS_B"
+ip netns exec "$NS_A" ip link set lo up
+ip netns exec "$NS_B" ip link set lo up
+ip netns exec "$NS_A" ip addr add 10.200.0.1/24 dev "veth-a-$$"
+ip netns exec "$NS_B" ip addr add 10.200.0.2/24 dev "veth-b-$$"
+ip netns exec "$NS_A" ip link set "veth-a-$$" up
+ip netns exec "$NS_B" ip link set "veth-b-$$" up
+if ip netns exec "$NS_A" ip route show default | grep -q .; then
+  echo "FAIL: default route present in private veth namespace A" >&2
+  exit 1
+fi
+if ip netns exec "$NS_B" ip route show default | grep -q .; then
+  echo "FAIL: default route present in private veth namespace B" >&2
+  exit 1
+fi
+ip netns exec "$NS_A" ping -c 1 -W 2 10.200.0.2 >/dev/null
+if ip netns exec "$NS_A" ping -c 1 -W 1 1.1.1.1 >/dev/null 2>&1; then
+  echo "FAIL: unexpected external egress from private veth namespace A" >&2
+  exit 1
+fi
+echo "ok two-namespace private veth LAN (10.200.0.1 <-> 10.200.0.2) verified with zero external egress"
+
+echo "PASS: Linux ip-netns + two-namespace veth + tc-netem zero-egress blackout qualification succeeded."

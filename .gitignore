@@ -23,3 +23,7 @@ deploy/tls-staging/_probe_certs/
 deploy/tls-staging/**/*.key
 experiments/media_capability/results/*.json
 artifacts/local-demo/
+native/apps/react-ui/node_modules/
+native/apps/react-ui/dist/
+native/apps/desktop-tauri/target/
+native/mobile/ios/.build/

@@ -376,6 +376,35 @@ class PendingWireOutbox {
     return next;
   }
 
+  // Pre-admission check BEFORE advancing D2b ratchet state: verifies OS writer lock
+  // availability, sequence bounds, and global/per-peer/byte quotas without modifying disk.
+  static void check_admission(const std::filesystem::path& outbox_dir,
+                              const std::array<crypto::Byte, 32>& peer,
+                              std::uint64_t seq, std::size_t estimated_wire_bytes,
+                              std::optional<crypto::View> mac_key = std::nullopt,
+                              std::size_t max_entries = kMaxEntries,
+                              std::size_t max_per_peer = kMaxEntriesPerPeer,
+                              std::size_t max_total_bytes = kMaxTotalBytes) {
+    if (seq == std::numeric_limits<std::uint64_t>::max()) {
+      throw std::runtime_error("pending outbox sequence overflow (UINT64_MAX refused)");
+    }
+    if (estimated_wire_bytes == 0 || estimated_wire_bytes > kMaxWireBytes) {
+      throw std::runtime_error("pending outbox wire size exceeds 1 MiB limit");
+    }
+    OutboxLock lock(outbox_dir);
+    const std::size_t overhead = kHeaderBytes + (mac_key.has_value() ? kMacBytes : kChecksumBytes);
+    const auto cur = usage(outbox_dir, peer, mac_key);
+    if (cur.total_entries >= max_entries) {
+      throw std::runtime_error("pending outbox global entry quota exceeded (no FIFO eviction)");
+    }
+    if (cur.peer_entries >= max_per_peer) {
+      throw std::runtime_error("pending outbox per-peer entry quota exceeded (no FIFO eviction)");
+    }
+    if (cur.total_bytes + estimated_wire_bytes + overhead > max_total_bytes) {
+      throw std::runtime_error("pending outbox total byte quota exceeded (no FIFO eviction)");
+    }
+  }
+
   // Enqueue with cross-process exclusive OS lock, count + per-peer + total byte quotas,
   // idempotency on exact retry, and fail-closed refusal on conflicting overwrite.
   static std::filesystem::path enqueue(const std::filesystem::path& outbox_dir,

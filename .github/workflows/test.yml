@@ -27,6 +27,7 @@ jobs:
     - name: Build pinned ProVerif 2.05 from verified source (OCaml, zero Python)
       if: steps.proverif-cache.outputs.cache-hit != 'true'
       run: |
+        sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
         sudo apt-get update
         sudo apt-get install -y ocaml-nox ocaml-findlib
         mkdir -p build/proverif-src build/proverif-bin
@@ -84,6 +85,7 @@ jobs:
         cp libcrypto.a libssl.a ../provider/lib/
     - name: Install libnghttp2 and libnghttp3 (POSIX)
       run: |
+        sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
         sudo apt-get update
         sudo apt-get install -y libnghttp2-dev libnghttp3-dev pkg-config
     - name: Build and test native product with python/python3 blocked on PATH
@@ -167,6 +169,7 @@ jobs:
       if: runner.os != 'Windows'
       run: |
         if [[ "$RUNNER_OS" == Linux ]]; then
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
           sudo apt-get update
           sudo apt-get install -y libnghttp2-dev libnghttp3-dev libopus-dev pkg-config libsodium-dev libtss2-dev libtpms-dev qt6-base-dev qt6-multimedia-dev
         elif [[ "$RUNNER_OS" == macOS ]]; then
@@ -254,6 +257,21 @@ jobs:
         set -euo pipefail
         mkdir -p build/ci-artifacts/linux-x64
         sudo bash deploy/controlled/netns_blackout_check.sh "$PWD/build/native" /tmp/sealed-ci-netns | tee build/ci-artifacts/linux-x64/netns_blackout.log
+    - name: Setup Node.js 22 for React 19 static UI build (macOS 15)
+      if: runner.os == 'macOS'
+      uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      with:
+        node-version: '22'
+    - name: Build & test React 19 UI + hardened Tauri 2 host (macOS 15)
+      if: runner.os == 'macOS'
+      run: |
+        set -euo pipefail
+        (cd native/apps/react-ui && npm ci && npm run build && npm test)
+        export SEALED_NATIVE_LIB_DIR="$PWD/build/native"
+        export SEALED_OPENSSL_LIB_DIR="$PWD/build/provider/lib"
+        (cd native/apps/desktop-tauri && cargo build --release --locked)
+        native/apps/desktop-tauri/target/release/sealed-desktop-tauri --smoke "$PWD/build/tauri-smoke-run"
+        rm -rf "$PWD/build/tauri-smoke-run"
     - name: Stage platform build artifacts with SHA-256 checksums
       shell: bash
       run: |
@@ -275,6 +293,8 @@ jobs:
                    sealed-witness-node sealed-mailbox-node sealed-provider-check sealed-sbom-gen; do
             [[ -f "build/native/$b" ]] && cp "build/native/$b" "$out/"
           done
+          [[ -f "native/apps/desktop-tauri/target/release/sealed-desktop-tauri" ]] && \
+            cp "native/apps/desktop-tauri/target/release/sealed-desktop-tauri" "$out/"
           (cd "$out" && shasum -a 256 * > SHA256SUMS.txt)
         elif [[ "$RUNNER_OS" == Windows ]]; then
           out="build/ci-artifacts/windows-x64"
