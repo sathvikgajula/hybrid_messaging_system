@@ -1,8 +1,12 @@
 #pragma once
 
+// Sealed V3 — Original Locally Rendered Vector Icons & Geometric Monogram
+// All iconography is procedurally rendered via QPainter at 2x HiDPI (zero hosted assets).
+
 #include <QColor>
 #include <QFont>
 #include <QIcon>
+#include <QLinearGradient>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPixmap>
@@ -12,7 +16,7 @@
 
 namespace sealed::messenger {
 
-// High-DPI (2x) crisp Sealed shield-and-lock brand emblem.
+// High-DPI (2x) original Sealed geometric vault-prism emblem (Obsidian + Iris).
 inline QPixmap make_brand_logo(int size = 64) {
   constexpr qreal dpr = 2.0;
   QPixmap px(static_cast<int>(size * dpr), static_cast<int>(size * dpr));
@@ -23,39 +27,42 @@ inline QPixmap make_brand_logo(int size = 64) {
   p.setRenderHint(QPainter::Antialiasing, true);
   p.scale(size / 64.0, size / 64.0);
 
-  // Outer soft teal badge circle
-  p.setPen(Qt::NoPen);
-  p.setBrush(QColor(0x00, 0xA8, 0x84, 34));
-  p.drawEllipse(QRectF(2, 2, 60, 60));
+  // Rounded squircle tile (restrained modern macOS / Linear-inspired geometry)
+  QLinearGradient tile_grad(8, 6, 56, 58);
+  tile_grad.setColorAt(0.0, QColor(0x28, 0x2E, 0x4A));
+  tile_grad.setColorAt(1.0, QColor(0x14, 0x16, 0x22));
+  p.setBrush(tile_grad);
+  p.setPen(QPen(QColor(0x8B, 0x9D, 0xFA, 130), 1.6));
+  p.drawRoundedRect(QRectF(4, 4, 56, 56), 15, 15);
 
-  // Shield silhouette
-  QPainterPath shield;
-  shield.moveTo(32, 9);
-  shield.lineTo(50, 16);
-  shield.lineTo(50, 32);
-  shield.cubicTo(50, 44.5, 42.2, 52.4, 32, 56);
-  shield.cubicTo(21.8, 52.4, 14, 44.5, 14, 32);
-  shield.lineTo(14, 16);
-  shield.closeSubpath();
-  p.setBrush(QColor(0x00, 0x5C, 0x4B));
-  p.setPen(QPen(QColor(0x00, 0xA8, 0x84), 2.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-  p.drawPath(shield);
+  // Geometric interlocked hexagonal seal
+  QPainterPath hex;
+  hex.moveTo(32, 13);
+  hex.lineTo(48, 22);
+  hex.lineTo(48, 42);
+  hex.lineTo(32, 51);
+  hex.lineTo(16, 42);
+  hex.lineTo(16, 22);
+  hex.closeSubpath();
+  p.setBrush(QColor(0x8B, 0x9D, 0xFA, 28));
+  p.setPen(QPen(QColor(0x8B, 0x9D, 0xFA), 2.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+  p.drawPath(hex);
 
-  // Inner lock shackle + body
+  // Crisp inner keyhole / crystal facet
   p.setBrush(Qt::NoBrush);
-  p.setPen(QPen(QColor(0xE9, 0xED, 0xEF), 2.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-  p.drawArc(QRectF(25.5, 21.5, 13, 13), 0, 180 * 16);
+  p.setPen(QPen(QColor(0xF1, 0xF3, 0xF7), 2.1, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+  p.drawArc(QRectF(26.5, 22.0, 11.0, 11.0), 0, 180 * 16);
 
-  p.setBrush(QColor(0xE9, 0xED, 0xEF));
+  p.setBrush(QColor(0xF1, 0xF3, 0xF7));
   p.setPen(Qt::NoPen);
-  p.drawRoundedRect(QRectF(23, 28, 18, 13.5), 3.2, 3.2);
+  p.drawRoundedRect(QRectF(24.5, 28.0, 15.0, 12.5), 3.0, 3.0);
 
-  p.setBrush(QColor(0x00, 0x5C, 0x4B));
-  p.drawEllipse(QRectF(29.8, 32.5, 4.4, 4.4));
+  p.setBrush(QColor(0x1B, 0x1F, 0x33));
+  p.drawEllipse(QRectF(30.0, 32.0, 4.0, 4.0));
   return px;
 }
 
-// High-DPI (2x) smooth circular initial avatar with deterministic muted jewel palette.
+// High-DPI (2x) refined rounded-square/circle monogram avatar with muted architectural palette.
 inline QPixmap make_avatar(const QString& name, int size = 40) {
   constexpr qreal dpr = 2.0;
   QPixmap px(static_cast<int>(size * dpr), static_cast<int>(size * dpr));
@@ -70,12 +77,20 @@ inline QPixmap make_avatar(const QString& name, int size = 40) {
   if (clean.startsWith(QLatin1Char('@'))) clean = clean.mid(1);
   quint32 h = 5381u;
   for (QChar c : clean.toLower()) h = ((h << 5) + h) + static_cast<quint32>(c.unicode());
+
+  // Restrained architectural jewel tones (high contrast with pure white initials)
   const QColor fills[] = {
-      QColor(0x00, 0xA8, 0x84), QColor(0x3B, 0x9E, 0xD9), QColor(0xE5, 0x94, 0x35),
-      QColor(0x7C, 0x6A, 0xF0), QColor(0xD8, 0x58, 0x72), QColor(0x28, 0xB5, 0x9A)};
+      QColor(0x4F, 0x5B, 0xD5),  // Deep Iris
+      QColor(0x6D, 0x4C, 0xC4),  // Muted Violet
+      QColor(0x2E, 0x6F, 0xB8),  // Steel Cobalt
+      QColor(0xB4, 0x53, 0x3C),  // Terracotta
+      QColor(0x3B, 0x6E, 0x7A),  // Slate Petrol
+      QColor(0x8C, 0x4A, 0x7E),  // Plum
+  };
+  const qreal radius = size * 0.30;  // Refined squircle rather than generic circle
   p.setBrush(fills[h % 6]);
   p.setPen(Qt::NoPen);
-  p.drawEllipse(QRectF(0.5, 0.5, size - 1.0, size - 1.0));
+  p.drawRoundedRect(QRectF(0.5, 0.5, size - 1.0, size - 1.0), radius, radius);
 
   QString initials;
   const auto parts = clean.split(QLatin1Char(' '), Qt::SkipEmptyParts);
@@ -86,10 +101,10 @@ inline QPixmap make_avatar(const QString& name, int size = 40) {
     initials = QStringLiteral("?");
   }
 
-  p.setPen(QColor(0x0B, 0x14, 0x1A));
+  p.setPen(QColor(0xFF, 0xFF, 0xFF));
   QFont f = p.font();
   f.setBold(true);
-  f.setPixelSize(qMax(12, static_cast<int>(size * 0.42)));
+  f.setPixelSize(qMax(12, static_cast<int>(size * 0.40)));
   p.setFont(f);
   p.drawText(QRectF(0, 0, size, size), Qt::AlignCenter, initials.left(2));
   return px;
@@ -116,12 +131,23 @@ enum class IconKind {
   accept,
   decline,
   shield_lock,
-  user
+  user,
+  sun,
+  moon,
+  system_theme,
+  qr,
+  command,
+  sidebar,
+  lock,
+  info,
+  check,
+  warning,
+  copy
 };
 
-// High-DPI (2x) Lucide-inspired crisp 24x24 vector icons.
-inline QIcon make_icon(IconKind kind, const QColor& color = QColor(0xE9, 0xED, 0xEF),
-                       int size = 22) {
+// High-DPI (2x) refined 24x24 geometric stroke icons (1.65px crisp stroke).
+inline QIcon make_icon(IconKind kind, const QColor& color = QColor(0xF1, 0xF3, 0xF7),
+                       int size = 20) {
   constexpr qreal dpr = 2.0;
   QPixmap px(static_cast<int>(size * dpr), static_cast<int>(size * dpr));
   px.setDevicePixelRatio(dpr);
@@ -130,7 +156,7 @@ inline QIcon make_icon(IconKind kind, const QColor& color = QColor(0xE9, 0xED, 0
   QPainter p(&px);
   p.setRenderHint(QPainter::Antialiasing, true);
   p.scale(size / 24.0, size / 24.0);
-  p.setPen(QPen(color, 1.85, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+  p.setPen(QPen(color, 1.75, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
   p.setBrush(Qt::NoBrush);
 
   auto draw_phone = [&]() {
@@ -155,16 +181,11 @@ inline QIcon make_icon(IconKind kind, const QColor& color = QColor(0xE9, 0xED, 0
 
   switch (kind) {
     case IconKind::chats: {
-      QPainterPath path;
-      path.moveTo(20.5, 11.5);
-      path.cubicTo(20.5, 6.8, 16.7, 3.5, 12.0, 3.5);
-      path.cubicTo(7.3, 3.5, 3.5, 6.8, 3.5, 11.5);
-      path.cubicTo(3.5, 13.1, 4.0, 14.6, 4.9, 15.9);
-      path.lineTo(3.6, 20.2);
-      path.lineTo(8.1, 18.9);
-      path.cubicTo(9.3, 19.4, 10.6, 19.7, 12.0, 19.7);
-      path.cubicTo(16.7, 19.7, 20.5, 16.2, 20.5, 11.5);
-      p.drawPath(path);
+      p.drawRoundedRect(QRectF(3.5, 4.0, 17.0, 13.0), 3.5, 3.5);
+      p.drawLine(QPointF(8.0, 17.0), QPointF(6.0, 20.2));
+      p.drawLine(QPointF(11.5, 17.0), QPointF(6.0, 20.2));
+      p.drawLine(QPointF(7.8, 9.2), QPointF(16.2, 9.2));
+      p.drawLine(QPointF(7.8, 12.6), QPointF(13.2, 12.6));
       break;
     }
     case IconKind::calls:
@@ -172,22 +193,22 @@ inline QIcon make_icon(IconKind kind, const QColor& color = QColor(0xE9, 0xED, 0
       draw_phone();
       break;
     case IconKind::contacts:
-      p.drawEllipse(QRectF(6.5, 4.0, 7.0, 7.0));
-      p.drawArc(QRectF(3.0, 13.5, 14.0, 10.0), 15 * 16, 150 * 16);
-      p.drawArc(QRectF(14.5, 4.8, 5.2, 5.4), -60 * 16, 120 * 16);
-      p.drawArc(QRectF(15.0, 13.8, 6.5, 8.5), 25 * 16, 65 * 16);
+      p.drawEllipse(QRectF(6.5, 4.0, 6.8, 6.8));
+      p.drawArc(QRectF(3.0, 13.5, 13.8, 9.5), 15 * 16, 150 * 16);
+      p.drawArc(QRectF(14.6, 4.8, 5.0, 5.2), -60 * 16, 120 * 16);
+      p.drawArc(QRectF(15.2, 13.8, 6.2, 8.2), 25 * 16, 65 * 16);
       break;
     case IconKind::settings:
       p.drawEllipse(QRectF(9.0, 9.0, 6.0, 6.0));
       for (int i = 0; i < 8; ++i) {
         const qreal a = i * 45.0 * 3.14159265358979 / 180.0;
         p.drawLine(QPointF(12.0 + std::cos(a) * 6.0, 12.0 + std::sin(a) * 6.0),
-                   QPointF(12.0 + std::cos(a) * 9.0, 12.0 + std::sin(a) * 9.0));
+                   QPointF(12.0 + std::cos(a) * 8.8, 12.0 + std::sin(a) * 8.8));
       }
       break;
     case IconKind::search:
-      p.drawEllipse(QRectF(4.0, 4.0, 12.0, 12.0));
-      p.drawLine(QPointF(14.5, 14.5), QPointF(20.0, 20.0));
+      p.drawEllipse(QRectF(4.2, 4.2, 11.6, 11.6));
+      p.drawLine(QPointF(14.5, 14.5), QPointF(19.8, 19.8));
       break;
     case IconKind::new_chat:
       p.drawLine(QPointF(12.0, 5.0), QPointF(12.0, 19.0));
@@ -257,19 +278,12 @@ inline QIcon make_icon(IconKind kind, const QColor& color = QColor(0xE9, 0xED, 0
       break;
     }
     case IconKind::send: {
-      QPainterPath plane;
-      plane.moveTo(3.5, 4.5);
-      plane.lineTo(20.8, 12.0);
-      plane.lineTo(3.5, 19.5);
-      plane.lineTo(6.4, 12.0);
-      plane.closeSubpath();
-      p.setBrush(color);
-      p.setPen(Qt::NoPen);
-      p.drawPath(plane);
+      p.drawLine(QPointF(12.0, 18.5), QPointF(12.0, 5.5));
+      p.drawLine(QPointF(6.5, 11.0), QPointF(12.0, 5.5));
+      p.drawLine(QPointF(17.5, 11.0), QPointF(12.0, 5.5));
       break;
     }
     case IconKind::end_call: {
-      // Classic horizontal phone-down silhouette
       QPainterPath down;
       down.moveTo(3.5, 13.2);
       down.cubicTo(7.5, 9.2, 16.5, 9.2, 20.5, 13.2);
@@ -290,9 +304,9 @@ inline QIcon make_icon(IconKind kind, const QColor& color = QColor(0xE9, 0xED, 0
     case IconKind::overflow:
       p.setBrush(color);
       p.setPen(Qt::NoPen);
-      p.drawEllipse(QRectF(10.4, 4.4, 3.2, 3.2));
-      p.drawEllipse(QRectF(10.4, 10.4, 3.2, 3.2));
-      p.drawEllipse(QRectF(10.4, 16.4, 3.2, 3.2));
+      p.drawEllipse(QRectF(10.5, 4.5, 3.0, 3.0));
+      p.drawEllipse(QRectF(10.5, 10.5, 3.0, 3.0));
+      p.drawEllipse(QRectF(10.5, 16.5, 3.0, 3.0));
       break;
     case IconKind::accept:
       draw_phone();
@@ -316,6 +330,80 @@ inline QIcon make_icon(IconKind kind, const QColor& color = QColor(0xE9, 0xED, 0
     case IconKind::user:
       p.drawEllipse(QRectF(8.0, 4.0, 8.0, 8.0));
       p.drawArc(QRectF(4.0, 14.0, 16.0, 10.0), 10 * 16, 160 * 16);
+      break;
+    case IconKind::sun:
+      p.drawEllipse(QRectF(8.0, 8.0, 8.0, 8.0));
+      for (int i = 0; i < 8; ++i) {
+        const qreal a = i * 45.0 * 3.14159265358979 / 180.0;
+        p.drawLine(QPointF(12.0 + std::cos(a) * 6.5, 12.0 + std::sin(a) * 6.5),
+                   QPointF(12.0 + std::cos(a) * 9.0, 12.0 + std::sin(a) * 9.0));
+      }
+      break;
+    case IconKind::moon: {
+      QPainterPath m;
+      m.moveTo(19.5, 14.5);
+      m.cubicTo(18.0, 17.8, 14.6, 20.0, 10.8, 19.7);
+      m.cubicTo(6.6, 19.3, 3.6, 15.7, 4.0, 11.5);
+      m.cubicTo(4.3, 7.8, 7.1, 4.8, 10.7, 4.2);
+      m.cubicTo(9.0, 7.4, 9.6, 11.4, 12.2, 13.8);
+      m.cubicTo(14.3, 15.6, 17.1, 15.8, 19.5, 14.5);
+      p.drawPath(m);
+      break;
+    }
+    case IconKind::system_theme:
+      p.drawEllipse(QRectF(4.0, 4.0, 16.0, 16.0));
+      p.setBrush(color);
+      p.drawPie(QRectF(4.0, 4.0, 16.0, 16.0), 90 * 16, 180 * 16);
+      break;
+    case IconKind::qr:
+      p.drawRect(QRectF(4.0, 4.0, 6.0, 6.0));
+      p.drawRect(QRectF(14.0, 4.0, 6.0, 6.0));
+      p.drawRect(QRectF(4.0, 14.0, 6.0, 6.0));
+      p.drawRect(QRectF(14.0, 14.0, 2.5, 2.5));
+      p.drawRect(QRectF(17.5, 17.5, 2.5, 2.5));
+      p.drawLine(QPointF(14.0, 19.5), QPointF(15.5, 19.5));
+      break;
+    case IconKind::command:
+      p.drawRoundedRect(QRectF(4.0, 4.0, 4.5, 4.5), 2.2, 2.2);
+      p.drawRoundedRect(QRectF(15.5, 4.0, 4.5, 4.5), 2.2, 2.2);
+      p.drawRoundedRect(QRectF(4.0, 15.5, 4.5, 4.5), 2.2, 2.2);
+      p.drawRoundedRect(QRectF(15.5, 15.5, 4.5, 4.5), 2.2, 2.2);
+      p.drawRect(QRectF(8.5, 8.5, 7.0, 7.0));
+      break;
+    case IconKind::sidebar:
+      p.drawRoundedRect(QRectF(3.5, 4.5, 17.0, 15.0), 2.5, 2.5);
+      p.drawLine(QPointF(9.5, 4.5), QPointF(9.5, 19.5));
+      break;
+    case IconKind::lock:
+      p.drawArc(QRectF(7.5, 4.0, 9.0, 9.0), 0, 180 * 16);
+      p.drawRoundedRect(QRectF(5.5, 10.5, 13.0, 9.5), 2.5, 2.5);
+      break;
+    case IconKind::info:
+      p.drawEllipse(QRectF(3.5, 3.5, 17.0, 17.0));
+      p.drawLine(QPointF(12.0, 11.0), QPointF(12.0, 16.5));
+      p.drawPoint(QPointF(12.0, 7.8));
+      break;
+    case IconKind::check:
+      p.drawLine(QPointF(5.0, 12.5), QPointF(9.8, 17.2));
+      p.drawLine(QPointF(9.8, 17.2), QPointF(19.0, 7.5));
+      break;
+    case IconKind::warning: {
+      QPainterPath tri;
+      tri.moveTo(12.0, 3.8);
+      tri.lineTo(20.5, 19.2);
+      tri.lineTo(3.5, 19.2);
+      tri.closeSubpath();
+      p.drawPath(tri);
+      p.drawLine(QPointF(12.0, 9.5), QPointF(12.0, 13.8));
+      p.drawPoint(QPointF(12.0, 16.6));
+      break;
+    }
+    case IconKind::copy:
+      p.drawRoundedRect(QRectF(8.5, 8.5, 11.0, 11.0), 2.0, 2.0);
+      p.drawLine(QPointF(5.5, 15.5), QPointF(4.5, 15.5));
+      p.drawLine(QPointF(4.5, 15.5), QPointF(4.5, 4.5));
+      p.drawLine(QPointF(4.5, 4.5), QPointF(15.5, 4.5));
+      p.drawLine(QPointF(15.5, 4.5), QPointF(15.5, 5.5));
       break;
   }
   return QIcon(px);

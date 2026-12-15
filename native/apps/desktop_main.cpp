@@ -18,8 +18,10 @@
 #include <openssl/crypto.h>
 
 #include "messenger/main_shell.hpp"
+#include "messenger/media_permissions.hpp"
 #include "messenger/theme.hpp"
 
+#include <QActionGroup>
 #include <QApplication>
 #include <QCheckBox>
 #include <QClipboard>
@@ -29,19 +31,25 @@
 #include <QDateTime>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QEvent>
 #include <QFileDialog>
 #include <QInputDialog>
+#include <QKeySequence>
 #include <QLabel>
 #include <QListWidget>
 #include <QListWidgetItem>
 #include <QMenu>
+#include <QMenuBar>
 #include <QMessageBox>
 #include <QPixmap>
 #include <QLineEdit>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QScreen>
+#include <QSettings>
+#include <QShortcut>
 #include <QSpinBox>
+#include <QStyleHints>
 #include <QTimer>
 #include <QToolButton>
 #include <QSize>
@@ -167,8 +175,21 @@ bool has_flag(int argc, char** argv, const char* flag) {
   return false;
 }
 
+std::filesystem::path flag_value(int argc, char** argv, const char* flag) {
+  for (int i = 1; i + 1 < argc; ++i) {
+    if (std::strcmp(argv[i], flag) == 0) {
+      return std::filesystem::path{argv[i + 1]};
+    }
+  }
+  return {};
+}
+
 std::filesystem::path root_arg(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--passphrase-file") == 0) {
+      ++i;  // skip value
+      continue;
+    }
     if (argv[i][0] == '-') {
       continue;
     }
@@ -208,6 +229,25 @@ sealed::crypto::Bytes read_entire_file(const std::filesystem::path& path) {
   }
   return sealed::crypto::Bytes((std::istreambuf_iterator<char>(in)),
                                std::istreambuf_iterator<char>());
+}
+
+CleansedSecret read_passphrase_file_and_unlink(const std::filesystem::path& p) {
+  CleansedSecret out;
+  {
+    std::ifstream in(p, std::ios::binary);
+    if (!in) throw std::runtime_error("cannot read passphrase file");
+    char ch = 0;
+    while (out.value.size() < sealed::platform::kMaxPassphraseBytes + 1 && in.get(ch)) {
+      if (ch == '\n') break;
+      if (ch != '\r') out.value.push_back(ch);
+    }
+  }
+  std::error_code ec;
+  std::filesystem::remove(p, ec);
+  if (out.value.empty() || out.value.size() > sealed::platform::kMaxPassphraseBytes) {
+    throw std::runtime_error("passphrase file empty or out of bounds");
+  }
+  return out;
 }
 
 CleansedSecret read_stdin_passphrase() {
@@ -259,15 +299,26 @@ CleansedSecret prompt_gui_passphrase(QWidget* parent, const QString& title, cons
 int main(int argc, char** argv) {
   const bool smoke = has_flag(argc, argv, "--smoke");
   const bool pass_stdin = has_flag(argc, argv, "--passphrase-stdin");
-  const bool start_light =
-      has_flag(argc, argv, "--light") ||
-      (std::getenv("SEALED_THEME") && std::string_view{std::getenv("SEALED_THEME")} == "light");
+  const auto pass_file = flag_value(argc, argv, "--passphrase-file");
   if (smoke) {
     qputenv("QT_QPA_PLATFORM", QByteArrayLiteral("offscreen"));
   }
   QApplication app(argc, argv);
   app.setApplicationName(QStringLiteral("Sealed"));
   app.setOrganizationName(QStringLiteral("Sealed"));
+
+  // Load persisted appearance preference (System / Light / Dark); CLI/env overrides if explicit.
+  QSettings app_settings(QStringLiteral("Sealed"), QStringLiteral("Desktop"));
+  auto theme_pref = sealed::messenger::parse_theme_preference(
+      app_settings.value(QStringLiteral("appearance/theme"), QStringLiteral("system")).toString());
+  if (has_flag(argc, argv, "--light")) {
+    theme_pref = sealed::messenger::ThemePreference::Light;
+  } else if (has_flag(argc, argv, "--dark")) {
+    theme_pref = sealed::messenger::ThemePreference::Dark;
+  } else if (const char* env_t = std::getenv("SEALED_THEME"); env_t && *env_t) {
+    theme_pref = sealed::messenger::parse_theme_preference(QString::fromUtf8(env_t));
+  }
+  const bool start_light = sealed::messenger::resolve_light_mode(theme_pref);
   app.setProperty("sealedLightTheme", start_light);
   app.setStyleSheet(sealed::messenger::theme_qss(start_light));
 
@@ -300,11 +351,12 @@ int main(int argc, char** argv) {
     std::shared_ptr<sealed::client::Core> core;
     CleansedSecret scripted_pass;  // retained for smoke lock/unlock when passphrase-wrapped
 
-    if (pass_stdin) {
-      // Scripted path used by CI smoke + Alice/Bob launcher.
+    if (pass_stdin || !pass_file.empty()) {
+      // Scripted path used by CI smoke + LaunchServices Alice/Bob launcher.
       // Fresh roots must CREATE; existing roots OPEN. Never auto-migrate here —
       // silent Keychain conversion would break subsequent passphrase CLI reopen.
-      scripted_pass = read_stdin_passphrase();
+      scripted_pass = !pass_file.empty() ? read_passphrase_file_and_unlink(pass_file)
+                                         : read_stdin_passphrase();
       if (!exists) {
         const char* label = smoke ? "desktop-smoke" : "desktop-local";
         core = std::make_shared<sealed::client::Core>(
@@ -731,7 +783,15 @@ int main(int argc, char** argv) {
         shell->profile_avatar->setPixmap(sealed::messenger::make_avatar(QStringLiteral("Locked"), 64));
         acct_label->setText(QStringLiteral("Vault locked — metadata hidden"));
         shell->profile_meta->setText(QStringLiteral("Unlock account to access keys and contacts"));
-        lock_btn->setText(QStringLiteral("Unlock account"));
+        if (shell->profile_ids_label) {
+          shell->profile_ids_label->setText(QStringLiteral("Vault locked — identifiers hidden."));
+        }
+        if (shell->copy_account_id_btn) shell->copy_account_id_btn->setEnabled(false);
+        if (shell->copy_device_id_btn) shell->copy_device_id_btn->setEnabled(false);
+        if (shell->profile_qr_btn) shell->profile_qr_btn->setEnabled(false);
+        if (shell->top_lock_btn) shell->top_lock_btn->setText(QStringLiteral("Unlock"));
+        shell->set_connectivity_state(QStringLiteral("● Vault locked"), QStringLiteral("pillNeutral"));
+        lock_btn->setText(QStringLiteral("Unlock vault"));
         lock_state->setText(QStringLiteral("State: LOCKED"));
         contacts_list->clear();
         contacts_list->addItem(QStringLiteral("(unlock vault to view encrypted contacts)"));
@@ -764,7 +824,15 @@ int main(int argc, char** argv) {
           prot_marker == "keychain-wrap-v2"
               ? QStringLiteral("Protected on this device · macOS Keychain (SLWK v2)")
               : QStringLiteral("Protected on this device · Passphrase (Argon2id SLWK v2)"));
-      lock_btn->setText(QStringLiteral("Lock account"));
+      if (shell->profile_ids_label) {
+        shell->profile_ids_label->setText(QString::fromStdString(
+            "Account Root ID: " + full_hex(a.account) + "\nDevice ID:       " + device_hex64(a.device)));
+      }
+      if (shell->copy_account_id_btn) shell->copy_account_id_btn->setEnabled(true);
+      if (shell->copy_device_id_btn) shell->copy_device_id_btn->setEnabled(true);
+      if (shell->profile_qr_btn) shell->profile_qr_btn->setEnabled(true);
+      if (shell->top_lock_btn) shell->top_lock_btn->setText(QStringLiteral("Lock"));
+      lock_btn->setText(QStringLiteral("Lock vault"));
       lock_state->setText(QStringLiteral("State: UNLOCKED (SLWK v2 Argon2id + SQLCipher v7)"));
 
       contacts_list->clear();
@@ -848,23 +916,51 @@ int main(int argc, char** argv) {
         } catch (...) {
         }
         const int unread = unread_counts[hex.toStdString()];
+        const bool is_ver = (c.trust == sealed::client::Trust::locally_marked);
         auto* item = new QListWidgetItem();
         item->setData(Qt::UserRole, hex);
         item->setData(Qt::UserRole + 1, label);
-        item->setSizeHint(QSize(0, 68));
+        item->setSizeHint(QSize(0, 62));
         shell->conversation_list->addItem(item);
         shell->conversation_list->setItemWidget(
-            item, new sealed::messenger::ConversationRow(label, preview, time_txt, unread));
+            item, new sealed::messenger::ConversationRow(label, preview, time_txt, unread, is_ver));
+      }
+      if (shell->call_contact_combo) {
+        const QString prev_call_hex = shell->call_contact_combo->currentData().toString();
+        shell->call_contact_combo->blockSignals(true);
+        shell->call_contact_combo->clear();
+        int restore_idx = 0;
+        for (std::size_t i = 0; i < cached_contacts.size(); ++i) {
+          const auto& c = cached_contacts[i];
+          const QString lbl = QString::fromStdString(c.label.empty() ? short_hex(c.peer) : c.label);
+          const QString hx = QString::fromStdString(device_hex64(c.peer));
+          shell->call_contact_combo->addItem(lbl, hx);
+          if (hx == prev_call_hex) restore_idx = static_cast<int>(i);
+        }
+        if (cached_contacts.empty()) {
+          shell->call_contact_combo->addItem(QStringLiteral("(add a contact to place a call)"), QString());
+        } else {
+          shell->call_contact_combo->setCurrentIndex(restore_idx);
+        }
+        shell->call_contact_combo->blockSignals(false);
       }
       shell->calls_history->clear();
       std::sort(call_rows.begin(), call_rows.end(),
                 [](const CallHistRow& lhs, const CallHistRow& rhs) { return lhs.ts > rhs.ts; });
-      if (call_rows.empty()) {
-        shell->calls_history->addItem(QStringLiteral("(no call history yet)"));
-      } else {
-        for (const auto& cr : call_rows) {
-          shell->calls_history->addItem(cr.text);
-        }
+      const bool filt_in = shell->calls_filter_in && shell->calls_filter_in->isChecked();
+      const bool filt_out = shell->calls_filter_out && shell->calls_filter_out->isChecked();
+      const bool filt_decl = shell->calls_filter_missed && shell->calls_filter_missed->isChecked();
+      int shown_calls = 0;
+      for (const auto& cr : call_rows) {
+        if (filt_in && !cr.text.contains(QStringLiteral("Incoming"))) continue;
+        if (filt_out && !cr.text.contains(QStringLiteral("Outgoing"))) continue;
+        if (filt_decl && !cr.text.contains(QStringLiteral("Declined"))) continue;
+        shell->calls_history->addItem(cr.text);
+        ++shown_calls;
+      }
+      if (shown_calls == 0) {
+        shell->calls_history->addItem(
+            QStringLiteral("No matching call events yet — select a contact above or test your local devices below."));
       }
       if (cached_contacts.empty()) {
         contacts_list->addItem(QStringLiteral("(no local contacts)"));
@@ -928,10 +1024,26 @@ int main(int argc, char** argv) {
       refresh_history();
     };
 
+    // Ground-truth cross-platform media permission state machine (AVFoundation on macOS).
+    sealed::messenger::MediaPermissionController perm_ctrl;
+    struct AppActivateWatcher : public QObject {
+      std::function<void()> on_activate;
+      bool eventFilter(QObject* obj, QEvent* ev) override {
+        if (ev->type() == QEvent::ApplicationActivate && on_activate) on_activate();
+        return QObject::eventFilter(obj, ev);
+      }
+    };
+    auto* activate_watcher = new AppActivateWatcher();
+    activate_watcher->setParent(&window);
+    app.installEventFilter(activate_watcher);
+
     QObject::connect(lock_btn, &QPushButton::clicked, &window, [&]() {
       try {
         if (core->unlocked()) {
           if (dm_poll_timer) dm_poll_timer->stop();
+          if (shell->calls_test_studio) shell->calls_test_studio->stop_all();
+          if (shell->av_test_studio) shell->av_test_studio->stop_all();
+          perm_ctrl.invalidate_pending();
 #if defined(SEALED_HAVE_SERVICES)
           cached_mb_cli.reset();
 #endif
@@ -956,8 +1068,13 @@ int main(int argc, char** argv) {
                              QString::fromStdString(humanize_vault_error(ex)));
       }
     });
+    if (shell->top_lock_btn) {
+      QObject::connect(shell->top_lock_btn, &QToolButton::clicked, &window,
+                       [&]() { lock_btn->click(); });
+    }
 
-    if (shell->security_caps_label) {
+    // Structured Security Capability Dashboard + collapsible raw diagnostics.
+    {
 #if defined(SEALED_HAVE_MEDIA_CALL)
       constexpr bool has_media = true;
 #else
@@ -968,86 +1085,205 @@ int main(int argc, char** argv) {
 #else
       constexpr bool has_svc = false;
 #endif
-      shell->security_caps_label->setText(QString::fromStdString(
-          sealed::security::format_capability_status(has_media, has_svc)));
+      const auto entries = sealed::security::collect_capability_status(has_media, has_svc);
+      const auto raw_txt = QString::fromStdString(
+          sealed::security::format_capability_status(has_media, has_svc));
+      shell->populate_security_dashboard(entries, raw_txt);
     }
-    if (shell->theme_combo) {
-      shell->theme_combo->setCurrentIndex(start_light ? 1 : 0);
-      shell->apply_theme_icons(start_light);
-      QObject::connect(shell->theme_combo, &QComboBox::currentIndexChanged, &window, [&](int idx) {
-        const bool light = (idx == 1);
-        app.setProperty("sealedLightTheme", light);
-        app.setStyleSheet(sealed::messenger::theme_qss(light));
-        shell->apply_theme_icons(light);
-        window.update();
+
+    // Global Appearance controller (System / Light / Dark), top-bar button, native menu bar, and Cmd+Shift+L.
+    auto apply_theme = [&](sealed::messenger::ThemePreference next_pref, bool persist = true) {
+      theme_pref = next_pref;
+      if (persist) {
+        app_settings.setValue(QStringLiteral("appearance/theme"),
+                              sealed::messenger::theme_preference_name(theme_pref).toLower());
+      }
+      const bool light = sealed::messenger::resolve_light_mode(theme_pref);
+      app.setProperty("sealedLightTheme", light);
+      app.setStyleSheet(sealed::messenger::theme_qss(light));
+      shell->apply_theme_icons(light, theme_pref);
+      window.update();
+    };
+
+    auto* app_menu = new QMenu(&window);
+    auto* act_sys = app_menu->addAction(QStringLiteral("System (Follow OS)"));
+    auto* act_light = app_menu->addAction(QStringLiteral("Light (Alabaster)"));
+    auto* act_dark = app_menu->addAction(QStringLiteral("Dark (Obsidian)"));
+    auto* app_grp = new QActionGroup(app_menu);
+    for (auto* a : {act_sys, act_light, act_dark}) {
+      a->setCheckable(true);
+      app_grp->addAction(a);
+    }
+    auto sync_theme_actions = [&]() {
+      act_sys->setChecked(theme_pref == sealed::messenger::ThemePreference::System);
+      act_light->setChecked(theme_pref == sealed::messenger::ThemePreference::Light);
+      act_dark->setChecked(theme_pref == sealed::messenger::ThemePreference::Dark);
+    };
+    QObject::connect(act_sys, &QAction::triggered, &window, [&]() {
+      apply_theme(sealed::messenger::ThemePreference::System);
+      sync_theme_actions();
+    });
+    QObject::connect(act_light, &QAction::triggered, &window, [&]() {
+      apply_theme(sealed::messenger::ThemePreference::Light);
+      sync_theme_actions();
+    });
+    QObject::connect(act_dark, &QAction::triggered, &window, [&]() {
+      apply_theme(sealed::messenger::ThemePreference::Dark);
+      sync_theme_actions();
+    });
+    if (shell->appearance_btn) {
+      shell->appearance_btn->setMenu(app_menu);
+      QObject::connect(shell->appearance_btn, &QToolButton::clicked, &window, [&]() {
+        const bool cur_light = app.property("sealedLightTheme").toBool();
+        apply_theme(cur_light ? sealed::messenger::ThemePreference::Dark
+                              : sealed::messenger::ThemePreference::Light);
+        sync_theme_actions();
       });
     }
-    if (shell->export_pairing_btn) {
-      QObject::connect(shell->export_pairing_btn, &QPushButton::clicked, &window, [&]() {
-        try {
-          if (!core->unlocked()) throw std::runtime_error("Unlock vault first");
-          const auto a = core->account();
-          const auto root_vk = core->export_root_verify_key();
-          const auto rvk_hash = sealed::crypto::sha256(root_vk);
-          sealed::security::PairingUriPayload payload{};
-          payload.account_id = a.account;
-          payload.device_id = a.device;
-          payload.root_vk_sha256 = rvk_hash;
-          payload.label = a.label;
-          const auto uri = sealed::security::encode_pairing_uri(payload);
-          if (auto* cb = QGuiApplication::clipboard()) {
-            cb->setText(QString::fromStdString(uri));
-          }
-          QMessageBox::information(
-              &window, QStringLiteral("QR Pairing URI Copied"),
-              QString::fromStdString(
-                  "Copied canonical in-person pairing URI to clipboard:\n\n" + uri +
-                  "\n\nVerify the 60-digit safety number out of band after pairing. "
-                  "The URI checksum detects transcription errors only."));
-        } catch (const std::exception& ex) {
-          QMessageBox::warning(&window, QStringLiteral("Pairing Export Error"),
-                               QString::fromUtf8(ex.what()));
+    if (shell->theme_system_btn) {
+      QObject::connect(shell->theme_system_btn, &QPushButton::clicked, &window, [&]() {
+        apply_theme(sealed::messenger::ThemePreference::System);
+        sync_theme_actions();
+      });
+    }
+    if (shell->theme_light_btn) {
+      QObject::connect(shell->theme_light_btn, &QPushButton::clicked, &window, [&]() {
+        apply_theme(sealed::messenger::ThemePreference::Light);
+        sync_theme_actions();
+      });
+    }
+    if (shell->theme_dark_btn) {
+      QObject::connect(shell->theme_dark_btn, &QPushButton::clicked, &window, [&]() {
+        apply_theme(sealed::messenger::ThemePreference::Dark);
+        sync_theme_actions();
+      });
+    }
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+    if (auto* hints = QGuiApplication::styleHints()) {
+      QObject::connect(hints, &QStyleHints::colorSchemeChanged, &window, [&](Qt::ColorScheme) {
+        if (theme_pref == sealed::messenger::ThemePreference::System) {
+          apply_theme(sealed::messenger::ThemePreference::System, false);
         }
       });
+    }
+#endif
+    auto* toggle_theme_sc = new QShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+L")), &window);
+    QObject::connect(toggle_theme_sc, &QShortcut::activated, &window, [&]() {
+      const bool cur_light = app.property("sealedLightTheme").toBool();
+      apply_theme(cur_light ? sealed::messenger::ThemePreference::Dark
+                            : sealed::messenger::ThemePreference::Light);
+      sync_theme_actions();
+    });
+    // Native macOS/desktop menu bar (View -> Appearance -> Light/Dark/System)
+    auto* menubar = new QMenuBar(&window);
+    auto* view_menu = menubar->addMenu(QStringLiteral("View"));
+    auto* appear_sub = view_menu->addMenu(QStringLiteral("Appearance"));
+    appear_sub->addAction(act_sys);
+    appear_sub->addAction(act_light);
+    appear_sub->addAction(act_dark);
+    auto* toggle_menu_act = view_menu->addAction(QStringLiteral("Toggle Light / Dark"));
+    toggle_menu_act->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+L")));
+    QObject::connect(toggle_menu_act, &QAction::triggered, &window, [&]() {
+      const bool cur_light = app.property("sealedLightTheme").toBool();
+      apply_theme(cur_light ? sealed::messenger::ThemePreference::Dark
+                            : sealed::messenger::ThemePreference::Light);
+      sync_theme_actions();
+    });
+    apply_theme(theme_pref, false);
+    sync_theme_actions();
+
+    // Real Graphical QR Pairing Code dialog helper (ISO/IEC 18004 QR + canonical URI).
+    auto show_my_qr_pairing = [&]() {
+      try {
+        if (!core->unlocked()) throw std::runtime_error("Unlock vault first");
+        const auto a = core->account();
+        const auto root_vk = core->export_root_verify_key();
+        const auto rvk_hash = sealed::crypto::sha256(root_vk);
+        sealed::security::PairingUriPayload payload{};
+        payload.account_id = a.account;
+        payload.device_id = a.device;
+        payload.root_vk_sha256 = rvk_hash;
+        payload.label = a.label;
+        const auto uri = sealed::security::encode_pairing_uri(payload);
+        if (auto* cb = QGuiApplication::clipboard()) {
+          cb->setText(QString::fromStdString(uri));
+        }
+        sealed::messenger::QrPairingDialog dlg(
+            QString::fromStdString(a.label.empty() ? "Account" : a.label),
+            QString::fromStdString(uri), &window);
+        dlg.exec();
+      } catch (const std::exception& ex) {
+        QMessageBox::warning(&window, QStringLiteral("Pairing Export Error"),
+                             QString::fromUtf8(ex.what()));
+      }
+    };
+    auto import_pairing_uri = [&]() {
+      try {
+        if (!core->unlocked()) throw std::runtime_error("Unlock vault first");
+        bool ok = false;
+        const QString uri = QInputDialog::getText(
+            &window, QStringLiteral("Import & Verify Pairing URI"),
+            QStringLiteral("Paste peer sealed://pair/v1 URI:"),
+            QLineEdit::Normal, QString(), &ok);
+        if (!ok || uri.trimmed().isEmpty()) return;
+        const auto decoded = sealed::security::decode_pairing_uri(uri.trimmed().toStdString());
+        const QString summary = QString::fromStdString(
+            "Checksum valid (transcription check only; confirm 60-digit safety number out of band).\n\n"
+            "Label: @" + decoded.label + "\n"
+            "Account ID: " + short_hex(decoded.account_id) + "\n"
+            "Device ID: " + short_hex(decoded.device_id) + "\n"
+            "Root VK SHA-256: " + short_hex(decoded.root_vk_sha256) + "\n\n"
+            "Add this peer to local Contacts as unverified?");
+        if (QMessageBox::question(&window, QStringLiteral("Valid Pairing URI"), summary,
+                                  QMessageBox::Yes | QMessageBox::No,
+                                  QMessageBox::Yes) == QMessageBox::Yes) {
+          core->upsert_contact(decoded.device_id, "@" + decoded.label,
+                               sealed::client::Trust::unverified);
+          refresh();
+        }
+      } catch (const std::exception& ex) {
+        QMessageBox::warning(&window, QStringLiteral("Invalid Pairing URI"),
+                             QString::fromUtf8(ex.what()));
+      }
+    };
+    if (shell->export_pairing_btn) {
+      QObject::connect(shell->export_pairing_btn, &QPushButton::clicked, &window, show_my_qr_pairing);
+    }
+    if (shell->profile_qr_btn) {
+      QObject::connect(shell->profile_qr_btn, &QPushButton::clicked, &window, show_my_qr_pairing);
+    }
+    if (shell->contacts_my_qr_btn) {
+      QObject::connect(shell->contacts_my_qr_btn, &QPushButton::clicked, &window, show_my_qr_pairing);
     }
     if (shell->verify_pairing_btn) {
-      QObject::connect(shell->verify_pairing_btn, &QPushButton::clicked, &window, [&]() {
-        try {
-          if (!core->unlocked()) throw std::runtime_error("Unlock vault first");
-          bool ok = false;
-          const QString uri = QInputDialog::getText(
-              &window, QStringLiteral("Verify Pairing URI"),
-              QStringLiteral("Paste peer sealed://pair/v1 URI:"),
-              QLineEdit::Normal, QString(), &ok);
-          if (!ok || uri.trimmed().isEmpty()) return;
-          const auto decoded = sealed::security::decode_pairing_uri(uri.trimmed().toStdString());
-          const QString summary = QString::fromStdString(
-              "Checksum valid (transcription check only; confirm 60-digit safety number out of band).\n\n"
-              "Label: @" + decoded.label + "\n"
-              "Account ID: " + short_hex(decoded.account_id) + "\n"
-              "Device ID: " + short_hex(decoded.device_id) + "\n"
-              "Root VK SHA-256: " + short_hex(decoded.root_vk_sha256) + "\n\n"
-              "Add this peer to local Contacts as unverified?");
-          if (QMessageBox::question(&window, QStringLiteral("Valid Pairing URI"), summary,
-                                    QMessageBox::Yes | QMessageBox::No,
-                                    QMessageBox::Yes) == QMessageBox::Yes) {
-            core->upsert_contact(decoded.device_id, "@" + decoded.label,
-                                 sealed::client::Trust::unverified);
-            refresh();
-          }
-        } catch (const std::exception& ex) {
-          QMessageBox::warning(&window, QStringLiteral("Invalid Pairing URI"),
-                               QString::fromUtf8(ex.what()));
+      QObject::connect(shell->verify_pairing_btn, &QPushButton::clicked, &window, import_pairing_uri);
+    }
+    if (shell->contacts_import_uri_btn) {
+      QObject::connect(shell->contacts_import_uri_btn, &QPushButton::clicked, &window, import_pairing_uri);
+    }
+    if (shell->copy_account_id_btn) {
+      QObject::connect(shell->copy_account_id_btn, &QPushButton::clicked, &window, [&]() {
+        if (!core->unlocked()) return;
+        if (auto* cb = QGuiApplication::clipboard()) {
+          cb->setText(QString::fromStdString(full_hex(core->account().account)));
         }
       });
     }
+    if (shell->copy_device_id_btn) {
+      QObject::connect(shell->copy_device_id_btn, &QPushButton::clicked, &window, [&]() {
+        if (!core->unlocked()) return;
+        if (auto* cb = QGuiApplication::clipboard()) {
+          cb->setText(QString::fromStdString(device_hex64(core->account().device)));
+        }
+      });
+    }
+
     if (shell->emergency_terminate_btn) {
       QObject::connect(shell->emergency_terminate_btn, &QPushButton::clicked, &window, [&]() {
-        // Emergency session termination: stop polling, cancel pending network/file
-        // work, stop active audio/video capture & media workers, wipe transient
-        // call secrets, clear cached UI/contact state, and lock the vault
-        // (releasing in-memory keys so resumption requires fresh authentication).
         if (dm_poll_timer) dm_poll_timer->stop();
+        if (shell->calls_test_studio) shell->calls_test_studio->stop_all();
+        if (shell->av_test_studio) shell->av_test_studio->stop_all();
+        perm_ctrl.invalidate_pending();
         file_cancel.store(true);
 #if defined(SEALED_HAVE_SERVICES)
         cached_mb_cli.reset();
@@ -1089,6 +1325,7 @@ int main(int argc, char** argv) {
         cached_contacts.clear();
         shell->composer->clear();
         shell->timeline->clear_messages();
+        shell->peer_inspector->setVisible(false);
         shell->show_conversation(false);
         if (core->unlocked()) {
           core->lock();
@@ -1097,11 +1334,109 @@ int main(int argc, char** argv) {
       });
     }
 
+    // Media permission UI synchronization (works on all platforms; native AVFoundation on macOS).
+    auto update_permission_ui = [&]() {
+      const auto mic_st = perm_ctrl.status(sealed::messenger::MediaKind::Microphone);
+      const auto cam_st = perm_ctrl.status(sealed::messenger::MediaKind::Camera);
+
+      auto pill_style_for = [](sealed::messenger::MediaAuthState st) -> QString {
+        if (st == sealed::messenger::MediaAuthState::Granted) return QStringLiteral("pillSuccess");
+        if (st == sealed::messenger::MediaAuthState::Denied ||
+            st == sealed::messenger::MediaAuthState::Restricted ||
+            st == sealed::messenger::MediaAuthState::BackendError) {
+          return QStringLiteral("pillDanger");
+        }
+        if (st == sealed::messenger::MediaAuthState::Requesting) return QStringLiteral("pillAccent");
+        return QStringLiteral("pillWarning");
+      };
+
+      if (shell->mic_perm_label) {
+        shell->mic_perm_label->setText(
+            QStringLiteral("Microphone: %1").arg(sealed::messenger::media_auth_label(mic_st)));
+        shell->mic_perm_label->setObjectName(pill_style_for(mic_st));
+        shell->mic_perm_label->style()->unpolish(shell->mic_perm_label);
+        shell->mic_perm_label->style()->polish(shell->mic_perm_label);
+      }
+      if (shell->mic_perm_guidance) {
+        shell->mic_perm_guidance->setText(
+            sealed::messenger::media_auth_guidance(sealed::messenger::MediaKind::Microphone, mic_st));
+      }
+      if (shell->cam_perm_label) {
+        shell->cam_perm_label->setText(
+            QStringLiteral("Camera: %1").arg(sealed::messenger::media_auth_label(cam_st)));
+        shell->cam_perm_label->setObjectName(pill_style_for(cam_st));
+        shell->cam_perm_label->style()->unpolish(shell->cam_perm_label);
+        shell->cam_perm_label->style()->polish(shell->cam_perm_label);
+      }
+      if (shell->cam_perm_guidance) {
+        shell->cam_perm_guidance->setText(
+            sealed::messenger::media_auth_guidance(sealed::messenger::MediaKind::Camera, cam_st));
+      }
+      if (shell->request_mic_btn) {
+        shell->request_mic_btn->setEnabled(mic_st == sealed::messenger::MediaAuthState::Undetermined);
+      }
+      if (shell->open_mic_settings_btn) {
+        shell->open_mic_settings_btn->setVisible(
+            mic_st == sealed::messenger::MediaAuthState::Denied ||
+            mic_st == sealed::messenger::MediaAuthState::Restricted);
+      }
+      if (shell->request_cam_btn) {
+        shell->request_cam_btn->setEnabled(cam_st == sealed::messenger::MediaAuthState::Undetermined);
+      }
+      if (shell->open_cam_settings_btn) {
+        shell->open_cam_settings_btn->setVisible(
+            cam_st == sealed::messenger::MediaAuthState::Denied ||
+            cam_st == sealed::messenger::MediaAuthState::Restricted);
+      }
+      if (shell->calls_perm_pill) {
+        const QString summary = QStringLiteral("Mic: %1 · Camera: %2")
+                                    .arg(sealed::messenger::media_auth_label(mic_st),
+                                         sealed::messenger::media_auth_label(cam_st));
+        shell->calls_perm_pill->setText(summary);
+        shell->calls_perm_pill->setObjectName(
+            (mic_st == sealed::messenger::MediaAuthState::Granted &&
+             cam_st == sealed::messenger::MediaAuthState::Granted)
+                ? QStringLiteral("pillSuccess")
+                : QStringLiteral("pillWarning"));
+        shell->calls_perm_pill->style()->unpolish(shell->calls_perm_pill);
+        shell->calls_perm_pill->style()->polish(shell->calls_perm_pill);
+      }
+    };
+    perm_ctrl.set_on_changed(update_permission_ui);
+    update_permission_ui();
+
+    if (shell->calls_test_studio) {
+      shell->calls_test_studio->set_permission_checks(
+          [&]() { return perm_ctrl.status(sealed::messenger::MediaKind::Microphone) == sealed::messenger::MediaAuthState::Granted; },
+          [&]() { return perm_ctrl.status(sealed::messenger::MediaKind::Camera) == sealed::messenger::MediaAuthState::Granted; });
+    }
+    if (shell->av_test_studio) {
+      shell->av_test_studio->set_permission_checks(
+          [&]() { return perm_ctrl.status(sealed::messenger::MediaKind::Microphone) == sealed::messenger::MediaAuthState::Granted; },
+          [&]() { return perm_ctrl.status(sealed::messenger::MediaKind::Camera) == sealed::messenger::MediaAuthState::Granted; });
+    }
+    if (shell->open_mic_settings_btn) {
+      QObject::connect(shell->open_mic_settings_btn, &QPushButton::clicked, &window, [&]() {
+        (void)perm_ctrl.open_system_settings(sealed::messenger::MediaKind::Microphone);
+      });
+    }
+    if (shell->open_cam_settings_btn) {
+      QObject::connect(shell->open_cam_settings_btn, &QPushButton::clicked, &window, [&]() {
+        (void)perm_ctrl.open_system_settings(sealed::messenger::MediaKind::Camera);
+      });
+    }
+
 #if defined(SEALED_HAVE_MEDIA_CALL) && defined(SEALED_HAVE_QT_MULTIMEDIA)
     auto refresh_av_devices = [&]() {
       const auto mics = QMediaDevices::audioInputs();
       const auto spks = QMediaDevices::audioOutputs();
       const auto cams = QMediaDevices::videoInputs();
+      const QByteArray saved_mic_id =
+          QByteArray::fromBase64(app_settings.value(QStringLiteral("media/mic_id")).toByteArray());
+      const QByteArray saved_spk_id =
+          QByteArray::fromBase64(app_settings.value(QStringLiteral("media/spk_id")).toByteArray());
+      const QByteArray saved_cam_id =
+          QByteArray::fromBase64(app_settings.value(QStringLiteral("media/cam_id")).toByteArray());
 
       shell->mic_combo->blockSignals(true);
       shell->speaker_combo->blockSignals(true);
@@ -1114,9 +1449,10 @@ int main(int argc, char** argv) {
         shell->mic_combo->addItem(QStringLiteral("(no microphone detected)"));
       } else {
         int cur = 0;
+        const QByteArray want = !selected_mic.isNull() ? selected_mic.id() : saved_mic_id;
         for (int i = 0; i < mics.size(); ++i) {
           shell->mic_combo->addItem(mics[i].description());
-          if (!selected_mic.isNull() && mics[i].id() == selected_mic.id()) cur = i;
+          if (!want.isEmpty() && mics[i].id() == want) cur = i;
         }
         shell->mic_combo->setCurrentIndex(cur);
         selected_mic = mics[cur];
@@ -1125,9 +1461,10 @@ int main(int argc, char** argv) {
         shell->speaker_combo->addItem(QStringLiteral("(no speaker detected)"));
       } else {
         int cur = 0;
+        const QByteArray want = !selected_speaker.isNull() ? selected_speaker.id() : saved_spk_id;
         for (int i = 0; i < spks.size(); ++i) {
           shell->speaker_combo->addItem(spks[i].description());
-          if (!selected_speaker.isNull() && spks[i].id() == selected_speaker.id()) cur = i;
+          if (!want.isEmpty() && spks[i].id() == want) cur = i;
         }
         shell->speaker_combo->setCurrentIndex(cur);
         selected_speaker = spks[cur];
@@ -1136,9 +1473,10 @@ int main(int argc, char** argv) {
         shell->camera_combo->addItem(QStringLiteral("(no camera detected)"));
       } else {
         int cur = 0;
+        const QByteArray want = !selected_cam.isNull() ? selected_cam.id() : saved_cam_id;
         for (int i = 0; i < cams.size(); ++i) {
           shell->camera_combo->addItem(cams[i].description());
-          if (!selected_cam.isNull() && cams[i].id() == selected_cam.id()) cur = i;
+          if (!want.isEmpty() && cams[i].id() == want) cur = i;
         }
         shell->camera_combo->setCurrentIndex(cur);
         selected_cam = cams[cur];
@@ -1148,63 +1486,58 @@ int main(int argc, char** argv) {
       shell->speaker_combo->blockSignals(false);
       shell->camera_combo->blockSignals(false);
 
-#if defined(SEALED_HAVE_QT_PERMISSIONS)
-      auto status_text = [](Qt::PermissionStatus s) -> QString {
-        if (s == Qt::PermissionStatus::Granted) return QStringLiteral("Granted");
-        if (s == Qt::PermissionStatus::Denied) return QStringLiteral("Denied (enable in macOS System Settings)");
-        return QStringLiteral("Not yet requested");
-      };
-      shell->mic_perm_label->setText(
-          QStringLiteral("Microphone permission: ") +
-          status_text(qApp->checkPermission(QMicrophonePermission{})));
-      shell->cam_perm_label->setText(
-          QStringLiteral("Camera permission: ") +
-          status_text(qApp->checkPermission(QCameraPermission{})));
-#else
-      shell->mic_perm_label->setText(QStringLiteral("Microphone permission: OS managed"));
-      shell->cam_perm_label->setText(QStringLiteral("Camera permission: OS managed"));
-#endif
+      if (shell->calls_test_studio) {
+        shell->calls_test_studio->set_devices(selected_mic, selected_speaker, selected_cam);
+      }
+      if (shell->av_test_studio) {
+        shell->av_test_studio->set_devices(selected_mic, selected_speaker, selected_cam);
+      }
+      perm_ctrl.refresh();
     };
 
+    activate_watcher->on_activate = [&]() { refresh_av_devices(); };
     refresh_av_devices();
     QObject::connect(shell->mic_combo, &QComboBox::currentIndexChanged, &window, [&](int idx) {
       const auto mics = QMediaDevices::audioInputs();
       if (idx >= 0 && idx < mics.size()) {
         selected_mic = mics[idx];
+        app_settings.setValue(QStringLiteral("media/mic_id"), selected_mic.id().toBase64());
         if (active_call) active_call->set_audio_input_device(selected_mic);
+        if (shell->calls_test_studio) shell->calls_test_studio->set_devices(selected_mic, selected_speaker, selected_cam);
+        if (shell->av_test_studio) shell->av_test_studio->set_devices(selected_mic, selected_speaker, selected_cam);
       }
     });
     QObject::connect(shell->speaker_combo, &QComboBox::currentIndexChanged, &window, [&](int idx) {
       const auto spks = QMediaDevices::audioOutputs();
       if (idx >= 0 && idx < spks.size()) {
         selected_speaker = spks[idx];
+        app_settings.setValue(QStringLiteral("media/spk_id"), selected_speaker.id().toBase64());
         if (active_call) active_call->set_audio_output_device(selected_speaker);
+        if (shell->calls_test_studio) shell->calls_test_studio->set_devices(selected_mic, selected_speaker, selected_cam);
+        if (shell->av_test_studio) shell->av_test_studio->set_devices(selected_mic, selected_speaker, selected_cam);
       }
     });
     QObject::connect(shell->camera_combo, &QComboBox::currentIndexChanged, &window, [&](int idx) {
       const auto cams = QMediaDevices::videoInputs();
       if (idx >= 0 && idx < cams.size()) {
         selected_cam = cams[idx];
+        app_settings.setValue(QStringLiteral("media/cam_id"), selected_cam.id().toBase64());
         if (active_call) active_call->set_camera_device(selected_cam);
+        if (shell->calls_test_studio) shell->calls_test_studio->set_devices(selected_mic, selected_speaker, selected_cam);
+        if (shell->av_test_studio) shell->av_test_studio->set_devices(selected_mic, selected_speaker, selected_cam);
       }
     });
     QObject::connect(shell->refresh_av_btn, &QPushButton::clicked, &window, refresh_av_devices);
     QObject::connect(shell->request_mic_btn, &QPushButton::clicked, &window, [&]() {
-#if defined(SEALED_HAVE_QT_PERMISSIONS)
-      qApp->requestPermission(QMicrophonePermission{}, &window,
-                              [&](const QPermission&) { refresh_av_devices(); });
-#else
-      refresh_av_devices();
-#endif
+      perm_ctrl.request(sealed::messenger::MediaKind::Microphone,
+                        [&](sealed::messenger::MediaAuthState) { refresh_av_devices(); });
     });
     QObject::connect(shell->request_cam_btn, &QPushButton::clicked, &window, [&]() {
-#if defined(SEALED_HAVE_QT_PERMISSIONS)
-      qApp->requestPermission(QCameraPermission{}, &window,
-                              [&](const QPermission&) { refresh_av_devices(); });
-#else
-      refresh_av_devices();
-#endif
+      perm_ctrl.request(sealed::messenger::MediaKind::Camera,
+                        [&](sealed::messenger::MediaAuthState) { refresh_av_devices(); });
     });
+#else
+    activate_watcher->on_activate = [&]() { perm_ctrl.refresh(); };
 #endif
 
     QObject::connect(label_btn, &QPushButton::clicked, &window, [&]() {
@@ -1246,30 +1579,142 @@ int main(int argc, char** argv) {
       }
     });
 
-    QObject::connect(verify_contact_btn, &QPushButton::clicked, &window, [&]() {
+    // Explicit out-of-band Safety Number verification helper (NEVER blindly toggles trust).
+    auto open_safety_verification = [&](const sealed::client::DeviceId& peer,
+                                        const std::string& label_str) {
       try {
         if (!core->unlocked()) throw std::runtime_error("Unlock vault first");
-        const int row = contacts_list->currentRow();
-        if (row < 0 || static_cast<std::size_t>(row) >= cached_contacts.size()) return;
-        const auto& c = cached_contacts[static_cast<std::size_t>(row)];
-        const auto next_trust = (c.trust == sealed::client::Trust::locally_marked)
-                                    ? sealed::client::Trust::unverified
-                                    : sealed::client::Trust::locally_marked;
-        core->upsert_contact(c.peer, c.label, next_trust);
-        refresh();
+        std::string sn;
+        try {
+          sn = core->compute_peer_safety_number(peer);
+        } catch (...) {
+          throw std::runtime_error(
+              "Peer root verifying key is not yet pinned. Open a conversation or exchange "
+              "identities over the local relay first.");
+        }
+        bool cur_verified = false;
+        std::string use_label = label_str;
+        for (const auto& c : cached_contacts) {
+          if (c.peer == peer) {
+            if (!c.label.empty()) use_label = c.label;
+            cur_verified = (c.trust == sealed::client::Trust::locally_marked);
+            break;
+          }
+        }
+        sealed::messenger::SafetyNumberDialog dlg(
+            QString::fromStdString(use_label.empty() ? short_hex(peer) : use_label),
+            QString::fromStdString(device_hex64(peer)), QString::fromStdString(sn), cur_verified,
+            &window);
+        if (dlg.exec() == QDialog::Accepted) {
+          if (dlg.decision() == sealed::messenger::SafetyNumberDialog::Decision::MarkVerified) {
+            core->upsert_contact(peer, use_label, sealed::client::Trust::locally_marked);
+          } else if (dlg.decision() ==
+                     sealed::messenger::SafetyNumberDialog::Decision::RevokeTrust) {
+            core->upsert_contact(peer, use_label, sealed::client::Trust::unverified);
+          }
+          refresh();
+        }
       } catch (const std::exception& ex) {
-        QMessageBox::warning(&window, QStringLiteral("Contact Error"),
+        QMessageBox::warning(&window, QStringLiteral("Identity Verification"),
                              QString::fromUtf8(ex.what()));
       }
+    };
+
+    auto update_contact_detail_pane = [&](int row) {
+      if (!shell->contact_detail_name) return;
+      if (!core->unlocked() || row < 0 || static_cast<std::size_t>(row) >= cached_contacts.size()) {
+        shell->contact_detail_avatar->setPixmap(sealed::messenger::make_avatar(QStringLiteral("?"), 56));
+        shell->contact_detail_name->setText(QStringLiteral("Select a contact"));
+        shell->contact_detail_trust->setText(
+            QStringLiteral("Choose a contact on the left to inspect ML-DSA-65 identity keys."));
+        shell->contact_detail_device->setText(QStringLiteral("—"));
+        shell->contact_detail_safety->setText(QStringLiteral("—"));
+        if (shell->contact_message_btn) shell->contact_message_btn->setEnabled(false);
+        if (shell->contact_audio_btn) shell->contact_audio_btn->setEnabled(false);
+        if (shell->contact_video_btn) shell->contact_video_btn->setEnabled(false);
+        if (shell->verify_contact_btn) shell->verify_contact_btn->setEnabled(false);
+        if (shell->revoke_trust_btn) shell->revoke_trust_btn->setEnabled(false);
+        if (shell->remove_contact_btn) shell->remove_contact_btn->setEnabled(false);
+        return;
+      }
+      const auto& c = cached_contacts[static_cast<std::size_t>(row)];
+      const QString disp = QString::fromStdString(c.label.empty() ? short_hex(c.peer) : c.label);
+      const bool verified = (c.trust == sealed::client::Trust::locally_marked);
+      shell->contact_detail_avatar->setPixmap(sealed::messenger::make_avatar(disp, 56));
+      shell->contact_detail_name->setText(disp);
+      shell->contact_detail_trust->setText(
+          verified ? QStringLiteral("✓ Verified locally after out-of-band safety number comparison")
+                   : QStringLiteral("⚠ Unverified — compare 60-digit safety number in person"));
+      shell->contact_detail_device->setText(QString::fromStdString(device_hex64(c.peer)));
+      try {
+        shell->contact_detail_safety->setText(
+            QString::fromStdString(core->compute_peer_safety_number(c.peer)));
+      } catch (...) {
+        shell->contact_detail_safety->setText(
+            QStringLiteral("(Peer root key not pinned yet — open conversation to fetch)"));
+      }
+      if (shell->contact_message_btn) shell->contact_message_btn->setEnabled(true);
+      if (shell->contact_audio_btn) shell->contact_audio_btn->setEnabled(true);
+      if (shell->contact_video_btn) shell->contact_video_btn->setEnabled(true);
+      if (shell->verify_contact_btn) shell->verify_contact_btn->setEnabled(true);
+      if (shell->revoke_trust_btn) shell->revoke_trust_btn->setEnabled(verified);
+      if (shell->remove_contact_btn) shell->remove_contact_btn->setEnabled(true);
+    };
+
+    QObject::connect(contacts_list, &QListWidget::currentRowChanged, &window,
+                     [&](int row) { update_contact_detail_pane(row); });
+
+    if (shell->contacts_search_edit) {
+      QObject::connect(shell->contacts_search_edit, &QLineEdit::textChanged, &window,
+                       [&](const QString& q) {
+                         const QString needle = q.trimmed().toLower();
+                         for (int i = 0; i < contacts_list->count(); ++i) {
+                           auto* it = contacts_list->item(i);
+                           it->setHidden(!needle.isEmpty() && !it->text().toLower().contains(needle));
+                         }
+                       });
+    }
+
+    QObject::connect(verify_contact_btn, &QPushButton::clicked, &window, [&]() {
+      const int row = contacts_list->currentRow();
+      if (row < 0 || static_cast<std::size_t>(row) >= cached_contacts.size()) return;
+      const auto& c = cached_contacts[static_cast<std::size_t>(row)];
+      open_safety_verification(c.peer, c.label);
+      update_contact_detail_pane(contacts_list->currentRow());
     });
+
+    if (shell->revoke_trust_btn) {
+      QObject::connect(shell->revoke_trust_btn, &QPushButton::clicked, &window, [&]() {
+        try {
+          if (!core->unlocked()) throw std::runtime_error("Unlock vault first");
+          const int row = contacts_list->currentRow();
+          if (row < 0 || static_cast<std::size_t>(row) >= cached_contacts.size()) return;
+          const auto& c = cached_contacts[static_cast<std::size_t>(row)];
+          core->upsert_contact(c.peer, c.label, sealed::client::Trust::unverified);
+          refresh();
+          update_contact_detail_pane(contacts_list->currentRow());
+        } catch (const std::exception& ex) {
+          QMessageBox::warning(&window, QStringLiteral("Revoke Verification Error"),
+                               QString::fromUtf8(ex.what()));
+        }
+      });
+    }
 
     QObject::connect(remove_contact_btn, &QPushButton::clicked, &window, [&]() {
       try {
         if (!core->unlocked()) throw std::runtime_error("Unlock vault first");
         const int row = contacts_list->currentRow();
         if (row < 0 || static_cast<std::size_t>(row) >= cached_contacts.size()) return;
-        core->remove_contact(cached_contacts[static_cast<std::size_t>(row)].peer);
-        refresh();
+        const auto& c = cached_contacts[static_cast<std::size_t>(row)];
+        if (QMessageBox::question(
+                &window, QStringLiteral("Remove Contact"),
+                QStringLiteral("Remove %1 from local contacts? Local encrypted history is preserved.")
+                    .arg(QString::fromStdString(c.label.empty() ? short_hex(c.peer) : c.label)),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes) {
+          core->remove_contact(c.peer);
+          refresh();
+          update_contact_detail_pane(contacts_list->currentRow());
+        }
       } catch (const std::exception& ex) {
         QMessageBox::warning(&window, QStringLiteral("Contact Error"),
                              QString::fromUtf8(ex.what()));
@@ -1586,6 +2031,34 @@ int main(int argc, char** argv) {
       return sub;
     };
 
+    auto refresh_peer_inspector = [&](const sealed::client::DeviceId& peer, const QString& label) {
+      if (!shell->peer_inspector) return;
+      bool verified = false;
+      for (const auto& c : cached_contacts) {
+        if (c.peer == peer) {
+          verified = (c.trust == sealed::client::Trust::locally_marked);
+          break;
+        }
+      }
+      shell->insp_avatar->setPixmap(sealed::messenger::make_avatar(label, 56));
+      shell->insp_name->setText(label);
+      shell->insp_trust_pill->setText(verified ? QStringLiteral("✓ Verified locally")
+                                               : QStringLiteral("⚠ Unverified"));
+      shell->insp_trust_pill->setObjectName(verified ? QStringLiteral("pillSuccess")
+                                                     : QStringLiteral("pillWarning"));
+      shell->insp_trust_pill->style()->unpolish(shell->insp_trust_pill);
+      shell->insp_trust_pill->style()->polish(shell->insp_trust_pill);
+      shell->insp_device_id->setText(
+          QStringLiteral("Device ID:\n%1").arg(QString::fromStdString(device_hex64(peer))));
+      try {
+        shell->insp_safety_num->setText(
+            QString::fromStdString(core->compute_peer_safety_number(peer)));
+      } catch (...) {
+        shell->insp_safety_num->setText(QStringLiteral("(Pin identity to view safety number)"));
+      }
+      if (shell->insp_revoke_trust_btn) shell->insp_revoke_trust_btn->setEnabled(verified);
+    };
+
     auto select_conversation = [&](const QString& hex, const QString& label) {
       selected_peer_hex = hex;
       selected_peer_label = label;
@@ -1593,12 +2066,20 @@ int main(int argc, char** argv) {
       unread_counts[hex.toStdString()] = 0;
       try {
         const auto peer = parse_hex32(hex.toStdString());
-        shell->set_header(label, peer_trust_subtitle(peer, label));
+        bool verified = false;
+        for (const auto& c : cached_contacts) {
+          if (c.peer == peer && c.trust == sealed::client::Trust::locally_marked) {
+            verified = true;
+            break;
+          }
+        }
+        shell->set_header(label, peer_trust_subtitle(peer, label), verified);
+        refresh_peer_inspector(peer, label);
         shell->show_conversation(true);
         refresh_dm_timeline(peer, true);
         if (had_unread) refresh();
       } catch (...) {
-        shell->set_header(label, label.startsWith(QLatin1Char('@')) ? label : QString());
+        shell->set_header(label, label.startsWith(QLatin1Char('@')) ? label : QString(), false);
         shell->show_conversation(true);
       }
     };
@@ -1973,12 +2454,17 @@ int main(int argc, char** argv) {
         sealed::preview_transport::store_seq(seq_path, seq + 1);
         const auto fr = flush_pending_outbox();
         if (fr.remaining == 0) {
-          dm_spool_status->setText(
-              QStringLiteral("Sent via PQ mailbox HTTP/2 (seq %1, %2 bytes)")
+          shell->set_connectivity_state(QStringLiteral("● Local relay connected"),
+                                        QStringLiteral("pillSuccess"));
+          shell->append_diagnostic_line(
+              QStringLiteral("Submitted encrypted wire via PQ H2 mailbox (seq %1, %2 bytes)")
                   .arg(static_cast<qulonglong>(seq))
                   .arg(static_cast<qulonglong>(wire.size())));
         } else {
-          dm_spool_status->setText(
+          shell->set_connectivity_state(
+              QStringLiteral("● Offline (%1 queued)").arg(static_cast<qulonglong>(fr.remaining)),
+              QStringLiteral("pillWarning"));
+          shell->append_diagnostic_line(
               QStringLiteral("Offline — queued encrypted ciphertext (%1 pending retry)")
                   .arg(static_cast<qulonglong>(fr.remaining)));
         }
@@ -2079,14 +2565,18 @@ int main(int argc, char** argv) {
                 }
                 if (fetched.status == sealed::preview_transport::FetchStatus::transport_error) {
                   cached_mb_cli.reset();
-                  dm_spool_status->setText(
+                  shell->set_connectivity_state(QStringLiteral("● Reconnecting"),
+                                                QStringLiteral("pillWarning"));
+                  shell->append_diagnostic_line(
                       QStringLiteral("Mailbox poll error: %1").arg(QString::fromStdString(fetched.error)));
                   break;
                 }
                 ensure_peer_pinned(pp.peer, pp.label);
                 auto res = process_received_wire(std::move(fetched.bytes));
                 sealed::preview_transport::store_seq(seq_path, try_seq + 1);
-                dm_spool_status->setText(
+                shell->set_connectivity_state(QStringLiteral("● Local relay connected"),
+                                              QStringLiteral("pillSuccess"));
+                shell->append_diagnostic_line(
                     QStringLiteral("Mailbox delivered wire from %1")
                         .arg(QString::fromStdString(device_hex64(res.peer_device).substr(0, 16) +
                                                     "...")));
@@ -2136,86 +2626,54 @@ int main(int argc, char** argv) {
     dm_poll_timer->start(750);
 
     QObject::connect(shell->overflow_btn, &QToolButton::clicked, &window, [&]() {
-      try {
-        if (!core->unlocked()) throw std::runtime_error("Unlock vault first");
-        auto peer = selected_peer();
-        ensure_peer_pinned(peer);
-        std::string cur_label = selected_peer_label.toStdString();
-        sealed::client::Trust cur_trust = sealed::client::Trust::unverified;
-        for (const auto& c : cached_contacts) {
-          if (c.peer == peer) {
-            if (!c.label.empty()) cur_label = c.label;
-            cur_trust = c.trust;
-            break;
-          }
+      if (!core->unlocked()) return;
+      const bool next = !shell->peer_inspector->isVisible();
+      shell->peer_inspector->setVisible(next);
+      if (next && selected_peer_hex.size() == 64) {
+        try {
+          auto peer = selected_peer();
+          ensure_peer_pinned(peer);
+          refresh_peer_inspector(peer, selected_peer_label);
+        } catch (...) {
         }
-        const auto sn = core->compute_peer_safety_number(peer);
-        QDialog info_dlg(&window);
-        info_dlg.setWindowTitle(QStringLiteral("Contact & Safety Number"));
-        info_dlg.setModal(true);
-        info_dlg.setMinimumWidth(420);
-        auto* vlay = new QVBoxLayout(&info_dlg);
-        vlay->setContentsMargins(20, 20, 20, 20);
-        vlay->setSpacing(12);
-        auto* hdr = new QHBoxLayout();
-        auto* av = new QLabel();
-        const QString disp = QString::fromStdString(cur_label);
-        av->setPixmap(sealed::messenger::make_avatar(disp, 48));
-        auto* ttl_col = new QVBoxLayout();
-        auto* name_lbl = new QLabel(disp);
-        name_lbl->setStyleSheet(QStringLiteral("font-size:16px;font-weight:700;color:#E9EDEF;"));
-        auto* trust_lbl = new QLabel(
-            cur_trust == sealed::client::Trust::locally_marked
-                ? QStringLiteral("Verified locally on this device")
-                : QStringLiteral("Unverified — compare this 60-digit safety number in person"));
-        trust_lbl->setWordWrap(true);
-        trust_lbl->setStyleSheet(QStringLiteral("color:#8696A0;font-size:12px;"));
-        ttl_col->addWidget(name_lbl);
-        ttl_col->addWidget(trust_lbl);
-        hdr->addWidget(av);
-        hdr->addLayout(ttl_col, 1);
-        vlay->addLayout(hdr);
-
-        auto* sn_title = new QLabel(QStringLiteral("60-Digit Safety Number (ML-DSA-65 / Device Identity)"));
-        sn_title->setStyleSheet(QStringLiteral("color:#8696A0;font-size:12px;font-weight:600;"));
-        vlay->addWidget(sn_title);
-        auto* sn_box = new QLabel(QString::fromStdString(sn));
-        sn_box->setWordWrap(true);
-        sn_box->setTextInteractionFlags(Qt::TextSelectableByMouse);
-        sn_box->setStyleSheet(QStringLiteral(
-            "background:#111B21;border:1px solid #2A3942;border-radius:10px;"
-            "padding:12px;font-family:Menlo,monospace;font-size:13px;color:#E9EDEF;"));
-        vlay->addWidget(sn_box);
-
-        auto* btn_row = new QHBoxLayout();
-        auto* toggle_btn = new QPushButton(
-            cur_trust == sealed::client::Trust::locally_marked
-                ? QStringLiteral("Clear Local Verification")
-                : QStringLiteral("Mark Verified"));
-        toggle_btn->setObjectName(QStringLiteral("accentBtn"));
-        auto* close_btn = new QPushButton(QStringLiteral("Close"));
-        btn_row->addWidget(toggle_btn);
-        btn_row->addStretch(1);
-        btn_row->addWidget(close_btn);
-        vlay->addLayout(btn_row);
-
-        QObject::connect(toggle_btn, &QPushButton::clicked, &info_dlg, [&]() {
-          const auto next_trust =
-              cur_trust == sealed::client::Trust::locally_marked
-                  ? sealed::client::Trust::unverified
-                  : sealed::client::Trust::locally_marked;
-          core->upsert_contact(peer, cur_label, next_trust);
-          cur_trust = next_trust;
-          refresh();
-          shell->set_header(disp, peer_trust_subtitle(peer, disp));
-          info_dlg.accept();
-        });
-        QObject::connect(close_btn, &QPushButton::clicked, &info_dlg, &QDialog::accept);
-        info_dlg.exec();
-      } catch (const std::exception& ex) {
-        QMessageBox::warning(&window, QStringLiteral("Safety Number Error"), QString::fromUtf8(ex.what()));
       }
     });
+    if (shell->insp_verify_btn) {
+      QObject::connect(shell->insp_verify_btn, &QPushButton::clicked, &window, [&]() {
+        if (selected_peer_hex.size() != 64) return;
+        auto peer = selected_peer();
+        open_safety_verification(peer, selected_peer_label.toStdString());
+        select_conversation(selected_peer_hex, selected_peer_label);
+      });
+    }
+    if (shell->insp_revoke_trust_btn) {
+      QObject::connect(shell->insp_revoke_trust_btn, &QPushButton::clicked, &window, [&]() {
+        if (!core->unlocked() || selected_peer_hex.size() != 64) return;
+        auto peer = selected_peer();
+        core->upsert_contact(peer, selected_peer_label.toStdString(),
+                             sealed::client::Trust::unverified);
+        refresh();
+        select_conversation(selected_peer_hex, selected_peer_label);
+      });
+    }
+    if (shell->insp_remove_btn) {
+      QObject::connect(shell->insp_remove_btn, &QPushButton::clicked, &window, [&]() {
+        if (!core->unlocked() || selected_peer_hex.size() != 64) return;
+        auto peer = selected_peer();
+        if (QMessageBox::question(
+                &window, QStringLiteral("Remove Contact"),
+                QStringLiteral("Remove %1 from local contacts? Local encrypted history is preserved.")
+                    .arg(selected_peer_label),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes) {
+          core->remove_contact(peer);
+          selected_peer_hex.clear();
+          selected_peer_label.clear();
+          shell->peer_inspector->setVisible(false);
+          shell->show_conversation(false);
+          refresh();
+        }
+      });
+    }
     dm_msg_edit->set_send_action([&]() { dm_send_btn->click(); });
 
     QObject::connect(dm_send_btn, &QToolButton::clicked, &window, [&]() {
@@ -2355,15 +2813,21 @@ int main(int argc, char** argv) {
       dlg->activateWindow();
     };
 
-    auto require_media_access = [](bool video) {
+    auto require_media_access = [&](bool video) {
       if (!sealed::media_call::OpusCodec::available()) throw std::runtime_error("Opus unavailable");
-#if defined(SEALED_HAVE_QT_PERMISSIONS)
-      if (qApp->checkPermission(QMicrophonePermission{}) != Qt::PermissionStatus::Granted ||
-          (video && qApp->checkPermission(QCameraPermission{}) != Qt::PermissionStatus::Granted))
-        throw std::runtime_error("Grant media permissions before calling");
-#else
-      (void)video;
-#endif
+      perm_ctrl.refresh();
+      const auto mic_st = perm_ctrl.status(sealed::messenger::MediaKind::Microphone);
+      const auto cam_st = perm_ctrl.status(sealed::messenger::MediaKind::Camera);
+      if (mic_st != sealed::messenger::MediaAuthState::Granted) {
+        throw std::runtime_error(
+            sealed::messenger::media_auth_guidance(sealed::messenger::MediaKind::Microphone, mic_st)
+                .toStdString());
+      }
+      if (video && cam_st != sealed::messenger::MediaAuthState::Granted) {
+        throw std::runtime_error(
+            sealed::messenger::media_auth_guidance(sealed::messenger::MediaKind::Camera, cam_st)
+                .toStdString());
+      }
     };
     auto launch_outbound_call = [&](bool video, const sealed::client::DeviceId& intended) {
       require_media_access(video);
@@ -2449,41 +2913,70 @@ int main(int argc, char** argv) {
     auto start_outbound_call = [&](bool video) {
       const auto intended = selected_peer();
       if (!core->unlocked()) throw std::runtime_error("Unlock vault first");
-#if defined(SEALED_HAVE_QT_PERMISSIONS)
-      if (qApp->checkPermission(QMicrophonePermission{}) == Qt::PermissionStatus::Undetermined) {
-        qApp->requestPermission(QMicrophonePermission{}, &window, [&, video, intended](const QPermission&) {
-          if (video &&
-              qApp->checkPermission(QCameraPermission{}) == Qt::PermissionStatus::Undetermined) {
-            qApp->requestPermission(QCameraPermission{}, &window, [&, video, intended](const QPermission&) {
-              try {
-                launch_outbound_call(video, intended);
-              } catch (const std::exception& ex) {
-                QMessageBox::warning(&window, QStringLiteral("Call Error"), QString::fromUtf8(ex.what()));
-              }
-            });
+      perm_ctrl.refresh();
+      auto proceed = [&, intended](bool use_video) {
+        try {
+          perm_ctrl.refresh();
+          const auto mic_st = perm_ctrl.status(sealed::messenger::MediaKind::Microphone);
+          const auto cam_st = perm_ctrl.status(sealed::messenger::MediaKind::Camera);
+          if (mic_st == sealed::messenger::MediaAuthState::Denied ||
+              mic_st == sealed::messenger::MediaAuthState::Restricted) {
+            if (QMessageBox::question(
+                    &window, QStringLiteral("Microphone Permission Required"),
+                    sealed::messenger::media_auth_guidance(sealed::messenger::MediaKind::Microphone, mic_st) +
+                        QStringLiteral("\n\nOpen macOS Privacy & Security settings now?"),
+                    QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes) == QMessageBox::Yes) {
+              (void)perm_ctrl.open_system_settings(sealed::messenger::MediaKind::Microphone);
+            }
             return;
           }
-          try {
-            launch_outbound_call(video, intended);
-          } catch (const std::exception& ex) {
-            QMessageBox::warning(&window, QStringLiteral("Call Error"), QString::fromUtf8(ex.what()));
+          if (use_video && (cam_st == sealed::messenger::MediaAuthState::Denied ||
+                            cam_st == sealed::messenger::MediaAuthState::Restricted)) {
+            if (perm_ctrl.can_fallback_to_audio_only()) {
+              QMessageBox mb(&window);
+              mb.setWindowTitle(QStringLiteral("Camera Permission Denied"));
+              mb.setText(sealed::messenger::media_auth_guidance(sealed::messenger::MediaKind::Camera, cam_st));
+              auto* audio_btn_mb = mb.addButton(QStringLiteral("Place Audio-Only Call"), QMessageBox::AcceptRole);
+              auto* settings_btn_mb = mb.addButton(QStringLiteral("Open System Settings"), QMessageBox::ActionRole);
+              mb.addButton(QMessageBox::Cancel);
+              mb.exec();
+              if (mb.clickedButton() == audio_btn_mb) {
+                launch_outbound_call(false, intended);
+              } else if (mb.clickedButton() == settings_btn_mb) {
+                (void)perm_ctrl.open_system_settings(sealed::messenger::MediaKind::Camera);
+              }
+              return;
+            }
           }
-        });
+          launch_outbound_call(use_video, intended);
+        } catch (const std::exception& ex) {
+          QMessageBox::warning(&window, QStringLiteral("Call Error"), QString::fromUtf8(ex.what()));
+        }
+      };
+
+      if (perm_ctrl.status(sealed::messenger::MediaKind::Microphone) ==
+          sealed::messenger::MediaAuthState::Undetermined) {
+        perm_ctrl.request(sealed::messenger::MediaKind::Microphone,
+                          [&, video, proceed](sealed::messenger::MediaAuthState) {
+                            if (video && perm_ctrl.status(sealed::messenger::MediaKind::Camera) ==
+                                             sealed::messenger::MediaAuthState::Undetermined) {
+                              perm_ctrl.request(sealed::messenger::MediaKind::Camera,
+                                                [proceed](sealed::messenger::MediaAuthState) {
+                                                  proceed(true);
+                                                });
+                              return;
+                            }
+                            proceed(video);
+                          });
         return;
       }
-      if (video && qApp->checkPermission(QCameraPermission{}) == Qt::PermissionStatus::Undetermined) {
-        qApp->requestPermission(QCameraPermission{}, &window, [&, video, intended](const QPermission&) {
-          try {
-            launch_outbound_call(video, intended);
-          } catch (const std::exception& ex) {
-            QMessageBox::warning(&window, QStringLiteral("Video Call Error"),
-                                 QString::fromUtf8(ex.what()));
-          }
-        });
+      if (video && perm_ctrl.status(sealed::messenger::MediaKind::Camera) ==
+                       sealed::messenger::MediaAuthState::Undetermined) {
+        perm_ctrl.request(sealed::messenger::MediaKind::Camera,
+                          [proceed](sealed::messenger::MediaAuthState) { proceed(true); });
         return;
       }
-#endif
-      launch_outbound_call(video, intended);
+      proceed(video);
     };
 
     dm_accept_call = [&]() {
@@ -2579,40 +3072,48 @@ int main(int argc, char** argv) {
         refresh_av_devices();
       };
       try {
-#if defined(SEALED_HAVE_QT_PERMISSIONS)
-        if (qApp->checkPermission(QMicrophonePermission{}) == Qt::PermissionStatus::Undetermined) {
-          qApp->requestPermission(QMicrophonePermission{}, &window, [&, launch_accept](const QPermission&) {
-            if (pending_offer && pending_offer->video &&
-                qApp->checkPermission(QCameraPermission{}) == Qt::PermissionStatus::Undetermined) {
-              qApp->requestPermission(QCameraPermission{}, &window, [&, launch_accept](const QPermission&) {
-                try {
-                  launch_accept();
-                } catch (const std::exception& ex) {
-                  QMessageBox::warning(&window, QStringLiteral("Accept Error"), QString::fromUtf8(ex.what()));
-                }
-              });
-              return;
-            }
-            try {
-              launch_accept();
-            } catch (const std::exception& ex) {
-              QMessageBox::warning(&window, QStringLiteral("Accept Error"), QString::fromUtf8(ex.what()));
-            }
-          });
+        perm_ctrl.refresh();
+        if (perm_ctrl.status(sealed::messenger::MediaKind::Microphone) ==
+            sealed::messenger::MediaAuthState::Undetermined) {
+          perm_ctrl.request(sealed::messenger::MediaKind::Microphone,
+                            [&, launch_accept](sealed::messenger::MediaAuthState) {
+                              if (pending_offer && pending_offer->video &&
+                                  perm_ctrl.status(sealed::messenger::MediaKind::Camera) ==
+                                      sealed::messenger::MediaAuthState::Undetermined) {
+                                perm_ctrl.request(sealed::messenger::MediaKind::Camera,
+                                                  [&, launch_accept](sealed::messenger::MediaAuthState) {
+                                                    try {
+                                                      launch_accept();
+                                                    } catch (const std::exception& ex) {
+                                                      QMessageBox::warning(&window, QStringLiteral("Accept Error"),
+                                                                           QString::fromUtf8(ex.what()));
+                                                    }
+                                                  });
+                                return;
+                              }
+                              try {
+                                launch_accept();
+                              } catch (const std::exception& ex) {
+                                QMessageBox::warning(&window, QStringLiteral("Accept Error"),
+                                                     QString::fromUtf8(ex.what()));
+                              }
+                            });
           return;
         }
         if (pending_offer && pending_offer->video &&
-            qApp->checkPermission(QCameraPermission{}) == Qt::PermissionStatus::Undetermined) {
-          qApp->requestPermission(QCameraPermission{}, &window, [&, launch_accept](const QPermission&) {
-            try {
-              launch_accept();
-            } catch (const std::exception& ex) {
-              QMessageBox::warning(&window, QStringLiteral("Accept Error"), QString::fromUtf8(ex.what()));
-            }
-          });
+            perm_ctrl.status(sealed::messenger::MediaKind::Camera) ==
+                sealed::messenger::MediaAuthState::Undetermined) {
+          perm_ctrl.request(sealed::messenger::MediaKind::Camera,
+                            [&, launch_accept](sealed::messenger::MediaAuthState) {
+                              try {
+                                launch_accept();
+                              } catch (const std::exception& ex) {
+                                QMessageBox::warning(&window, QStringLiteral("Accept Error"),
+                                                     QString::fromUtf8(ex.what()));
+                              }
+                            });
           return;
         }
-#endif
         launch_accept();
       } catch (const std::exception& ex) {
         QMessageBox::warning(&window, QStringLiteral("Accept Error"), QString::fromUtf8(ex.what()));
@@ -2895,25 +3396,164 @@ int main(int argc, char** argv) {
       }
     });
 
+    // Wire Calls page quick-start buttons, filter pills, and Contact detail actions.
+    auto select_and_call_contact = [&](const QString& hex, const QString& label, bool video) {
+      if (hex.size() != 64) {
+        QMessageBox::information(&window, QStringLiteral("Select Contact"),
+                                 QStringLiteral("Add or select a contact before starting a call."));
+        return;
+      }
+      select_conversation(hex, label);
+      shell->rail->chats->setChecked(true);
+      shell->pages->setCurrentIndex(0);
+      if (video) dm_video_btn->click();
+      else dm_audio_btn->click();
+    };
+    if (shell->calls_audio_btn) {
+      QObject::connect(shell->calls_audio_btn, &QPushButton::clicked, &window, [&]() {
+        if (!shell->call_contact_combo) return;
+        select_and_call_contact(shell->call_contact_combo->currentData().toString(),
+                                shell->call_contact_combo->currentText(), false);
+      });
+    }
+    if (shell->calls_video_btn) {
+      QObject::connect(shell->calls_video_btn, &QPushButton::clicked, &window, [&]() {
+        if (!shell->call_contact_combo) return;
+        select_and_call_contact(shell->call_contact_combo->currentData().toString(),
+                                shell->call_contact_combo->currentText(), true);
+      });
+    }
+    for (auto* fp : {shell->calls_filter_all, shell->calls_filter_in, shell->calls_filter_out,
+                     shell->calls_filter_missed}) {
+      if (fp) {
+        QObject::connect(fp, &QPushButton::clicked, &window, [&]() { refresh(); });
+      }
+    }
+    if (shell->contact_message_btn) {
+      QObject::connect(shell->contact_message_btn, &QPushButton::clicked, &window, [&]() {
+        const int row = contacts_list->currentRow();
+        if (row < 0 || static_cast<std::size_t>(row) >= cached_contacts.size()) return;
+        const auto& c = cached_contacts[static_cast<std::size_t>(row)];
+        const QString lbl = QString::fromStdString(c.label.empty() ? short_hex(c.peer) : c.label);
+        select_conversation(QString::fromStdString(device_hex64(c.peer)), lbl);
+        shell->rail->chats->setChecked(true);
+        shell->pages->setCurrentIndex(0);
+      });
+    }
+    if (shell->contact_audio_btn) {
+      QObject::connect(shell->contact_audio_btn, &QPushButton::clicked, &window, [&]() {
+        const int row = contacts_list->currentRow();
+        if (row < 0 || static_cast<std::size_t>(row) >= cached_contacts.size()) return;
+        const auto& c = cached_contacts[static_cast<std::size_t>(row)];
+        const QString lbl = QString::fromStdString(c.label.empty() ? short_hex(c.peer) : c.label);
+        select_and_call_contact(QString::fromStdString(device_hex64(c.peer)), lbl, false);
+      });
+    }
+    if (shell->contact_video_btn) {
+      QObject::connect(shell->contact_video_btn, &QPushButton::clicked, &window, [&]() {
+        const int row = contacts_list->currentRow();
+        if (row < 0 || static_cast<std::size_t>(row) >= cached_contacts.size()) return;
+        const auto& c = cached_contacts[static_cast<std::size_t>(row)];
+        const QString lbl = QString::fromStdString(c.label.empty() ? short_hex(c.peer) : c.label);
+        select_and_call_contact(QString::fromStdString(device_hex64(c.peer)), lbl, true);
+      });
+    }
+
+    // Local Cmd/Ctrl+K Command Palette (reuses real actions; hides contacts when locked).
+    auto open_command_palette = [&]() {
+      std::vector<sealed::messenger::CommandPaletteDialog::Entry> items;
+      items.push_back({QStringLiteral("Go to Conversations"), QStringLiteral("Navigation"), [&]() {
+                         shell->rail->chats->setChecked(true);
+                         shell->pages->setCurrentIndex(0);
+                       }});
+      items.push_back({QStringLiteral("Go to Calls & Device Studio"), QStringLiteral("Navigation"), [&]() {
+                         shell->rail->calls->setChecked(true);
+                         shell->pages->setCurrentIndex(1);
+                       }});
+      items.push_back({QStringLiteral("Go to Contacts & QR Pairing"), QStringLiteral("Navigation"), [&]() {
+                         shell->rail->contacts->setChecked(true);
+                         shell->pages->setCurrentIndex(2);
+                       }});
+      items.push_back({QStringLiteral("Settings: Appearance"), QStringLiteral("Theme"), [&]() {
+                         shell->rail->settings->setChecked(true);
+                         shell->pages->setCurrentIndex(3);
+                         shell->settings_nav_->setCurrentRow(0);
+                       }});
+      items.push_back({QStringLiteral("Settings: Audio & Video Permissions"), QStringLiteral("Media"), [&]() {
+                         shell->rail->settings->setChecked(true);
+                         shell->pages->setCurrentIndex(3);
+                         shell->settings_nav_->setCurrentRow(2);
+                       }});
+      items.push_back({QStringLiteral("Settings: Security & Recovery Dashboard"), QStringLiteral("Security"), [&]() {
+                         shell->rail->settings->setChecked(true);
+                         shell->pages->setCurrentIndex(3);
+                         shell->settings_nav_->setCurrentRow(3);
+                       }});
+      items.push_back({QStringLiteral("Toggle Light / Dark Theme"), QStringLiteral("⌘⇧L"), [&]() {
+                         const bool cur_light = app.property("sealedLightTheme").toBool();
+                         apply_theme(cur_light ? sealed::messenger::ThemePreference::Dark
+                                               : sealed::messenger::ThemePreference::Light);
+                         sync_theme_actions();
+                       }});
+      items.push_back({QStringLiteral("Use System Appearance"), QStringLiteral("Follow OS"), [&]() {
+                         apply_theme(sealed::messenger::ThemePreference::System);
+                         sync_theme_actions();
+                       }});
+      if (core->unlocked()) {
+        items.push_back({QStringLiteral("Show My QR Pairing Code"), QStringLiteral("In-person pairing"), show_my_qr_pairing});
+        items.push_back({QStringLiteral("Import Peer Pairing URI"), QStringLiteral("In-person pairing"), import_pairing_uri});
+        for (const auto& c : cached_contacts) {
+          const QString lbl = QString::fromStdString(c.label.empty() ? short_hex(c.peer) : c.label);
+          const QString hx = QString::fromStdString(device_hex64(c.peer));
+          items.push_back({QStringLiteral("Chat with %1").arg(lbl), QStringLiteral("Local contact"),
+                           [&, hx, lbl]() {
+                             select_conversation(hx, lbl);
+                             shell->rail->chats->setChecked(true);
+                             shell->pages->setCurrentIndex(0);
+                           }});
+        }
+        items.push_back({QStringLiteral("Lock Vault"), QStringLiteral("Security"), [&]() { lock_btn->click(); }});
+      }
+      sealed::messenger::CommandPaletteDialog dlg(std::move(items), &window);
+      dlg.exec();
+    };
+    if (shell->cmd_palette_btn) {
+      QObject::connect(shell->cmd_palette_btn, &QToolButton::clicked, &window, open_command_palette);
+    }
+    auto* cmd_k_sc = new QShortcut(QKeySequence(QStringLiteral("Ctrl+K")), &window);
+    QObject::connect(cmd_k_sc, &QShortcut::activated, &window, open_command_palette);
+
     // Preview convenience: publish identity/prekey once so peers can message without a manual step.
     try {
       if (prefer_mailbox && mailbox_endpoint()) {
         const auto gen = publish_identity_to_mailbox();
-        dm_spool_status->setText(
+        shell->set_connectivity_state(QStringLiteral("● Local relay connected"),
+                                      QStringLiteral("pillSuccess"));
+        shell->append_diagnostic_line(
             QStringLiteral("Mailbox ready — published identity/prekey generation %1")
                 .arg(static_cast<qulonglong>(gen)));
       } else if (!allow_spool) {
-        dm_spool_status->setText(
-            QStringLiteral("Mailbox-only mode: configure a mailbox endpoint (preview launcher does this)."));
+        shell->set_connectivity_state(QStringLiteral("● Relay unconfigured"),
+                                      QStringLiteral("pillWarning"));
+        shell->append_diagnostic_line(
+            QStringLiteral("Mailbox-only mode: configure a mailbox endpoint in Settings → Network."));
       } else {
-        dm_spool_status->setText(QStringLiteral("Spool transport enabled (development fallback)."));
+        shell->set_connectivity_state(QStringLiteral("● Local spool mode"),
+                                      QStringLiteral("pillNeutral"));
+        shell->append_diagnostic_line(QStringLiteral("Spool transport enabled (development fallback)."));
       }
     } catch (const std::exception& ex) {
-      dm_spool_status->setText(
+      shell->set_connectivity_state(QStringLiteral("● Offline (local vault)"),
+                                    QStringLiteral("pillWarning"));
+      shell->append_diagnostic_line(
           QStringLiteral("Identity auto-publish deferred: %1").arg(QString::fromUtf8(ex.what())));
     }
 
     refresh();
+    if (!cached_contacts.empty()) {
+      contacts_list->setCurrentRow(0);
+      update_contact_detail_pane(0);
+    }
     window.show();
     return app.exec();
   } catch (const std::exception& ex) {
