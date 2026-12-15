@@ -22,6 +22,7 @@
 
 #include <QApplication>
 #include <QCheckBox>
+#include <QClipboard>
 #include <QColor>
 #include <QComboBox>
 #include <QDate>
@@ -258,13 +259,17 @@ CleansedSecret prompt_gui_passphrase(QWidget* parent, const QString& title, cons
 int main(int argc, char** argv) {
   const bool smoke = has_flag(argc, argv, "--smoke");
   const bool pass_stdin = has_flag(argc, argv, "--passphrase-stdin");
+  const bool start_light =
+      has_flag(argc, argv, "--light") ||
+      (std::getenv("SEALED_THEME") && std::string_view{std::getenv("SEALED_THEME")} == "light");
   if (smoke) {
     qputenv("QT_QPA_PLATFORM", QByteArrayLiteral("offscreen"));
   }
   QApplication app(argc, argv);
   app.setApplicationName(QStringLiteral("Sealed"));
   app.setOrganizationName(QStringLiteral("Sealed"));
-  app.setStyleSheet(sealed::messenger::theme_qss());
+  app.setProperty("sealedLightTheme", start_light);
+  app.setStyleSheet(sealed::messenger::theme_qss(start_light));
 
   try {
     std::filesystem::path root = root_arg(argc, argv);
@@ -738,6 +743,8 @@ int main(int argc, char** argv) {
         rotate_dev_btn->setEnabled(false);
         revoke_dev_btn->setEnabled(false);
         save_privacy_btn->setEnabled(false);
+        if (shell->export_pairing_btn) shell->export_pairing_btn->setEnabled(false);
+        if (shell->verify_pairing_btn) shell->verify_pairing_btn->setEnabled(false);
         add_net_btn->setEnabled(false);
         rm_net_btn->setEnabled(false);
         health_net_btn->setEnabled(false);
@@ -890,6 +897,15 @@ int main(int argc, char** argv) {
       hide_prev_cb->setChecked(ps.hide_previews_when_locked);
       noclobber_cb->setChecked(ps.no_clobber_downloads);
       save_privacy_btn->setEnabled(true);
+      if (shell->export_pairing_btn) shell->export_pairing_btn->setEnabled(true);
+      if (shell->verify_pairing_btn) shell->verify_pairing_btn->setEnabled(true);
+      if (shell->recovery_policy_label) {
+        shell->recovery_policy_label->setText(QString::fromStdString(
+            "Account Root ID: " + short_hex(a.account) + " | Device ID: " + short_hex(a.device) + "\n"
+            "Offline root: FIPS 205 SLH-DSA-SHAKE-192s (SLRA1/SLRR1)\n"
+            "Recovery gate: SGR2 mandatory 7-day (604,800 s) owner veto window after authenticated notice receipt\n"
+            "Access rule: Separate physical anchor + verified guardian threshold (hardware anchor & LoRa bench pending)"));
+      }
 
       net_list->clear();
       cached_endpoints = core->network_endpoints();
@@ -954,6 +970,76 @@ int main(int argc, char** argv) {
 #endif
       shell->security_caps_label->setText(QString::fromStdString(
           sealed::security::format_capability_status(has_media, has_svc)));
+    }
+    if (shell->theme_combo) {
+      shell->theme_combo->setCurrentIndex(start_light ? 1 : 0);
+      shell->apply_theme_icons(start_light);
+      QObject::connect(shell->theme_combo, &QComboBox::currentIndexChanged, &window, [&](int idx) {
+        const bool light = (idx == 1);
+        app.setProperty("sealedLightTheme", light);
+        app.setStyleSheet(sealed::messenger::theme_qss(light));
+        shell->apply_theme_icons(light);
+        window.update();
+      });
+    }
+    if (shell->export_pairing_btn) {
+      QObject::connect(shell->export_pairing_btn, &QPushButton::clicked, &window, [&]() {
+        try {
+          if (!core->unlocked()) throw std::runtime_error("Unlock vault first");
+          const auto a = core->account();
+          const auto root_vk = core->export_root_verify_key();
+          const auto rvk_hash = sealed::crypto::sha256(root_vk);
+          sealed::security::PairingUriPayload payload{};
+          payload.account_id = a.account;
+          payload.device_id = a.device;
+          payload.root_vk_sha256 = rvk_hash;
+          payload.label = a.label;
+          const auto uri = sealed::security::encode_pairing_uri(payload);
+          if (auto* cb = QGuiApplication::clipboard()) {
+            cb->setText(QString::fromStdString(uri));
+          }
+          QMessageBox::information(
+              &window, QStringLiteral("QR Pairing URI Copied"),
+              QString::fromStdString(
+                  "Copied canonical in-person pairing URI to clipboard:\n\n" + uri +
+                  "\n\nVerify the 60-digit safety number out of band after pairing. "
+                  "The URI checksum detects transcription errors only."));
+        } catch (const std::exception& ex) {
+          QMessageBox::warning(&window, QStringLiteral("Pairing Export Error"),
+                               QString::fromUtf8(ex.what()));
+        }
+      });
+    }
+    if (shell->verify_pairing_btn) {
+      QObject::connect(shell->verify_pairing_btn, &QPushButton::clicked, &window, [&]() {
+        try {
+          if (!core->unlocked()) throw std::runtime_error("Unlock vault first");
+          bool ok = false;
+          const QString uri = QInputDialog::getText(
+              &window, QStringLiteral("Verify Pairing URI"),
+              QStringLiteral("Paste peer sealed://pair/v1 URI:"),
+              QLineEdit::Normal, QString(), &ok);
+          if (!ok || uri.trimmed().isEmpty()) return;
+          const auto decoded = sealed::security::decode_pairing_uri(uri.trimmed().toStdString());
+          const QString summary = QString::fromStdString(
+              "Checksum valid (transcription check only; confirm 60-digit safety number out of band).\n\n"
+              "Label: @" + decoded.label + "\n"
+              "Account ID: " + short_hex(decoded.account_id) + "\n"
+              "Device ID: " + short_hex(decoded.device_id) + "\n"
+              "Root VK SHA-256: " + short_hex(decoded.root_vk_sha256) + "\n\n"
+              "Add this peer to local Contacts as unverified?");
+          if (QMessageBox::question(&window, QStringLiteral("Valid Pairing URI"), summary,
+                                    QMessageBox::Yes | QMessageBox::No,
+                                    QMessageBox::Yes) == QMessageBox::Yes) {
+            core->upsert_contact(decoded.device_id, "@" + decoded.label,
+                                 sealed::client::Trust::unverified);
+            refresh();
+          }
+        } catch (const std::exception& ex) {
+          QMessageBox::warning(&window, QStringLiteral("Invalid Pairing URI"),
+                               QString::fromUtf8(ex.what()));
+        }
+      });
     }
     if (shell->emergency_terminate_btn) {
       QObject::connect(shell->emergency_terminate_btn, &QPushButton::clicked, &window, [&]() {

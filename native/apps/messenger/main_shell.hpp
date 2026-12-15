@@ -107,6 +107,7 @@ class MainShell : public QWidget {
   QLabel* profile_avatar = nullptr;
   QLabel* profile_label = nullptr;
   QLabel* profile_meta = nullptr;
+  QComboBox* theme_combo = nullptr;
   QPushButton* rename_profile_btn = nullptr;
   QPushButton* lock_btn = nullptr;
 
@@ -127,6 +128,9 @@ class MainShell : public QWidget {
   QCheckBox* noclobber_cb = nullptr;
   QPushButton* save_privacy_btn = nullptr;
   QPushButton* emergency_terminate_btn = nullptr;
+  QPushButton* export_pairing_btn = nullptr;
+  QPushButton* verify_pairing_btn = nullptr;
+  QLabel* recovery_policy_label = nullptr;
   QLabel* security_caps_label = nullptr;
 
   // Devices
@@ -163,6 +167,15 @@ class MainShell : public QWidget {
 
   void show_conversation(bool on) {
     chat_stack->setCurrentWidget(on ? conversation_pane : empty_pane);
+  }
+
+  void apply_theme_icons(bool light_mode) {
+    const QColor hdr_color = light_mode ? QColor(0x2A, 0x39, 0x42) : QColor(0xE9, 0xED, 0xEF);
+    const QColor send_color = light_mode ? QColor(0xFF, 0xFF, 0xFF) : QColor(0x0B, 0x14, 0x1A);
+    if (audio_btn) audio_btn->setIcon(make_icon(IconKind::phone, hdr_color, 20));
+    if (video_btn) video_btn->setIcon(make_icon(IconKind::video, hdr_color, 20));
+    if (overflow_btn) overflow_btn->setIcon(make_icon(IconKind::overflow, hdr_color, 20));
+    if (send_btn) send_btn->setIcon(make_icon(IconKind::send, send_color, 19));
   }
 
   void set_header(const QString& name, const QString& username) {
@@ -245,14 +258,14 @@ class MainShell : public QWidget {
     empty_logo->setAlignment(Qt::AlignCenter);
     auto* empty_title = new QLabel(QStringLiteral("Sealed"));
     empty_title->setAlignment(Qt::AlignCenter);
-    empty_title->setStyleSheet(QStringLiteral("font-size:26px;font-weight:700;color:#E9EDEF;"));
+    empty_title->setObjectName(QStringLiteral("brandTitle"));
     auto* empty_sub =
         new QLabel(QStringLiteral("Select a conversation or find someone with @username"));
     empty_sub->setAlignment(Qt::AlignCenter);
     empty_sub->setObjectName(QStringLiteral("muted"));
     auto* preview = new QLabel(QStringLiteral("Private post-quantum preview · unaudited"));
     preview->setAlignment(Qt::AlignCenter);
-    preview->setStyleSheet(QStringLiteral("color:#667781;font-size:12px;"));
+    preview->setObjectName(QStringLiteral("previewFoot"));
     empty_lay->addStretch();
     empty_lay->addWidget(empty_logo, 0, Qt::AlignHCenter);
     empty_lay->addWidget(empty_title);
@@ -279,12 +292,14 @@ class MainShell : public QWidget {
     name_col->setContentsMargins(0, 0, 0, 0);
     name_col->setSpacing(1);
     header_name = new QLabel(QStringLiteral("Contact"));
-    header_name->setStyleSheet(QStringLiteral("font-size:16px;font-weight:600;color:#E9EDEF;"));
+    header_name->setObjectName(QStringLiteral("headerName"));
     header_username = new QLabel();
-    header_username->setStyleSheet(QStringLiteral("color:#8696A0;font-size:12px;"));
+    header_username->setObjectName(QStringLiteral("muted"));
+    header_username->setStyleSheet(QStringLiteral("font-size:12px;"));
 
     transport_status = new QLabel();
-    transport_status->setStyleSheet(QStringLiteral("color:#8696A0;font-size:11px;padding-right:8px;"));
+    transport_status->setObjectName(QStringLiteral("muted"));
+    transport_status->setStyleSheet(QStringLiteral("font-size:11px;padding-right:8px;"));
 
     name_col->addWidget(header_name);
     name_col->addWidget(header_username);
@@ -452,13 +467,24 @@ class MainShell : public QWidget {
     auto* ptext = new QVBoxLayout();
     ptext->setSpacing(4);
     profile_label = new QLabel();
-    profile_label->setStyleSheet(QStringLiteral("font-size:18px;font-weight:600;color:#E9EDEF;"));
+    profile_label->setObjectName(QStringLiteral("profileName"));
     profile_meta = new QLabel();
-    profile_meta->setStyleSheet(QStringLiteral("color:#8696A0;font-size:13px;"));
+    profile_meta->setObjectName(QStringLiteral("muted"));
+    profile_meta->setStyleSheet(QStringLiteral("font-size:13px;"));
     ptext->addWidget(profile_label);
     ptext->addWidget(profile_meta);
     pheader->addWidget(profile_avatar);
     pheader->addLayout(ptext, 1);
+    auto* appearance_row = new QHBoxLayout();
+    appearance_row->setSpacing(12);
+    auto* appearance_lbl = new QLabel(QStringLiteral("Appearance"));
+    appearance_lbl->setObjectName(QStringLiteral("cardLabel"));
+    theme_combo = new QComboBox();
+    theme_combo->addItems({QStringLiteral("Dark"), QStringLiteral("Light")});
+    theme_combo->setFixedWidth(140);
+    appearance_row->addWidget(appearance_lbl);
+    appearance_row->addWidget(theme_combo);
+    appearance_row->addStretch();
     auto* pbtns = new QHBoxLayout();
     pbtns->setSpacing(10);
     rename_profile_btn = new QPushButton(QStringLiteral("Edit display name"));
@@ -467,6 +493,7 @@ class MainShell : public QWidget {
     pbtns->addWidget(lock_btn);
     pbtns->addStretch();
     pcard_lay->addLayout(pheader);
+    pcard_lay->addLayout(appearance_row);
     pcard_lay->addLayout(pbtns);
     pl->addWidget(ptitle);
     pl->addWidget(pcard);
@@ -519,6 +546,10 @@ class MainShell : public QWidget {
     avl->addStretch();
 
     // --- 2. Privacy and Security ---
+    auto* privacy_scroll = new QScrollArea();
+    privacy_scroll->setObjectName(QStringLiteral("settingsScroll"));
+    privacy_scroll->setWidgetResizable(true);
+    privacy_scroll->setFrameShape(QFrame::NoFrame);
     auto* privacy = new QWidget();
     privacy->setObjectName(QStringLiteral("settingsContent"));
     auto* prv = new QVBoxLayout(privacy);
@@ -544,13 +575,45 @@ class MainShell : public QWidget {
     save_privacy_btn = new QPushButton(QStringLiteral("Save privacy settings"));
     save_privacy_btn->setObjectName(QStringLiteral("primaryBtn"));
     emergency_terminate_btn = new QPushButton(QStringLiteral("Emergency terminate & lock"));
-    emergency_terminate_btn->setStyleSheet(
-        QStringLiteral("QPushButton{background:#7F1D1D;color:#FEE2E2;border:none;border-radius:8px;padding:8px 14px;font-weight:600;}"));
+    emergency_terminate_btn->setObjectName(QStringLiteral("dangerBtn"));
     pr_btn_row->addWidget(save_privacy_btn);
     pr_btn_row->addWidget(emergency_terminate_btn);
     pr_btn_row->addStretch();
     prcard_lay->addLayout(form);
     prcard_lay->addLayout(pr_btn_row);
+
+    QVBoxLayout* pair_lay = nullptr;
+    auto* pair_card = make_card(pair_lay);
+    auto* pair_hdr = new QLabel(QStringLiteral("In-Person QR Pairing & Identity Verification"));
+    pair_hdr->setObjectName(QStringLiteral("cardLabel"));
+    auto* pair_note = new QLabel(QStringLiteral(
+        "Exchange sealed://pair/v1 URIs in person, then confirm the 60-digit safety number out of band. "
+        "The URI checksum detects transcription errors only and does not replace identity verification."));
+    pair_note->setWordWrap(true);
+    pair_note->setObjectName(QStringLiteral("muted"));
+    auto* pair_btn_row = new QHBoxLayout();
+    pair_btn_row->setSpacing(10);
+    export_pairing_btn = new QPushButton(QStringLiteral("Export QR Pairing URI"));
+    verify_pairing_btn = new QPushButton(QStringLiteral("Verify Pairing URI…"));
+    pair_btn_row->addWidget(export_pairing_btn);
+    pair_btn_row->addWidget(verify_pairing_btn);
+    pair_btn_row->addStretch();
+    pair_lay->addWidget(pair_hdr);
+    pair_lay->addWidget(pair_note);
+    pair_lay->addLayout(pair_btn_row);
+
+    QVBoxLayout* rec_lay = nullptr;
+    auto* rec_card = make_card(rec_lay);
+    auto* rec_hdr = new QLabel(QStringLiteral("Identity Recovery & Guardian Veto Policy"));
+    rec_hdr->setObjectName(QStringLiteral("cardLabel"));
+    recovery_policy_label = new QLabel(QStringLiteral(
+        "Offline root: FIPS 205 SLH-DSA-SHAKE-192s (SLRA1/SLRR1)\n"
+        "Recovery gate: SGR2 mandatory 7-day (604,800 s) owner veto window after authenticated notice receipt\n"
+        "Access rule: Separate physical anchor + verified guardian threshold (hardware anchor & LoRa bench pending)"));
+    recovery_policy_label->setWordWrap(true);
+    recovery_policy_label->setObjectName(QStringLiteral("monoBody"));
+    rec_lay->addWidget(rec_hdr);
+    rec_lay->addWidget(recovery_policy_label);
 
     QVBoxLayout* caps_lay = nullptr;
     auto* caps_card = make_card(caps_lay);
@@ -558,14 +621,17 @@ class MainShell : public QWidget {
     caps_hdr->setObjectName(QStringLiteral("cardLabel"));
     security_caps_label = new QLabel();
     security_caps_label->setWordWrap(true);
-    security_caps_label->setStyleSheet(QStringLiteral("color:#C7D1D8;font-family:monospace;font-size:11.5px;"));
+    security_caps_label->setObjectName(QStringLiteral("monoBody"));
     caps_lay->addWidget(caps_hdr);
     caps_lay->addWidget(security_caps_label);
 
     prv->addWidget(prtitle);
     prv->addWidget(prcard);
+    prv->addWidget(pair_card);
+    prv->addWidget(rec_card);
     prv->addWidget(caps_card);
     prv->addStretch();
+    privacy_scroll->setWidget(privacy);
 
     // --- 3. Devices ---
     auto* devices = new QWidget();
@@ -688,7 +754,7 @@ class MainShell : public QWidget {
         "Direct-messaging protocol: sealed.v3.d2b.v1 (production Gate D closed).\n"
         "Media preview: Opus + RFC 9605 SFrame over local loopback UDP only."));
     about_label->setWordWrap(true);
-    about_label->setStyleSheet(QStringLiteral("color:#C7D1D8;font-size:13.5px;line-height:1.4;"));
+    about_label->setObjectName(QStringLiteral("bodyText"));
     abcard_lay->addWidget(about_label);
     ab->addWidget(abtitle);
     ab->addWidget(abcard);
@@ -696,7 +762,7 @@ class MainShell : public QWidget {
 
     settings_stack_->addWidget(profile);
     settings_stack_->addWidget(av);
-    settings_stack_->addWidget(privacy);
+    settings_stack_->addWidget(privacy_scroll);
     settings_stack_->addWidget(devices);
     settings_stack_->addWidget(history);
     settings_stack_->addWidget(advanced);
@@ -720,7 +786,7 @@ inline QDialog* make_onboarding_dialog(QWidget* parent = nullptr) {
   auto* welcome = new QDialog(parent);
   welcome->setWindowTitle(QStringLiteral("Welcome to Sealed"));
   welcome->setFixedSize(440, 510);
-  welcome->setStyleSheet(QStringLiteral("QDialog{background:#111B21;}"));
+  welcome->setObjectName(QStringLiteral("onboardingDialog"));
   auto* lay = new QVBoxLayout(welcome);
   lay->setContentsMargins(40, 36, 40, 36);
   lay->setSpacing(14);
@@ -732,11 +798,11 @@ inline QDialog* make_onboarding_dialog(QWidget* parent = nullptr) {
 
   auto* brand = new QLabel(QStringLiteral("Sealed"));
   brand->setAlignment(Qt::AlignCenter);
-  brand->setStyleSheet(QStringLiteral("font-size:28px;font-weight:700;color:#E9EDEF;"));
+  brand->setObjectName(QStringLiteral("brandTitle"));
 
   auto* heading = new QLabel(QStringLiteral("Welcome to Sealed"));
   heading->setAlignment(Qt::AlignCenter);
-  heading->setStyleSheet(QStringLiteral("font-size:18px;font-weight:600;color:#E9EDEF;"));
+  heading->setObjectName(QStringLiteral("sectionTitle"));
 
   auto* sub = new QLabel(QStringLiteral("Private conversations start with a username."));
   sub->setAlignment(Qt::AlignCenter);

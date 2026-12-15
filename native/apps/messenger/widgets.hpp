@@ -2,6 +2,7 @@
 
 #include "icons.hpp"
 
+#include <QApplication>
 #include <QDateTime>
 #include <QFontMetrics>
 #include <QFrame>
@@ -41,16 +42,14 @@ class MessageBubble : public QWidget {
     body_ = new QLabel(text_);
     body_->setWordWrap(true);
     body_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    body_->setStyleSheet(QStringLiteral(
-        "color:#E9EDEF;font-size:14.5px;background:transparent;"));
+    body_->setObjectName(QStringLiteral("bubbleBody"));
     lay->addWidget(body_);
 
     if (!meta_text_.isEmpty()) {
       meta_ = new QLabel(meta_text_);
       meta_->setAlignment(Qt::AlignRight);
-      meta_->setStyleSheet(outgoing_
-                               ? QStringLiteral("color:#A4D6C8;font-size:11px;background:transparent;")
-                               : QStringLiteral("color:#8696A0;font-size:11px;background:transparent;"));
+      meta_->setObjectName(outgoing_ ? QStringLiteral("bubbleMetaOut")
+                                     : QStringLiteral("bubbleMetaIn"));
       lay->addWidget(meta_);
     }
 
@@ -85,7 +84,14 @@ class MessageBubble : public QWidget {
     path.quadTo(r.left(), r.top(), r.left() + tl, r.top());
     path.closeSubpath();
 
-    p.fillPath(path, outgoing_ ? QColor(0x00, 0x5C, 0x4B) : QColor(0x20, 0x2C, 0x33));
+    const bool light = qApp && qApp->property("sealedLightTheme").toBool();
+    const QColor fill = light ? (outgoing_ ? QColor(0xD9, 0xFD, 0xD3) : QColor(0xFF, 0xFF, 0xFF))
+                              : (outgoing_ ? QColor(0x00, 0x5C, 0x4B) : QColor(0x20, 0x2C, 0x33));
+    p.fillPath(path, fill);
+    if (light) {
+      p.setPen(QPen(outgoing_ ? QColor(0xB8, 0xE6, 0xB3) : QColor(0xD8, 0xE0, 0xE6), 1.0));
+      p.drawPath(path);
+    }
   }
 
  private:
@@ -123,9 +129,7 @@ class DateSeparator : public QWidget {
     lay->setContentsMargins(0, 12, 0, 10);
     auto* chip = new QLabel(label);
     chip->setAlignment(Qt::AlignCenter);
-    chip->setStyleSheet(QStringLiteral(
-        "background:#182229;color:#8696A0;border:1px solid #24313A;border-radius:10px;"
-        "padding:4px 12px;font-size:11.5px;font-weight:500;"));
+    chip->setObjectName(QStringLiteral("dateChip"));
     lay->addStretch();
     lay->addWidget(chip);
     lay->addStretch();
@@ -140,8 +144,7 @@ class CallEventRow : public QWidget {
     lay->setContentsMargins(0, 8, 0, 8);
     auto* chip = new QLabel(text);
     chip->setAlignment(Qt::AlignCenter);
-    chip->setStyleSheet(QStringLiteral(
-        "background:#152028;color:#8696A0;border-radius:10px;padding:4px 12px;font-size:12px;"));
+    chip->setObjectName(QStringLiteral("callEventChip"));
     lay->addStretch();
     lay->addWidget(chip);
     lay->addStretch();
@@ -154,7 +157,7 @@ class MessageTimeline : public QScrollArea {
     setWidgetResizable(true);
     setFrameShape(QFrame::NoFrame);
     setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    setStyleSheet(QStringLiteral("QScrollArea{background:#0B141A;border:none;}"));
+    setObjectName(QStringLiteral("messageTimeline"));
 
     inner_ = new QWidget();
     inner_->setObjectName(QStringLiteral("timelineCanvas"));
@@ -246,7 +249,7 @@ class ConversationRow : public QWidget {
     top_line->setContentsMargins(0, 0, 0, 0);
     top_line->setSpacing(8);
     name_ = new QLabel(name);
-    name_->setStyleSheet(QStringLiteral("font-size:15px;font-weight:600;color:#E9EDEF;"));
+    name_->setObjectName(QStringLiteral("convName"));
     time_ = new QLabel(time_text);
     time_->setStyleSheet(unread_count > 0
                              ? QStringLiteral("color:#00A884;font-size:11.5px;font-weight:600;")
@@ -298,10 +301,7 @@ class ComposerEdit : public QTextEdit {
     setMaximumHeight(112);
     setFixedHeight(40);
     setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    setStyleSheet(QStringLiteral(
-        "QTextEdit{background:#2A3942;border:1px solid #32434D;border-radius:12px;"
-        "padding:7px 14px;font-size:14.5px;color:#E9EDEF;}"
-        "QTextEdit:focus{border:1px solid #00A884;}"));
+    setObjectName(QStringLiteral("composerEdit"));
     connect(this, &QTextEdit::textChanged, this, [this]() { adjust_height(); });
   }
 
@@ -365,9 +365,7 @@ class NavRail : public QWidget {
     me->setFixedSize(42, 42);
     me->setIconSize(QSize(34, 34));
     me->setCursor(Qt::PointingHandCursor);
-    me->setStyleSheet(QStringLiteral(
-        "QToolButton{background:transparent;border:none;border-radius:21px;padding:0;}"
-        "QToolButton:hover{background:#2A3942;}"));
+    me->setObjectName(QStringLiteral("avatarBtn"));
     me->setIcon(QIcon(make_avatar(QStringLiteral("Me"), 34)));
 
     chats->setChecked(true);

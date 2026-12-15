@@ -247,6 +247,54 @@ jobs:
         build/san/sealed-network-fuzz -runs=50000 -max_len=16384 -seed=9420
         build/san/sealed-direct-session-fuzz -runs=50000 -max_len=16384 -seed=9420
         build/san/sealed-update-manifest-fuzz -runs=50000 -max_len=16384 -seed=9420
+    - name: Run Linux ip-netns zero-egress blackout qualification (Ubuntu 24.04)
+      if: runner.os == 'Linux'
+      run: |
+        set -euo pipefail
+        mkdir -p build/ci-artifacts/linux-x64
+        sudo bash deploy/controlled/netns_blackout_check.sh "$PWD/build/native" /tmp/sealed-ci-netns | tee build/ci-artifacts/linux-x64/netns_blackout.log
+    - name: Stage platform build artifacts with SHA-256 checksums
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [[ "$RUNNER_OS" == Linux ]]; then
+          out="build/ci-artifacts/linux-x64"
+          mkdir -p "$out"
+          rm -f "$out/SHA256SUMS.txt"
+          for b in sealed-cli sealed-authority-node sealed-witness-node sealed-mailbox-node \
+                   sealed-volatile-terminal sealed-mesh sealed-tpm-bench sealed-provider-check sealed-sbom-gen; do
+            [[ -f "build/native/$b" ]] && cp "build/native/$b" "$out/"
+          done
+          (cd "$out" && sha256sum * > SHA256SUMS.txt)
+        elif [[ "$RUNNER_OS" == macOS ]]; then
+          out="build/ci-artifacts/macos-arm64"
+          mkdir -p "$out"
+          rm -f "$out/SHA256SUMS.txt"
+          for b in sealed-cli sealed-desktop sealed-ui-shots sealed-authority-node \
+                   sealed-witness-node sealed-mailbox-node sealed-provider-check sealed-sbom-gen; do
+            [[ -f "build/native/$b" ]] && cp "build/native/$b" "$out/"
+          done
+          (cd "$out" && shasum -a 256 * > SHA256SUMS.txt)
+        elif [[ "$RUNNER_OS" == Windows ]]; then
+          out="build/ci-artifacts/windows-x64"
+          mkdir -p "$out"
+          rm -f "$out/SHA256SUMS.txt"
+          cp build/native/Release/*.exe "$out/"
+          cat > "$out/WINDOWS_BUILD_NOTE.txt" <<'EOF'
+        Sealed V3 Windows x64 MSVC Release build artifacts (compiled & CTest-verified on windows-2022).
+        Included: pure-PQ crypto, transport, direct-session, streaming-files, recovery, update-manifest,
+        codec-fuzz-regression, provider-check, and SBOM executables.
+        Scope note: SQLCipher POSIX vault, CLI, and Qt 6 desktop GUI currently target POSIX builds;
+        interactive Windows desktop/installer packaging remains tracked in Milestone 18 (#80).
+        EOF
+          (cd "$out" && sha256sum * > SHA256SUMS.txt)
+        fi
+    - name: Upload platform build artifacts
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: sealed-${{ matrix.os }}-${{ runner.arch }}
+        path: build/ci-artifacts/
+        retention-days: 14
 
   ios-mobile-build:
     runs-on: macos-15
@@ -372,4 +420,13 @@ jobs:
         sha256sum "$apk"
         unzip -l "$apk" | grep -E 'classes\.dex|AndroidManifest\.xml|lib/arm64-v8a/libsealed-mobile-jni\.so'
         unzip -l "$apk" | grep -q 'lib/arm64-v8a/libsealed-mobile-jni\.so'
+        mkdir -p build/ci-artifacts/android-arm64
+        cp "$apk" build/ci-artifacts/android-arm64/sealed-android-arm64-debug.apk
+        (cd build/ci-artifacts/android-arm64 && sha256sum sealed-android-arm64-debug.apk > SHA256SUMS.txt)
         echo "PASS: Verified Android arm64-v8a APK with native C++23 PQ+SQLCipher JNI library"
+    - name: Upload Android arm64-v8a APK artifact
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: sealed-android-arm64-apk
+        path: build/ci-artifacts/android-arm64/
+        retention-days: 14
