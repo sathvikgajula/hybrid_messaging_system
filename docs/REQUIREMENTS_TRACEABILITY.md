@@ -1,6 +1,40 @@
-# Requirements traceability (corrective)
+# Requirements Traceability Ledger (Canonical Photon-to-Eye + V3 + Historical V1)
 
-## Final consolidation & Milestone 17 retirement, 2026-12-15
+> Authoritative architectural specification: [`docs/PHOTON_TO_EYE_MASTER_SPEC.md`](PHOTON_TO_EYE_MASTER_SPEC.md)  
+> Active Milestone 18 issue parity ledger: [`docs/v3/ISSUE_PARITY_AUDIT.md`](v3/ISSUE_PARITY_AUDIT.md)
+
+## 1. Canonical Photon-to-Eye Axioms & Deployment Profiles (2026-12-15)
+
+| Req ID | Requirement | Linked Issues | Authoritative Code / Spec | Automated Verification | Honest Status & Remaining Boundary |
+|---|---|---|---|---|---|
+| **P2E-AX1** | Zero local persistence on strict user endpoint (`P2`); role-specific durable state separated cleanly | `#78`, `#79` | `docs/PHOTON_TO_EYE_MASTER_SPEC.md`, `volatile_terminal.cpp`, `endpoint_hal.hpp` | `volatile-terminal`, `research-modules-def` | **Partial (`P1` Linux volatile / `P2` Hardware Pending):** `P0` uses encrypted SQLCipher (NOT stateless); `P2` read-only measured boot + PUF RAM encryption pending hardware. |
+| **P2E-AX2** | Zero public internet / ISP / cellular / cloud reliance (`TransportHAL` off-grid stack) | `#75`, `#76`, `#80` | `off_grid.hpp`, `mesh_reliable.hpp`, `netns_blackout_check.sh` | `blackout-independence-acceptance`, `research-modules-def`, Ubuntu `netns` + two-ns `veth` CI | **Tested (Simulated/Loopback/Netns) · Hardware Pending:** Physical 2-radio LoRa, physical 2-host LAN/wired A/V, and E3 physical-layer spectrum links pending hardware. |
+| **P2E-AX3** | Post-quantum & long-lasting security (`FIPS 203/204/205`, `SCAM1/SCAH1`, lattice/QKD research) | `#72`–`#77`, `#81` | `crypto.hpp`, `crypto_agility.hpp`, `direct_session.hpp`, `standards_kat_test.cpp` | `standards-kat-verification`, `crypto-agility-migration`, ProVerif (27/27), Tamarin (37+2) | **Verified (Core PQ Primitives) · Research Pending (B4/A/C2/E3):** Classical Ristretto255 OPRF & subgroup commitments remain isolated in `native/research/`; QROM & external audit pending. |
+| **P2E-AX4** | Sybil-proof IRL trust graph, coercion resistance (`B5` covert anamorphic duress) & 7-day veto | `#72`, `#81` | `guarded_recovery.hpp`, `access_structure.hpp`, `cts_malicious.hpp`, `anamorphic_duress.hpp`, `SafetyNumberModal.tsx` | `identity-recovery-freshness`, `research-general-access-lsss`, `research-malicious-cts`, `research-anamorphic-duress` | **Tested (Recovery/LSSS/B5 Threat Model) · Research & Hardware Pending:** IRL is a social assumption; `B5` operational PQ anamorphic construction & `SOVS2` ZK remain gated/research. |
+| **P2E-AX5** | Hard physical boundary (Photon-to-Eye & Speaker-to-Ear gaps; full-chain hardware attestation) | `#78`, `#80` | `endpoint_hal.hpp` (`DeploymentProfile`, `admit_strict_session`, `AttestationEnvelope`, `ProtectedOutputController`) | `research-modules-def` | **Designed + Fail-Closed HAL Tested · Hardware Pending:** Commodity desktop WebView exposes displayed plaintext; NVIDIA CC + PPCIE + protected scanout + HDCP 2.3 panel bench pending. |
+| **P2E-PROF-P0** | Practical cross-platform messenger & private preview (`Sealed.app`, CLI, Qt, iOS, Android) | `#78`, `#79`, `#80`, `#82` | `sealed_desktop_bridge.cpp`, `message_classifier.hpp`, `call_session.hpp`, `native/apps/react-ui/`, `native/apps/desktop-tauri/` | `desktop-bridge-security` (135+ assertions, Release & ASan/UBSan), Vitest (7/7), Playwright+Axe (0 violations), `package_macos_react.sh` | **Integrated + Tested (Preview) · Production Gates D & G CLOSED:** Windows installer, Linux Tauri, networked mobile preview & external audit pending. |
+| **P2E-PROF-P1** | Linux volatile text terminal (`mlockall`, `RLIMIT_CORE=0`, zero DB) | `#78` | `native/apps/volatile_terminal.cpp`, `docs/VOLATILE_TERMINAL.md` | `volatile-terminal` (Linux CI) | **Implemented + Tested (Linux):** Text-only; assumes trusted OS/terminal/display; NOT full `P2`. |
+| **P2E-PROF-P2** | Strict Photon-to-Eye hardware-attested session admission (zero silent downgrade) | `#78`, `#82` | `endpoint_hal.hpp::admit_strict_session` | `research-modules-def` | **Fail-Closed Gate Verified · Hardware Pending:** Refuses admission and refuses downgrade to `P0`/`P1` whenever any chain link lacks fresh attestation. |
+
+## 2. Module A–J & Milestone 18 (`#72`–`#82`) Cross-Mapping
+
+| Mod ID | Scope | Issues | Primary Sources | Automated CTest / Tool | Current Status |
+|---|---|---|---|---|---|
+| **MOD-A1..A4** | Distributed Committee DPSS, DKG, MVBA, `CPAE1`, Multi-Process | `#81` | `committee.hpp`, `dkg.hpp`, `mvba.hpp`, `committee_peer_channel.hpp`, `committee_node.cpp` | `research-committee-multiprocess`, `research-committee-blackbox`, `research-committee-encrypted-transport`, `research-mvba-recovery` | Tested (4/7-node local IPC) · PQ commitments & multi-host physical bench pending |
+| **MOD-B1..B4** | Private Enrollment (`SOVS2`), Tracing, General LSSS, PQ Migration | `#72`, `#81` | `cts_malicious.hpp`, `oprf_relation_checker.hpp`, `access_structure.hpp`, `collaborative.hpp` | `research-malicious-cts`, `research-general-access-lsss`, `research-guardian-algebra` | Tested (Classical Ristretto/LSSS + `SOVS2` fail-closed) · Blinded ZK / PQ OPRF pending |
+| **MOD-B5** | Covert Anamorphic Duress Signaling (Restored Axiom 4 Milestone) | `#72`, `#81` | `native/research/anamorphic_duress.hpp`, `native/research/anamorphic_duress_test.cpp` | `research-anamorphic-duress` | Designed + Threat-Model / Negative-Test Harness Verified · Operational PQ construction pending |
+| **MOD-C1..C2** | Crash-Safe TPM 2.0 Epoch Ratchet & Quantum Erasure-Free Interfaces | `#72`, `#82` | `tpm_ratchet.hpp`, `ratchet_journal.hpp`, `quantum_erasure.hpp` | `research-ratchet-quantum`, `research-tpm-ratchet` (Linux libtpms) | Tested (Emulator/WAL) · Physical discrete TPM 2.0 bench & quantum OSS/WE pending |
+| **MOD-D1..D3** | Stateless Terminal, Capability HAL, Confidential GPU & Protected Scanout | `#78`, `#80` | `volatile_terminal.cpp`, `endpoint_hal.hpp`, `off_grid.hpp` | `volatile-terminal`, `research-modules-def` | Fail-Closed HAL Verified · Physical PUF/CC-GPU/HDCP 2.3 panel hardware pending |
+| **MOD-E1..E3** | Off-Grid LoRa Control (`RREC1`), Isolated LAN/Netns, Physical-Layer Spectrum/QKD | `#75`, `#76`, `#80` | `mesh_reliable.hpp`, `mesh_linux.hpp`, `netns_blackout_check.sh`, `off_grid.hpp` | `research-meshtastic`, `research-modules-def`, `blackout-independence-acceptance`, Ubuntu `netns`/`veth` CI | Tested (Sim/Loopback/Netns) · Physical Heltec LoRa V3, physical LAN & E3 optics pending |
+| **MOD-F** | Blind & Verifiable Delegated Quantum Computation | — | `blind_delegation.hpp` | `research-modules-def` | Tested (Corrected $d/(d+t)$ soundness & fail-closed provider) · Quantum provider pending |
+| **MOD-G** | Complete Usable Cross-Platform Messenger (`P0`) | `#73`, `#74`, `#77`, `#78`, `#79`, `#80` | `client.cpp`, `sealed_desktop_bridge.cpp`, `react-ui/`, `desktop-tauri/`, `mobile/` | `desktop-bridge-security`, `direct-messaging-client-e2e`, `streaming-files-engine`, Vitest, Playwright/Axe, `SealedMobileSmoke` | Integrated + Tested (macOS Preview + Linux Qt/CLI + Mobile Shells) · Gates D/G closed |
+| **MOD-H** | Formal Verification, KATs, Sanitizers, Fuzzing & Independent Audit | `#72`–`#82` | `standards_kat_test.cpp`, `codec_fuzz_regression_test.cpp`, `formal/`, `formal/tamarin/` | 58+ Release CTests, ASan/UBSan, ProVerif 2.05 (27/27), Tamarin 1.12.0 (37+2), SBOM | Verified Locally/CI · QROM proof & independent external human audit pending |
+| **MOD-I** | CI Governance, Packaging & PQ Signed Updates (`SLUR2`) | `#82` | `.github/workflows/test.yml`, `package_macos_react.sh`, `update_manifest.hpp` | `release-update-manifest-verify`, `packaging-install-audit`, GitHub Actions | Implemented + Audited · Offline owner SLH-DSA keys, notarization & Windows installer pending |
+| **MOD-J** | Persistent Architectural & Project Memory | `#82` | `docs/PHOTON_TO_EYE_MASTER_SPEC.md`, `docs/PROJECT_MEMORY.md`, `docs/RESEARCH_REFERENCES.md` | Synchronized per commit | Active & Maintained |
+
+---
+
+## 3. Final consolidation & Milestone 17 retirement, 2026-12-15
 
 | Objective | Artifact / CTest | Evidence boundary |
 |---|---|---|

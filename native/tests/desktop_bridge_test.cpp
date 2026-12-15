@@ -550,9 +550,30 @@ int main(int argc, char** argv) {
     // 4e. Restart & SQLCipher call history hydration (zero corrupted chat rows)
     sealed_bridge_destroy(alice);
     sealed_bridge_destroy(bob);
+
+    // 4f. Transactional Ratchet + Outbox Crash Recovery (#73):
+    // Simulate a hard SIGKILL immediately AFTER Core::d2b_send_message() atomically commits
+    // (advanced ratchet + d2b_messages.wire_blob) inside SQLCipher, BEFORE PendingWireOutbox::enqueue()!
+    {
+      const std::string pass_a = "alice-live-1";
+      auto raw_alice = sealed::client::Core::open_with_passphrase(
+          v_alice, {reinterpret_cast<const sealed::crypto::Byte*>(pass_a.data()), pass_a.size()});
+      const auto contacts = raw_alice.contacts();
+      check(!contacts.empty(), "raw Alice vault has pinned Bob contact for crash simulation");
+      const std::string crash_msg = "Crash-window atomic SQLCipher wire #73";
+      const auto sent = raw_alice.d2b_send_message(
+          contacts.front().peer,
+          {reinterpret_cast<const sealed::crypto::Byte*>(crash_msg.data()), crash_msg.size()});
+      check(!sent.wire.empty(), "simulated pre-outbox crash committed ratchet + wire_blob in SQLCipher");
+      raw_alice.lock();
+    }
+
     alice = sealed_bridge_create(v_alice.c_str(), nullptr, prev_home.c_str());
+    bob = sealed_bridge_create(v_bob.c_str(), nullptr, prev_home.c_str());
     const auto a_reopen = invoke(alice, "vault_unlock", "", "{\"passphrase\":\"alice-live-1\"}");
+    const auto b_reopen = invoke(bob, "vault_unlock", "", "{\"passphrase\":\"bob-live-1\"}");
     const std::string a_tok3 = extract_json_str(a_reopen, "profile_token");
+    const std::string b_tok3 = extract_json_str(b_reopen, "profile_token");
     check(a_reopen.find("\"call_history\":[{\"call_id\":") != std::string::npos,
           "reopened vault hydrated call_history cleanly from persisted SCALL1 records");
     const auto a_msgs_after = invoke(alice, "messages_list", a_tok3, "{\"peer_hex\":\"" + b_hex + "\"}");
@@ -561,7 +582,26 @@ int main(int argc, char** argv) {
               a_msgs_after.find("\"kind\":\"call_event\"") != std::string::npos,
           "reopened conversation cleanly separates literal 'SCALL1' text from typed call_events");
 
+    // Verify Alice's unlock crash-recovered the exact SQLCipher-committed wire and delivered it to Bob!
+    const auto b_poll_crash = invoke(bob, "mailbox_poll", b_tok3);
+    check(extract_json_int(b_poll_crash, "new_messages") == 1,
+          "Bob received crash-recovered SQLCipher wire with zero ratchet desync");
+    const auto b_msgs_crash = invoke(bob, "messages_list", b_tok3, "{\"peer_hex\":\"" + a_hex + "\"}");
+    check(b_msgs_crash.find("Crash-window atomic SQLCipher wire #73") != std::string::npos,
+          "Bob decrypted exact crash-recovered plaintext without duplicate encryption");
+
+    // Subsequent normal send after crash recovery still works seamlessly (ratchet intact!)
+    const auto post_crash_send = invoke(
+        alice, "message_send", a_tok3,
+        "{\"peer_hex\":\"" + b_hex + "\",\"body\":\"Post-recovery ratchet healthy\"}");
+    check(post_crash_send.find("\"status\":\"relay_accepted\"") != std::string::npos,
+          "post-crash-recovery normal send succeeded");
+    const auto b_poll_post = invoke(bob, "mailbox_poll", b_tok3);
+    check(extract_json_int(b_poll_post, "new_messages") == 1,
+          "Bob decrypted post-recovery message proving intact D2b ratchet");
+
     sealed_bridge_destroy(alice);
+    sealed_bridge_destroy(bob);
     stop_srv.store(true);
     srv_thread.join();
   }

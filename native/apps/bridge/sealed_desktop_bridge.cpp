@@ -525,6 +525,95 @@ struct SealedDesktopBridge {
     std::string delivery_state = "queued";
   };
 
+  std::set<std::string> load_dispatched_msg_ids_locked() const {
+    std::set<std::string> ids;
+    const auto p = vault_root / "preview-seq" / "dispatched_msg_ids.txt";
+    std::error_code ec;
+    if (!std::filesystem::exists(p, ec)) return ids;
+    std::ifstream in(p);
+    std::string line;
+    while (std::getline(in, line)) {
+      if (line.size() == 32) ids.insert(line);
+    }
+    return ids;
+  }
+
+  void record_dispatched_msg_id_locked(const std::string& msg_id_hex) {
+    auto ids = load_dispatched_msg_ids_locked();
+    if (!ids.insert(msg_id_hex).second) return;
+    // Cap persisted ledger cleanly to recent 2048 IDs (older rows are already ACKed/cleared in SQLCipher)
+    std::ostringstream oss;
+    std::size_t skip = (ids.size() > 2048) ? (ids.size() - 2048) : 0;
+    for (const auto& id : ids) {
+      if (skip > 0) {
+        --skip;
+        continue;
+      }
+      oss << id << "\n";
+    }
+    const auto str = oss.str();
+    const auto p = vault_root / "preview-seq" / "dispatched_msg_ids.txt";
+    std::error_code ec;
+    std::filesystem::create_directories(p.parent_path(), ec);
+    sealed::fs_atomic::write_file_atomic(
+        p, {reinterpret_cast<const sealed::crypto::Byte*>(str.data()), str.size()}, 0600);
+  }
+
+  // Reconciles any outbound D2b wire atomically committed inside SQLCipher (d2b_messages.wire_blob)
+  // if a hard crash/SIGKILL occurred between d2b_send_message() and PendingWireOutbox::enqueue().
+  // Never re-encrypts, never reuses nonces, and never rolls back an advanced ratchet.
+  std::size_t recover_committed_d2b_wires_locked() {
+    if (!is_unlocked() || !preview_mode) return 0;
+    auto dispatched = load_dispatched_msg_ids_locked();
+    std::set<std::string> seen_peers;
+    std::vector<sealed::client::DeviceId> peers;
+    for (const auto& s : core->d2b_sessions()) {
+      const auto ph = hex_encode(s.peer_device);
+      if (seen_peers.insert(ph).second) peers.push_back(s.peer_device);
+    }
+    for (const auto& c : core->contacts()) {
+      const auto ph = hex_encode(c.peer);
+      if (seen_peers.insert(ph).second) peers.push_back(c.peer);
+    }
+    std::size_t recovered = 0;
+    for (const auto& peer : peers) {
+      const auto ph = hex_encode(peer);
+      const auto pending = core->d2b_pending_outgoing_wires(peer, 250);
+      for (const auto& pw : pending) {
+        const auto mid_hex = hex_encode(pw.msg_id);
+        if (dispatched.count(mid_hex) > 0) continue;
+        const auto seq_path = vault_root / "preview-seq" / (ph + ".out");
+        const auto next_seq = sealed::outbox::PendingWireOutbox::next_seq_for(
+            outbox_dir, peer,
+#if defined(SEALED_HAVE_SERVICES)
+            sealed::preview_transport::load_seq(seq_path)
+#else
+            0
+#endif
+        );
+        try {
+          sealed::outbox::PendingWireOutbox::check_admission(outbox_dir, peer, next_seq,
+                                                             pw.wire.size());
+          sealed::outbox::PendingWireOutbox::enqueue(outbox_dir, peer, next_seq, pw.wire);
+#if defined(SEALED_HAVE_SERVICES)
+          sealed::preview_transport::store_seq(seq_path, next_seq + 1);
+#endif
+          record_dispatched_msg_id_locked(mid_hex);
+          dispatched.insert(mid_hex);
+          ++recovered;
+          log_diag("Crash-recovered committed D2b wire " + mid_hex.substr(0, 12) +
+                   "... from SQLCipher into durable outbox (zero ratchet desync)");
+        } catch (const std::exception& ex) {
+          log_diag(std::string("Deferred SQLCipher wire recovery: ") + ex.what());
+        }
+      }
+    }
+#if defined(SEALED_HAVE_SERVICES)
+    if (recovered > 0) (void)flush_outbox_locked();
+#endif
+    return recovered;
+  }
+
   D2bSendOutcome send_d2b_payload_locked(const sealed::client::DeviceId& peer,
                                          sealed::crypto::View payload_view) {
     const auto ph = hex_encode(peer);
@@ -574,6 +663,7 @@ struct SealedDesktopBridge {
     std::string delivery_state = "queued";
 #if defined(SEALED_HAVE_SERVICES)
     sealed::preview_transport::store_seq(seq_path, next_seq + 1);
+    record_dispatched_msg_id_locked(hex_encode(sent.msg_id));
     const auto fr = flush_outbox_locked();
     if (fr.remaining == 0 && mailbox_endpoint().has_value()) {
       connectivity_state = "connected";
@@ -1252,6 +1342,7 @@ struct SealedDesktopBridge {
       profile_token = fresh_profile_token();
       ++state_version;
       hydrate_call_history_locked();
+      (void)recover_committed_d2b_wires_locked();
       log_diag("Vault unlocked cleanly (SQLCipher v7 / SLWK v2 Argon2id)");
 #if defined(SEALED_HAVE_SERVICES)
       if (preview_mode) publish_self_prekey_and_vk_locked();
@@ -1596,6 +1687,7 @@ struct SealedDesktopBridge {
       std::size_t flushed = 0;
 #if defined(SEALED_HAVE_SERVICES)
       if (preview_mode && mailbox_endpoint().has_value()) {
+        (void)recover_committed_d2b_wires_locked();
         const auto fr = flush_outbox_locked();
         flushed = fr.flushed;
         const auto acct = core->account();
@@ -2160,6 +2252,7 @@ SealedDesktopBridge* sealed_bridge_create(const char* vault_root,
         OPENSSL_cleanse(pass.data(), pass.size());
         b->profile_token = fresh_profile_token();
         b->hydrate_call_history_locked();
+        (void)b->recover_committed_d2b_wires_locked();
         b->log_diag("Auto-unlocked isolated preview vault via single-use passphrase file (unlinked & cleansed)");
 #if defined(SEALED_HAVE_SERVICES)
         if (b->preview_mode) b->publish_self_prekey_and_vk_locked();

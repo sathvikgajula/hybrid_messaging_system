@@ -117,7 +117,65 @@ void test_module_d_endpoint_hal() {
   rejects([&] { ctrl.present_checked({0x01}); });
   require(ctrl.is_terminated() && ctrl.active_buffers() == 0);
 
-  std::cout << "Module D endpoint HAL (discovery, attestation policy, secure media buffer wipe) PASS\n";
+  // Strict P2 Photon-to-Eye admission gate: ZERO silent downgrade to P1/P0!
+  {
+    const auto d_commodity = admit_strict_session(
+        DeploymentProfile::P2_StrictPhotonToEye, local, pol, bind, good, nullptr, 1010);
+    require(!d_commodity.admitted &&
+            d_commodity.effective_profile == DeploymentProfile::P2_StrictPhotonToEye &&
+            d_commodity.first_unqualified_link == "read_only_measured_boot");
+
+    CapabilityReport full_caps{};
+    full_caps.read_only_measured_boot = CapStatus::verified;
+    full_caps.volatile_execution = CapStatus::verified;
+    full_caps.locked_sensitive_memory = CapStatus::verified;
+    full_caps.no_swap_hibernation = CapStatus::verified;
+    full_caps.no_crash_dumps = CapStatus::verified;
+    full_caps.zero_persistent_plaintext = CapStatus::verified;
+    full_caps.hw_memory_encryption = CapStatus::verified;
+    full_caps.puf_boot_memory = CapStatus::verified;
+    full_caps.secure_capture_render = CapStatus::verified;
+    full_caps.protected_cpu_gpu_transfer = CapStatus::verified;
+    full_caps.confidential_gpu = CapStatus::verified;
+    full_caps.protected_display_scanout = CapStatus::verified;
+    full_caps.authenticated_display_link = CapStatus::verified;
+    full_caps.hw_side_channel_mitigations = CapStatus::verified;
+    require(full_caps.qualifies_strict_profile());
+    require(first_unqualified_boundary(full_caps) == "photon_to_eye_gap");
+
+    // Even with full host caps + valid EAT1, missing off-grid PhysicalLease MUST deny P2!
+    const auto d_no_lease = admit_strict_session(
+        DeploymentProfile::P2_StrictPhotonToEye, full_caps, pol, bind, good, nullptr, 1010);
+    require(!d_no_lease.admitted);
+
+    // Complete off-grid PhysicalLease admits P2 with boundary at photon_to_eye_gap!
+    PhysicalLease lease{};
+    lease.channel = bind;
+    lease.route = Link{Band::j220_330GHz, Beam::airy, Cell::cesium, 1024};
+    lease.lease_id = {0x11};
+    lease.qkd_key = {0x22};
+    lease.wavelength_nm = 265;
+    lease.authenticated = true;
+    lease.finite_key_accepted = true;
+    lease.bound_to_link = true;
+    lease.metasurface = true;
+    lease.oam_bound_to_session = true;
+    lease.hop_period_us = 250;
+    lease.optical_cell = {0x33};
+    lease.calibrated = true;
+    const auto d_ok = admit_strict_session(
+        DeploymentProfile::P2_StrictPhotonToEye, full_caps, pol, bind, good, &lease, 1010);
+    require(d_ok.admitted && d_ok.first_unqualified_link == "photon_to_eye_gap");
+
+    // Dropping a single hardware link (e.g. authenticated_display_link) denies P2 and pins exact link!
+    CapabilityReport no_hdcp = full_caps;
+    no_hdcp.authenticated_display_link = CapStatus::unavailable;
+    const auto d_no_hdcp = admit_strict_session(
+        DeploymentProfile::P2_StrictPhotonToEye, no_hdcp, pol, bind, good, &lease, 1010);
+    require(!d_no_hdcp.admitted && d_no_hdcp.first_unqualified_link == "authenticated_display_link");
+  }
+
+  std::cout << "Module D endpoint HAL (discovery, attestation policy, strict P2 gate, secure media buffer wipe) PASS\n";
 }
 
 void test_module_e_reliable_offgrid() {
