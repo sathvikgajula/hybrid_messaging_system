@@ -665,6 +665,8 @@ int main(int argc, char** argv) {
     std::map<std::string, int> unread_counts;
     std::map<std::string, std::string> last_timeline_sig_by_peer;
     std::atomic<bool> file_cancel{false};
+    QTimer* dm_poll_timer = nullptr;
+    const auto outbox_dir = root / "preview-outbox";
 #if defined(SEALED_HAVE_SERVICES)
     std::unique_ptr<sealed::services::ServiceClient> cached_mb_cli;
     std::uint16_t cached_mb_port = 0;
@@ -913,6 +915,10 @@ int main(int argc, char** argv) {
     QObject::connect(lock_btn, &QPushButton::clicked, &window, [&]() {
       try {
         if (core->unlocked()) {
+          if (dm_poll_timer) dm_poll_timer->stop();
+#if defined(SEALED_HAVE_SERVICES)
+          cached_mb_cli.reset();
+#endif
           core->lock();
         } else {
           if (sealed::client::Core::protection_marker(root) == "keychain-wrap-v2") {
@@ -926,6 +932,7 @@ int main(int argc, char** argv) {
                                            QStringLiteral("Enter account passphrase:"));
             core->unlock(p.view());
           }
+          if (dm_poll_timer) dm_poll_timer->start(750);
         }
         refresh();
       } catch (const std::exception& ex) {
@@ -950,9 +957,17 @@ int main(int argc, char** argv) {
     }
     if (shell->emergency_terminate_btn) {
       QObject::connect(shell->emergency_terminate_btn, &QPushButton::clicked, &window, [&]() {
-        // Emergency session termination: stop active audio/video capture & media
-        // workers, clear cached UI/contact state, and lock the vault (releasing
-        // in-memory keys so resumption requires fresh authentication).
+        // Emergency session termination: stop polling, cancel pending network/file
+        // work, stop active audio/video capture & media workers, wipe transient
+        // call secrets, clear cached UI/contact state, and lock the vault
+        // (releasing in-memory keys so resumption requires fresh authentication).
+        if (dm_poll_timer) dm_poll_timer->stop();
+        file_cancel.store(true);
+#if defined(SEALED_HAVE_SERVICES)
+        cached_mb_cli.reset();
+        cached_mb_port = 0;
+        cached_mb_pin.clear();
+#endif
 #if defined(SEALED_HAVE_MEDIA_CALL) && defined(SEALED_HAVE_QT_MULTIMEDIA)
         if (active_call) {
           active_call->hangup();
@@ -961,14 +976,34 @@ int main(int argc, char** argv) {
           active_call_peer = {};
           active_call_id = {};
         }
-        if (active_call_view) {
+        if (pending_offer) {
+          pending_offer->cleanse();
+          pending_offer.reset();
+        }
+        pending_offer_peer = {};
+        if (incoming_dialog) {
+          incoming_dialog->hide();
+          incoming_dialog->deleteLater();
+          incoming_dialog = nullptr;
+        }
+        if (call_overlay) {
+          call_overlay->hide();
+          call_overlay->deleteLater();
+          call_overlay = nullptr;
+          active_call_view = nullptr;
+        } else if (active_call_view) {
           active_call_view->close();
           active_call_view = nullptr;
         }
 #endif
+        selected_peer_hex.clear();
+        selected_peer_label.clear();
+        unread_counts.clear();
+        last_timeline_sig_by_peer.clear();
         cached_contacts.clear();
         shell->composer->clear();
         shell->timeline->clear_messages();
+        shell->show_conversation(false);
         if (core->unlocked()) {
           core->lock();
         }
@@ -1507,23 +1542,40 @@ int main(int argc, char** argv) {
     };
 #endif
 
+#if defined(SEALED_HAVE_SERVICES)
+    auto flush_pending_outbox = [&]() -> sealed::preview_transport::OutboxFlushResult {
+      return sealed::preview_transport::PendingWireOutbox::flush(
+          outbox_dir, account.device,
+          [&](const sealed::mailbox::ObjectId& oid, sealed::crypto::View w) {
+            try {
+              sealed::preview_transport::mailbox_put_bytes(mailbox_client(), oid, w);
+            } catch (...) {
+              cached_mb_cli.reset();
+              sealed::preview_transport::mailbox_put_bytes(mailbox_client(), oid, w);
+            }
+          });
+    };
+#endif
+
     auto deliver_ack = [&](const sealed::client::DeviceId& peer, sealed::crypto::View ack) {
       if (ack.empty()) {
         return;
       }
 #if defined(SEALED_HAVE_SERVICES)
       if (prefer_mailbox) {
-        auto& cli = mailbox_client();
         const auto seq_path = root / "preview-seq" / (device_hex64(peer) + ".out");
-        auto seq = sealed::preview_transport::load_seq(seq_path);
-        auto oid = sealed::preview_transport::dm_oid(peer, account.device, seq);
-        try {
-          sealed::preview_transport::mailbox_put_bytes(cli, oid, ack);
-        } catch (...) {
-          cached_mb_cli.reset();
-          sealed::preview_transport::mailbox_put_bytes(mailbox_client(), oid, ack);
-        }
+        const auto seq = sealed::preview_transport::PendingWireOutbox::next_seq_for(
+            outbox_dir, peer, sealed::preview_transport::load_seq(seq_path));
+        // Write-ahead: persist encrypted ACK ciphertext + advance seq BEFORE network put
+        // so a transient mailbox drop never loses the ACK or stalls receiver seq progression.
+        sealed::preview_transport::PendingWireOutbox::enqueue(outbox_dir, peer, seq, ack);
         sealed::preview_transport::store_seq(seq_path, seq + 1);
+        const auto fr = flush_pending_outbox();
+        if (fr.remaining > 0) {
+          dm_spool_status->setText(
+              QStringLiteral("ACK queued offline (%1 pending retry)")
+                  .arg(static_cast<qulonglong>(fr.remaining)));
+        }
         return;
       }
 #endif
@@ -1826,21 +1878,24 @@ int main(int argc, char** argv) {
     auto deliver_outbound_wire = [&](const sealed::client::DeviceId& peer, sealed::crypto::View wire) {
 #if defined(SEALED_HAVE_SERVICES)
       if (prefer_mailbox) {
-        auto& cli = mailbox_client();
         const auto seq_path = root / "preview-seq" / (device_hex64(peer) + ".out");
-        auto seq = sealed::preview_transport::load_seq(seq_path);
-        auto oid = sealed::preview_transport::dm_oid(peer, account.device, seq);
-        try {
-          sealed::preview_transport::mailbox_put_bytes(cli, oid, wire);
-        } catch (...) {
-          cached_mb_cli.reset();
-          sealed::preview_transport::mailbox_put_bytes(mailbox_client(), oid, wire);
-        }
+        const auto seq = sealed::preview_transport::PendingWireOutbox::next_seq_for(
+            outbox_dir, peer, sealed::preview_transport::load_seq(seq_path));
+        // Write-ahead: durably enqueue encrypted wire BEFORE network put so an offline
+        // mailbox never silently discards an already-ratcheted D2b ciphertext.
+        sealed::preview_transport::PendingWireOutbox::enqueue(outbox_dir, peer, seq, wire);
         sealed::preview_transport::store_seq(seq_path, seq + 1);
-        dm_spool_status->setText(
-            QStringLiteral("Sent via PQ mailbox HTTP/2 (seq %1, %2 bytes)")
-                .arg(static_cast<qulonglong>(seq))
-                .arg(static_cast<qulonglong>(wire.size())));
+        const auto fr = flush_pending_outbox();
+        if (fr.remaining == 0) {
+          dm_spool_status->setText(
+              QStringLiteral("Sent via PQ mailbox HTTP/2 (seq %1, %2 bytes)")
+                  .arg(static_cast<qulonglong>(seq))
+                  .arg(static_cast<qulonglong>(wire.size())));
+        } else {
+          dm_spool_status->setText(
+              QStringLiteral("Offline — queued encrypted ciphertext (%1 pending retry)")
+                  .arg(static_cast<qulonglong>(fr.remaining)));
+        }
         return;
       }
 #endif
@@ -1879,6 +1934,16 @@ int main(int argc, char** argv) {
 
 #if defined(SEALED_HAVE_SERVICES)
       if (prefer_mailbox && mailbox_endpoint().has_value()) {
+        // Flush any encrypted outbound messages or ACKs queued while offline/reconnecting.
+        if (sealed::preview_transport::PendingWireOutbox::pending_count(outbox_dir) > 0) {
+          const auto fr = flush_pending_outbox();
+          if (fr.flushed > 0) {
+            dm_spool_status->setText(
+                QStringLiteral("Flushed %1 queued encrypted wire(s) after reconnect (%2 remaining)")
+                    .arg(static_cast<qulonglong>(fr.flushed))
+                    .arg(static_cast<qulonglong>(fr.remaining)));
+          }
+        }
         struct PollPeer {
           sealed::client::DeviceId peer{};
           std::string label;
@@ -1980,7 +2045,7 @@ int main(int argc, char** argv) {
       }
     };
 
-    auto* dm_poll_timer = new QTimer(&window);
+    dm_poll_timer = new QTimer(&window);
     QObject::connect(dm_poll_timer, &QTimer::timeout, &window, drain_preview_inbox);
     dm_poll_timer->start(750);
 

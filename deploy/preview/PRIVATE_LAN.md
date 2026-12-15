@@ -148,3 +148,34 @@ Search for the other handle. Compare safety numbers directly before trusting the
 3. Confirm two-way playback on physical devices. The automated UDP test uses loopback and a separate test secret. The mailbox test verifies signaling separately. Neither demonstrates a live two-Mac call.
 4. The mailbox can observe timing, sizes and routing patterns. Direct UDP reveals private addresses to peers. The SSH tunnel is an additional transport and carries the existing pinned HTTP/2 connection. SSH host authentication and account configuration remain the owner's responsibility.
 5. Local handles are address-book labels with manual pairing. No global uniqueness, automatic address changes, public NAT traversal, group call authentication, anonymous routing, production activation, independent review or signed distribution is claimed. Prior call history is not retroactively scrubbed. Endpoint compromise remains outside the protection of E2EE.
+
+## Independent Operator Self-Hosting, Blackout Verification & Mobile OS Limits
+
+### Zero-Public-Internet Blackout Verification (Automated)
+Reproduce the standalone C++23 offline blackout acceptance suite (`blackout-independence-acceptance`) against a real local pure-PQ `sealed-mailbox-node` process with zero public DNS, zero cloud relay, zero STUN/TURN, and zero push infrastructure:
+
+```bash
+ctest --test-dir build/v3-work --output-on-failure -V -R '^blackout-independence-acceptance$'
+```
+
+This verifies:
+- Pure-PQ ML-DSA-65 CA + mandatory SHA-256 SPKI pin enforcement (wrong SPKI pin fails closed).
+- Alice & Bob SQLCipher v7 account creation, in-person identity pinning, 60-digit safety number agreement, and wrong-peer-key rejection.
+- Bidirectional D2b messaging, symmetric HMAC ACKs (`SLD2A`), responder key confirmation, and encrypted SQLCipher persistence across full close & reopen.
+- Authenticated 3-of-5 Reed-Solomon encrypted attachments (`sealed::streaming_files`) surviving 2 lost shards with repair and SHA-256 verification.
+- Crash-safe write-ahead `PendingWireOutbox` (`SPWO1`) preserving offline composed messages and transient ACK failures across hard `SIGKILL` mailbox crashes and SQLite WAL restarts without losing ratchet state or stalling receiver sequence numbers.
+- Out-of-order delivery, duplicate/replay rejection, 1-bit malicious relay tamper rejection, raw relay disk scan confirming zero plaintext leakage, disk-image rollback rejection (`verify_external_freshness_floor`), emergency lock, and isolated SFrame A/V confidentiality, tamper/replay rejection, and epoch rekeying.
+
+### Offline Build & Pinned Dependency Integrity
+Stage source archives before disconnecting from public networks and verify their exact pinned digests:
+- **OpenSSL 3.5.10:** Git commit `938b2b47eb2a7c2d12fd0f23aa14b560249883ca` (built with Perl only; zero Python).
+- **SQLCipher 4.21.0:** Git commit `367f8d64f4252a7c1dd478a56ebe4b31c66b1867` (amalgamated via `native/tools/sqlcipher_amalgamation.sh`).
+- **ProVerif 2.05:** `proverif2.05.tar.gz` SHA-256 `4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4`.
+- **SBOM & License Audit:** Run `sealed-sbom-gen --repo-root "$PWD" --output sbom.json --build-dir "$PWD/build/v3-work" --verify` offline to verify zero prohibited copyleft dependencies in product targets.
+- **Disaster Recovery:** Back up `mailbox.db` with SQLite online backup (`sqlite3 mailbox.db ".backup mailbox-backup.db"`), store offline `SLH-DSA-SHAKE-192s` recovery keys separately from active hosts, and re-verify SPKI pins out-of-band after any certificate rotation.
+
+### Honest Mobile OS Background Delivery Limits (No APNs / FCM)
+When running Sealed strictly offline or on a private self-hosted LAN **without Apple Push Notification service (APNs) or Firebase Cloud Messaging (FCM)**:
+- **iOS (`native/mobile/ios`):** iOS aggressively suspends background TCP/UDP sockets shortly after an app leaves the foreground. Without APNs (or an authorized local-network/VoIP entitlement on an actively maintained session), message arrival is checked when the user foregrounds the app or when iOS grants opportunistic `BGAppRefreshTask` wakeups (not guaranteed on a fixed schedule).
+- **Android (`native/mobile/android`):** Without FCM, Doze mode and App Standby defer background polling unless the user explicitly grants battery-optimization exemption and runs a visible foreground service notification maintaining a persistent private-network poll/connection.
+- **Security invariant:** Never weaken E2EE or introduce third-party cloud push relays to work around OS background limits; ciphertext remains durably held in the operator's `sealed-mailbox-node` until the mobile client reconnects and authenticates its fetch.
