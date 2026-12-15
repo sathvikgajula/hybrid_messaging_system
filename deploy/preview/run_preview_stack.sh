@@ -194,12 +194,29 @@ EOF
 
 launch_demo() {
   local name="$1" vault="$2" marker="$3"
-  if [[ "$marker" == "keychain-wrap-v2" ]]; then
-    "$DESKTOP" "$vault" >"$PREVIEW_HOME/${name}-app.log" 2>&1 &
+  local app_bundle="$ROOT/build/preview-package/Sealed.app"
+  if [[ "$(uname -s)" == "Darwin" && -d "$app_bundle" && "$DESKTOP" == "$PKG_APP" ]]; then
+    # Launch via macOS LaunchServices (open -n -a) so TCC attributes Camera & Microphone
+    # authorization directly to dev.sealed.preview instead of the invoking terminal/IDE.
+    if [[ "$marker" == "keychain-wrap-v2" ]]; then
+      open -n -a "$app_bundle" --args "$vault"
+    else
+      local pf="$PREVIEW_HOME/.pass-${name}-$$"
+      (umask 077 && printf '%s\n' "$PASS" >"$pf")
+      open -n -a "$app_bundle" --args --passphrase-file "$pf" "$vault"
+    fi
+    sleep 0.6
+    local pid
+    pid="$(pgrep -nf "Sealed.app/Contents/MacOS/Sealed.*${vault}" 2>/dev/null || true)"
+    [[ -n "$pid" ]] && echo "$pid" >"$PREVIEW_HOME/app-pids/${name}.pid"
   else
-    printf '%s\n' "$PASS" | "$DESKTOP" --passphrase-stdin "$vault" >"$PREVIEW_HOME/${name}-app.log" 2>&1 &
+    if [[ "$marker" == "keychain-wrap-v2" ]]; then
+      "$DESKTOP" "$vault" >"$PREVIEW_HOME/${name}-app.log" 2>&1 &
+    else
+      printf '%s\n' "$PASS" | "$DESKTOP" --passphrase-stdin "$vault" >"$PREVIEW_HOME/${name}-app.log" 2>&1 &
+    fi
+    echo "$!" >"$PREVIEW_HOME/app-pids/${name}.pid"
   fi
-  echo "$!" >"$PREVIEW_HOME/app-pids/${name}.pid"
 }
 
 launch_demo alice "$ALICE" "$alice_marker"

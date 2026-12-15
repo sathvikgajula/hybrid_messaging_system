@@ -77,6 +77,7 @@ cat >"$APP/Contents/Info.plist" <<EOF
   <key>NSLocalNetworkUsageDescription</key><string>Sealed uses the private network for encrypted calls to paired devices.</string>
   <key>NSMicrophoneUsageDescription</key><string>Sealed preview uses the microphone for encrypted audio calls.</string>
   <key>NSCameraUsageDescription</key><string>Sealed preview uses the camera for encrypted video calls.</string>
+  <key>NSCameraUseContinuityCameraDeviceType</key><true/>
 </dict>
 </plist>
 EOF
@@ -232,8 +233,32 @@ binary_sha256=$BIN_SHA
 packaged_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 EOF
 
-# Ad-hoc sign so Gatekeeper can launch a local unsigned preview on Apple Silicon.
-codesign --force --deep --sign - "$APP" >/dev/null
+# Inside-out ad-hoc signing (nested plugins/dylibs -> frameworks -> helpers -> .app)
+# followed by strict bundle verification (plist usage keys, multimedia plugin, codesign).
+SIGN_IDENTITY="${SEALED_CODESIGN_IDENTITY:--}"
+find "$APP/Contents/PlugIns" -type f -name '*.dylib' -exec codesign --force --sign "$SIGN_IDENTITY" {} \; 2>/dev/null || true
+find "$APP/Contents/Frameworks" -maxdepth 1 -type f -name '*.dylib' -exec codesign --force --sign "$SIGN_IDENTITY" {} \; 2>/dev/null || true
+find "$APP/Contents/Frameworks" -maxdepth 1 -type d -name '*.framework' -exec codesign --force --sign "$SIGN_IDENTITY" {} \; 2>/dev/null || true
+codesign --force --sign "$SIGN_IDENTITY" "$APP/Contents/Helpers/sealed-cli" >/dev/null
+codesign --force --sign "$SIGN_IDENTITY" "$APP/Contents/MacOS/Sealed" >/dev/null
+codesign --force --deep --sign "$SIGN_IDENTITY" "$APP" >/dev/null
+
+# Automated macOS packaging & media-permission audit (fail closed on missing keys/plugins/signature).
+plutil -lint "$APP/Contents/Info.plist" >/dev/null
+for pkey in CFBundleIdentifier NSMicrophoneUsageDescription NSCameraUsageDescription NSCameraUseContinuityCameraDeviceType; do
+  /usr/libexec/PlistBuddy -c "Print :$pkey" "$APP/Contents/Info.plist" >/dev/null || {
+    echo "FAIL: missing required Info.plist key $pkey" >&2
+    exit 1
+  }
+done
+[[ -f "$APP/Contents/PlugIns/multimedia/libdarwinmediaplugin.dylib" ]] || {
+  echo "FAIL: missing Qt multimedia plugin libdarwinmediaplugin.dylib in bundle" >&2
+  exit 1
+}
+codesign --verify --deep --strict "$APP" >/dev/null || {
+  echo "FAIL: codesign --verify --deep --strict failed on $APP" >&2
+  exit 1
+}
 
 ZIP="$OUT/${APP_NAME}-macOS-arm64-Preview.zip"
 rm -f "$ZIP"
