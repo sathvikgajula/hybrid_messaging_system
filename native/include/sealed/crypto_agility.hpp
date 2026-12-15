@@ -60,6 +60,16 @@ using crypto::Bytes;
 using crypto::View;
 using Digest = std::array<Byte, 32>;
 
+// Local comparison IDs only. No encoders, KATs or activation authority.
+enum class ResearchThresholdSuite : std::uint32_t {
+  talong_2026_303 = 0xfffe0001u,
+  hermine_2026_419 = 0xfffe0002u
+};
+inline constexpr bool research_only_suite(std::uint32_t id) noexcept {
+  return id == static_cast<std::uint32_t>(ResearchThresholdSuite::talong_2026_303) ||
+         id == static_cast<std::uint32_t>(ResearchThresholdSuite::hermine_2026_419);
+}
+
 enum class SuitePurpose : Byte {
   messaging = 1,
   recovery = 2,
@@ -227,6 +237,14 @@ class AgilityMigrationEngine {
 
   std::uint64_t pinned_generation_ = 0;
   Digest head_manifest_digest_{};
+  Digest persisted_record_digest_{};
+  static constexpr std::size_t max_record_bytes = 4 * 1024 * 1024;
+
+  static void reject_experimental(const AgilityManifest& m) {
+    if (research_only_suite(m.suite_id) ||
+        std::any_of(m.permitted_combinations.begin(), m.permitted_combinations.end(), research_only_suite))
+      throw std::runtime_error("benchmark-only threshold suite");
+  }
   std::optional<AgilityManifest> staged_;
   std::optional<AgilityManifest> active_;
   std::optional<AgilityManifest> draining_;
@@ -271,7 +289,7 @@ class AgilityMigrationEngine {
 #endif
   }
 
-  void persist_head() const {
+  void persist_head() {
     Bytes b{'S', 'C', 'A', 'H', '1'};
     codec::append_u64(b, pinned_generation_);
     b.insert(b.end(), head_manifest_digest_.begin(), head_manifest_digest_.end());
@@ -288,14 +306,21 @@ class AgilityMigrationEngine {
       codec::append_u32(b, static_cast<std::uint32_t>(enc.size()));
       b.insert(b.end(), enc.begin(), enc.end());
     }
+    if (b.size() > max_record_bytes) throw std::runtime_error("agility head too large");
+    const auto digest = crypto::sha256(b);
     sealed::fs_atomic::write_file_atomic(head_path_, b);
+    persisted_record_digest_ = digest;
   }
 
   void load_head_if_exists() {
     if (!std::filesystem::exists(head_path_)) return;
     std::ifstream in(head_path_, std::ios::binary);
     if (!in) throw std::runtime_error("unable to read persisted agility head");
-    Bytes raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const auto size = std::filesystem::file_size(head_path_);
+    if (size == 0 || size > max_record_bytes) throw std::runtime_error("invalid agility head size");
+    Bytes raw(static_cast<std::size_t>(size));
+    if (!in.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(size)) ||
+        in.peek() != std::char_traits<char>::eof()) throw std::runtime_error("unstable agility head");
     if (raw.size() < 5 + 8 + 32 + 4 || raw[0] != 'S' || raw[1] != 'C' || raw[2] != 'A' ||
         raw[3] != 'H' || raw[4] != '1') {
       throw std::runtime_error("corrupted agility head store");
@@ -320,14 +345,15 @@ class AgilityMigrationEngine {
       revoked_op_key_digests_.insert(d);
     }
     if (off >= raw.size()) throw std::runtime_error("truncated agility head");
-    const bool has_act = (raw[off++] != 0);
-    if (has_act) {
-      const auto alen = codec::read_u32(raw, off);
-      if (off + alen != raw.size()) throw std::runtime_error("corrupted active manifest");
-      active_ = AgilityManifest::decode(View(raw).subspan(off, alen));
-    } else if (off != raw.size()) {
-      throw std::runtime_error("trailing bytes in agility head");
-    }
+    if (raw[off++] != 1 || pinned_generation_ == 0) throw std::runtime_error("missing active manifest");
+    const auto alen = codec::read_u32(raw, off);
+    if (alen != raw.size() - off) throw std::runtime_error("corrupted active manifest");
+    active_ = AgilityManifest::decode(View(raw).subspan(off, alen));
+    reject_experimental(*active_);
+    if (active_->manifest_generation != pinned_generation_ || active_->digest() != head_manifest_digest_)
+      throw std::runtime_error("inconsistent manifest and agility head");
+    (void)crypto::VerificationKey::import_raw(pinned_op_vk_);
+    persisted_record_digest_ = crypto::sha256(raw);
   }
 
   void verify_manifest_signature(const AgilityManifest& m) const {
@@ -366,7 +392,7 @@ class AgilityMigrationEngine {
     (void)crypto::VerificationKey::import_raw(pinned_op_vk_);
     (void)crypto::RecoveryVerificationKey::import_raw(pinned_emergency_slh_vk_);
     acquire_lock();
-    load_head_if_exists();
+    try { load_head_if_exists(); } catch (...) { release_lock(); throw; }
   }
 
   ~AgilityMigrationEngine() { release_lock(); }
@@ -400,10 +426,23 @@ class AgilityMigrationEngine {
     }
   }
 
+  const Digest& persisted_record_digest() const noexcept { return persisted_record_digest_; }
+
+  // The caller must authenticate all three fields independently of this filesystem.
+  // Includes the operational pin, revocations and retired suites, even at equal generation.
+  void verify_external_checkpoint(std::uint64_t generation, const Digest& manifest,
+                                  const Digest& record) const {
+    verify_external_freshness_floor(generation, manifest);
+    if (!active_ || generation == 0 || pinned_generation_ != generation ||
+        record == Digest{} || persisted_record_digest_ != record)
+      throw std::runtime_error("uncertified agility checkpoint");
+  }
+
   // Step 1: Stage & verify signed manifest (rejects rollback, downgrade, stripping,
   // mixed-epoch, unverified KATs, untrusted prediction weights, revoked keys!).
   void stage_manifest(View manifest_wire) {
     const AgilityManifest m = AgilityManifest::decode(manifest_wire);
+    reject_experimental(m);
     if (m.prediction_weights_trusted) {
       throw std::runtime_error("forbidden: prediction weights MUST NEVER be treated as trusted authority");
     }
@@ -432,6 +471,8 @@ class AgilityMigrationEngine {
     if (m.manifest_generation <= pinned_generation_) {
       throw std::runtime_error("rollback rejected: manifest_generation <= pinned_generation");
     }
+    if (m.manifest_generation - pinned_generation_ != 1)
+      throw std::runtime_error("noncontiguous manifest generation");
     if (pinned_generation_ == 0) {
       if (m.manifest_generation != 1 || m.predecessor_manifest_digest != Digest{}) {
         throw std::runtime_error("genesis manifest must have generation=1 and zero predecessor");
@@ -451,7 +492,7 @@ class AgilityMigrationEngine {
   }
 
   // Step 2: Activate staged manifest at `current_epoch >= activation_epoch`.
-  // Atomically updates `PinnedAgilityHead` so restart NEVER rolls back!
+  // Restoration of a whole disk requires a separate authenticated checkpoint.
   void activate_staged(std::uint64_t current_epoch, std::size_t items_to_migrate) {
     if (!staged_.has_value()) throw std::runtime_error("no staged manifest to activate");
     if (current_epoch < staged_->activation_epoch || current_epoch >= staged_->sunset_epoch) {
