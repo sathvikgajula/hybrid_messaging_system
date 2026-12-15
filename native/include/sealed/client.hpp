@@ -224,6 +224,16 @@ struct DirectMessage {
   crypto::Secret body{0};
 };
 
+// Exact encrypted outbound wire committed atomically with the D2b ratchet inside SQLCipher.
+// Enables crash-safe idempotent outbox recovery without ever re-encrypting or rolling back the ratchet.
+struct DirectPendingWire {
+  Id msg_id{};
+  DeviceId peer_device{};
+  std::uint64_t epoch = 0;
+  std::uint64_t msg_index = 0;
+  Bytes wire;
+};
+
 struct DirectSessionInfo {
   DeviceId peer_device{};
   direct::SessionId session_id{};
@@ -377,6 +387,8 @@ public:
   void d2b_import_peer_revocation(const DeviceId& peer_device_id, View slrv1_wire);
   std::vector<DirectMessage> d2b_conversation_messages(const DeviceId& peer_device_id,
                                                        std::size_t limit = 200) const;
+  std::vector<DirectPendingWire> d2b_pending_outgoing_wires(const DeviceId& peer_device_id,
+                                                            std::size_t limit = 200) const;
   std::vector<DirectSessionInfo> d2b_sessions() const;
 
   // Production messaging paths remain false while independent Gate D/G reviews remain open.

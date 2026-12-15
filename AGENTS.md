@@ -2,7 +2,11 @@
 
 Authoritative persistent instructions for humans and AI agents working on this repository.
 
-## Active work: native V2
+## Canonical Architectural Vision (Photon-to-Eye — Mandatory Continuity)
+
+Before making architectural or scope decisions, read [`docs/PHOTON_TO_EYE_MASTER_SPEC.md`](docs/PHOTON_TO_EYE_MASTER_SPEC.md) and [`docs/PROJECT_MEMORY.md`](docs/PROJECT_MEMORY.md). The five Photon-to-Eye architectural axioms (Zero Local Persistence in `P2`, Zero Public Internet/ISP Reliance, Post-Quantum & Long-Lasting Security, Sybil-Proof IRL Trust Graph & Coercion Resistance including covert anamorphic duress `B5` and 7-day veto, and the Photon-to-Eye Physical Boundary) are permanent owner requirements. Keep deployment profiles strictly separated (`P0` ordinary encrypted-vault preview, `P1` volatile Linux terminal, `P2` strict hardware-attested Photon-to-Eye, and isolated `RES` research under `native/research/`). Never silently downgrade profiles, never remove research tracks merely because `P0` does not depend on them, and never make speculative research a mandatory dependency of `P0`.
+
+## Active work: native V2 / V3
 
 Start at [V2.1 state audit](docs/v2/V2_1_STATE_AUDIT.md), [V2 status and work packages](docs/v2/STATUS.md), [architecture](docs/v2/ARCHITECTURE.md), [threat model](docs/v2/THREAT_MODEL.md), [decisions](docs/v2/DECISIONS.md) and [traceability](docs/v2/TRACEABILITY.md). These govern active native work under `native/`. Legacy V1 Python was archived at immutable Git tag `archive/v1-python-baseline` (`2aed3d5170a63a21445666f528d7fee2fc51d50c`) and retired from active `main` in V2.1 P01 ([PYTHON_RETIREMENT_PARITY.md](docs/v2/PYTHON_RETIREMENT_PARITY.md)). Do not reintroduce Python into active runtime, build, test, or CI paths, and do not restart V1 migration or implement V2 wire fallback.
 

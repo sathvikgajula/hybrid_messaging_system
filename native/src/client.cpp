@@ -1895,6 +1895,25 @@ std::vector<DirectMessage> Core::d2b_conversation_messages(const DeviceId& peer_
   return out;
 }
 
+std::vector<DirectPendingWire> Core::d2b_pending_outgoing_wires(const DeviceId& peer_device_id,
+                                                                std::size_t limit) const {
+  impl_->require_activated();
+  auto rows = impl_->vault->list_d2b_messages(peer_device_id, limit);
+  std::vector<DirectPendingWire> out;
+  for (auto& r : rows) {
+    if (r.direction == 0 && r.status == 0 && !r.wire_blob.empty()) {
+      out.push_back(DirectPendingWire{
+          .msg_id = r.msg_id,
+          .peer_device = r.peer_device_id,
+          .epoch = r.epoch,
+          .msg_index = r.msg_index,
+          .wire = std::move(r.wire_blob),
+      });
+    }
+  }
+  return out;
+}
+
 std::vector<DirectSessionInfo> Core::d2b_sessions() const {
   impl_->require_activated();
   auto rows = impl_->vault->list_d2b_sessions();

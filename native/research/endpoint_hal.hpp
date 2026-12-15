@@ -275,6 +275,99 @@ class ProtectedOutputController {
   Index active_buffers() const noexcept { return buffers_.size(); }
 };
 
+// Explicit deployment profile separation (docs/PHOTON_TO_EYE_MASTER_SPEC.md §1).
+// Silent downgrade from P2 to P1/P0 is forbidden and fails closed.
+enum class DeploymentProfile : Byte {
+  P0_OrdinaryPreview = 0,
+  P1_VolatileLinuxTerminal = 1,
+  P2_StrictPhotonToEye = 2,
+};
+
+inline const char* profile_name(DeploymentProfile p) noexcept {
+  switch (p) {
+    case DeploymentProfile::P0_OrdinaryPreview: return "P0_OrdinaryPreview";
+    case DeploymentProfile::P1_VolatileLinuxTerminal: return "P1_VolatileLinuxTerminal";
+    case DeploymentProfile::P2_StrictPhotonToEye: return "P2_StrictPhotonToEye";
+  }
+  return "unknown";
+}
+
+// Identifies the exact first unqualified component in the Photon-to-Eye chain.
+// The actual enforceable security boundary ends at this first unqualified link.
+inline std::string first_unqualified_boundary(const CapabilityReport& rep) {
+  if (rep.read_only_measured_boot != CapStatus::verified) return "read_only_measured_boot";
+  if (rep.volatile_execution != CapStatus::verified) return "volatile_execution";
+  if (rep.locked_sensitive_memory != CapStatus::verified) return "locked_sensitive_memory";
+  if (rep.no_swap_hibernation != CapStatus::verified) return "no_swap_hibernation";
+  if (rep.no_crash_dumps != CapStatus::verified) return "no_crash_dumps";
+  if (rep.zero_persistent_plaintext != CapStatus::verified) return "zero_persistent_plaintext";
+  if (rep.hw_memory_encryption != CapStatus::verified) return "hw_memory_encryption";
+  if (rep.puf_boot_memory != CapStatus::verified) return "puf_boot_memory";
+  if (rep.secure_capture_render != CapStatus::verified) return "secure_capture_render";
+  if (rep.protected_cpu_gpu_transfer != CapStatus::verified) return "protected_cpu_gpu_transfer";
+  if (rep.confidential_gpu != CapStatus::verified) return "confidential_gpu";
+  if (rep.protected_display_scanout != CapStatus::verified) return "protected_display_scanout";
+  if (rep.authenticated_display_link != CapStatus::verified) return "authenticated_display_link";
+  if (rep.hw_side_channel_mitigations != CapStatus::verified) return "hw_side_channel_mitigations";
+  return "photon_to_eye_gap";
+}
+
+struct StrictAdmissionDecision {
+  bool admitted = false;
+  bool silent_downgrade_attempted = false;
+  DeploymentProfile requested_profile = DeploymentProfile::P2_StrictPhotonToEye;
+  DeploymentProfile effective_profile = DeploymentProfile::P2_StrictPhotonToEye;
+  std::string first_unqualified_link;
+  std::string reason;
+};
+
+// Fail-closed strict P2 Photon-to-Eye session admission gate:
+// Requires EVERY link in CapabilityReport to be verified, a fresh verified EAT1 attestation
+// envelope bound to the session/nonce, AND a valid, active, off-grid PhysicalLease (zero public IP).
+// Never silently downgrades a P2 request to P1 or P0.
+inline StrictAdmissionDecision admit_strict_session(
+    DeploymentProfile requested, const CapabilityReport& host_caps,
+    const AttestationPolicy& att_policy, const Binding& expected_binding,
+    const AttestationEnvelope& att_env, const PhysicalLease* off_grid_lease, std::uint64_t now_s) {
+  StrictAdmissionDecision out{};
+  out.requested_profile = requested;
+  out.effective_profile = requested;
+  out.first_unqualified_link = first_unqualified_boundary(host_caps);
+
+  if (requested != DeploymentProfile::P2_StrictPhotonToEye) {
+    out.admitted = false;
+    out.reason = "admit_strict_session only governs P2_StrictPhotonToEye";
+    return out;
+  }
+  if (!host_caps.qualifies_strict_profile()) {
+    out.admitted = false;
+    out.reason = "P2_DENIED_UNQUALIFIED_HOST: first unqualified link = " +
+                 out.first_unqualified_link + " (no silent downgrade to P1/P0 permitted)";
+    return out;
+  }
+  if (!verify_attestation_envelope(att_policy, expected_binding, att_env, now_s)) {
+    out.admitted = false;
+    out.reason = "P2_DENIED_ATTESTATION: fresh EAT1 attestation or complete display pipeline invalid";
+    return out;
+  }
+  if (off_grid_lease == nullptr) {
+    out.admitted = false;
+    out.reason = "P2_DENIED_TRANSPORT: valid off-grid PhysicalLease required (zero public IP/ISP)";
+    return out;
+  }
+  try {
+    off_grid_lease->validate(expected_binding, off_grid_lease->route);
+  } catch (const std::exception&) {
+    out.admitted = false;
+    out.reason = "P2_DENIED_TRANSPORT: PhysicalLease failed binding/QKD/calibration validation";
+    return out;
+  }
+  out.admitted = true;
+  out.first_unqualified_link = "photon_to_eye_gap";
+  out.reason = "P2_ADMITTED: full-chain attested hardware + off-grid lease verified";
+  return out;
+}
+
 // Explicit physical boundary documentation (honesty invariant).
 struct PhysicalBoundaryManifest {
   static constexpr const char* intended_boundary =
