@@ -1,0 +1,229 @@
+export type TrustState = "verified" | "unverified" | "key_changed";
+export type MessageDeliveryStatus = "queued" | "relay_accepted" | "acked" | "received" | "failed";
+export type MediaAuthCode =
+  | "undetermined"
+  | "requesting"
+  | "granted"
+  | "denied"
+  | "restricted"
+  | "unavailable"
+  | "busy"
+  | "backend_error";
+
+export type ThemePreference = "system" | "light" | "dark";
+export type NavSection = "conversations" | "calls" | "contacts" | "recovery" | "settings";
+
+export interface AccountInfo {
+  account_hex: string;
+  device_hex: string;
+  label: string;
+  has_root_authority: boolean;
+  protection_marker: string;
+}
+
+export interface PrivacyPolicy {
+  retention_days: number;
+  auto_lock_minutes: number;
+  hide_previews_when_locked: boolean;
+  no_clobber_downloads: boolean;
+}
+
+export interface ContactItem {
+  peer_hex: string;
+  label: string;
+  trust: TrustState;
+  unread: number;
+  last_preview: string;
+  last_timestamp_s: number;
+  session_active: boolean;
+  key_confirmed: boolean;
+}
+
+export interface DeviceItem {
+  device_hex: string;
+  label: string;
+  role: "root" | "linked";
+  status: "active" | "revoked";
+  issued_at_s: number;
+  revoked_at_s: number;
+  is_self: boolean;
+}
+
+export interface EndpointItem {
+  role: string;
+  h2_port: number;
+  h3_port: number;
+  ca_cert_path: string;
+  spki_pin_prefix: string;
+}
+
+export interface MediaPermissionItem {
+  code: MediaAuthCode;
+  label: string;
+  has_hardware: boolean;
+}
+
+export interface PermissionsState {
+  microphone: MediaPermissionItem;
+  camera: MediaPermissionItem;
+  can_fallback_audio_only: boolean;
+  bundle_identity: string;
+}
+
+export interface MediaDeviceOption {
+  id: string;
+  name: string;
+  is_default: boolean;
+}
+
+export interface MediaDevicesInventory {
+  microphones: MediaDeviceOption[];
+  speakers: MediaDeviceOption[];
+  cameras: MediaDeviceOption[];
+  preferred_mic_id: string;
+  preferred_speaker_id: string;
+  preferred_cam_id: string;
+}
+
+export interface CapabilityEntry {
+  name: string;
+  state: "active" | "unverified" | "unavailable";
+  detail: string;
+  compiled: boolean;
+  available: boolean;
+  enabled: boolean;
+  negotiated: boolean;
+  verified: boolean;
+  production_approved: boolean;
+}
+
+export interface SecurityCapabilities {
+  platform: string;
+  summary_text: string;
+  entries: CapabilityEntry[];
+}
+
+export interface ActiveCallState {
+  active: boolean;
+  call_id: string;
+  peer_hex: string;
+  peer_label: string;
+  direction: string;
+  video: boolean;
+  phase: string;
+  muted: boolean;
+  camera_off: boolean;
+  audio_only_fallback: boolean;
+  started_at_s: number;
+  connected_at_s: number;
+  transport_note: string;
+}
+
+export interface CallRecordItem {
+  call_id: string;
+  peer_hex: string;
+  peer_label: string;
+  direction: "outgoing" | "incoming";
+  video: boolean;
+  status: string;
+  started_at_s: number;
+  connected_at_s: number;
+  ended_at_s: number;
+}
+
+export interface RecoveryPolicy {
+  root_algorithm: string;
+  veto_window_seconds: number;
+  veto_starts_after: string;
+  access_rule: string;
+  partition_note: string;
+  hardware_status: string;
+}
+
+export interface BootstrapState {
+  unlocked: boolean;
+  vault_exists: boolean;
+  vault_root: string;
+  preview_mode: boolean;
+  profile_token: string;
+  os_color_scheme: "dark" | "light";
+  gate_d_production_open: boolean;
+  gate_g_production_open: boolean;
+  connectivity: {
+    state: "connected" | "offline" | "degraded" | "unconfigured";
+    summary: string;
+  };
+  outbox: {
+    total_entries: number;
+    total_bytes: number;
+    max_entries: number;
+    max_per_peer: number;
+    max_total_bytes: number;
+  };
+  permissions: PermissionsState;
+  media_devices: MediaDevicesInventory;
+  security: SecurityCapabilities;
+  account?: AccountInfo;
+  privacy?: PrivacyPolicy;
+  contacts?: ContactItem[];
+  devices?: DeviceItem[];
+  endpoints?: EndpointItem[];
+  active_call: ActiveCallState;
+  call_history: CallRecordItem[];
+  recovery_policy: RecoveryPolicy;
+}
+
+export interface ChatMessage {
+  msg_id: string;
+  direction: "outgoing" | "incoming";
+  epoch: number;
+  msg_index: number;
+  status: MessageDeliveryStatus;
+  timestamp_s: number;
+  body: string;
+}
+
+export interface MessagesListResponse {
+  peer_hex: string;
+  pending_outbox_for_peer: number;
+  messages: ChatMessage[];
+}
+
+export interface SafetyNumberResponse {
+  peer_hex: string;
+  identity_pinned: boolean;
+  safety_number: string;
+  key_changed: boolean;
+}
+
+export interface QrPairingResponse {
+  uri: string;
+  version: number;
+  size: number;
+  modules: string;
+}
+
+export interface StudioPollResponse {
+  mic_active: boolean;
+  mic_rms: number;
+  tone_active: boolean;
+  camera_active: boolean;
+  camera_jpeg_b64: string;
+  status_note: string;
+}
+
+export interface OutboxEntryItem {
+  peer_hex: string;
+  seq: number;
+  wire_bytes: number;
+  authenticated_mac: boolean;
+}
+
+export interface BridgeEnvelope<T> {
+  ok: boolean;
+  state_version: number;
+  correlation_id: string;
+  data?: T;
+  error_code?: string;
+  error?: string;
+}

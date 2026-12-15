@@ -19,8 +19,9 @@
 7. **Attested quantum execution hardware (Modules C2 & F).**
 
 ## 3. Remaining External Governance & Packaging Gates
-- **Active Milestone 18 issues (`#72`–`#82`, 11 open):** Legacy Python Milestone 17 (`#37`–`#53`) is retired and superseded (see `docs/LEGACY_RETIREMENT.md`); every surviving obligation now lives in Milestone 18.
+- **Active Milestone 18 issues (`#72`–`#82`, 11 open):** Legacy Python Milestone 17 (`#37`–`#53`) is retired and superseded (see `docs/LEGACY_RETIREMENT.md`); criterion-by-criterion evidence and exact blockers are maintained in `docs/v3/ISSUE_PARITY_AUDIT.md`.
 - Independent external cryptographic and systems security audits (`docs/v3/INDEPENDENT_REVIEW_PACKAGE.md`).
-- Linux host/VM execution of `sudo bash deploy/controlled/netns_blackout_check.sh` (`ip netns` + `tc netem` zero-egress qualification).
-- Owner offline `SLH-DSA-SHAKE-192s` release-signing keys (`SLUR2`), Apple/Google/Microsoft OS code-signing credentials, and Windows SQLCipher + Qt 6 installer packaging.
+- **Network blackout scope distinction:** Single-namespace loopback + `tc netem` zero-egress qualification (`deploy/controlled/netns_blackout_check.sh`) is now **CI-verified on Ubuntu 24.04** (run `49551001973`, passing both `blackout-independence-acceptance` and 10-daemon `controlled-network-services`); **cross-namespace `veth` and physical multi-host LAN/radio bench qualification remain pending**.
+- **Mobile runtime scope distinction:** Android APK (`app-debug.apk`) intentionally omits `INTERNET` permission while Gates D & G stay closed (offline encrypted vault + identity + JNI shell, NOT yet a networked messenger); physical iPhone (Secure Enclave) and Android (StrongBox) hardware tests remain pending.
+- Owner offline `SLH-DSA-SHAKE-192s` release-signing keys (`SLUR2`), Apple/Google/Microsoft OS code-signing credentials, and Windows SQLCipher + native desktop installer packaging.
 - Explicit owner authorization before flipping `can_send_direct()`, `can_send_group()`, or `permissionless` from `false` to `true`.

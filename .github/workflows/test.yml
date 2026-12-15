@@ -254,6 +254,21 @@ jobs:
         set -euo pipefail
         mkdir -p build/ci-artifacts/linux-x64
         sudo bash deploy/controlled/netns_blackout_check.sh "$PWD/build/native" /tmp/sealed-ci-netns | tee build/ci-artifacts/linux-x64/netns_blackout.log
+    - name: Setup Node.js 22 for React 19 static UI build (macOS 15)
+      if: runner.os == 'macOS'
+      uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      with:
+        node-version: '22'
+    - name: Build & test React 19 UI + hardened Tauri 2 host (macOS 15)
+      if: runner.os == 'macOS'
+      run: |
+        set -euo pipefail
+        (cd native/apps/react-ui && npm ci && npm run build && npm test)
+        export SEALED_NATIVE_LIB_DIR="$PWD/build/native"
+        export SEALED_OPENSSL_LIB_DIR="$PWD/build/provider/lib"
+        (cd native/apps/desktop-tauri && cargo build --release --locked)
+        native/apps/desktop-tauri/target/release/sealed-desktop-tauri --smoke "$PWD/build/tauri-smoke-run"
+        rm -rf "$PWD/build/tauri-smoke-run"
     - name: Stage platform build artifacts with SHA-256 checksums
       shell: bash
       run: |
@@ -275,6 +290,8 @@ jobs:
                    sealed-witness-node sealed-mailbox-node sealed-provider-check sealed-sbom-gen; do
             [[ -f "build/native/$b" ]] && cp "build/native/$b" "$out/"
           done
+          [[ -f "native/apps/desktop-tauri/target/release/sealed-desktop-tauri" ]] && \
+            cp "native/apps/desktop-tauri/target/release/sealed-desktop-tauri" "$out/"
           (cd "$out" && shasum -a 256 * > SHA256SUMS.txt)
         elif [[ "$RUNNER_OS" == Windows ]]; then
           out="build/ci-artifacts/windows-x64"

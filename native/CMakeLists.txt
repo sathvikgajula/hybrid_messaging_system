@@ -246,6 +246,33 @@ if(SEALED_SQLCIPHER_DIR)
     add_executable(sealed-mailbox-node apps/mailbox_node_main.cpp)
     target_link_libraries(sealed-mailbox-node PRIVATE sealed-services)
   endif()
+  # Narrow, typed, allowlisted C ABI for the React / Tauri 2 desktop host (zero Qt dependency,
+  # zero raw key export; C++23 core remains 100% authoritative).
+  set(SEALED_BRIDGE_SOURCES apps/bridge/sealed_desktop_bridge.cpp)
+  if(APPLE)
+    list(APPEND SEALED_BRIDGE_SOURCES apps/bridge/media_native_mac.mm)
+  else()
+    list(APPEND SEALED_BRIDGE_SOURCES apps/bridge/media_native_stub.cpp)
+  endif()
+  add_library(sealed-desktop-bridge STATIC ${SEALED_BRIDGE_SOURCES})
+  target_include_directories(sealed-desktop-bridge PUBLIC apps/bridge include)
+  target_compile_features(sealed-desktop-bridge PUBLIC cxx_std_23)
+  target_link_libraries(sealed-desktop-bridge PUBLIC sealed-client sealed-recovery sealed-streaming-files sealed-platform)
+  if(SEALED_HAVE_NGHTTP2)
+    target_link_libraries(sealed-desktop-bridge PUBLIC sealed-services)
+    target_compile_definitions(sealed-desktop-bridge PRIVATE SEALED_HAVE_SERVICES=1)
+  endif()
+  if(APPLE)
+    target_link_libraries(sealed-desktop-bridge PUBLIC
+      "-framework AVFoundation" "-framework AppKit" "-framework CoreAudio"
+      "-framework CoreImage" "-framework CoreMedia" "-framework CoreVideo" "-framework Foundation")
+  endif()
+  if(BUILD_TESTING)
+    add_executable(sealed-bridge-test tests/desktop_bridge_test.cpp)
+    target_link_libraries(sealed-bridge-test PRIVATE sealed-desktop-bridge)
+    add_test(NAME desktop-bridge-security COMMAND sealed-bridge-test "${CMAKE_BINARY_DIR}/bridge-test-run")
+  endif()
+
   # C ABI for Swift/Kotlin shells (sources under mobile/; no raw key export).
   add_library(sealed-mobile STATIC mobile/src/mobile_abi.cpp)
   target_include_directories(sealed-mobile PUBLIC mobile/include)

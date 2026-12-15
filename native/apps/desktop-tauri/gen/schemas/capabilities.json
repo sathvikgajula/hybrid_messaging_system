@@ -1,0 +1,1 @@
+{"main-capability":{"identifier":"main-capability","description":"Minimal hardened capability: zero plugin permissions (no fs, shell, http, updater, or dialog plugins); narrow in-process C++23 bridge commands only.","local":true,"windows":["main"],"permissions":["core:window:default","core:event:default"]}}

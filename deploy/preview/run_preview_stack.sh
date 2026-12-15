@@ -199,11 +199,11 @@ launch_demo() {
     # Launch via macOS LaunchServices (open -n -a) so TCC attributes Camera & Microphone
     # authorization directly to dev.sealed.preview instead of the invoking terminal/IDE.
     if [[ "$marker" == "keychain-wrap-v2" ]]; then
-      open -n -a "$app_bundle" --args "$vault"
+      open -n -a "$app_bundle" --args --preview-home "$PREVIEW_HOME" "$vault"
     else
       local pf="$PREVIEW_HOME/.pass-${name}-$$"
       (umask 077 && printf '%s\n' "$PASS" >"$pf")
-      open -n -a "$app_bundle" --args --passphrase-file "$pf" "$vault"
+      open -n -a "$app_bundle" --args --passphrase-file "$pf" --preview-home "$PREVIEW_HOME" "$vault"
     fi
     sleep 0.6
     local pid

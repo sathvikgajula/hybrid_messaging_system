@@ -1,0 +1,13 @@
+[package]
+name = "sealed-desktop-tauri"
+version = "3.0.0-alpha.1"
+description = "Sealed V3 hardened Tauri 2 host (in-process C++23 authoritative core, zero optional Tauri plugins)"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

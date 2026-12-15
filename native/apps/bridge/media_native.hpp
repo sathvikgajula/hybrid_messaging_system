@@ -1,0 +1,118 @@
+#pragma once
+
+// Sealed V3 — Native Platform Media, Permissions & OS Dialog Adapter (Qt-free)
+//
+// macOS implementation (`media_native_mac.mm`) uses Apple AVFoundation + AppKit directly:
+// - AVCaptureDevice authorizationStatusForMediaType / requestAccessForMediaType
+// - NSWorkspace System Settings deep-links (Privacy_Microphone / Privacy_Camera)
+// - NSOpenPanel / NSSavePanel single-file selection (no recursive FS scope)
+// - AVCaptureDeviceDiscoverySession hardware enumeration (never implies permission!)
+// - Opt-in AVAudioEngine live microphone RMS meter + local 440 Hz speaker tone
+// - Opt-in AVCaptureSession live camera JPEG preview frame capture (never auto-started)
+//
+// Non-macOS hosts compile `media_native_stub.cpp` with honest capability reporting.
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace sealed::bridge_media {
+
+enum class MediaKind { Microphone, Camera };
+
+enum class MediaAuthState {
+  Undetermined,
+  Requesting,
+  Granted,
+  Denied,
+  Restricted,
+  Unavailable,
+  Busy,
+  BackendError,
+};
+
+inline const char* media_auth_code(MediaAuthState s) noexcept {
+  switch (s) {
+    case MediaAuthState::Undetermined: return "undetermined";
+    case MediaAuthState::Requesting: return "requesting";
+    case MediaAuthState::Granted: return "granted";
+    case MediaAuthState::Denied: return "denied";
+    case MediaAuthState::Restricted: return "restricted";
+    case MediaAuthState::Unavailable: return "unavailable";
+    case MediaAuthState::Busy: return "busy";
+    case MediaAuthState::BackendError: return "backend_error";
+  }
+  return "backend_error";
+}
+
+inline const char* media_auth_label(MediaAuthState s) noexcept {
+  switch (s) {
+    case MediaAuthState::Undetermined: return "Not requested";
+    case MediaAuthState::Requesting: return "Waiting for OS consent";
+    case MediaAuthState::Granted: return "Allowed";
+    case MediaAuthState::Denied: return "Denied in System Settings";
+    case MediaAuthState::Restricted: return "Restricted by OS policy";
+    case MediaAuthState::Unavailable: return "No hardware detected";
+    case MediaAuthState::Busy: return "Device busy";
+    case MediaAuthState::BackendError: return "Permission backend unavailable";
+  }
+  return "Unknown";
+}
+
+struct NativeMediaDevice {
+  std::string id;
+  std::string name;
+  bool is_default = false;
+};
+
+struct NativeDeviceInventory {
+  std::vector<NativeMediaDevice> microphones;
+  std::vector<NativeMediaDevice> speakers;
+  std::vector<NativeMediaDevice> cameras;
+};
+
+struct StudioSnapshot {
+  bool mic_active = false;
+  double mic_rms = 0.0;        // 0.0 .. 1.0
+  bool tone_active = false;
+  bool camera_active = false;
+  std::string camera_jpeg_b64; // Bounded <= 96 KiB preview frame only when camera_active
+  std::string status_note;
+};
+
+MediaAuthState check_media_permission(MediaKind kind);
+void request_media_permission(MediaKind kind, std::function<void(MediaAuthState)> callback);
+bool open_privacy_settings(MediaKind kind);
+std::string bundle_identity_summary();
+std::string os_color_scheme_hint();  // "dark" | "light"
+
+NativeDeviceInventory list_media_devices();
+
+// Native OS single-file pickers (safe, zero recursive FS exposure to renderer).
+std::string pick_open_file(const std::string& title);
+std::string pick_save_file(const std::string& title, const std::string& suggested_name);
+
+// Opt-in local Device Verification Studio (always off by default; stopped on lock/terminate).
+class NativeMediaStudio {
+ public:
+  NativeMediaStudio();
+  ~NativeMediaStudio();
+
+  NativeMediaStudio(const NativeMediaStudio&) = delete;
+  NativeMediaStudio& operator=(const NativeMediaStudio&) = delete;
+
+  bool start_mic(const std::string& device_id, std::string& error_out);
+  void stop_mic();
+  bool play_tone_440hz(std::string& error_out);
+  bool start_camera(const std::string& device_id, std::string& error_out);
+  void stop_camera();
+  void stop_all();
+  StudioSnapshot snapshot() const;
+
+ private:
+  struct Impl;
+  Impl* impl_ = nullptr;
+};
+
+}  // namespace sealed::bridge_media

@@ -1,0 +1,573 @@
+// Sealed V3 — Pure Native macOS AVFoundation / CoreAudio / AppKit Bridge Adapter
+// Preserves PR #156 native TCC authorization, adds opt-in AVAudioEngine RMS meter,
+// local 440 Hz tone, AVCaptureSession camera preview, and safe single-file NSOpenPanel/NSSavePanel.
+
+#include "media_native.hpp"
+
+#import <AVFoundation/AVFoundation.h>
+#import <AppKit/AppKit.h>
+#import <CoreAudio/CoreAudio.h>
+#import <CoreImage/CoreImage.h>
+#import <CoreMedia/CoreMedia.h>
+#import <Foundation/Foundation.h>
+
+#include <atomic>
+#include <cmath>
+#include <mutex>
+
+namespace sealed::bridge_media {
+
+namespace {
+
+AVMediaType to_av_media_type(MediaKind kind) {
+  return (kind == MediaKind::Camera) ? AVMediaTypeVideo : AVMediaTypeAudio;
+}
+
+MediaAuthState map_av_status(AVAuthorizationStatus st) {
+  switch (st) {
+    case AVAuthorizationStatusAuthorized: return MediaAuthState::Granted;
+    case AVAuthorizationStatusDenied: return MediaAuthState::Denied;
+    case AVAuthorizationStatusRestricted: return MediaAuthState::Restricted;
+    case AVAuthorizationStatusNotDetermined: return MediaAuthState::Undetermined;
+  }
+  return MediaAuthState::BackendError;
+}
+
+}  // namespace
+
+MediaAuthState check_media_permission(MediaKind kind) {
+  @autoreleasepool {
+    const AVAuthorizationStatus st =
+        [AVCaptureDevice authorizationStatusForMediaType:to_av_media_type(kind)];
+    return map_av_status(st);
+  }
+}
+
+void request_media_permission(MediaKind kind, std::function<void(MediaAuthState)> callback) {
+  @autoreleasepool {
+    AVMediaType type = to_av_media_type(kind);
+    const AVAuthorizationStatus cur = [AVCaptureDevice authorizationStatusForMediaType:type];
+    if (cur != AVAuthorizationStatusNotDetermined) {
+      if (callback) callback(map_av_status(cur));
+      return;
+    }
+    auto shared_cb = std::make_shared<std::function<void(MediaAuthState)>>(std::move(callback));
+    [AVCaptureDevice requestAccessForMediaType:type
+                             completionHandler:^(BOOL granted) {
+                               const MediaAuthState next =
+                                   granted ? MediaAuthState::Granted : check_media_permission(kind);
+                               if (shared_cb && *shared_cb) {
+                                 (*shared_cb)(next);
+                               }
+                             }];
+  }
+}
+
+bool open_privacy_settings(MediaKind kind) {
+  @autoreleasepool {
+    NSString* url_str = (kind == MediaKind::Camera)
+                            ? @"x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
+                            : @"x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone";
+    NSURL* url = [NSURL URLWithString:url_str];
+    if (!url) return false;
+    return [[NSWorkspace sharedWorkspace] openURL:url] == YES;
+  }
+}
+
+std::string bundle_identity_summary() {
+  @autoreleasepool {
+    NSBundle* b = [NSBundle mainBundle];
+    NSString* bid = [b bundleIdentifier];
+    NSString* bpath = [b bundlePath];
+    std::string out = bid ? std::string([bid UTF8String]) : std::string("(unbundled executable)");
+    if (bpath) {
+      out += " @ ";
+      out += [bpath UTF8String];
+    }
+    return out;
+  }
+}
+
+std::string os_color_scheme_hint() {
+  @autoreleasepool {
+    NSString* style = [[NSUserDefaults standardUserDefaults] stringForKey:@"AppleInterfaceStyle"];
+    if (style && [style caseInsensitiveCompare:@"Dark"] == NSOrderedSame) {
+      return "dark";
+    }
+    return "light";
+  }
+}
+
+NativeDeviceInventory list_media_devices() {
+  NativeDeviceInventory inv;
+  @autoreleasepool {
+    // Microphones
+    AVCaptureDevice* def_mic = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeAudio];
+    NSString* def_mic_id = def_mic ? [def_mic uniqueID] : nil;
+    AVCaptureDeviceDiscoverySession* mic_sess = [AVCaptureDeviceDiscoverySession
+        discoverySessionWithDeviceTypes:@[ AVCaptureDeviceTypeMicrophone ]
+                              mediaType:AVMediaTypeAudio
+                               position:AVCaptureDevicePositionUnspecified];
+    for (AVCaptureDevice* d in mic_sess.devices) {
+      NativeMediaDevice item;
+      item.id = d.uniqueID ? [d.uniqueID UTF8String] : "";
+      item.name = d.localizedName ? [d.localizedName UTF8String] : "Microphone";
+      item.is_default = (def_mic_id && [d.uniqueID isEqualToString:def_mic_id]);
+      inv.microphones.push_back(std::move(item));
+    }
+
+    // Cameras
+    AVCaptureDevice* def_cam = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
+    NSString* def_cam_id = def_cam ? [def_cam uniqueID] : nil;
+    NSMutableArray<AVCaptureDeviceType>* cam_types =
+        [NSMutableArray arrayWithObject:AVCaptureDeviceTypeBuiltInWideAngleCamera];
+    if (@available(macOS 14.0, *)) {
+      [cam_types addObject:AVCaptureDeviceTypeExternal];
+      [cam_types addObject:AVCaptureDeviceTypeContinuityCamera];
+    }
+    AVCaptureDeviceDiscoverySession* cam_sess = [AVCaptureDeviceDiscoverySession
+        discoverySessionWithDeviceTypes:cam_types
+                              mediaType:AVMediaTypeVideo
+                               position:AVCaptureDevicePositionUnspecified];
+    for (AVCaptureDevice* d in cam_sess.devices) {
+      NativeMediaDevice item;
+      item.id = d.uniqueID ? [d.uniqueID UTF8String] : "";
+      item.name = d.localizedName ? [d.localizedName UTF8String] : "Camera";
+      item.is_default = (def_cam_id && [d.uniqueID isEqualToString:def_cam_id]);
+      inv.cameras.push_back(std::move(item));
+    }
+
+    // Output speakers via CoreAudio HAL
+    AudioDeviceID default_out = kAudioObjectUnknown;
+    UInt32 def_sz = sizeof(default_out);
+    AudioObjectPropertyAddress def_addr = {
+        kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain,
+    };
+    AudioObjectGetPropertyData(kAudioObjectSystemObject, &def_addr, 0, nullptr, &def_sz,
+                               &default_out);
+
+    AudioObjectPropertyAddress devs_addr = {
+        kAudioHardwarePropertyDevices,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain,
+    };
+    UInt32 devs_sz = 0;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &devs_addr, 0, nullptr,
+                                       &devs_sz) == noErr &&
+        devs_sz >= sizeof(AudioDeviceID)) {
+      std::vector<AudioDeviceID> ids(devs_sz / sizeof(AudioDeviceID));
+      if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &devs_addr, 0, nullptr, &devs_sz,
+                                     ids.data()) == noErr) {
+        for (AudioDeviceID dev_id : ids) {
+          AudioObjectPropertyAddress stream_addr = {
+              kAudioDevicePropertyStreamConfiguration,
+              kAudioDevicePropertyScopeOutput,
+              kAudioObjectPropertyElementMain,
+          };
+          UInt32 cfg_sz = 0;
+          if (AudioObjectGetPropertyDataSize(dev_id, &stream_addr, 0, nullptr, &cfg_sz) != noErr ||
+              cfg_sz < sizeof(AudioBufferList)) {
+            continue;
+          }
+          std::vector<uint8_t> buf(cfg_sz);
+          auto* abl = reinterpret_cast<AudioBufferList*>(buf.data());
+          if (AudioObjectGetPropertyData(dev_id, &stream_addr, 0, nullptr, &cfg_sz, abl) != noErr) {
+            continue;
+          }
+          UInt32 out_channels = 0;
+          for (UInt32 i = 0; i < abl->mNumberBuffers; ++i) {
+            out_channels += abl->mBuffers[i].mNumberChannels;
+          }
+          if (out_channels == 0) continue;
+
+          CFStringRef cf_name = nullptr;
+          UInt32 name_sz = sizeof(cf_name);
+          AudioObjectPropertyAddress name_addr = {
+              kAudioObjectPropertyName,
+              kAudioObjectPropertyScopeGlobal,
+              kAudioObjectPropertyElementMain,
+          };
+          std::string name = "Output Device";
+          if (AudioObjectGetPropertyData(dev_id, &name_addr, 0, nullptr, &name_sz, &cf_name) ==
+                  noErr &&
+              cf_name) {
+            name = [(__bridge NSString*)cf_name UTF8String];
+            CFRelease(cf_name);
+          }
+
+          CFStringRef cf_uid = nullptr;
+          UInt32 uid_sz = sizeof(cf_uid);
+          AudioObjectPropertyAddress uid_addr = {
+              kAudioDevicePropertyDeviceUID,
+              kAudioObjectPropertyScopeGlobal,
+              kAudioObjectPropertyElementMain,
+          };
+          std::string uid = std::to_string(dev_id);
+          if (AudioObjectGetPropertyData(dev_id, &uid_addr, 0, nullptr, &uid_sz, &cf_uid) ==
+                  noErr &&
+              cf_uid) {
+            uid = [(__bridge NSString*)cf_uid UTF8String];
+            CFRelease(cf_uid);
+          }
+          inv.speakers.push_back(NativeMediaDevice{uid, name, dev_id == default_out});
+        }
+      }
+    }
+  }
+  return inv;
+}
+
+std::string pick_open_file(const std::string& title) {
+  __block std::string selected;
+  auto work = ^{
+    @autoreleasepool {
+      NSOpenPanel* panel = [NSOpenPanel openPanel];
+      panel.canChooseFiles = YES;
+      panel.canChooseDirectories = NO;
+      panel.allowsMultipleSelection = NO;
+      panel.resolvesAliases = NO;
+      if (!title.empty()) {
+        panel.title = [NSString stringWithUTF8String:title.c_str()];
+      }
+      if ([panel runModal] == NSModalResponseOK && panel.URL.path) {
+        selected = [panel.URL.path UTF8String];
+      }
+    }
+  };
+  if ([NSThread isMainThread]) {
+    work();
+  } else {
+    dispatch_sync(dispatch_get_main_queue(), work);
+  }
+  return selected;
+}
+
+std::string pick_save_file(const std::string& title, const std::string& suggested_name) {
+  __block std::string selected;
+  auto work = ^{
+    @autoreleasepool {
+      NSSavePanel* panel = [NSSavePanel savePanel];
+      if (!title.empty()) {
+        panel.title = [NSString stringWithUTF8String:title.c_str()];
+      }
+      if (!suggested_name.empty()) {
+        panel.nameFieldStringValue = [NSString stringWithUTF8String:suggested_name.c_str()];
+      }
+      if ([panel runModal] == NSModalResponseOK && panel.URL.path) {
+        selected = [panel.URL.path UTF8String];
+      }
+    }
+  };
+  if ([NSThread isMainThread]) {
+    work();
+  } else {
+    dispatch_sync(dispatch_get_main_queue(), work);
+  }
+  return selected;
+}
+
+}  // namespace sealed::bridge_media
+
+@interface SealedCameraDelegate : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
+@property(nonatomic, assign) std::mutex* mu;
+@property(nonatomic, assign) std::string* frameB64;
+@property(nonatomic, strong) CIContext* ciCtx;
+@property(nonatomic, assign) uint64_t frameCounter;
+@end
+
+@implementation SealedCameraDelegate
+- (void)captureOutput:(AVCaptureOutput*)output
+didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
+       fromConnection:(AVCaptureConnection*)connection {
+  (void)output;
+  (void)connection;
+  self.frameCounter += 1;
+  if ((self.frameCounter % 3) != 1) return;  // ~10 fps preview cap
+  CVImageBufferRef imgBuf = CMSampleBufferGetImageBuffer(sampleBuffer);
+  if (!imgBuf || !self.mu || !self.frameB64) return;
+  @autoreleasepool {
+    CIImage* ci = [CIImage imageWithCVPixelBuffer:imgBuf];
+    const CGRect extent = ci.extent;
+    if (extent.size.width <= 0 || extent.size.height <= 0) return;
+    const CGFloat scale = 320.0 / extent.size.width;
+    CIImage* scaled =
+        [ci imageByApplyingTransform:CGAffineTransformMakeScale(-scale, scale)];
+    scaled = [scaled imageByApplyingTransform:CGAffineTransformMakeTranslation(
+                                                  -scaled.extent.origin.x,
+                                                  -scaled.extent.origin.y)];
+    if (!self.ciCtx) {
+      self.ciCtx = [CIContext contextWithOptions:nil];
+    }
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    NSData* jpeg =
+        [self.ciCtx JPEGRepresentationOfImage:scaled
+                                   colorSpace:cs
+                                      options:@{
+                                        (id)kCGImageDestinationLossyCompressionQuality : @(0.62)
+                                      }];
+    CGColorSpaceRelease(cs);
+    if (jpeg && jpeg.length > 0 && jpeg.length <= 65536) {
+      NSString* b64 = [jpeg base64EncodedStringWithOptions:0];
+      if (b64) {
+        std::lock_guard<std::mutex> lk(*self.mu);
+        *self.frameB64 = [b64 UTF8String];
+      }
+    }
+  }
+}
+@end
+
+namespace sealed::bridge_media {
+
+struct NativeMediaStudio::Impl {
+  mutable std::mutex mu;
+  AVAudioEngine* mic_engine = nil;
+  AVAudioEngine* tone_engine = nil;
+  AVCaptureSession* cam_session = nil;
+  SealedCameraDelegate* cam_delegate = nil;
+  dispatch_queue_t cam_queue = nullptr;
+
+  std::atomic<bool> mic_active{false};
+  std::atomic<double> mic_rms{0.0};
+  std::atomic<bool> tone_active{false};
+  std::atomic<bool> cam_active{false};
+  std::string cam_frame_b64;
+  std::string status_note;
+};
+
+NativeMediaStudio::NativeMediaStudio() : impl_(new Impl()) {}
+NativeMediaStudio::~NativeMediaStudio() {
+  stop_all();
+  delete impl_;
+}
+
+bool NativeMediaStudio::start_mic(const std::string&, std::string& error_out) {
+  if (check_media_permission(MediaKind::Microphone) != MediaAuthState::Granted) {
+    error_out = "Microphone permission is not granted in macOS System Settings.";
+    return false;
+  }
+  stop_mic();
+  @autoreleasepool {
+    AVAudioEngine* eng = [[AVAudioEngine alloc] init];
+    AVAudioInputNode* input = [eng inputNode];
+    AVAudioFormat* fmt = [input outputFormatForBus:0];
+    if (!fmt || fmt.channelCount == 0 || fmt.sampleRate <= 0) {
+      error_out = "No active microphone audio format available.";
+      return false;
+    }
+    auto* impl = impl_;
+    [input installTapOnBus:0
+                bufferSize:1024
+                    format:fmt
+                     block:^(AVAudioPCMBuffer* buffer, AVAudioTime*) {
+                       if (!buffer || buffer.frameLength == 0 || !buffer.floatChannelData) return;
+                       const float* samples = buffer.floatChannelData[0];
+                       double sum = 0.0;
+                       const AVAudioFrameCount n = buffer.frameLength;
+                       for (AVAudioFrameCount i = 0; i < n; ++i) {
+                         const double s = samples[i];
+                         sum += s * s;
+                       }
+                       const double rms = std::min(1.0, std::sqrt(sum / static_cast<double>(n)) * 4.5);
+                       impl->mic_rms.store(rms);
+                     }];
+    NSError* err = nil;
+    if (![eng startAndReturnError:&err]) {
+      [input removeTapOnBus:0];
+      error_out = err ? std::string([[err localizedDescription] UTF8String])
+                      : "Failed to start AVAudioEngine microphone capture.";
+      return false;
+    }
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->mic_engine = eng;
+    impl_->mic_active.store(true);
+    impl_->status_note = "Microphone level active locally (never transmitted).";
+  }
+  return true;
+}
+
+void NativeMediaStudio::stop_mic() {
+  @autoreleasepool {
+    AVAudioEngine* eng = nil;
+    {
+      std::lock_guard<std::mutex> lk(impl_->mu);
+      eng = impl_->mic_engine;
+      impl_->mic_engine = nil;
+      impl_->mic_active.store(false);
+      impl_->mic_rms.store(0.0);
+    }
+    if (eng) {
+      [[eng inputNode] removeTapOnBus:0];
+      [eng stop];
+    }
+  }
+}
+
+bool NativeMediaStudio::play_tone_440hz(std::string& error_out) {
+  @autoreleasepool {
+    {
+      std::lock_guard<std::mutex> lk(impl_->mu);
+      if (impl_->tone_engine) {
+        [impl_->tone_engine stop];
+        impl_->tone_engine = nil;
+      }
+    }
+    AVAudioEngine* eng = [[AVAudioEngine alloc] init];
+    AVAudioFormat* out_fmt = [[eng mainMixerNode] outputFormatForBus:0];
+    const double sr = (out_fmt && out_fmt.sampleRate > 0) ? out_fmt.sampleRate : 48000.0;
+    __block double phase = 0.0;
+    const double phase_inc = 2.0 * M_PI * 440.0 / sr;
+    AVAudioSourceNode* src = [[AVAudioSourceNode alloc]
+        initWithRenderBlock:^OSStatus(BOOL*, const AudioTimeStamp*, AVAudioFrameCount frameCount,
+                                      AudioBufferList* outputData) {
+          for (AVAudioFrameCount f = 0; f < frameCount; ++f) {
+            const float val = static_cast<float>(0.16 * std::sin(phase));
+            phase += phase_inc;
+            if (phase >= 2.0 * M_PI) phase -= 2.0 * M_PI;
+            for (UInt32 b = 0; b < outputData->mNumberBuffers; ++b) {
+              auto* ptr = static_cast<float*>(outputData->mBuffers[b].mData);
+              if (ptr) ptr[f] = val;
+            }
+          }
+          return noErr;
+        }];
+    AVAudioFormat* mono = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:sr channels:1];
+    [eng attachNode:src];
+    [eng connect:src to:[eng mainMixerNode] format:mono];
+    NSError* err = nil;
+    if (![eng startAndReturnError:&err]) {
+      error_out = err ? std::string([[err localizedDescription] UTF8String])
+                      : "Failed to start local speaker tone.";
+      return false;
+    }
+    {
+      std::lock_guard<std::mutex> lk(impl_->mu);
+      impl_->tone_engine = eng;
+      impl_->tone_active.store(true);
+      impl_->status_note = "Playing 440 Hz local speaker verification tone (1.2 s).";
+    }
+    auto* impl = impl_;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(1.2 * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                     @autoreleasepool {
+                       std::lock_guard<std::mutex> lk(impl->mu);
+                       if (impl->tone_engine == eng) {
+                         [eng stop];
+                         impl->tone_engine = nil;
+                         impl->tone_active.store(false);
+                       }
+                     }
+                   });
+  }
+  return true;
+}
+
+bool NativeMediaStudio::start_camera(const std::string& device_id, std::string& error_out) {
+  if (check_media_permission(MediaKind::Camera) != MediaAuthState::Granted) {
+    error_out = "Camera permission is not granted in macOS System Settings.";
+    return false;
+  }
+  stop_camera();
+  @autoreleasepool {
+    AVCaptureDevice* dev = nil;
+    if (!device_id.empty()) {
+      dev = [AVCaptureDevice deviceWithUniqueID:[NSString stringWithUTF8String:device_id.c_str()]];
+    }
+    if (!dev) {
+      dev = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
+    }
+    if (!dev) {
+      error_out = "No camera hardware detected.";
+      return false;
+    }
+    NSError* err = nil;
+    AVCaptureDeviceInput* input = [AVCaptureDeviceInput deviceInputWithDevice:dev error:&err];
+    if (!input) {
+      error_out = err ? std::string([[err localizedDescription] UTF8String])
+                      : "Unable to open selected camera.";
+      return false;
+    }
+    AVCaptureSession* sess = [[AVCaptureSession alloc] init];
+    if ([sess canSetSessionPreset:AVCaptureSessionPreset640x480]) {
+      sess.sessionPreset = AVCaptureSessionPreset640x480;
+    }
+    if (![sess canAddInput:input]) {
+      error_out = "Camera input rejected by AVCaptureSession.";
+      return false;
+    }
+    [sess addInput:input];
+
+    AVCaptureVideoDataOutput* out = [[AVCaptureVideoDataOutput alloc] init];
+    out.alwaysDiscardsLateVideoFrames = YES;
+    out.videoSettings = @{
+      (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA)
+    };
+    SealedCameraDelegate* del = [[SealedCameraDelegate alloc] init];
+    del.mu = &impl_->mu;
+    del.frameB64 = &impl_->cam_frame_b64;
+    dispatch_queue_t q = dispatch_queue_create("dev.sealed.camera.studio", DISPATCH_QUEUE_SERIAL);
+    [out setSampleBufferDelegate:del queue:q];
+    if (![sess canAddOutput:out]) {
+      error_out = "Camera video output rejected by AVCaptureSession.";
+      return false;
+    }
+    [sess addOutput:out];
+    [sess startRunning];
+
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->cam_session = sess;
+    impl_->cam_delegate = del;
+    impl_->cam_queue = q;
+    impl_->cam_active.store(true);
+    impl_->status_note = "Local camera preview active (never transmitted).";
+  }
+  return true;
+}
+
+void NativeMediaStudio::stop_camera() {
+  @autoreleasepool {
+    AVCaptureSession* sess = nil;
+    {
+      std::lock_guard<std::mutex> lk(impl_->mu);
+      sess = impl_->cam_session;
+      impl_->cam_session = nil;
+      impl_->cam_delegate = nil;
+      impl_->cam_queue = nullptr;
+      impl_->cam_active.store(false);
+      impl_->cam_frame_b64.clear();
+    }
+    if (sess) {
+      [sess stopRunning];
+    }
+  }
+}
+
+void NativeMediaStudio::stop_all() {
+  stop_mic();
+  stop_camera();
+  @autoreleasepool {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    if (impl_->tone_engine) {
+      [impl_->tone_engine stop];
+      impl_->tone_engine = nil;
+    }
+    impl_->tone_active.store(false);
+    impl_->status_note.clear();
+  }
+}
+
+StudioSnapshot NativeMediaStudio::snapshot() const {
+  StudioSnapshot s;
+  s.mic_active = impl_->mic_active.load();
+  s.mic_rms = impl_->mic_rms.load();
+  s.tone_active = impl_->tone_active.load();
+  s.camera_active = impl_->cam_active.load();
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  s.camera_jpeg_b64 = impl_->cam_frame_b64;
+  s.status_note = impl_->status_note;
+  return s;
+}
+
+}  // namespace sealed::bridge_media
