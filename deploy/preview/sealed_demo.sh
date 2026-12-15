@@ -35,7 +35,7 @@ PREVIEW_HOME="${SEALED_PREVIEW_HOME:-$ROOT/build/preview-owner}"
 CLUSTER="${SEALED_PREVIEW_CLUSTER:-$PREVIEW_HOME/cluster}"
 BASE_PORT="${SEALED_PREVIEW_BASE_PORT:-19440}"
 MB_PORT=$((BASE_PORT + 20))
-AUTH_PORT=$((BASE_PORT + 1))
+AUTH_PORT="$BASE_PORT"
 export SEALED_PREVIEW_HOME="$PREVIEW_HOME"
 export SEALED_PREVIEW_CLUSTER="$CLUSTER"
 export SEALED_PREVIEW_BASE_PORT="$BASE_PORT"
@@ -166,20 +166,25 @@ run_interop() {
     exit 1
   fi
 
-  printf '%s\n' "$pass" | "$CLI" --passphrase-stdin "$work/cli-bob" d2b-bundle "$work/wires/bob.bundle" >/dev/null
-  printf '%s\n' "$pass" | "$CLI" --passphrase-stdin "$work/cli-alice" d2b-send "$bob_id" "Hello Bob over ML-KEM-768 D2b!" "$work/wires/m1.wire" "$work/wires/bob.bundle"
-  printf '%s\n' "$pass" | "$CLI" --passphrase-stdin "$work/cli-bob" d2b-recv "$work/wires/m1.wire" "$work/wires/m1.ack"
-  printf '%s\n' "$pass" | "$CLI" --passphrase-stdin "$work/cli-alice" d2b-recv "$work/wires/m1.ack"
-  printf '%s\n' "$pass" | "$CLI" --passphrase-stdin "$work/cli-bob" d2b-send "$alice_id" "Confirmed Alice — PQ ratchet & SLD2A ACK verified!" "$work/wires/m2.wire"
-  printf '%s\n' "$pass" | "$CLI" --passphrase-stdin "$work/cli-alice" d2b-recv "$work/wires/m2.wire" "$work/wires/m2.ack"
-  printf '%s\n' "$pass" | "$CLI" --passphrase-stdin "$work/cli-bob" d2b-recv "$work/wires/m2.ack"
+  printf '%s\n' "$pass" | "$CLI" --passphrase-stdin "$work/cli-bob" prekey-export "$work/wires/bob.slpk1" >/dev/null
+  printf '%s\n' "$pass" | "$CLI" --passphrase-stdin "$work/cli-alice" dm-send "$bob_id" "$work/wires/m1.wire" "Hello Bob over ML-KEM-768 D2b!" "$work/wires/bob.slpk1"
+  printf '%s\n' "$pass" | "$CLI" --passphrase-stdin "$work/cli-bob" dm-recv "$work/wires/m1.wire" "$work/wires/m1.ack"
+  printf '%s\n' "$pass" | "$CLI" --passphrase-stdin "$work/cli-alice" dm-recv "$work/wires/m1.ack"
+  printf '%s\n' "$pass" | "$CLI" --passphrase-stdin "$work/cli-bob" dm-send "$alice_id" "$work/wires/m2.wire" "Confirmed Alice — PQ ratchet & SLD2A ACK verified!"
+  printf '%s\n' "$pass" | "$CLI" --passphrase-stdin "$work/cli-alice" dm-recv "$work/wires/m2.wire" "$work/wires/m2.ack"
+  printf '%s\n' "$pass" | "$CLI" --passphrase-stdin "$work/cli-bob" dm-recv "$work/wires/m2.ack"
+  printf '%s\n' "$pass" | "$CLI" --passphrase-stdin "$work/cli-alice" dm-history "$bob_id"
+  local pair_uri
+  pair_uri="$(printf '%s\n' "$pass" | "$CLI" --passphrase-stdin "$work/cli-alice" pair-uri-export cli-alice)"
+  echo "  Alice QR pairing URI : $pair_uri"
+  printf '%s\n' "$pass" | "$CLI" --passphrase-stdin "$work/cli-bob" pair-uri-verify "$pair_uri"
 
   echo "[4/5] Verifying 3-of-5 Reed-Solomon encrypted attachment seal, 2-shard loss, repair, and open..."
   printf 'Sealed V3 cross-platform encrypted attachment payload\n' > "$work/file-test/plain.txt"
   printf '%s\n' "$pass" | "$CLI" --passphrase-stdin "$work/cli-alice" file-seal "$work/file-test/plain.txt" "$work/file-test/obj" "$work/file-test/obj.key"
   rm -f "$work/file-test/obj/shards/shard-0.bin" "$work/file-test/obj/shards/shard-3.bin"
-  printf '%s\n' "$pass" | "$CLI" --passphrase-stdin "$work/cli-bob" file-repair "$work/file-test/obj/shards" "$work/file-test/obj/manifest.bin" "$work/file-test/obj.key" 1 2 4
-  printf '%s\n' "$pass" | "$CLI" --passphrase-stdin "$work/cli-bob" file-open "$work/file-test/obj/shards" "$work/file-test/obj/manifest.bin" "$work/file-test/obj.key" "$work/file-test/recovered.txt" 0 3 4
+  printf '%s\n' "$pass" | "$CLI" --passphrase-stdin "$work/cli-bob" file-repair "$work/file-test/obj/shards" "$work/file-test/obj/manifest.bin" "$work/file-test/obj.key"
+  printf '%s\n' "$pass" | "$CLI" --passphrase-stdin "$work/cli-bob" file-open "$work/file-test/obj/shards" "$work/file-test/obj/manifest.bin" "$work/file-test/obj.key" "$work/file-test/recovered.txt"
   cmp -s "$work/file-test/plain.txt" "$work/file-test/recovered.txt"
   echo "  ok byte-exact attachment recovery after 2-shard loss"
 
@@ -187,6 +192,7 @@ run_interop() {
   local swift_smoke="$ROOT/native/mobile/ios/.build/debug/SealedMobileSmoke"
   if [[ -x "$swift_smoke" ]]; then
     rm -rf "$work/swift-smoke"
+    mkdir -p "$work/swift-smoke"
     "$swift_smoke" "$work/swift-smoke"
   else
     echo "  SKIP: $swift_smoke not built yet (build via swift build --package-path native/mobile/ios)"

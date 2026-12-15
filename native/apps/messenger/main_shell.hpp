@@ -574,7 +574,7 @@ class MainShell : public QWidget {
     auto* pr_btn_row = new QHBoxLayout();
     save_privacy_btn = new QPushButton(QStringLiteral("Save privacy settings"));
     save_privacy_btn->setObjectName(QStringLiteral("primaryBtn"));
-    emergency_terminate_btn = new QPushButton(QStringLiteral("Emergency terminate & lock"));
+    emergency_terminate_btn = new QPushButton(QStringLiteral("Emergency terminate && lock"));
     emergency_terminate_btn->setObjectName(QStringLiteral("dangerBtn"));
     pr_btn_row->addWidget(save_privacy_btn);
     pr_btn_row->addWidget(emergency_terminate_btn);
