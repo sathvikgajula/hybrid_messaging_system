@@ -6,6 +6,7 @@
 #include "oprf_relation_checker.hpp"
 #include "test_team.hpp"
 
+#include <functional>
 #include <iostream>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -686,6 +687,12 @@ void test_section4_paired_transcript_canonical_sovs2_and_atomic_ledger() {
     // Non-empty non-dev proof still FAILS CLOSED because no reviewed ZK backend is installed!
     EnrollmentProofEnvelope closed_env{image_id, e1.stmt.statement_digest(), Bytes(64, 0xAB), false};
     require(!op_ledger.submit_enrollment(e1.wire, e1.vss_commits, closed_env, &why));
+    for (const auto profile : {RelationProfile::classical_full, RelationProfile::threshold_lattice_full}) {
+      OperationalProofVerifier verifier(profile, image_id);
+      require(!verifier.verify(e1.stmt, closed_env, &why));
+      require(!verifier.verify(e1.stmt, dev_env, &why));
+      require(!verifier.verify(e1.stmt, empty_env, &why));
+    }
     require(op_ledger.accepted_count() == 0 && op_ledger.board_head_digest() == head0);
   }
 
@@ -695,6 +702,7 @@ void test_section4_paired_transcript_canonical_sovs2_and_atomic_ledger() {
     class TestOnlyReceiptVerifier final : public EnrollmentProofVerifier {
      public:
       std::set<Digest> valid_receipt_digests;
+      std::function<void()> on_verify;
       Digest expected_image{};
       bool verify(const CanonicalEnrollmentStatement& stmt, const EnrollmentProofEnvelope& env,
                   std::string* reason_out) const override {
@@ -703,10 +711,13 @@ void test_section4_paired_transcript_canonical_sovs2_and_atomic_ledger() {
           if (reason_out) *reason_out = "envelope rejected";
           return false;
         }
-        if (!valid_receipt_digests.contains(crypto::sha256(env.proof_bytes))) {
+        Bytes expected{'T','P','R','F'};
+        append(expected, stmt.statement_digest());
+        if (env.proof_bytes != expected || !valid_receipt_digests.contains(crypto::sha256(env.proof_bytes))) {
           if (reason_out) *reason_out = "invalid receipt proof";
           return false;
         }
+        if (on_verify) on_verify();
         return true;
       }
     } test_ver;
@@ -759,6 +770,25 @@ void test_section4_paired_transcript_canonical_sovs2_and_atomic_ledger() {
 
     // (5) Valid member 1 enrollment commits atomically!
     auto env1 = mint_test_env(e1, pc1);
+    auto moved = e1.stmt;
+    moved.verifier_image_id = bad_img;
+    moved.ceremony_nonce = nonce2;
+    require(enrollment_replay_key(moved) == enrollment_replay_key(e1.stmt));
+    ++moved.epoch;
+    require(enrollment_replay_key(moved) != enrollment_replay_key(e1.stmt));
+    require(!ledger.submit_enrollment(e1.wire, {e1.vss_commits.front()}, env1, &why));
+    require(why == "invalid VSS commitment vector");
+    test_ver.on_verify = [&] {
+      ledger.update_policy(bad_img);
+      ledger.update_policy(pol_d);
+    };
+    require(!ledger.submit_enrollment(e1.wire, e1.vss_commits, env1, &why));
+    require(why == "ledger changed during proof verification");
+    require(ledger.board_head_digest() == head0 && ledger.accepted_count() == 0);
+    test_ver.on_verify = [] { throw std::runtime_error("provider failed"); };
+    require(!ledger.submit_enrollment(e1.wire, e1.vss_commits, env1, &why));
+    require(ledger.board_head_digest() == head0 && ledger.accepted_count() == 0);
+    test_ver.on_verify = {};
     require(ledger.submit_enrollment(e1.wire, e1.vss_commits, env1, &why));
     const Digest head1 = ledger.board_head_digest();
     require(head1 != head0 && ledger.accepted_count() == 1 &&
@@ -780,9 +810,18 @@ void test_section4_paired_transcript_canonical_sovs2_and_atomic_ledger() {
     // (8) Member 2 revoked WHILE proving -> proof created before revocation MUST be rejected!
     auto e2 = build_sovs2(2, pc2, sec2, salt2, roster, 1, nonce2, pol_d, image_id);
     auto env2 = mint_test_env(e2, pc2);
-    ledger.revoke_member(2);
+    auto swapped = env2;
+    swapped.proof_bytes = env1.proof_bytes;
+    require(!ledger.submit_enrollment(e2.wire, e2.vss_commits, swapped, &why));
+    require(why == "invalid receipt proof");
+    test_ver.on_verify = [&] { ledger.revoke_member(2); };
     require(!ledger.submit_enrollment(e2.wire, e2.vss_commits, env2, &why));
-    require(ledger.board_head_digest() == head1 && ledger.accepted_count() == 1);
+    require(why == "ledger changed during proof verification");
+    test_ver.on_verify = {};
+    const auto revoked_head = ledger.board_head_digest();
+    require(revoked_head != head1 && ledger.accepted_count() == 1);
+    require(!ledger.submit_enrollment(e2.wire, e2.vss_commits, env2, &why));
+    require(ledger.board_head_digest() == revoked_head && ledger.accepted_count() == 1);
 
     // (9) Epoch transition OR policy change DURING proof verification -> stale proof rejected!
     auto e3 = build_sovs2(3, pc3, sec3, salt3, roster, 1, nonce3, pol_d, image_id);

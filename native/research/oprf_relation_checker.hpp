@@ -18,6 +18,7 @@
 #include <openssl/sha.h>
 #include <array>
 #include <cstring>
+#include <mutex>
 #include <set>
 #include <string>
 #include <vector>
@@ -635,6 +636,45 @@ class EnrollmentProofVerifier {
                       const EnrollmentProofEnvelope& env, std::string* reason_out) const = 0;
 };
 
+// Pin one locally selected, measured image for the *whole* SOVS2 relation.
+// Neither a stand-alone DLEQ nor an opening proof can implement this contract.
+// There is deliberately no in-tree provider and no runtime fallback.
+enum class RelationProfile : Byte { classical_full = 1, threshold_lattice_full = 2 };
+class FullRelationProvider {
+ public:
+  virtual ~FullRelationProvider() = default;
+  virtual RelationProfile profile() const noexcept = 0;
+  virtual Digest image() const noexcept = 0;
+  virtual bool verify_sovs2(View canonical_public_statement, View proof) const = 0;
+};
+
+class OperationalProofVerifier final : public EnrollmentProofVerifier {
+  const RelationProfile profile_;
+  const Digest image_;
+  const FullRelationProvider* const provider_;
+ public:
+  OperationalProofVerifier(RelationProfile profile, Digest image,
+                           const FullRelationProvider* provider = nullptr)
+      : profile_(profile), image_(image), provider_(provider) {}
+  bool verify(const CanonicalEnrollmentStatement& stmt, const EnrollmentProofEnvelope& env,
+              std::string* reason) const override {
+    try {
+      if ((profile_ == RelationProfile::classical_full ||
+           profile_ == RelationProfile::threshold_lattice_full) &&
+          image_ != Digest{} && env.image_id == image_ && stmt.verifier_image_id == image_ &&
+          !env.is_dev_or_mock_mode && !env.proof_bytes.empty() &&
+          env.proof_bytes.size() <= 4*1024*1024 && env.statement_digest == stmt.statement_digest() &&
+          provider_ && provider_->profile() == profile_ && provider_->image() == image_) {
+        auto canonical = stmt.encode();
+        (void)CanonicalEnrollmentStatement::decode(canonical);
+        if (provider_->verify_sovs2(canonical, env.proof_bytes)) return true;
+      }
+    } catch (...) { /* An unavailable provider cannot authorize enrollment. */ }
+    if (reason) *reason = "full SOVS2 relation unavailable or unverified";
+    return false;
+  }
+};
+
 // Default operational verifier: FAILS CLOSED unconditionally until a reviewed
 // real ZK backend is audited and integrated! Rejects missing proofs, dev/mock
 // flags, unknown image IDs, and all operational proofs.
@@ -668,7 +708,21 @@ class ClosedOperationalProofVerifier final : public EnrollmentProofVerifier {
 // runs cheap canonical/signature/DLEQ checks first, invokes the proof verifier
 // (with ZERO plaintext witness passed to the ledger!), and atomically consumes
 // ceremony_nonce + member_id + commitment uniqueness ONLY on full acceptance!
+// Linkable public replay key for one registered member, independent of the
+// verifier image and ceremony nonce. This is not an anonymous credential proof.
+inline Digest enrollment_replay_key(const CanonicalEnrollmentStatement& stmt) {
+  Bytes b{'S','E','R','K','1'};
+  append(b, stmt.account_id);
+  append(b, stmt.committee_id);
+  append(b, stmt.ordered_roster_digest);
+  codec::append_u64(b, stmt.epoch);
+  codec::append_u32(b, static_cast<std::uint32_t>(stmt.member_id));
+  append(b, stmt.device_enrollment_digest);
+  return crypto::sha256(b);
+}
+
 class AtomicEnrollmentLedger {
+  mutable std::mutex lock_;
   Digest account_id_{};
   Roster roster_;
   Digest ordered_roster_digest_{};
@@ -682,25 +736,41 @@ class AtomicEnrollmentLedger {
 
   std::map<Index, PreEnrolledCredential> pre_enrolled_;
   std::set<Index> revoked_members_;
-  std::set<Index> accepted_members_;
+  std::set<Digest> replay_keys_;
   std::set<Digest> consumed_nonces_;
   std::set<Element> accepted_commitments_;  // prevents duplicate commitment in sibling packages!
   std::map<Index, Digest> accepted_statement_digests_;
   Digest board_head_digest_{};
 
-  void recompute_head() {
-    Bytes b{'S', 'E', 'B', 'H', '2'};
+  std::uint64_t revision_ = 0;
+  Digest compute_head(const std::map<Index, Digest>& accepted) const {
+    Bytes b{'S', 'E', 'B', 'H', '3'};
     append(b, account_id_);
     append(b, ordered_roster_digest_);
     append(b, committee_id_);
     codec::append_u64(b, active_epoch_);
     append(b, policy_digest_);
-    codec::append_u32(b, static_cast<std::uint32_t>(accepted_statement_digests_.size()));
-    for (const auto& [mid, sdig] : accepted_statement_digests_) {
+    codec::append_u32(b, threshold_);
+    append(b, server_pin_.bytes);
+    append(b, pinned_image_id_);
+    codec::append_u32(b, static_cast<std::uint32_t>(pre_enrolled_.size()));
+    for (const auto& [mid, cred] : pre_enrolled_) {
+      codec::append_u32(b, static_cast<std::uint32_t>(mid));
+      append(b, cred.enrollment_record_digest());
+    }
+    codec::append_u32(b, static_cast<std::uint32_t>(revoked_members_.size()));
+    for (const auto mid : revoked_members_) codec::append_u32(b, static_cast<std::uint32_t>(mid));
+    codec::append_u32(b, static_cast<std::uint32_t>(accepted.size()));
+    for (const auto& [mid, sdig] : accepted) {
       codec::append_u32(b, static_cast<std::uint32_t>(mid));
       append(b, sdig);
     }
-    board_head_digest_ = crypto::sha256(b);
+    return crypto::sha256(b);
+  }
+
+  void recompute_head() {
+    ++revision_;  // Also detects a transient policy change followed by restoration.
+    board_head_digest_ = compute_head(accepted_statement_digests_);
   }
 
  public:
@@ -719,32 +789,41 @@ class AtomicEnrollmentLedger {
         pinned_image_id_(pinned_image_id),
         proof_verifier_(verifier) {
     require(account_id_ != Digest{} && committee_id_ != Digest{} && policy_digest_ != Digest{} &&
-            threshold_ >= 2 && !server_pin_.is_identity() && pinned_image_id_ != Digest{});
+            threshold_ >= 2 && threshold_ <= roster_.size() && !server_pin_.is_identity() && pinned_image_id_ != Digest{});
     recompute_head();
   }
 
   void register_pre_enrolled(const PreEnrolledCredential& cred) {
+    std::lock_guard guard(lock_);
     require(cred.member_id >= 1 && cred.member_id <= roster_.size() &&
             cred.device_vk == roster_.key(cred.member_id) &&
             cred.credential_commit != Digest{});
     require(pre_enrolled_.emplace(cred.member_id, cred).second);
+    recompute_head();
   }
 
-  void revoke_member(Index member_id) { revoked_members_.insert(member_id); }
+  void revoke_member(Index member_id) {
+    std::lock_guard guard(lock_);
+    require(member_id >= 1 && member_id <= roster_.size());
+    if (revoked_members_.insert(member_id).second) recompute_head();
+  }
   void advance_epoch(std::uint64_t next_epoch) {
+    std::lock_guard guard(lock_);
     require(next_epoch > active_epoch_);
     active_epoch_ = next_epoch;
     recompute_head();
   }
   void update_policy(Digest new_policy) {
+    std::lock_guard guard(lock_);
     require(new_policy != Digest{} && new_policy != policy_digest_);
     policy_digest_ = new_policy;
     recompute_head();
   }
 
-  const Digest& board_head_digest() const noexcept { return board_head_digest_; }
-  std::size_t accepted_count() const noexcept { return accepted_members_.size(); }
+  Digest board_head_digest() const { std::lock_guard guard(lock_); return board_head_digest_; }
+  std::size_t accepted_count() const { std::lock_guard guard(lock_); return accepted_statement_digests_.size(); }
   std::optional<Digest> committed_statement_for(Index member_id) const {
+    std::lock_guard guard(lock_);
     auto it = accepted_statement_digests_.find(member_id);
     if (it == accepted_statement_digests_.end()) return std::nullopt;
     return it->second;
@@ -767,6 +846,9 @@ class AtomicEnrollmentLedger {
       return false;
     }
 
+    std::unique_lock guard(lock_);
+    const auto revision = revision_;
+    const auto replay = enrollment_replay_key(stmt);
     // 1. Cheap authenticated ledger checks BEFORE expensive crypto / proof verification!
     if (stmt.account_id != account_id_ || stmt.ordered_roster_digest != ordered_roster_digest_ ||
         stmt.committee_id != committee_id_ || stmt.epoch != active_epoch_ ||
@@ -775,7 +857,7 @@ class AtomicEnrollmentLedger {
       return fail("statement bindings do not match authenticated ledger state");
     }
     if (revoked_members_.contains(stmt.member_id)) return fail("revoked member rejected");
-    if (accepted_members_.contains(stmt.member_id)) return fail("duplicate member enrollment rejected");
+    if (accepted_statement_digests_.contains(stmt.member_id) || replay_keys_.contains(replay)) return fail("duplicate member enrollment rejected");
     if (consumed_nonces_.contains(stmt.ceremony_nonce)) return fail("replayed ceremony_nonce rejected");
     if (accepted_commitments_.contains(stmt.pedersen_commitment.bytes)) {
       return fail("duplicate commitment in sibling package rejected");
@@ -785,12 +867,14 @@ class AtomicEnrollmentLedger {
         pit->second.enrollment_record_digest() != stmt.device_enrollment_digest) {
       return fail("member not pre-enrolled or device_enrollment_digest mismatch");
     }
-    if (vss_commits.empty() || vss_commits.size() > 64) return fail("invalid VSS commitment vector");
+    if (vss_commits.size() != threshold_ || vss_commits.size() > 64) return fail("invalid VSS commitment vector");
     if (!(vss_commits[0] == stmt.vss_constant_commit) ||
         !(stmt.vss_constant_commit == stmt.pedersen_commitment)) {
       return fail("VSS V_0 != C or V_0 != vss_commits[0]");
     }
     try {
+      for (const auto& point : vss_commits)
+        if (RPoint::from_bytes(point.bytes).is_identity()) return fail("identity VSS point");
       if (compute_vss_commit_list_digest(vss_commits) != stmt.vss_commit_list_digest) {
         return fail("VSS commitment list digest mismatch");
       }
@@ -816,14 +900,33 @@ class AtomicEnrollmentLedger {
     if (proof_env.statement_digest != stmt.statement_digest()) {
       return fail("proof envelope statement_digest mismatch");
     }
-    if (!proof_verifier_.verify(stmt, proof_env, reason_out)) return false;
+    if (proof_env.proof_bytes.size() > 4 * 1024 * 1024) return fail("oversized proof");
+    const auto statement_id = stmt.statement_digest();
+    // Reentrant verifiers cannot hold up revocations. Fail on any interleaving,
+    // including an intervening commit to a different slot or a policy ABA.
+    guard.unlock();
+    try {
+      if (!proof_verifier_.verify(stmt, proof_env, reason_out)) return false;
+    } catch (...) { return fail("proof verification unavailable"); }
+    guard.lock();
+    if (revision_ != revision) return fail("ledger changed during proof verification");
 
-    // 4. Atomic commit to board head ONLY after every check succeeded!
-    consumed_nonces_.insert(stmt.ceremony_nonce);
-    accepted_members_.insert(stmt.member_id);
-    accepted_commitments_.insert(stmt.pedersen_commitment.bytes);
-    accepted_statement_digests_.emplace(stmt.member_id, stmt.statement_digest());
-    recompute_head();
+    // Finish all allocating operations before publishing any of the four changes.
+    auto nonces = consumed_nonces_;
+    auto keys = replay_keys_;
+    auto commitments = accepted_commitments_;
+    auto accepted = accepted_statement_digests_;
+    nonces.insert(stmt.ceremony_nonce);
+    keys.insert(replay);
+    commitments.insert(stmt.pedersen_commitment.bytes);
+    accepted.emplace(stmt.member_id, statement_id);
+    const auto head = compute_head(accepted);
+    consumed_nonces_.swap(nonces);
+    replay_keys_.swap(keys);
+    accepted_commitments_.swap(commitments);
+    accepted_statement_digests_.swap(accepted);
+    board_head_digest_ = head;
+    ++revision_;
     return true;
   }
 };

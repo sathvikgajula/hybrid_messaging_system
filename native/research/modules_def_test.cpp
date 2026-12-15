@@ -11,6 +11,8 @@
 #include "blind_delegation.hpp"
 #include "endpoint_hal.hpp"
 #include "mesh_reliable.hpp"
+#include "boot_freshness.hpp"
+#include "recovery_constraints.hpp"
 #include "test_team.hpp"
 
 #include <deque>
@@ -119,6 +121,22 @@ void test_module_d_endpoint_hal() {
 }
 
 void test_module_e_reliable_offgrid() {
+  using namespace sealed::research::constraints;
+  static_assert(apss_range(4,2,1,Budget::both,Faults::read_and_omit));
+  static_assert(!apss_range(4,1,1,Budget::both,Faults::read_and_omit));
+  static_assert(apss_range(5,3,1,Budget::single,Faults::read_and_omit));
+  static_assert(apss_range(6,3,1,Budget::both,Faults::byzantine));
+  static_assert(!apss_range(6,4,1,Budget::both,Faults::byzantine));
+  static_assert(apss_range(7,4,1,Budget::single,Faults::byzantine));
+  static_assert(!apss_range(7,2,2,Budget::single,Faults::byzantine));
+  static_assert(!apss_range(7,4,0xffffffffu,Budget::single,Faults::byzantine));
+  // Decimal sizes from the papers are estimates, before encrypted framing.
+  for (const auto bytes : {26900u,17700u,11000u}) {
+    const auto budget = estimate_lora_budget(bytes, kPresetShortFast);
+    require(budget.fragment_count == (bytes+154)/155);
+    std::cout << "Estimated bare " << bytes << " B -> " << budget.fragment_count
+              << " fragments at 155 B, excludes D2b envelope, retries and receipts\n";
+  }
   // 1. Exact framing math & PQ LoRa practicality calculation across Meshtastic presets!
   //    At app_mtu = 192: 1 frame-type byte + 36 B grid::header = 37 B overhead -> 155 B payload/frag.
   //    3,584 B MUST require 24 fragments (ceil(3584 / 155) = 24, NOT 23 at 156 B!).
@@ -197,6 +215,128 @@ void test_module_e_reliable_offgrid() {
   } port_a, port_b;
   port_a.peer = &port_b;
   port_b.peer = &port_a;
+
+  // Freshness quorum over real confirmed D2b sessions and simulated serial
+  // fragments. One relay carries two signatures, not two independent hosts.
+  {
+    auto op = Key::generate();
+    auto emergency = crypto::RecoverySigningKey::generate();
+    auto id = direct::derive_device_id(op.export_public());
+    const auto dir = std::filesystem::temp_directory_path() /
+        ("sealed-boot-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    require(std::filesystem::create_directory(dir));
+    const auto file = dir / "head";
+    const auto kat = crypto::sha256(label("synthetic boot KAT"));
+    const auto image = crypto::sha256(label("synthetic boot image"));
+    const auto deployment = crypto::sha256(label("synthetic deployment"));
+    struct TestPlatform {
+      Digest binding{9};
+      Digest checked_boot_binding() const { return binding; }
+    } platform;
+    Team members(op, 2, 5);
+    const auto roster = members.roster(op);
+    boot::Checkpoint pinned{};
+    {
+      agility::AgilityMigrationEngine engine(file, op.export_public(), emergency.export_public(), 1,
+                                             {kat}, {image});
+      agility::AgilityManifest m{};
+      m.manifest_generation = 1;
+      m.suite_id = 0x1001;
+      m.activation_epoch = 1;
+      m.sunset_epoch = 100;
+      m.min_client_version = 1;
+      m.permitted_combinations = {5};
+      m.kat_vector_digest = kat;
+      m.parameter_id = "boot-test";
+      m.approved_code_hash = image;
+      agility::sign_manifest_operational(m, op);
+      engine.stage_manifest(m.encode());
+      engine.activate_staged(1, 0);
+      pinned = {deployment, id, platform.binding, 1, m.digest(), engine.persisted_record_digest()};
+      // The jump is signed and the predecessor really IS generation 1.
+      m.predecessor_manifest_digest = m.digest();
+      m.manifest_generation = 3;
+      m.suite_id = 0x1002;
+      agility::sign_manifest_operational(m, op);
+      rejects([&] { engine.stage_manifest(m.encode()); });
+      m.manifest_generation = 2;
+      for (auto suite : {agility::ResearchThresholdSuite::talong_2026_303,
+                         agility::ResearchThresholdSuite::hermine_2026_419}) {
+        m.suite_id = static_cast<std::uint32_t>(suite);
+        agility::sign_manifest_operational(m, op);
+        rejects([&] { engine.stage_manifest(m.encode()); });
+      }
+      m.suite_id = 0x1002;
+      agility::sign_manifest_operational(m, op);
+      engine.stage_manifest(m.encode());
+
+      auto [a, b] = make_confirmed_d2b_pair();
+      ReliableControlLink tx(port_a, a, RegionProfile::us915, kPresetShortFast);
+      ReliableControlLink rx(port_b, b, RegionProfile::us915, kPresetShortFast);
+      boot::BootCheck check(deployment, id, roster, engine, platform, 100);
+      boot::BootCheck another(deployment, id, roster, engine, platform, 100);
+      require(check.request() != another.request());
+      (void)boot::send_heartbeat(tx, check.request(), 100, 600);
+      std::optional<DeliveredControl> msg;
+      bool replied = false;
+      for (std::uint64_t now=101; now<650 && !check.quorum(); now+=6) {
+        (void)tx.pump_tx(now, 64);
+        while (rx.poll_rx(msg, now)) if (msg && !replied) {
+          require(msg->payload == check.request());
+          auto other = pinned;
+          other.record.front() ^= 1;
+          rejects([&]{ (void)boot::answer(other, id, roster, 1, members.key(1), *msg); });
+          for (Index i=1; i<=2; ++i)
+            (void)boot::send_heartbeat(rx, boot::answer(pinned,id,roster,i,members.key(i),*msg),now,300);
+          replied = true;
+        }
+        (void)rx.pump_tx(now, 64);
+        while (tx.poll_rx(msg, now)) if (msg) {
+          auto altered = *msg;
+          altered.payload.back() ^= 1;
+          rejects([&] { check.observe(altered, now); });
+          rejects([&] { another.observe(*msg, now); });
+          check.observe(*msg, now);
+          rejects([&] { check.observe(*msg, now); });
+        }
+      }
+      require(replied && check.quorum());
+      check.finish(engine, platform, 650);
+      rejects([&] { check.finish(engine, platform, 651); });
+      rejects([&] { another.finish(engine, platform, 650); });
+      for (int failure=0; failure<3; ++failure) {
+        boot::BootCheck trial(deployment, id, roster, engine, platform, 100);
+        DeliveredControl query{};
+        query.payload = trial.request();
+        for (Index i=1; i<=2; ++i) {
+          DeliveredControl answer{};
+          answer.payload = boot::answer(pinned,id,roster,i,members.key(i),query);
+          trial.observe(answer, 101);
+        }
+        if (failure == 0) platform.binding.front() ^= 1;
+        rejects([&] { trial.finish(engine, platform, failure == 1 ? 700 : (failure == 0 ? 102 : 100)); });
+        platform.binding = pinned.platform;
+      }
+    }
+    // Replace just the operational key with a different well-formed one.
+    // Generation and manifest digest still match. Full checkpoint must fail.
+    {
+      std::fstream disk(file, std::ios::in | std::ios::out | std::ios::binary);
+      const auto key = members.key(1).export_public();
+      disk.seekp(5+8+32+4);
+      disk.write(reinterpret_cast<const char*>(key.data()), static_cast<std::streamsize>(key.size()));
+      require(disk.good());
+    }
+    {
+      agility::AgilityMigrationEngine restored(file,op.export_public(),emergency.export_public(),1,
+                                               {kat},{image});
+      restored.verify_external_freshness_floor(pinned.generation,pinned.manifest);
+      rejects([&] { restored.verify_external_checkpoint(pinned.generation,pinned.manifest,pinned.record); });
+    }
+    std::filesystem::remove_all(dir);
+    port_a.rx_q.clear();
+    port_b.rx_q.clear();
+  }
 
   // 2a. Priority scheduling, loss, duplicate, forged SACK (does NOT retire outbox!),
   //     and bounded hint re-probe until authenticated D2b return receipt arrives!
@@ -494,6 +634,30 @@ void test_module_e_reliable_offgrid() {
     gate.submit(Decision::approve, 1, g2.sign(gate.challenge(), decision_context(Decision::approve)), 2010);
     gate.submit(Decision::anchor, 0, anc.sign(gate.challenge(), decision_context(Decision::anchor)), 2010);
     require(gate.state() == GuardedRecovery<>::State::pending);
+
+    // Exercise the authority boundary with synthetic checker output. No hidden channel.
+    struct FixtureChecker final : DesignatedChecker {
+      std::optional<CheckedVeto> result;
+      std::optional<CheckedVeto> extract(const Digest&,View,View) const override {
+        return result;
+      }
+    } checker;
+    auto fixture = label("fixture only");
+    require(review_approval(gate, nullptr, fixture, 2011) == Review::hold);
+    require(review_approval(gate, &checker, fixture, 2011) == Review::no_signal);
+    checker.result = CheckedVeto{gate.attempt_id(),Decision::approve,0,
+                                 g1.sign(gate.challenge(),decision_context(Decision::approve))};
+    require(review_approval(gate, &checker, fixture, 2011) == Review::hold);
+    checker.result->role = Decision::veto;
+    require(review_approval(gate, &checker, fixture, 2011) == Review::hold);
+    checker.result->signature = root1.sign(gate.challenge(),decision_context(Decision::veto));
+    checker.result->attempt.front() ^= 1;
+    require(review_approval(gate, &checker, fixture, 2011) == Review::hold);
+    require(gate.state() == GuardedRecovery<>::State::pending);
+    checker.result->attempt = gate.attempt_id();
+    require(review_approval(gate, &checker, fixture, 2011) == Review::vetoed);
+    require(gate.state() == GuardedRecovery<>::State::vetoed);
+    require(review_approval(gate, &checker, fixture, 2012) == Review::hold);
 
     // P0.2: Exact SGR2 expiry boundary (`now_s == expires_at` -> `rejected_expired`,
     // `now_s == expires_at - 1` -> `accepted`) + late receipt rejected after sender TTL!

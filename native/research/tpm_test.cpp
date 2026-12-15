@@ -1,4 +1,5 @@
 #include "tpm_drill.hpp"
+#include "boot_freshness.hpp"
 #include <iostream>
 #include <filesystem>
 #include <linux/magic.h>
@@ -133,7 +134,51 @@ struct Simulator:Rig {
     }
   }
   void after_tests(Backend& hw,const Blob& blob) {
+    // Same ESAPI backend as the lab drill. Use two synthetic witness keys.
+    // This fixture's SCAH1 is generation 1 while the TPM has advanced twice.
+    auto op=Key::generate();
+    auto emergency=sealed::crypto::RecoverySigningKey::generate();
+    Team witnesses(op,2,4);
+    auto roster=witnesses.roster(op);
+    const auto requester=sealed::direct::derive_device_id(op.export_public());
+    const auto deployment=sealed::crypto::sha256(label("sim deployment"));
+    const auto kat=sealed::crypto::sha256(label("sim KAT"));
+    const auto code=sealed::crypto::sha256(label("sim code"));
+    sealed::agility::AgilityMigrationEngine engine("sim-head",op.export_public(),
+        emergency.export_public(),1,{kat},{code});
+    sealed::agility::AgilityManifest m{};
+    m.manifest_generation=1;
+    m.suite_id=0x1001;
+    m.activation_epoch=1;
+    m.sunset_epoch=100;
+    m.min_client_version=1;
+    m.permitted_combinations={5};
+    m.kat_vector_digest=kat;
+    m.parameter_id="sim";
+    m.approved_code_hash=code;
+    sealed::agility::sign_manifest_operational(m,op);
+    engine.stage_manifest(m.encode());
+    engine.activate_staged(1,0);
+    const boot::Checkpoint pin{deployment,requester,hw.checked_boot_binding(),1,
+                               m.digest(),engine.persisted_record_digest()};
+    auto collect=[&](boot::BootCheck& check) {
+      mesh_reliable::DeliveredControl query{};
+      query.payload=check.request();
+      for (Index i=1;i<=2;++i) {
+        mesh_reliable::DeliveredControl reply{};
+        reply.payload=boot::answer(pin,requester,roster,i,witnesses.key(i),query);
+        check.observe(reply,2);
+      }
+      require(check.quorum());
+    };
+    boot::BootCheck ok_boot(deployment,requester,roster,engine,hw,1);
+    collect(ok_boot);
+    ok_boot.finish(engine,hw,3);
+    boot::BootCheck stale(deployment,requester,roster,engine,hw,1);
+    collect(stale);
     extend(ctx,ESYS_TR_PCR7,challenge());
+    rejects([&]{stale.finish(engine,hw,3);});
+    rejects([&]{hw.checked_boot_binding();});
     rejects([&]{hw.authorize(blob);});
   }
 };

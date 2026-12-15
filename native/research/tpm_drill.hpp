@@ -52,6 +52,8 @@ template<class Lab> void exercise_epochs(Lab& sim,std::uint64_t start_count) {
   auto wrong=pin; wrong.nv_name[0]^=1;
   rejects([&]{Backend bad(sim.ctx,sim.parent,sim.nv,wrong,sim.credential,verify,store);});
   Backend hw(sim.ctx,sim.parent,sim.nv,pin,sim.credential,verify,store);
+  const auto initial_binding=hw.checked_boot_binding();
+  require(initial_binding!=Digest{} && initial_binding==hw.checked_boot_binding());
   HardwareRatchet stale(first,Bytes{1});
   rejects([&]{stale.advance(hw,Bytes{2},Bytes{3});});
   auto advance=[&](const Plan& p,bool good) {
@@ -72,6 +74,8 @@ template<class Lab> void exercise_epochs(Lab& sim,std::uint64_t start_count) {
   require(staged.empty());
   persist=true;
   auto h1=advance(first,true);
+  const auto binding1=hw.checked_boot_binding();
+  require(binding1!=initial_binding);
   require(staged.size()==1 && staged[0].handle==h1 && staged[0].counter==start_count+1);
   rejects([&]{(void)advance(first,true);});
   Bytes data(16,0x47);
@@ -82,6 +86,7 @@ template<class Lab> void exercise_epochs(Lab& sim,std::uint64_t start_count) {
   auto cached=hw.authorize(staged[0]);
   ok(Esys_FlushContext(sim.ctx,old.id)); old.id=none;
   auto h2=advance(second,true);
+  require(hw.checked_boot_binding()!=binding1);
   require(staged.size()==2 && h2!=h1 && h2==staged[1].handle && staged[1].counter==start_count+2);
   auto reloaded=sim.load(staged[0]);
   bool invalidated=false;

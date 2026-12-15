@@ -196,6 +196,22 @@ class Backend final:public RatchetHardware {
     ok(rc);
     check_tip();
   }
+  // Local check only. The independently enrolled witness pins this binding.
+  // The NV epoch and the software manifest generation advance independently.
+  Digest checked_boot_binding() {
+    std::lock_guard guard(mutex);
+    check_tip();
+    Bytes b{'S','N','V','B','1'};
+    append(b,pin.parent_name);
+    append(b,pin.nv_name);
+    append(b,pin.pcr7);
+    append(b,pin.tip);
+    append(b,crypto::sha256(pin.release_key));
+    codec::append_u64(b,pin.nv_base);
+    codec::append_u64(b,pin.epoch);
+    codec::append_u64(b,count(pin.epoch));
+    return crypto::sha256(b);
+  }
   bool attest_tip(const Transition& t,std::uint64_t counter,View quote) override {
     std::lock_guard guard(mutex);
     admitted.reset();

@@ -1,0 +1,52 @@
+theory CheckerVeto
+begin
+// Scope is one live recovery attempt, an uncompromised owner, and a linear
+// account head. The network can present, delay, withhold and replay checker
+// output. This model assumes a pending attempt after the required approvals.
+// It has no assumption of a covert channel, fair delivery or a real clock.
+builtins: signing
+
+rule Begin:
+  [ Fr(~a), Fr(~sk) ]
+  --[ PendingAttempt(~a) ]->
+  [ Pending(~a,pk(~sk)), !Owner(~a,~sk), Out(<~a,pk(~sk)>) ]
+
+rule AuthorizeVeto:
+  [ !Owner(a,sk) ]
+  --[ Authorized(a) ]->
+  [ Out(sign(<'veto',a>,sk)) ]
+
+rule CheckExtractedVeto:
+  [ Pending(a,vk), In(sig) ]
+  --[ Eq(verify(sig,<'veto',a>,vk),true), Veto(a) ]->
+  [ Blocked(a) ]
+
+rule ApplyAfterWindow:
+  [ Pending(a,vk) ]
+  --[ WindowAccepted(a), Apply(a) ]->
+  [ Applied(a) ]
+
+restriction Equality:
+  "All x y #i. Eq(x,y)@i ==> x = y"
+
+lemma veto_reachable:
+  exists-trace
+  "Ex a #i. Veto(a)@i"
+
+lemma apply_reachable:
+  exists-trace
+  "Ex a #i. Apply(a)@i"
+
+lemma only_authorized_veto:
+  "All a #i. Veto(a)@i ==> (Ex #j. Authorized(a)@j & j < i)"
+
+lemma veto_excludes_apply:
+  "All a #i. Veto(a)@i ==> not (Ex #j. Apply(a)@j)"
+
+lemma one_veto:
+  "All a #i #j. Veto(a)@i & Veto(a)@j ==> #i = #j"
+
+lemma withheld_veto_does_not_prevent_apply:
+  exists-trace
+  "Ex a #i #j. Authorized(a)@i & Apply(a)@j & i < j"
+end
