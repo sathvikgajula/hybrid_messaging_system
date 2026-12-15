@@ -1,5 +1,13 @@
 # Requirements traceability (corrective)
 
+## Post-PR #151 blackout & fuzzing hardening, 2026-12-15
+
+| Objective | CTest | Evidence boundary |
+|---|---|---|
+| Zero-public-internet blackout messaging, crash-safe outbox & SFrame A/V | `blackout-independence-acceptance` | 45/45 checks on real loopback `sealed-mailbox-node` with pinned ML-DSA-65 SPKI, 2× `SIGKILL` WAL recovery, `PendingWireOutbox` (`SPWO1`), 3-of-5 RS attachments, raw relay plaintext scan, rollback rejection, and SFrame rekey. Single-host loopback; physical two-host & mobile background limits remain open. |
+| Multi-codec boundary & mutation fuzzing | `codec-fuzz-regression` | 10 codecs (`SCAM1`, `PairingUri`, `RREC1`, `SGN2+SGR2`, `SWK1`, `CPCH1`, `CPKE1`, `RAK1`, `SOVS2`, `SPWO1`), 15,000+ deterministic mutations under Release & Clang ASan/UBSan (0 findings). |
+| Formal verification & offline STARK baseline | `verify_proverif.sh`, `verify_tamarin.sh`, `CheckerVeto.spthy`, `pq_zk_admission` | ProVerif 2.05 (27/27), Tamarin 1.12.0 + Maude 3.5.1 (7 models, 39 lemmas + `bounds.cpp`), Winterfell 0.13.1 offline (`12,582 B`, `5.65 ms` prove / `0.16 ms` verify; computational integrity only, NOT blinded ZK for `SOVS2`). |
+
 ## PR #151 follow-up, 2026-12-15
 
 | Objective | CTest | Evidence boundary |
