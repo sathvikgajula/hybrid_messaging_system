@@ -30,6 +30,17 @@ class Group {
   Group() { data.back()=1; }
   bool operator==(const Group&) const=default;
   View bytes() const { return data; }
+  static Group decode(View raw) {
+    require(raw.size()==67);
+    auto v=number();
+    require(BN_bin2bn(raw.data(),67,v.get()) && !BN_is_zero(v.get()) &&
+            BN_cmp(v.get(),modulus())<0);
+    // Verify membership in the prime-order p = 2^521 - 1 subgroup: v^p == 1 mod q.
+    auto p=number(), check=number();
+    require(BN_set_bit(p.get(),521) && BN_sub_word(p.get(),1) &&
+            BN_mod_exp(check.get(),v.get(),p.get(),modulus(),ctx()) && BN_is_one(check.get()));
+    return Group(v.get());
+  }
   Group times(const Group& other) const {
     auto v=number();
     require(BN_mod_mul(v.get(),integer().get(),other.integer().get(),modulus(),ctx()));

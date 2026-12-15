@@ -4,12 +4,13 @@
 
 | Module | Source under native/research | CTest | Unmet acceptance requirement |
 |---|---|---|---|
-| A | committee.hpp, optimistic.hpp, commitment.hpp, new_commitments.hpp, masked_acss.hpp, mvba.hpp | research-committee-handoff, research-guardian-algebra, research-mvba-recovery | Distributed coin setup, durable votes, networked recovery and common vector finality |
-| B | bottom_up.hpp, nitbuss.hpp, projection.hpp, private_enrollment.hpp, collaborative.hpp and guarded recovery | research-guardian-algebra, research-private-cts, identity-recovery-freshness | Active MPC, binding of private inputs, oracle limits and independent review |
-| C | epoch_security.hpp, off_grid.hpp, tpm_ratchet.hpp, tpm_quote.hpp, tpm_drill.hpp, tpm_bench.cpp | research-off-grid-contracts, research-tpm-ratchet (emulator) | Physical counters, exclusive crash-safe state, one-shot authorization and extractable witness encryption |
-| D | off_grid.hpp | research-off-grid-contracts | Real boot, memory, capture, display, leakage and tamper evidence |
-| E | mesh.hpp, mesh_linux.hpp, mesh_drill.hpp, mesh_cli.cpp | research-meshtastic, research-off-grid-contracts | Physical serial/BLE interoperability, multi-peer reliable control, quantum and optical drivers |
-| F | off_grid.hpp | research-off-grid-contracts | Real blinded execution, route binding and soundness parameters |
+| A | committee.hpp, optimistic.hpp, commitment.hpp, new_commitments.hpp, masked_acss.hpp, mvba.hpp, dkg.hpp, committee_state.hpp, committee_node.cpp | research-committee-handoff, research-guardian-algebra, research-mvba-recovery, research-committee-multiprocess | Multi-host physical deployment, succinct transparent/PQ polynomial commitments, independent review |
+| B | bottom_up.hpp, nitbuss.hpp, projection.hpp, private_enrollment.hpp, collaborative.hpp, access_structure.hpp, cts_malicious.hpp, guarded_recovery.hpp | research-guardian-algebra, research-private-cts, research-general-access-lsss, research-malicious-cts, identity-recovery-freshness | Post-quantum OPRF/VSS replacement (B4), full list decoding & adaptive oracle model, independent review |
+| C | epoch_security.hpp, off_grid.hpp, tpm_ratchet.hpp, tpm_quote.hpp, tpm_drill.hpp, tpm_bench.cpp, ratchet_journal.hpp, quantum_erasure.hpp | research-off-grid-contracts, research-ratchet-quantum, research-tpm-ratchet (emulator) | Physical TPM 2.0 bench qualification, practical quantum one-shot hardware, iO & extractable witness encryption |
+| D | off_grid.hpp, endpoint_hal.hpp | research-off-grid-contracts, research-modules-def | Real measured boot, PUF memory, confidential GPU scanout, authenticated HDCP 2.3 sink, leakage & tamper testing |
+| E | mesh.hpp, mesh_linux.hpp, mesh_drill.hpp, mesh_cli.cpp, mesh_reliable.hpp | research-meshtastic, research-off-grid-contracts, research-modules-def | Physical serial/BLE radio interoperability, field testing under RF loss, quantum and optical drivers |
+| F | off_grid.hpp, blind_delegation.hpp | research-off-grid-contracts, research-modules-def | Attested quantum execution provider, noise-aware soundness calibration |
+| G/H | security_status.hpp, cli_main.cpp, desktop_main.cpp, standards_kat_test.cpp, guarded_recovery_veto.pv, committee_epoch_separation.pv | standards-kat-verification, cli-passphrase-smoke, desktop-offscreen-smoke | Independent external cryptographic/systems audit, Gate D/G production activation, physical iOS/Android hardware runs |
 
 All entries are research-only. [Full scope and references](ARCHITECTURE.md).
 

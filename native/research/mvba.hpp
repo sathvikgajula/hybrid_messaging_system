@@ -27,6 +27,17 @@ struct Message {
   }
 };
 inline auto msg_domain() { return label("sealed.research.mvba.v1"); }
+struct MvbaConflict { Message a,b; };
+inline bool proves_mvba_conflict(const Round& r,const Digest& instance,const MvbaConflict& e) {
+  if (e.a.instance!=instance || e.b.instance!=instance || e.a.sender!=e.b.sender) return false;
+  auto vk=crypto::VerificationKey::import_raw(r.target.roster.key(e.a.sender));
+  if (!vk.verify(e.a.wire(),msg_domain(),e.a.sig) || !vk.verify(e.b.wire(),msg_domain(),e.b.sig))
+    return false;
+  if (e.a.sequence==e.b.sequence && e.a.wire()!=e.b.wire()) return true;
+  if (e.a.slot==e.b.slot && e.a.step==e.b.step && e.a.type==e.b.type &&
+      e.a.type!=Type::value && e.a.wire()!=e.b.wire()) return true;
+  return false;
+}
 struct CoinKey { Coeff public_key; F secret_share; };
 class Agreement {
   struct Step {
@@ -52,10 +63,14 @@ class Agreement {
   std::map<Index,Certificate> proven;
   std::vector<Binary> votes;
   std::map<Index,Index> last;
+  std::map<std::pair<Index,Index>,Message> seen_by_seq;
+  std::map<Index,std::map<Index,Message>> reorder_buf;
+  std::vector<MvbaConflict> detected_conflicts;
   Index next=0;
   std::vector<Message> out;
   bool expired=false;
   std::optional<Choice> decision;
+  std::function<void(const Message&)> on_emit;
 
   Bytes context(Index slot,Index step) const {
     Bytes b;
@@ -68,6 +83,7 @@ class Agreement {
     Message m{instance,slot,step,me,++next,type,bit,{},{}};
     if (type==Type::coin && step) m.share=contribute(context(slot,step),coin.secret_share);
     m.sig=signing.sign(m.wire(),msg_domain());
+    if (on_emit) on_emit(m);
     out.push_back(std::move(m));
   }
   void propose(Index i,Byte bit) {
@@ -181,9 +197,57 @@ class Agreement {
   }
   // A local timer can propose fallback, never select or change a decided set.
   void timeout() { expired=true; drive(); }
+  const Digest& instance_id() const { return instance; }
   const std::optional<Choice>& selected() const { return decision; }
   bool fallback() const { return votes[0].result==0; }
+  const std::vector<MvbaConflict>& conflicts() const { return detected_conflicts; }
+  void set_emit_hook(std::function<void(const Message&)> hook) { on_emit=std::move(hook); }
+  // Rehydrate previously emitted sequence watermark and state after crash restart.
+  void replay_own_emitted(const std::vector<Message>& prior) {
+    for (const auto& m:prior) {
+      require(m.instance==instance && m.sender==me && m.sequence==next+1 &&
+              crypto::VerificationKey::import_raw(r.target.roster.key(me))
+                  .verify(m.wire(),msg_domain(),m.sig));
+      next=m.sequence;
+      out.push_back(m);
+    }
+  }
   std::vector<Message> drain() { return std::exchange(out,{}); }
+  // Out-of-order tolerant delivery with bounded per-sender reorder buffer.
+  bool receive_buffered(const Message& m) {
+    require(m.instance==instance && m.slot<votes.size() && m.bit<2 &&
+            m.type<=Type::decide && m.sequence &&
+            m.share.has_value()==(m.type==Type::coin && m.step!=0) &&
+            crypto::VerificationKey::import_raw(r.target.roster.key(m.sender)).verify(
+              m.wire(),msg_domain(),m.sig));
+    auto& seq=last[m.sender];
+    if (m.sequence<=seq) return receive(m);
+    if (m.sequence>seq+1) {
+      auto& buf=reorder_buf[m.sender];
+      require(m.sequence-seq<=128 && buf.size()<128);
+      auto it=buf.find(m.sequence);
+      if (it!=buf.end()) {
+        if (it->second.wire()!=m.wire()) {
+          detected_conflicts.push_back({it->second,m});
+          throw std::runtime_error("mvba sequence equivocation");
+        }
+        return true;
+      }
+      buf.emplace(m.sequence,m);
+      return true;
+    }
+    if (!receive(m)) return false;
+    auto& buf=reorder_buf[m.sender];
+    while (!buf.empty() && buf.begin()->first==last[m.sender]+1) {
+      auto next_msg=std::move(buf.begin()->second);
+      buf.erase(buf.begin());
+      if (!receive(next_msg)) {
+        buf.emplace(next_msg.sequence,std::move(next_msg));
+        break;
+      }
+    }
+    return true;
+  }
   // Return false for a gap. The transport must retry in per-sender order.
   bool receive(const Message& m) {
     require(m.instance==instance && m.slot<votes.size() && m.bit<2 &&
@@ -191,6 +255,14 @@ class Agreement {
             m.share.has_value()==(m.type==Type::coin && m.step!=0) &&
             crypto::VerificationKey::import_raw(r.target.roster.key(m.sender)).verify(
               m.wire(),msg_domain(),m.sig));
+    auto key=std::make_pair(m.sender,m.sequence);
+    if (auto prev=seen_by_seq.find(key); prev!=seen_by_seq.end()) {
+      if (prev->second.wire()!=m.wire()) {
+        detected_conflicts.push_back({prev->second,m});
+        throw std::runtime_error("mvba sequence equivocation");
+      }
+      return true;
+    }
     auto& seq=last[m.sender];
     if (m.sequence<=seq) return true;
     if (m.sequence!=seq+1) return false;
@@ -204,6 +276,7 @@ class Agreement {
       if (m.type==Type::aux) s.aux[m.sender]|=1u<<m.bit;
       if (m.type==Type::coin) s.coins.emplace(m.sender,m.share?m.share->value:Group{});
     }
+    seen_by_seq.emplace(key,m);
     seq=m.sequence;
     drive();
     return true;

@@ -1,6 +1,7 @@
 #include "sealed/client.hpp"
 #include "sealed/platform.hpp"
 #include "sealed/recovery.hpp"
+#include "sealed/security_status.hpp"
 #include "sealed/streaming_files.hpp"
 #if defined(SEALED_HAVE_SERVICES)
 #include "sealed/preview_transport.hpp"
@@ -932,6 +933,31 @@ int main(int argc, char** argv) {
                              QString::fromStdString(humanize_vault_error(ex)));
       }
     });
+
+    if (shell->security_caps_label) {
+#if defined(SEALED_HAVE_MEDIA_CALL)
+      constexpr bool has_media = true;
+#else
+      constexpr bool has_media = false;
+#endif
+#if defined(SEALED_HAVE_SERVICES)
+      constexpr bool has_svc = true;
+#else
+      constexpr bool has_svc = false;
+#endif
+      shell->security_caps_label->setText(QString::fromStdString(
+          sealed::security::format_capability_status(has_media, has_svc)));
+    }
+    if (shell->emergency_terminate_btn) {
+      QObject::connect(shell->emergency_terminate_btn, &QPushButton::clicked, &window, [&]() {
+        shell->composer->clear();
+        shell->timeline->clear_messages();
+        if (core->unlocked()) {
+          core->lock();
+        }
+        refresh();
+      });
+    }
 
 #if defined(SEALED_HAVE_MEDIA_CALL) && defined(SEALED_HAVE_QT_MULTIMEDIA)
     auto refresh_av_devices = [&]() {

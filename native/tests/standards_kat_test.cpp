@@ -1,0 +1,219 @@
+// Module H: Official Standards Known-Answer Vectors (KATs) & Security Regression
+// Verification Suite:
+//   - RFC 5869 HKDF-SHA-256 official IETF Test Cases 1, 2, 3
+//   - HKDF-SHA-384 determinism & domain separation
+//   - NIST FIPS 203 ML-KEM-768 exact wire sizes & implicit-rejection test
+//   - NIST FIPS 204 ML-DSA-65 exact wire sizes & context non-transferability
+//   - NIST FIPS 205 SLH-DSA-SHAKE-192s exact wire sizes & tamper rejection
+//   - RFC 9605 SFrame 0x0005 (AES_256_GCM_SHA512_128) header/IV/AAD checks
+//   - Security capability status honesty & QR pairing URI checksum verification
+#include "sealed/codec.hpp"
+#include "sealed/crypto.hpp"
+#include "sealed/security_status.hpp"
+#if defined(SEALED_HAVE_MEDIA_KAT)
+#include "sealed/media.hpp"
+#endif
+
+#include <openssl/evp.h>
+#include <openssl/kdf.h>
+
+#include <iostream>
+#include <stdexcept>
+#include <string>
+
+using namespace sealed;
+
+namespace {
+
+void expect(bool ok, const char* msg) {
+  if (!ok) throw std::runtime_error(std::string("standards-kat FAIL: ") + msg);
+  std::cout << "ok " << msg << "\n";
+}
+
+crypto::Bytes hkdf_sha256_raw(crypto::View ikm, crypto::View salt, crypto::View info,
+                              std::size_t out_len) {
+  crypto::Bytes out(out_len);
+  std::unique_ptr<EVP_KDF, decltype(&EVP_KDF_free)> kdf(EVP_KDF_fetch(nullptr, "HKDF", nullptr),
+                                                        EVP_KDF_free);
+  expect(kdf != nullptr, "fetch OpenSSL HKDF");
+  std::unique_ptr<EVP_KDF_CTX, decltype(&EVP_KDF_CTX_free)> ctx(EVP_KDF_CTX_new(kdf.get()),
+                                                                EVP_KDF_CTX_free);
+  expect(ctx != nullptr, "create HKDF ctx");
+  char digest_name[] = "SHA256";
+  crypto::Byte empty_buf[1]{0};
+  OSSL_PARAM params[] = {
+      OSSL_PARAM_construct_utf8_string("digest", digest_name, 0),
+      OSSL_PARAM_construct_octet_string(
+          "key", ikm.empty() ? empty_buf : const_cast<crypto::Byte*>(ikm.data()), ikm.size()),
+      OSSL_PARAM_construct_octet_string(
+          "salt", salt.empty() ? empty_buf : const_cast<crypto::Byte*>(salt.data()), salt.size()),
+      OSSL_PARAM_construct_octet_string(
+          "info", info.empty() ? empty_buf : const_cast<crypto::Byte*>(info.data()), info.size()),
+      OSSL_PARAM_construct_end()};
+  expect(EVP_KDF_derive(ctx.get(), out.data(), out.size(), params) == 1, "HKDF-SHA256 derive");
+  return out;
+}
+
+void test_rfc5869_hkdf_kats() {
+  // RFC 5869 Appendix A.1 — Test Case 1 (SHA-256)
+  {
+    auto ikm = codec::hex_decode("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b");
+    auto salt = codec::hex_decode("000102030405060708090a0b0c");
+    auto info = codec::hex_decode("f0f1f2f3f4f5f6f7f8f9");
+    auto expected = codec::hex_decode(
+        "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865");
+    auto got = hkdf_sha256_raw(ikm, salt, info, 42);
+    expect(got == expected, "RFC 5869 Test Case 1 (HKDF-SHA-256)");
+  }
+  // RFC 5869 Appendix A.2 — Test Case 2 (longer inputs/outputs)
+  {
+    auto ikm = codec::hex_decode(
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+        "404142434445464748494a4b4c4d4e4f");
+    auto salt = codec::hex_decode(
+        "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f"
+        "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"
+        "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf");
+    auto info = codec::hex_decode(
+        "b0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecf"
+        "d0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeef"
+        "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff");
+    auto expected = codec::hex_decode(
+        "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c"
+        "59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71"
+        "cc30c58179ec3e87c14c01d5c1f3434f1d87");
+    auto got = hkdf_sha256_raw(ikm, salt, info, 82);
+    expect(got == expected, "RFC 5869 Test Case 2 (HKDF-SHA-256 long)");
+  }
+  // RFC 5869 Appendix A.3 — Test Case 3 (zero-length salt & info)
+  {
+    auto ikm = codec::hex_decode("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b");
+    auto expected = codec::hex_decode(
+        "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8");
+    auto got = hkdf_sha256_raw(ikm, {}, {}, 42);
+    expect(got == expected, "RFC 5869 Test Case 3 (HKDF-SHA-256 empty salt/info)");
+  }
+  // Sealed HKDF-SHA-384 domain separation:
+  {
+    crypto::Bytes ikm(32, 0x42), salt(16, 0x01);
+    const std::string_view info_a = "sealed.kat.domain.a";
+    const std::string_view info_b = "sealed.kat.domain.b";
+    auto k1 = crypto::hkdf_sha384(
+        ikm, salt, {reinterpret_cast<const crypto::Byte*>(info_a.data()), info_a.size()}, 32);
+    auto k2 = crypto::hkdf_sha384(
+        ikm, salt, {reinterpret_cast<const crypto::Byte*>(info_b.data()), info_b.size()}, 32);
+    expect(!crypto::ct_equal(k1.view(), k2.view()), "HKDF-SHA-384 domain separation");
+  }
+}
+
+void test_fips_203_204_205_standards() {
+  // FIPS 203 ML-KEM-768 exact wire lengths & implicit rejection property!
+  {
+    auto kem = crypto::KemPrivate::generate();
+    auto pk = kem.export_public();
+    expect(pk.size() == 1184, "FIPS 203 ML-KEM-768 public key == 1184 B");
+    auto enc = crypto::KemPublic::import_raw(pk).encapsulate();
+    expect(enc.ciphertext.size() == 1088 && enc.shared.view().size() == 32,
+           "FIPS 203 ML-KEM-768 ct == 1088 B, ss == 32 B");
+    auto ss = kem.decapsulate(enc.ciphertext);
+    expect(crypto::ct_equal(ss.view(), enc.shared.view()), "FIPS 203 ML-KEM-768 round-trip");
+    // Implicit rejection: tampered ciphertext yields deterministic pseudorandom key != ss!
+    auto bad_ct = enc.ciphertext;
+    bad_ct[0] ^= 0x01;
+    auto rej1 = kem.decapsulate(bad_ct);
+    auto rej2 = kem.decapsulate(bad_ct);
+    expect(crypto::ct_equal(rej1.view(), rej2.view()) && !crypto::ct_equal(rej1.view(), ss.view()),
+           "FIPS 203 ML-KEM-768 deterministic implicit rejection on tampered ciphertext");
+  }
+
+  // FIPS 204 ML-DSA-65 exact wire lengths & mandatory context separation!
+  {
+    auto sig_k = crypto::SigningKey::generate();
+    auto pk = sig_k.export_public();
+    expect(pk.size() == 1952, "FIPS 204 ML-DSA-65 public key == 1952 B");
+    const crypto::Bytes msg{'s', 'e', 'a', 'l', 'e', 'd'};
+    const crypto::Bytes ctx1{'c', 't', 'x', '1'}, ctx2{'c', 't', 'x', '2'};
+    auto sig = sig_k.sign(msg, ctx1);
+    expect(sig.size() == 3309, "FIPS 204 ML-DSA-65 signature == 3309 B");
+    auto vk = crypto::VerificationKey::import_raw(pk);
+    expect(vk.verify(msg, ctx1, sig), "FIPS 204 ML-DSA-65 verifies under matching context");
+    expect(!vk.verify(msg, ctx2, sig), "FIPS 204 ML-DSA-65 rejects mismatched context");
+  }
+
+  // FIPS 205 SLH-DSA-SHAKE-192s exact wire lengths & tamper rejection!
+  {
+    auto slh = crypto::RecoverySigningKey::generate();
+    expect(slh.export_public().size() == 48 && slh.export_private().view().size() == 96,
+           "FIPS 205 SLH-DSA-SHAKE-192s pk == 48 B, sk == 96 B");
+    const crypto::Bytes msg{'r', 'o', 'o', 't'}, ctx{'s', 'l', 'h', '1'};
+    auto sig = slh.sign(msg, ctx);
+    expect(sig.size() == 16224, "FIPS 205 SLH-DSA-SHAKE-192s signature == 16224 B");
+    auto vk = crypto::RecoveryVerificationKey::import_raw(slh.export_public());
+    expect(vk.verify(msg, ctx, sig), "FIPS 205 SLH-DSA-SHAKE-192s verifies");
+    sig[100] ^= 0x80;
+    expect(!vk.verify(msg, ctx, sig), "FIPS 205 SLH-DSA-SHAKE-192s rejects tampered signature");
+  }
+}
+
+void test_rfc9605_sframe_and_security_status() {
+#if defined(SEALED_HAVE_MEDIA_KAT)
+  // RFC 9605 SFrame cipher suite 0x0005 (AES_256_GCM_SHA512_128):
+  auto base_key = crypto::random_secret(32);
+  media::Context tx(media::cipher_suite_aes_256_gcm_sha512);
+  media::Context rx(media::cipher_suite_aes_256_gcm_sha512);
+  tx.add_send_key(7, base_key.view());
+  rx.add_recv_key(7, base_key.view());
+  const crypto::Bytes pt{'a', 'u', 'd', 'i', 'o', '-', 'f', 'r', 'a', 'm', 'e'};
+  const crypto::Bytes meta{'m', 'e', 't', 'a'};
+  auto protected_frame = tx.encrypt(7, meta, pt);
+  auto opened = rx.decrypt(meta, protected_frame);
+  expect(opened.has_value() && crypto::ct_equal(*opened, pt), "RFC 9605 SFrame 0x0005 protect/unprotect");
+  // Mismatched external metadata MUST fail AEAD tag verification!
+  auto bad_open = rx.decrypt(crypto::Bytes{'b', 'a', 'd'}, protected_frame);
+  expect(!bad_open.has_value(), "RFC 9605 SFrame rejects tampered external metadata");
+#endif
+
+  // Security capabilities honesty & QR pairing URI round-trip/tamper checks!
+  auto caps = security::collect_capability_status(true, true);
+  expect(caps.size() >= 10, "security capability status inventory populated");
+  bool saw_quantum_unavailable = false;
+  for (const auto& c : caps) {
+    if (c.name.find("Quantum") != std::string::npos && c.state == security::CapabilityState::unavailable)
+      saw_quantum_unavailable = true;
+  }
+  expect(saw_quantum_unavailable, "security status honestly marks unavailable quantum hardware");
+
+  security::PairingUriPayload p{};
+  p.account_id.fill(0x11);
+  p.device_id.fill(0x22);
+  p.root_vk_sha256.fill(0x33);
+  p.label = "alice.device_1";
+  auto uri = security::encode_pairing_uri(p);
+  auto dec = security::decode_pairing_uri(uri);
+  expect(dec.account_id == p.account_id && dec.device_id == p.device_id &&
+             dec.root_vk_sha256 == p.root_vk_sha256 && dec.label == p.label,
+         "QR pairing URI encode/decode round-trip");
+  auto bad_uri = uri;
+  bad_uri.back() = (bad_uri.back() == '0') ? '1' : '0';
+  bool bad_threw = false;
+  try {
+    (void)security::decode_pairing_uri(bad_uri);
+  } catch (const std::exception&) {
+    bad_threw = true;
+  }
+  expect(bad_threw, "QR pairing URI rejects tampered checksum");
+}
+
+}  // namespace
+
+int main() try {
+  test_rfc5869_hkdf_kats();
+  test_fips_203_204_205_standards();
+  test_rfc9605_sframe_and_security_status();
+  std::cout << "ALL STANDARDS KAT & SECURITY STATUS TESTS PASSED\n";
+  return 0;
+} catch (const std::exception& e) {
+  std::cerr << e.what() << "\n";
+  return 1;
+}
