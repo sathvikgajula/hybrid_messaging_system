@@ -21,7 +21,7 @@ class IncomingCallDialog : public QDialog {
     setWindowTitle(QStringLiteral("Incoming call"));
     setModal(false);
     setFixedSize(360, 420);
-    setStyleSheet(QStringLiteral("QDialog{background:#111B21;}"));
+    setObjectName(QStringLiteral("incomingCallDialog"));
     auto* lay = new QVBoxLayout(this);
     lay->setContentsMargins(32, 32, 32, 32);
     lay->setSpacing(14);
@@ -31,7 +31,7 @@ class IncomingCallDialog : public QDialog {
     avatar->setAlignment(Qt::AlignCenter);
     auto* title = new QLabel(name);
     title->setAlignment(Qt::AlignCenter);
-    title->setStyleSheet(QStringLiteral("font-size:22px;font-weight:700;color:#E9EDEF;"));
+    title->setObjectName(QStringLiteral("heading"));
     auto* user = new QLabel(username);
     user->setAlignment(Qt::AlignCenter);
     user->setObjectName(QStringLiteral("muted"));
