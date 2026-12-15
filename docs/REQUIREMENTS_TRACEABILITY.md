@@ -1,5 +1,13 @@
 # Requirements traceability (corrective)
 
+## Final consolidation & Milestone 17 retirement, 2026-12-15
+
+| Objective | Artifact / CTest | Evidence boundary |
+|---|---|---|
+| Legacy V1 Milestone 17 retirement & criterion transfer | `docs/LEGACY_RETIREMENT.md`, GitHub `#72`–`#82` | All 16 legacy COR issues (`#37`–`#40`, `#42`–`#53`) closed (`not planned`) with explicit criterion comments posted on `#72`–`#82`; Milestone 17 closed; supersession is NOT proof of completion. |
+| Outbox crash-consistency, OS lock, quotas, symlink refusal & keyed HMAC-SHA-384 (`SPWO2`) | `native/include/sealed/outbox_codec.hpp`, `codec-fuzz-regression`, `blackout-independence-acceptance` | 11/11 codecs (`SCAM1`, `PairingUri`, `RREC1`, `SGN2+SGR2`, `SWK1`, `CPCH1`, `CPKE1`, `RAK1`, `SOVS2`, `SPWO1`, `SPWO2`, 16,500+ mutations) + crash/lock/quota/symlink/HMAC matrix verified identically in Release & Clang ASan/UBSan. |
+| Air-gapped Linux network-namespace blackout qualification | `deploy/controlled/netns_blackout_check.sh` | Zero-Python `ip netns` + `tc netem` + `ss` route/socket audit script (syntax-verified on macOS; requires Linux host/VM with `CAP_NET_ADMIN` to execute). |
+
 ## Post-PR #151 blackout & fuzzing hardening, 2026-12-15
 
 | Objective | CTest | Evidence boundary |
