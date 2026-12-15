@@ -66,3 +66,11 @@ The photon-to-eye gap begins at light emission. An external camera or observer c
 - [ ] **Four to seven physically separate Linux hosts** (for $t=1$ or $t=2$ Byzantine committee): deploy `sealed-committee-node` across independent machines over private LAN/off-grid links and verify dealerless DKG, fallback MVBA, `SIGKILL`/power-loss restart, and `EpochFinalityCert`.
 - [ ] **One physical iPhone (Secure Enclave) and one physical Android phone (StrongBox):** deploy CI-built iOS `SealedMobile` and Android `app-debug.apk` to verify hardware key wrapping, D2b messaging, background wakeups, and battery/thermal telemetry.
 - [ ] **Confidential display/GPU bench (future strict profile):** NVIDIA CC GPU + PPCIE verifier + authenticated HDCP 2.3 DisplayPort sink + board-level SRAM PUF & side-channel evaluation.
+
+## 6. Physical Qualification Evidence Recording Template
+
+Record each physical run separately (never conflate simulator, loopback, Linux `ip netns`, or physical-host columns):
+
+| Date (UTC) | Git SHA | Target Column (`Radio` / `TPM` / `Multi-Host` / `iOS` / `Android` / `Display`) | Host / Device / Firmware / OS Versions | Exact Command Executed | Acceptance Threshold & Observed Result | Disposition (`PASS`/`FAIL`/`BLOCKED`) | Reviewer |
+|---|---|---|---|---|---|---|---|
+| *pending* | *exact SHA* | *column* | *exact SKU + firmware + kernel/OS* | *command* | *measured metrics, losses, skips* | *pending* | *name* |

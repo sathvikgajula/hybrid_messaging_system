@@ -155,15 +155,21 @@ Search for the other handle. Compare safety numbers directly before trusting the
 Reproduce the standalone C++23 offline blackout acceptance suite (`blackout-independence-acceptance`) against a real local pure-PQ `sealed-mailbox-node` process with zero public DNS, zero cloud relay, zero STUN/TURN, and zero push infrastructure:
 
 ```bash
+# Single-host loopback/process blackout check (macOS & Linux):
 ctest --test-dir build/v3-work --output-on-failure -V -R '^blackout-independence-acceptance$'
+
+# Air-gapped Linux network-namespace + tc netem zero-egress qualification (Linux host/VM with root/CAP_NET_ADMIN):
+sudo bash deploy/controlled/netns_blackout_check.sh build/v3-work
 ```
+
+**Scope separation:** macOS executes loopback/process tests; Linux hosts/VMs execute `netns_blackout_check.sh` (which verifies empty `ip route`, loopback-only `UP` interfaces, `tc netem` latency/loss/reordering, and `ss -tunap` socket audit); neither substitutes for physical two-host LAN/radio bench validation.
 
 This verifies:
 - Pure-PQ ML-DSA-65 CA + mandatory SHA-256 SPKI pin enforcement (wrong SPKI pin fails closed).
 - Alice & Bob SQLCipher v7 account creation, in-person identity pinning, 60-digit safety number agreement, and wrong-peer-key rejection.
 - Bidirectional D2b messaging, symmetric HMAC ACKs (`SLD2A`), responder key confirmation, and encrypted SQLCipher persistence across full close & reopen.
 - Authenticated 3-of-5 Reed-Solomon encrypted attachments (`sealed::streaming_files`) surviving 2 lost shards with repair and SHA-256 verification.
-- Crash-safe write-ahead `PendingWireOutbox` (`SPWO1`) preserving offline composed messages and transient ACK failures across hard `SIGKILL` mailbox crashes and SQLite WAL restarts without losing ratchet state or stalling receiver sequence numbers.
+- Crash-safe write-ahead `PendingWireOutbox` (`native/include/sealed/outbox_codec.hpp`: `SPWO1` SHA-256 corruption checksum / `SPWO2` keyed HMAC-SHA-384, cross-process OS `OutboxLock`, symlink-safe bounded reads, global/per-peer/byte quotas without FIFO eviction, sequence-overflow & conflict refusal) preserving offline composed messages and transient ACK failures across hard `SIGKILL` mailbox crashes and SQLite WAL restarts without losing ratchet state or stalling receiver sequence numbers.
 - Out-of-order delivery, duplicate/replay rejection, 1-bit malicious relay tamper rejection, raw relay disk scan confirming zero plaintext leakage, disk-image rollback rejection (`verify_external_freshness_floor`), emergency lock, and isolated SFrame A/V confidentiality, tamper/replay rejection, and epoch rekeying.
 
 ### Offline Build & Pinned Dependency Integrity

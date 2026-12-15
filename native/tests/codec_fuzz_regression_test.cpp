@@ -17,6 +17,7 @@
 
 #include "sealed/crypto_agility.hpp"
 #include "sealed/guarded_recovery.hpp"
+#include "sealed/outbox_codec.hpp"
 #include "sealed/security_status.hpp"
 #include "committee_peer_channel.hpp"
 #include "workspace/workspace_kernel.hpp"
@@ -26,16 +27,15 @@
 #if defined(SEALED_HAVE_SODIUM)
 #include "oprf_relation_checker.hpp"
 #endif
-#if defined(SEALED_HAVE_SERVICES)
-#include "sealed/preview_transport.hpp"
-#endif
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -431,16 +431,16 @@ int main() {
     }
 #endif
 
-    // 9. SPWO1: PendingWireOutbox::decode_entry (when services enabled)
-#if defined(SEALED_HAVE_SERVICES)
+    // 9. SPWO1 (unkeyed corruption checksum) & SPWO2 (keyed HMAC-SHA-384 authenticated)
+    //    Unconditionally tested on ALL builds (Release, ASan/UBSan, Windows, Linux, macOS)!
     {
-      using namespace sealed::preview_transport;
+      using namespace sealed::outbox;
       std::array<Byte, 32> peer{};
       peer.fill(0xB1);
       Bytes wire(128, 0xB2);
-      const Bytes seed = PendingWireOutbox::encode_entry(peer, 42, wire);
+      const Bytes seed_v1 = PendingWireOutbox::encode_entry(peer, 42, wire);
       fuzz_binary_codec(
-          "SPWO1 (PendingWireOutbox)", seed,
+          "SPWO1 (PendingWireOutbox checksum)", seed_v1,
           [](View v) {
             try {
               (void)PendingWireOutbox::decode_entry(v);
@@ -450,8 +450,118 @@ int main() {
             }
           },
           true);
-    }
+
+      const auto mac_key = sealed::crypto::random_secret(32);
+      const Bytes seed_v2 =
+          PendingWireOutbox::encode_authenticated_entry(peer, 42, wire, mac_key.view());
+      fuzz_binary_codec(
+          "SPWO2 (PendingWireOutbox HMAC-SHA-384)", seed_v2,
+          [&](View v) {
+            try {
+              (void)PendingWireOutbox::decode_authenticated_entry(v, mac_key.view());
+              return true;
+            } catch (const std::exception&) {
+              return false;
+            }
+          },
+          true);
+
+      // Phase 2 Crash-Consistency, Lock, Quota, Symlink, Conflict & Downgrade Matrix!
+      std::random_device rd;
+      const auto dir = std::filesystem::temp_directory_path() /
+                       ("sealed_spwo_phase2_" + std::to_string(rd()) + "_" + std::to_string(rd()));
+      std::filesystem::remove_all(dir);
+      auto expect_throws = [](auto&& fn, const char* msg) {
+        bool threw = false;
+        try {
+          fn();
+        } catch (const std::exception&) {
+          threw = true;
+        }
+        require(threw, msg);
+      };
+
+      // (a) SPWO1 -> SPWO2 downgrade refused; wrong MAC key refused
+      expect_throws([&]() { (void)PendingWireOutbox::decode_authenticated_entry(seed_v1, mac_key.view()); },
+                    "SPWO1 downgrade to SPWO2 must fail closed");
+      auto wrong_key = sealed::crypto::random_secret(32);
+      expect_throws([&]() { (void)PendingWireOutbox::decode_authenticated_entry(seed_v2, wrong_key.view()); },
+                    "SPWO2 wrong MAC key must fail closed");
+
+      // (b) Sequence overflow (UINT64_MAX) refused
+      expect_throws(
+          [&]() {
+            (void)PendingWireOutbox::enqueue(dir, peer, std::numeric_limits<std::uint64_t>::max(),
+                                             wire, mac_key.view());
+          },
+          "UINT64_MAX sequence overflow must fail closed");
+
+      // (c) Idempotent exact retry succeeds; conflicting overwrite of same (peer, seq) fails closed!
+      (void)PendingWireOutbox::enqueue(dir, peer, 0, wire, mac_key.view());
+      (void)PendingWireOutbox::enqueue(dir, peer, 0, wire, mac_key.view());  // exact idempotent retry
+      Bytes wire_conflict = wire;
+      wire_conflict[0] ^= 0x55;
+      expect_throws([&]() { (void)PendingWireOutbox::enqueue(dir, peer, 0, wire_conflict, mac_key.view()); },
+                    "conflicting overwrite of existing (peer, seq) must fail closed");
+      require(PendingWireOutbox::next_seq_for(dir, peer, 0, mac_key.view()) == 1,
+              "next_seq_for recovers monotonic seq after crash before store_seq");
+
+      // (d) Exclusive cross-process OS lock blocks concurrent writer!
+      {
+        OutboxLock held_lock(dir);
+        expect_throws([&]() { OutboxLock second_lock(dir); },
+                      "concurrent OutboxLock must fail closed");
+        expect_throws([&]() { (void)PendingWireOutbox::enqueue(dir, peer, 1, wire, mac_key.view()); },
+                      "enqueue while concurrent writer holds lock must fail closed");
+      }
+
+      // (e) Per-peer quota, global count quota, and total byte quota (admission refusal, NO FIFO eviction!)
+      (void)PendingWireOutbox::enqueue(dir, peer, 1, wire, mac_key.view(), 10, 2, 1024 * 1024);
+      expect_throws(
+          [&]() { (void)PendingWireOutbox::enqueue(dir, peer, 2, wire, mac_key.view(), 10, 2, 1024 * 1024); },
+          "per-peer quota must refuse admission without FIFO eviction");
+      std::array<Byte, 32> peer2{};
+      peer2.fill(0xB9);
+      (void)PendingWireOutbox::enqueue(dir, peer2, 0, wire, mac_key.view(), 3, 2, 1024 * 1024);
+      expect_throws(
+          [&]() { (void)PendingWireOutbox::enqueue(dir, peer2, 1, wire, mac_key.view(), 3, 2, 1024 * 1024); },
+          "global entry quota must refuse admission without FIFO eviction");
+      expect_throws(
+          [&]() { (void)PendingWireOutbox::enqueue(dir, peer2, 1, wire, mac_key.view(), 10, 10, 400); },
+          "total byte quota must refuse admission without FIFO eviction");
+      require(PendingWireOutbox::pending_count(dir) == 3,
+              "refused admissions must NOT FIFO-evict existing 3 entries");
+
+      // (f) Explicit list_entries & cancel semantics (inherited COR-04/#37)
+      require(PendingWireOutbox::list_entries(dir, mac_key.view()).size() == 3,
+              "list_entries returns all 3 authenticated entries");
+      require(PendingWireOutbox::cancel(dir, peer2, 0), "cancel removes targeted entry");
+      require(PendingWireOutbox::pending_count(dir) == 2, "pending_count reflects cancel");
+
+      // (g) Corrupted on-disk record surfaced in flush result without crashing or deleting valid peers
+      const auto bad_path = dir / PendingWireOutbox::entry_filename(peer2, 9);
+      Bytes bad_bytes = seed_v2;
+      bad_bytes[bad_bytes.size() - 1] ^= 0xFF;
+      sealed::fs_atomic::write_file_atomic(bad_path, bad_bytes, 0600U);
+      std::size_t delivered = 0;
+      auto fr = PendingWireOutbox::flush_with_oid(
+          dir, peer, [](const auto&, const auto&, std::uint64_t s) { return s; },
+          [&](std::uint64_t, View) { ++delivered; }, mac_key.view());
+      require(fr.flushed == 2 && fr.corrupted == 1 && fr.remaining == 1 && delivered == 2,
+              "flush delivers valid peer entries and surfaces corrupted record explicitly");
+
+#if !defined(_WIN32)
+      // (h) Symlink directory & symlink entry rejection on POSIX
+      const auto sym_dir = dir.parent_path() / (dir.filename().string() + "_symlink");
+      std::filesystem::remove(sym_dir);
+      std::filesystem::create_directory_symlink(dir, sym_dir);
+      expect_throws([&]() { (void)PendingWireOutbox::enqueue(sym_dir, peer, 5, wire, mac_key.view()); },
+                    "symlinked outbox_dir must fail closed");
+      std::filesystem::remove(sym_dir);
 #endif
+      std::filesystem::remove_all(dir);
+      std::cout << "ok phase2 PendingWireOutbox crash/lock/quota/symlink/HMAC-SHA-384 matrix\n";
+    }
 
     std::cout << "PASS: codec-fuzz-regression (all codecs survived boundary + PRNG mutation fuzzing)\n";
     return 0;

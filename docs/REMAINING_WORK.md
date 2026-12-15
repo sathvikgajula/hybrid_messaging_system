@@ -19,6 +19,8 @@
 7. **Attested quantum execution hardware (Modules C2 & F).**
 
 ## 3. Remaining External Governance & Packaging Gates
+- **Active Milestone 18 issues (`#72`–`#82`, 11 open):** Legacy Python Milestone 17 (`#37`–`#53`) is retired and superseded (see `docs/LEGACY_RETIREMENT.md`); every surviving obligation now lives in Milestone 18.
 - Independent external cryptographic and systems security audits (`docs/v3/INDEPENDENT_REVIEW_PACKAGE.md`).
+- Linux host/VM execution of `sudo bash deploy/controlled/netns_blackout_check.sh` (`ip netns` + `tc netem` zero-egress qualification).
 - Owner offline `SLH-DSA-SHAKE-192s` release-signing keys (`SLUR2`), Apple/Google/Microsoft OS code-signing credentials, and Windows SQLCipher + Qt 6 installer packaging.
 - Explicit owner authorization before flipping `can_send_direct()`, `can_send_group()`, or `permissionless` from `false` to `true`.

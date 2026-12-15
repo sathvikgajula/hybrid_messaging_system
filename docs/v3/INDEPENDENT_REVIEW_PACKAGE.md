@@ -19,10 +19,11 @@ This self-contained package equips an independent cryptographer and systems secu
 
 ### Explicit Non-Claims (Do Not Audit As Satisfied)
 - **P8 (Handshake-participation deniability):** Explicitly scoped out by Owner decision selecting D2b; signed `SLD2I` handshake transcripts may provide transferable evidence of session setup participation.
-- **Computational proof / machine-checked C++ equivalence:** ProVerif 2.05 proves Dolev-Yao symbolic properties of the abstract model (`18/18 PASS`); computational security proof and source-to-model correspondence require expert human review.
-- **Offline disk-image rollback defense:** Atomic disk persistence (`fs_atomic` / SQLCipher WAL / `SLUS2`) provides crash durability, not hardware monotonic-counter protection against an adversary who snapshots and restores disk images.
-- **Permissionless anonymity:** `AdmissionPolicy.permissionless` remains `false`; Winterfell STARK admission (`native/research/pq_zk_admission/`) is an isolated research PoC (computational integrity, not formally blinded zero-knowledge).
+- **Computational proof / machine-checked C++ equivalence:** ProVerif 2.05 proves Dolev-Yao symbolic properties of the abstract models (**27/27 assertions across 7 models** including `guarded_recovery_veto.pv`, weakened negative-control `guarded_recovery_veto_weak.pv`, and `committee_epoch_separation.pv`), and Tamarin 1.12.0 + Maude 3.5.1 verifies **7 stateful models (39 lemmas including 2 expected negative-control falsifications + `CheckerVeto.spthy`)**; QROM computational security proofs and C++-to-model equivalence require expert human review.
+- **Offline disk-image rollback defense:** Atomic disk persistence (`fs_atomic` / SQLCipher WAL / `SLUS2` / `SCAH1`) provides crash durability; defeating full disk-image rewind requires an independent external freshness witness floor (`verify_external_freshness_floor` / `BootCheck`), not local disk state alone.
+- **Permissionless anonymity & `SOVS2` operational ZK:** `AdmissionPolicy.permissionless` remains `false`; Winterfell 0.13.1 STARK (`native/research/pq_zk_admission/`) is an isolated computational-integrity PoC (NOT formally blinded ZK); `ClosedOperationalProofVerifier` and `EnrollmentBinding::allow_unproven_oprf_to_vss_link=false` stay fail-closed.
 - **FIPS 140-3 module validation & OS vendor signing:** Using FIPS 203/204/205 algorithms in OpenSSL 3.5+ does not constitute FIPS 140-3 module certification; OS app stores still rely on classical vendor root CAs.
+- **Release Scope Separation (Phase 1):** Essential core product targets (`sealed-cli`, `sealed-desktop`, `sealed-mobile`, `sealed-authority-node`, `sealed-witness-node`, `sealed-mailbox-node`) depend exclusively on standardized pure-PQ core libraries (`ML-KEM-768`, `ML-DSA-65`, `SLH-DSA-SHAKE-192s`, `AES-256-GCM`, `HKDF-SHA-384`, `HMAC-SHA-384`, `Argon2id`, `SQLCipher`, `nghttp2/3`) with optional sparse LoRa control and qualified TPM 2.0 extensions; predictors, workspace MPC, quantum OSS/WE/VBQC, exotic RF/optical/QKD, and confidential display research remain isolated under `native/research/` and excluded from product binaries.
 
 ---
 
@@ -47,8 +48,15 @@ This self-contained package equips an independent cryptographer and systems secu
 # 1. Verify zero tracked Python files in repository
 git ls-files '*.py'
 
-# 2. Reproduce ProVerif 2.05 symbolic verification (18/18 assertions)
+# 2. Reproduce ProVerif 2.05 (27/27 assertions, 7 models) and Tamarin 1.12.0 (7 models, 39 lemmas)
 bash native/tools/verify_proverif.sh
+bash native/tools/verify_tamarin.sh
+tamarin-prover +RTS -N2 -RTS --prove native/research/CheckerVeto.spthy
+
+# 2b. Reproduce offline blackout acceptance (45 checks) and 11-codec fuzz regression (Release + ASan/UBSan)
+ctest --test-dir build/audit --output-on-failure -V -R '^(blackout-independence-acceptance|codec-fuzz-regression)$'
+# On a Linux host/VM with iproute2 (CAP_NET_ADMIN), run air-gapped zero-egress netns + tc netem check:
+sudo bash deploy/controlled/netns_blackout_check.sh build/audit
 
 # 3. Build native product + research media + tests (macOS/Linux)
 cmake -S native -B build/audit -DCMAKE_BUILD_TYPE=Release \

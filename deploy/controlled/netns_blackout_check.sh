@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Sealed V3 — Linux Isolated Network-Namespace Blackout Qualification Harness (Phase 3)
+#
+# Executes the native blackout acceptance and controlled multi-daemon suites inside a
+# freshly created Linux network namespace (`ip netns`) with:
+#   - ZERO public network interfaces (loopback `lo` + optional private veth only)
+#   - ZERO default route (`ip route` empty outside loopback)
+#   - ZERO external DNS / STUN / TURN / APNs / FCM reachability
+#   - Optional `tc netem` latency/jitter/loss/reordering injection on loopback
+#   - Live socket & route audit (`ip -brief link`, `ip route`, `ss -tunap`) verifying
+#     zero unintended external connections
+#
+# Scope note: Linux host/VM qualification ONLY (requires root/CAP_NET_ADMIN for `ip netns`).
+# Does NOT substitute for physical two-host LAN/radio bench validation.
+
+if [[ "$(uname -s)" != "Linux" ]]; then
+  echo "SKIP/UNSUPPORTED: netns_blackout_check.sh requires Linux with iproute2 (ip netns + tc)." >&2
+  exit 2
+fi
+
+BIN_DIR="${1:?usage: netns_blackout_check.sh <build-bin-dir> [work-dir] [netem-args]}"
+WORK_DIR="${2:-/tmp/sealed-netns-blackout-$$}"
+NETEM_ARGS="${3:-delay 25ms 10ms loss 2% reorder 5% 50%}"
+
+for cmd in ip tc ss; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "FAIL: required Linux tool '$cmd' not found (install iproute2)" >&2
+    exit 1
+  fi
+done
+
+for bin in sealed-blackout-acceptance-test sealed-mailbox-node sealed-services-e2e-test sealed-authority-node sealed-witness-node; do
+  if [[ ! -x "$BIN_DIR/$bin" ]]; then
+    echo "FAIL: missing executable $BIN_DIR/$bin" >&2
+    exit 1
+  fi
+done
+
+NS="sealed-blackout-$$"
+cleanup() {
+  ip netns exec "$NS" tc qdisc del dev lo root 2>/dev/null || true
+  ip netns del "$NS" 2>/dev/null || true
+  rm -rf "$WORK_DIR"
+}
+trap cleanup EXIT
+
+mkdir -p "$WORK_DIR"
+ip netns add "$NS"
+ip netns exec "$NS" ip link set lo up
+
+echo "=== [1/4] Verifying strict zero-egress network namespace '$NS' ==="
+UP_LINKS="$(ip netns exec "$NS" ip -brief link show up)"
+echo "$UP_LINKS"
+if echo "$UP_LINKS" | grep -vq '^lo[[:space:]]'; then
+  echo "FAIL: non-loopback UP interface detected in isolated namespace" >&2
+  exit 1
+fi
+
+ROUTES="$(ip netns exec "$NS" ip route show)"
+if [[ -n "$ROUTES" ]]; then
+  echo "FAIL: unexpected route in isolated namespace: $ROUTES" >&2
+  exit 1
+fi
+echo "ok zero non-loopback interfaces and zero external routes confirmed"
+
+echo "=== [2/4] Applying tc netem impairment on loopback ($NETEM_ARGS) ==="
+# shellcheck disable=SC2086
+ip netns exec "$NS" tc qdisc add dev lo root netem $NETEM_ARGS
+ip netns exec "$NS" tc qdisc show dev lo
+
+echo "=== [3/4] Running blackout-independence-acceptance inside air-gapped netns ==="
+ip netns exec "$NS" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+  "$BIN_DIR/sealed-blackout-acceptance-test" \
+  "$WORK_DIR/blackout-run" \
+  "$BIN_DIR/sealed-mailbox-node"
+
+echo "=== [4/4] Running 10-daemon controlled-network-services inside air-gapped netns ==="
+ip netns exec "$NS" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+  "$BIN_DIR/sealed-services-e2e-test" \
+  "$WORK_DIR/services-run" \
+  "$BIN_DIR/sealed-authority-node" \
+  "$BIN_DIR/sealed-witness-node" \
+  "$BIN_DIR/sealed-mailbox-node"
+
+SOCKS="$(ip netns exec "$NS" ss -tunap || true)"
+echo "Post-test namespace sockets:"
+echo "$SOCKS"
+if echo "$SOCKS" | grep -vE '^(Netid|tcp|udp)[[:space:]]+.*(127\.0\.0\.1|::1|\*)|^Netid|^$' | grep -q .; then
+  echo "FAIL: unexpected non-loopback socket observed in isolated namespace" >&2
+  exit 1
+fi
+
+echo "PASS: Linux ip-netns + tc-netem zero-egress blackout qualification succeeded."
