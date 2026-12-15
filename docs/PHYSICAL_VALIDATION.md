@@ -58,3 +58,11 @@ build/alpha/sealed-tpm-bench advance-twice-dedicated-pcr15 \
 These hosts and monitors can demonstrate ordinary display output. They cannot qualify the strict terminal. Record **unverified** unless independently measured evidence covers protected capture, encrypted RAM and VRAM, confidential GPU transfers, trusted composition, protected scanout and continuous authenticated HDCP 2.3 to the sink. Test that capture or loss of link protection blanks the protected output before further frames are shown. No strict display provider ships in this alpha.
 
 The photon-to-eye gap begins at light emission. An external camera or observer can capture that light. A microphone can likewise capture emitted audio. Neither boundary is protected by link encryption. Physical PUF, shielding, QKD and blind quantum execution remain separate validation requirements.
+
+## 5. Hardware purchase and validation checklist
+
+- [ ] **Two dedicated Linux lab hosts with discrete TPM 2.0** (e.g., 2× Lenovo ThinkCentre M70q Gen 4 Tiny, SHA-256 PCR bank, Secure Boot, `/dev/tpmrm0`): run `sealed-tpm-bench inspect` and `advance-twice-dedicated-pcr15` plus physical power-loss recovery test for `CrashSafeRatchet`.
+- [ ] **Two US915/EU868 LoRa radios + matched antennas + USB data cables** (e.g., 2× Heltec WiFi LoRa 32 V3 running pinned Meshtastic firmware, Wi-Fi/MQTT disabled): execute `sealed-mesh` veto drill and `ReliableControlLink` packet-loss/priority/duty-cycle bench test.
+- [ ] **Four to seven physically separate Linux hosts** (for $t=1$ or $t=2$ Byzantine committee): deploy `sealed-committee-node` across independent machines over private LAN/off-grid links and verify dealerless DKG, fallback MVBA, `SIGKILL`/power-loss restart, and `EpochFinalityCert`.
+- [ ] **One physical iPhone (Secure Enclave) and one physical Android phone (StrongBox):** deploy CI-built iOS `SealedMobile` and Android `app-debug.apk` to verify hardware key wrapping, D2b messaging, background wakeups, and battery/thermal telemetry.
+- [ ] **Confidential display/GPU bench (future strict profile):** NVIDIA CC GPU + PPCIE verifier + authenticated HDCP 2.3 DisplayPort sink + board-level SRAM PUF & side-channel evaluation.

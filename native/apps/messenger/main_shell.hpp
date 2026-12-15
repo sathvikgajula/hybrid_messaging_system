@@ -126,6 +126,8 @@ class MainShell : public QWidget {
   QCheckBox* hide_prev_cb = nullptr;
   QCheckBox* noclobber_cb = nullptr;
   QPushButton* save_privacy_btn = nullptr;
+  QPushButton* emergency_terminate_btn = nullptr;
+  QLabel* security_caps_label = nullptr;
 
   // Devices
   QListWidget* devices_list = nullptr;
@@ -541,12 +543,28 @@ class MainShell : public QWidget {
     auto* pr_btn_row = new QHBoxLayout();
     save_privacy_btn = new QPushButton(QStringLiteral("Save privacy settings"));
     save_privacy_btn->setObjectName(QStringLiteral("primaryBtn"));
+    emergency_terminate_btn = new QPushButton(QStringLiteral("Emergency terminate & lock"));
+    emergency_terminate_btn->setStyleSheet(
+        QStringLiteral("QPushButton{background:#7F1D1D;color:#FEE2E2;border:none;border-radius:8px;padding:8px 14px;font-weight:600;}"));
     pr_btn_row->addWidget(save_privacy_btn);
+    pr_btn_row->addWidget(emergency_terminate_btn);
     pr_btn_row->addStretch();
     prcard_lay->addLayout(form);
     prcard_lay->addLayout(pr_btn_row);
+
+    QVBoxLayout* caps_lay = nullptr;
+    auto* caps_card = make_card(caps_lay);
+    auto* caps_hdr = new QLabel(QStringLiteral("Security Capabilities Status (Active / Unavailable / Unverified)"));
+    caps_hdr->setObjectName(QStringLiteral("cardLabel"));
+    security_caps_label = new QLabel();
+    security_caps_label->setWordWrap(true);
+    security_caps_label->setStyleSheet(QStringLiteral("color:#C7D1D8;font-family:monospace;font-size:11.5px;"));
+    caps_lay->addWidget(caps_hdr);
+    caps_lay->addWidget(security_caps_label);
+
     prv->addWidget(prtitle);
     prv->addWidget(prcard);
+    prv->addWidget(caps_card);
     prv->addStretch();
 
     // --- 3. Devices ---

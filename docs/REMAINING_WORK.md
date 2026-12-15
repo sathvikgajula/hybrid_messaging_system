@@ -1,0 +1,24 @@
+# Sealed V3 — Exact Remaining Work (Mathematical, Software, and Hardware)
+
+## 1. Exact Remaining Mathematical & Cryptographic Research Challenges
+1. **Post-quantum OPRF, VSS & malicious MPC for Module B4:** Replacing Ristretto255 OPRF, Pedersen commitments, Pedersen-VSS, and Chaum–Pedersen multiplication proofs with practical, peer-reviewed lattice-based equivalents (MLWE/MSIS commitments + lattice ZK consistency proofs).
+2. **Transparent succinct polynomial commitments for Module A3:** Achieving Hu et al.'s $O(\lambda n^2 \log n)$ optimistic and $O(\lambda n^3)$ worst-case communication bounds (eliminating our explicit coefficient commitments and extra $n'(t'+1)$ `repair` backup polynomials) using audited transparent (and ideally PQ) polynomial/vector commitments and signature aggregation.
+3. **Full list decoding & adaptive/stateful oracle models for Module B2:** Extending Berlekamp–Welch unique decoding ($M > f + 2e$) to full Guruswami–Sudan list decoding and analyzing adaptive/stateful adversarial reconstruction boxes (ePrint 2025/1980).
+4. **Accountable threshold decryption:** Identical reconstructed secret bytes cannot identify which authorized coalition reconstructed them; enforcing post-decryption accountability requires an accountable threshold decryption device or verifiable execution environment.
+5. **Quantum one-shot signatures, obfuscation & extractable witness encryption (Module C2):** Practical quantum state preparation, secure indistinguishability obfuscation (closing the pre-obfuscation forgery gap of arXiv:2606.23612), and post-quantum extractable/functional witness encryption (ePrint 2026/1072).
+6. **Practical classical-client UVCQC & noise-aware VBQC (Module F):** Complete finite-noise soundness calibration and concrete quantum hardware execution for ePrint 2025/734 / arXiv:1203.5217.
+7. **Formal computational proofs (QROM) & independent external cryptographic audit:** Required to open production Gate D (`sealed.v3.d2b.v1`) and Gate G (PQ MLS `0x0021`, also blocked on IETF PQ MLS/HPKE finalization).
+
+## 2. Exact Remaining Hardware Dependencies
+1. **Two dedicated Linux lab hosts with discrete TPM 2.0** (e.g., Lenovo ThinkCentre M70q Gen 4 Tiny) to qualify `sealed-tpm-bench` (`NV_Increment` + `PCR15` barrier + `Quote` + `CrashSafeRatchet` power-loss drill).
+2. **Two US915/EU868 Meshtastic LoRa radios** (e.g., Heltec WiFi LoRa 32 V3 + matched antennas) to execute the physical two-radio `sealed-mesh` veto drill and `ReliableControlLink` packet-loss/range qualification.
+3. **Four to seven independent hosts** to run `sealed-committee-node` across physically separate machines (beyond loopback multi-process IPC).
+4. **Physical Apple iPhone (Secure Enclave) and Android phone (StrongBox)** for hardware key-protection, background push wakeups, and battery/thermal profiling.
+5. **Confidential computing endpoint hardware (Module D):** Read-only measured boot, SRAM/photonic PUF boot memory controller, hardware RAM encryption, NVIDIA CC GPU + PPCIE + protected scanout + authenticated HDCP 2.3 sink, and board-level side-channel / EM / tamper testing.
+6. **Long-term physical-layer hardware (Module E3):** Sub-THz J-band / LWIR optics, programmable metasurfaces, OAM transceivers, calibrated Rydberg atomic vapor-cell receivers, and UV-C daylight QKD transceivers.
+7. **Attested quantum execution hardware (Modules C2 & F).**
+
+## 3. Remaining External Governance & Packaging Gates
+- Independent external cryptographic and systems security audits (`docs/v3/INDEPENDENT_REVIEW_PACKAGE.md`).
+- Owner offline `SLH-DSA-SHAKE-192s` release-signing keys (`SLUR2`), Apple/Google/Microsoft OS code-signing credentials, and Windows SQLCipher + Qt 6 installer packaging.
+- Explicit owner authorization before flipping `can_send_direct()`, `can_send_group()`, or `permissionless` from `false` to `true`.

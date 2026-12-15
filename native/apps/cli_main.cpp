@@ -1,5 +1,6 @@
 #include "sealed/client.hpp"
 #include "sealed/recovery.hpp"
+#include "sealed/security_status.hpp"
 #include "sealed/streaming_files.hpp"
 #if defined(SEALED_HAVE_SERVICES)
 #include "sealed/services.hpp"
@@ -140,7 +141,11 @@ void usage() {
             << "  dm-recv <wire-in> [ack-out]\n"
             << "  dm-revoke-peer <peer-dev-hex64> <slrv1-in>\n"
             << "  dm-history <peer-dev-hex64>\n"
-            << "  dm-sessions\n";
+            << "  dm-sessions\n"
+            << "  security-status\n"
+            << "  pair-uri-export [label]\n"
+            << "  pair-uri-verify <uri>\n"
+            << "  emergency-terminate\n";
 }
 
 std::string full_hex(sealed::crypto::View v) {
@@ -660,6 +665,39 @@ int main(int argc, char** argv) {
                   << " terminated=" << (s.terminated ? "yes" : "no")
                   << " send_e=" << s.send_epoch << " recv_e=" << s.recv_epoch << '\n';
       }
+      return 0;
+    }
+    if (cmd == "security-status") {
+#if defined(SEALED_HAVE_SERVICES)
+      constexpr bool has_svc = true;
+#else
+      constexpr bool has_svc = false;
+#endif
+      std::cout << sealed::security::format_capability_status(false, has_svc);
+      return 0;
+    }
+    if (cmd == "pair-uri-export") {
+      const auto vk = core.export_root_verify_key();
+      const auto acct = core.account();
+      sealed::security::PairingUriPayload p{};
+      p.account_id = acct.account;
+      p.device_id = acct.device;
+      p.root_vk_sha256 = sealed::crypto::sha256(vk);
+      p.label = (pos.size() > 2) ? pos[2] : acct.label;
+      std::cout << sealed::security::encode_pairing_uri(p) << '\n';
+      return 0;
+    }
+    if (cmd == "pair-uri-verify" && pos.size() > 2) {
+      const auto p = sealed::security::decode_pairing_uri(pos[2]);
+      std::cout << "pair-uri-valid label=" << p.label
+                << " account=" << full_hex(p.account_id)
+                << " device=" << full_hex(p.device_id)
+                << " root_vk_sha256=" << full_hex(p.root_vk_sha256) << '\n';
+      return 0;
+    }
+    if (cmd == "emergency-terminate") {
+      if (core.unlocked()) core.lock();
+      std::cout << "emergency-terminated locked=yes\n";
       return 0;
     }
     usage();

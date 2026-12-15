@@ -1,0 +1,9 @@
+example,bytes_per_destination,destinations,aggregate_bytes,fragments_at_155
+toy_exact_operation,32,1,32,1
+toy_256_int8,256,1,256,2
+toy_256_fp16,512,1,512,4
+toy_256_fp16_four_full_length_shares,512,4,2048,16
+gui_patch_tensor_if_fp16,401408,1,401408,2590
+rrec1_before_d2b,175,1,175,2
+report_first_turn_veto,5667,1,5667,37
+report_steady_veto,3395,1,3395,22

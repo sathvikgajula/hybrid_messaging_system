@@ -168,15 +168,20 @@ int main(int argc, char** argv) {
     check(plc_recovered >= 8, "Opus PLC concealed lost packets cleanly");
     check(sum_rms / decrypted_audio > 2000.0, "decoded 440 Hz audio has real non-silent RMS energy");
 
-    // Verify replay & header AAD tamper rejected!
+    // Verify replay, header AAD tamper, ciphertext/tag tamper, and SFU confidentiality!
     check(!bob.decrypt_packet(sent_audio[0].wire).has_value(), "replayed SFrame audio rejected");
     Bytes tampered = sent_audio[2].wire;
     tampered[12] ^= 0x01U;  // tamper timestamp_ms in cleartext header (bound in SFrame AAD!)
     check(!bob.decrypt_packet(tampered).has_value(), "tampered header AAD rejected");
+    Bytes tampered_ct = sent_audio[3].wire;
+    tampered_ct.back() ^= 0x80U;  // tamper GCM auth tag / ciphertext byte!
+    check(!bob.decrypt_packet(tampered_ct).has_value(), "tampered SFrame ciphertext/tag rejected");
 
     // 4. Encrypted fragmented Video Keyframe (16 KiB) + Delta frames (4 KiB)
     Bytes video_keyframe(16384, 0xAB);
-    for (std::size_t i = 0; i < video_keyframe.size(); ++i) {
+    const std::string_view marker = "SEALED-VIDEO-PLAINTEXT-MARKER-V3";
+    std::copy(marker.begin(), marker.end(), video_keyframe.begin() + 64);
+    for (std::size_t i = 128; i < video_keyframe.size(); ++i) {
       video_keyframe[i] = static_cast<Byte>((i * 37) & 0xFFU);
     }
     auto vt0 = Clock::now();
@@ -184,6 +189,11 @@ int main(int argc, char** argv) {
     auto vt1 = Clock::now();
     video_enc_us.push_back(std::chrono::duration<double, std::micro>(vt1 - vt0).count());
     check(vpkts.size() == 15, "16 KiB video keyframe split into 15 MTU-safe fragments");
+    // Confidentiality check against untrusted SFU: plaintext marker MUST NOT appear in any wire packet!
+    for (const auto& vp : vpkts) {
+      auto it = std::search(vp.wire.begin(), vp.wire.end(), marker.begin(), marker.end());
+      check(it == vp.wire.end(), "untrusted SFU sees only ciphertext (plaintext marker hidden)");
+    }
 
     Bytes reassembled;
     auto vt2 = Clock::now();
@@ -251,11 +261,14 @@ int main(int argc, char** argv) {
     }
     check(received == video_keyframe, "return video bytes");
 
-    // 6. Call end erases all keys & refuses further decrypts
+    // 6. Call end erases all keys & refuses further decrypts AND encrypts!
     bob.end_call();
     check(bob.is_ended(), "Bob call ended");
     auto post_end = alice.encrypt_audio_frame(opus_enc.encode_frame(synth_sine_pcm(201)), 4020);
     check(!bob.decrypt_packet(post_end.wire).has_value(), "ended participant refuses decryption");
+    check(refused([&] {
+      (void)bob.encrypt_audio_frame(opus_enc.encode_frame(synth_sine_pcm(203)), 4060);
+    }), "ended participant refuses encryption after teardown");
 
     if (!csv_path.empty()) {
       std::ofstream f(csv_path, std::ios::binary | std::ios::trunc);

@@ -1,0 +1,180 @@
+/*
+ * Sealed V3 — Guarded Recovery & Unilateral Veto Ordered-State Tamarin Model
+ *
+ * Models single-writer linear coordinator state (native/include/sealed/guarded_recovery.hpp):
+ *   - Linear fact PendingAttempt(aid, ...) is consumed by EITHER Commit_Veto OR
+ *     Apply_Recovery (and preserved across Coordinator_Reboot without allowing
+ *     resurrection after a terminal !TerminalVeto(aid) or !TerminalApplied(aid)).
+ *   - Distinguishes VetoIssued (owner/device emits veto), VetoReceived (coordinator
+ *     authenticates veto), VetoCommitted (coordinator durably commits terminal veto),
+ *     and Applied (coordinator commits root replacement).
+ *   - Delay eligibility (DelayElapsed) is modeled as an explicit assumption; real
+ *     monotonic/wall-clock enforcement is tested separately in C++ tests.
+ *   - Does NOT claim a partitioned device can force delivery over a Dolev-Yao network.
+ *
+ * Status: Tamarin Prover >= 1.10 execution pending (not installed in local/CI env).
+ */
+
+theory Sealed_Guarded_Recovery_Veto
+begin
+
+functions:
+  pk/1, sign/3, verify/4, true/0,
+  aid/5  /* canonical domain-separated attempt_id(oldR, newR, pol, ep, chal) */
+
+equations:
+  verify(m, ctx, sign(m, ctx, k), pk(k)) = true
+
+/* Setup account root, recovery authority, hardware anchor, owner device, and 3 guardians */
+rule Setup_Account:
+  [ Fr(~kRec), Fr(~kOldRoot), Fr(~kNewRoot), Fr(~kAnchor), Fr(~kDev),
+    Fr(~kG1), Fr(~kG2), Fr(~kG3), Fr(~pol), Fr(~ep) ]
+  --[ AccountSetup(pk(~kOldRoot), pk(~kNewRoot), ~pol, ~ep) ]->
+  [ !LtkRec(~kRec), !LtkOldRoot(~kOldRoot), !LtkAnchor(~kAnchor), !LtkDev(~kDev),
+    !LtkGuardian('G1', ~kG1), !LtkGuardian('G2', ~kG2), !LtkGuardian('G3', ~kG3),
+    !Policy(pk(~kRec), pk(~kOldRoot), pk(~kNewRoot), pk(~kAnchor), pk(~kDev),
+            pk(~kG1), pk(~kG2), pk(~kG3), ~pol, ~ep),
+    Out(<pk(~kRec), pk(~kOldRoot), pk(~kNewRoot), pk(~kAnchor), pk(~kDev),
+         pk(~kG1), pk(~kG2), pk(~kG3), ~pol, ~ep>) ]
+
+/* Recovery authority signs SLRR1 transition */
+rule RecoveryAuth_Sign:
+  [ !LtkRec(~kRec),
+    !Policy(pk(~kRec), pkOld, pkNew, pkA, pkD, pkG1, pkG2, pkG3, pol, ep) ]
+  --[ RecoveryAuthSigned(pkOld, pkNew, ep) ]->
+  [ Out(sign(<'SLRR1', pkOld, pkNew, ep>, 'CTX_SLRR1', ~kRec)) ]
+
+/* Coordinator creates a unique linear PendingAttempt fact bound to fresh challenge */
+rule Start_Attempt:
+  let a = aid(pkOld, pkNew, pol, ep, ~chal) in
+  [ !Policy(pkRec, pkOld, pkNew, pkA, pkD, pkG1, pkG2, pkG3, pol, ep),
+    Fr(~chal) ]
+  --[ AttemptStarted(a) ]->
+  [ PendingAttempt(a, pkRec, pkOld, pkNew, pkA, pkD, pkG1, pkG2, pkG3, ep),
+    !AttemptInfo(a, pkOld, pkNew, ep),
+    Out(a) ]
+
+/* Explicit reboot step: PendingAttempt survives reboot; terminal facts cannot resurrect */
+rule Coordinator_Reboot:
+  [ PendingAttempt(a, pkRec, pkOld, pkNew, pkA, pkD, pkG1, pkG2, pkG3, ep) ]
+  --[ CoordinatorRebooted(a) ]->
+  [ PendingAttempt(a, pkRec, pkOld, pkNew, pkA, pkD, pkG1, pkG2, pkG3, ep) ]
+
+/* Hardware anchor signs approval bound to AttemptId */
+rule Anchor_Approve:
+  [ !LtkAnchor(~kA), In(a) ]
+  --[ AnchorApproved(a) ]->
+  [ Out(sign(a, 'CTX_ANCHOR', ~kA)) ]
+
+/* Enrolled guardian signs approval bound to AttemptId */
+rule Guardian_Approve:
+  [ !LtkGuardian($gid, ~kG), In(a) ]
+  --[ GuardianApproved(pk(~kG), a) ]->
+  [ Out(sign(a, 'CTX_GUARDIAN', ~kG)) ]
+
+/* Owner root issues veto on network */
+rule Owner_Issue_Veto:
+  [ !LtkOldRoot(~kOld), In(a) ]
+  --[ VetoIssued(a) ]->
+  [ Out(sign(a, 'CTX_VETO', ~kOld)) ]
+
+/* Enrolled owner device issues veto on network */
+rule Device_Issue_Veto:
+  [ !LtkDev(~kD), In(a) ]
+  --[ VetoIssued(a) ]->
+  [ Out(sign(a, 'CTX_DEV_VETO', ~kD)) ]
+
+/* Coordinator authenticates and linearly commits owner/device veto:
+   CONSUMES PendingAttempt(a, ...) permanently -> Apply_Recovery is impossible! */
+rule Commit_Veto_Root:
+  [ PendingAttempt(a, pkRec, pkOld, pkNew, pkA, pkD, pkG1, pkG2, pkG3, ep),
+    In(sigV) ]
+  --[ Eq(verify(a, 'CTX_VETO', sigV, pkOld), true),
+      VetoReceived(a),
+      VetoCommitted(a) ]->
+  [ !TerminalVeto(a) ]
+
+rule Commit_Veto_Device:
+  [ PendingAttempt(a, pkRec, pkOld, pkNew, pkA, pkD, pkG1, pkG2, pkG3, ep),
+    In(sigV) ]
+  --[ Eq(verify(a, 'CTX_DEV_VETO', sigV, pkD), true),
+      VetoReceived(a),
+      VetoCommitted(a) ]->
+  [ !TerminalVeto(a) ]
+
+/* Explicit 7-day delay + notification acceptance assumption */
+rule Delay_And_Notify_Eligible:
+  [ !AttemptInfo(a, pkOld, pkNew, ep) ]
+  --[ DelayEligible(a) ]->
+  [ DelayToken(a) ]
+
+/* Coordinator applies recovery ONLY if PendingAttempt still exists (not vetoed,
+   not already applied), DelayToken exists, SLRR1 + Anchor + 2 DISTINCT enrolled
+   guardians verified! Consumes PendingAttempt permanently! */
+rule Apply_Recovery:
+  [ PendingAttempt(a, pkRec, pkOld, pkNew, pkA, pkD, pkG1, pkG2, pkG3, ep),
+    DelayToken(a),
+    In(<sigRec, sigA, gA, sigGA, gB, sigGB>) ]
+  --[ Neq(gA, gB),
+      Enrolled(gA, pkG1, pkG2, pkG3),
+      Enrolled(gB, pkG1, pkG2, pkG3),
+      Eq(verify(<'SLRR1', pkOld, pkNew, ep>, 'CTX_SLRR1', sigRec, pkRec), true),
+      Eq(verify(a, 'CTX_ANCHOR', sigA, pkA), true),
+      Eq(verify(a, 'CTX_GUARDIAN', sigGA, gA), true),
+      Eq(verify(a, 'CTX_GUARDIAN', sigGB, gB), true),
+      Applied(a, pkOld, pkNew, ep) ]->
+  [ !TerminalApplied(a) ]
+
+/* Late veto arriving after finalization is explicitly rejected */
+rule Reject_Late_Veto:
+  [ !TerminalApplied(a), In(sigV) ]
+  --[ LateVetoRejected(a) ]->
+  [ !TerminalApplied(a) ]
+
+restriction Equality:
+  "All x y #i. Eq(x, y) @i ==> x = y"
+
+restriction Inequality:
+  "All x #i. Neq(x, x) @i ==> F"
+
+restriction GuardianEnrolled:
+  "All g g1 g2 g3 #i. Enrolled(g, g1, g2, g3) @i ==> (g = g1 | g = g2 | g = g3)"
+
+/* 1. Executable witness: legal recovery succeeds (including after reboot) */
+lemma executable_legal_recovery:
+  exists-trace
+  "Ex a oldR newR ep #i #j.
+     CoordinatorRebooted(a) @i & Applied(a, oldR, newR, ep) @j & #i < #j"
+
+/* 2. Executable witness: owner veto commits cleanly */
+lemma executable_veto_commit:
+  exists-trace
+  "Ex a #i #j. VetoIssued(a) @i & VetoCommitted(a) @j & #i < #j"
+
+/* 3. Mutual exclusion: committed veto and apply can NEVER both happen */
+lemma mutual_exclusion_veto_apply:
+  "All a oldR newR ep #i #j.
+     VetoCommitted(a) @i & Applied(a, oldR, newR, ep) @j ==> F"
+
+/* 4. No repeated apply (and no resurrection across restart) */
+lemma no_repeated_apply:
+  "All a o1 n1 e1 o2 n2 e2 #i #j.
+     Applied(a, o1, n1, e1) @i & Applied(a, o2, n2, e2) @j ==> #i = #j"
+
+/* 5. Any valid veto ordered before apply blocks apply */
+lemma veto_ordered_before_apply_blocks:
+  "All a oldR newR ep #i #j.
+     VetoReceived(a) @i & Applied(a, oldR, newR, ep) @j & #i < #j ==> F"
+
+/* 6. Recovery authorization: requires SLRR1 + Anchor + 2 distinct guardians */
+lemma recovery_requires_full_quorum:
+  "All a oldR newR ep #i.
+     Applied(a, oldR, newR, ep) @i ==>
+       (Ex #r #an #g1 #g2 pk1 pk2.
+          RecoveryAuthSigned(oldR, newR, ep) @r &
+          AnchorApproved(a) @an &
+          GuardianApproved(pk1, a) @g1 &
+          GuardianApproved(pk2, a) @g2 &
+          not(pk1 = pk2))"
+
+end

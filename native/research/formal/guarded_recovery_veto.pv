@@ -1,0 +1,189 @@
+(* Sealed V3 — Guarded Recovery & Unilateral Veto Symbolic ProVerif Model
+ *
+ * Models native/include/sealed/guarded_recovery.hpp against an active Dolev-Yao
+ * adversary with TWO simultaneous recovery attempts and replay attempts.
+ *
+ * Canonical domain-separated AttemptId binds:
+ *   (version, old_root, new_root, policy_digest, roster_digest, epoch,
+ *    fresh_challenge, anchor_pk, expiry)
+ *
+ * Verified properties:
+ *   1. Non-vacuity executable witnesses (MUST evaluate to FALSE -> trace exists):
+ *      - Legal recovery succeeds when anchor + 2 distinct guardians + recovery
+ *        authority approve and no veto arrives (explicit opt_none).
+ *      - Vetoed recovery succeeds when owner root or enrolled owner device
+ *        delivers a valid signed veto bound to AttemptId.
+ *   2. Recovery authorization (MUST evaluate to TRUE):
+ *      - RecoveryApplied(aid, newRoot) implies RecoveryAuthSigned, AnchorApproved,
+ *        AND two DISTINCT enrolled guardians approved the EXACT AttemptId.
+ *      - Injective replay resistance across attempts (each AttemptId applied <= 1).
+ *   3. Veto commitment separation & invalid-veto fail-closed (MUST evaluate to TRUE):
+ *      - VetoCommitted(aid) implies an honest owner root or enrolled owner device
+ *        actually emitted VetoIssued(aid) for that exact AttemptId.
+ *      - A malformed/forged optional veto input (opt_some(bad_sig)) is REJECTED
+ *        and NEVER falls through to RecoveryApplied.
+ *   4. Honest limitation:
+ *      - A Dolev-Yao network adversary can drop messages on public channel c, so
+ *        VetoIssued(aid) on the network does NOT force VetoCommitted(aid) at a
+ *        partitioned coordinator. Ordered state mutual exclusion (VetoCommitted vs
+ *        Applied across restarts) is modeled in guarded_recovery_veto.spthy.
+ *)
+
+free c : channel.
+
+type sk.
+type pk.
+type nonce.
+type epoch.
+type attempt_id.
+type opt_sig.
+
+fun pk_of(sk) : pk.
+fun sign(bitstring, bitstring, sk) : bitstring.
+fun verify(bitstring, bitstring, bitstring, pk) : bool
+reduc forall m:bitstring, ctx:bitstring, k:sk;
+  verify(m, ctx, sign(m, ctx, k), pk_of(k)) = true
+otherwise forall m:bitstring, ctx:bitstring, s:bitstring, p:pk;
+  verify(m, ctx, s, p) = false.
+
+(* Explicit optional signature type: distinguishes missing veto (opt_none) from
+   a supplied signature (opt_some(s)) which MUST verify or fail closed! *)
+fun opt_none() : opt_sig [data].
+fun opt_some(bitstring) : opt_sig [data].
+
+(* Canonical domain-separated AttemptId constructor *)
+fun make_attempt_id(
+  bitstring, (* version *)
+  pk,        (* old_root *)
+  pk,        (* new_root *)
+  bitstring, (* policy_digest *)
+  bitstring, (* roster_digest *)
+  epoch,     (* recovery_epoch *)
+  nonce,     (* fresh_challenge *)
+  pk,        (* anchor_pk *)
+  bitstring  (* expiry *)
+) : attempt_id [data].
+
+fun aid_bytes(attempt_id) : bitstring [data].
+
+const VER_SGR2     : bitstring.
+const CTX_SLRR1    : bitstring.
+const CTX_GUARDIAN : bitstring.
+const CTX_ANCHOR   : bitstring.
+const CTX_VETO     : bitstring.
+const CTX_DEV_VETO : bitstring.
+const POLICY_DIG   : bitstring.
+const ROSTER_DIG   : bitstring.
+const EXPIRY_10D   : bitstring.
+
+event RecoveryAuthSigned(pk, pk, epoch).
+event GuardianApproved(pk, attempt_id).
+event AnchorApproved(attempt_id).
+event VetoIssued(attempt_id).
+event VetoCommitted(attempt_id).
+event RecoveryApplied(attempt_id, pk).
+
+(* 1. Executable witnesses: MUST evaluate to FALSE (reachable traces exist) *)
+query aid:attempt_id, r:pk; event(RecoveryApplied(aid, r)).
+query aid:attempt_id; event(VetoCommitted(aid)).
+
+(* 2. Full recovery authorization: SLH-DSA recovery authority + anchor +
+      TWO DISTINCT enrolled guardians bound to the exact AttemptId *)
+query ver:bitstring, oldR:pk, newR:pk, pol:bitstring, ros:bitstring, ep:epoch,
+      ch:nonce, anc:pk, exp:bitstring;
+  inj-event(RecoveryApplied(make_attempt_id(ver, oldR, newR, pol, ros, ep, ch, anc, exp), newR)) ==>
+    (event(RecoveryAuthSigned(oldR, newR, ep)) &&
+     inj-event(AnchorApproved(make_attempt_id(ver, oldR, newR, pol, ros, ep, ch, anc, exp)))).
+
+query aid:attempt_id, newR:pk, g1:pk, g2:pk;
+  event(RecoveryApplied(aid, newR)) ==>
+    (event(AnchorApproved(aid)) &&
+     event(GuardianApproved(g1, aid)) &&
+     event(GuardianApproved(g2, aid)) &&
+     g1 <> g2).
+
+(* 3. Veto commitment authenticity: coordinator only commits genuine owner/device vetoes *)
+query aid:attempt_id;
+  event(VetoCommitted(aid)) ==> event(VetoIssued(aid)).
+
+let RecoveryAuthority(kRec:sk, oldRoot:pk, newRoot:pk, ep:epoch) =
+  event RecoveryAuthSigned(oldRoot, newRoot, ep);
+  out(c, sign((VER_SGR2, oldRoot, newRoot, ep), CTX_SLRR1, kRec)).
+
+let HonestGuardian(kG:sk) =
+  in(c, aid:attempt_id);
+  event GuardianApproved(pk_of(kG), aid);
+  out(c, sign(aid_bytes(aid), CTX_GUARDIAN, kG)).
+
+let HonestAnchor(kA:sk) =
+  in(c, aid:attempt_id);
+  event AnchorApproved(aid);
+  out(c, sign(aid_bytes(aid), CTX_ANCHOR, kA)).
+
+let HonestOwnerRootVeto(kOldRoot:sk) =
+  in(c, aid:attempt_id);
+  event VetoIssued(aid);
+  out(c, opt_some(sign(aid_bytes(aid), CTX_VETO, kOldRoot))).
+
+let HonestOwnerDeviceVeto(kDev:sk) =
+  in(c, aid:attempt_id);
+  event VetoIssued(aid);
+  out(c, opt_some(sign(aid_bytes(aid), CTX_DEV_VETO, kDev))).
+
+let Coordinator(
+    pkRec:pk, pkOldRoot:pk, pkAnchor:pk, pkDev:pk,
+    pkG1:pk, pkG2:pk, pkG3:pk, targetEpoch:epoch) =
+  in(c, newRoot:pk);
+  new chal:nonce;
+  let aid = make_attempt_id(VER_SGR2, pkOldRoot, newRoot, POLICY_DIG, ROSTER_DIG,
+                            targetEpoch, chal, pkAnchor, EXPIRY_10D) in
+  out(c, aid);
+  in(c, (sigRec:bitstring, sigAnchor:bitstring,
+         gA:pk, sigGA:bitstring, gB:pk, sigGB:bitstring,
+         optVeto:opt_sig));
+  (* Require distinct enrolled guardians from {pkG1, pkG2, pkG3} *)
+  if gA <> gB then
+  if (gA = pkG1 || gA = pkG2 || gA = pkG3) then
+  if (gB = pkG1 || gB = pkG2 || gB = pkG3) then
+  if verify((VER_SGR2, pkOldRoot, newRoot, targetEpoch), CTX_SLRR1, sigRec, pkRec) = true then
+  if verify(aid_bytes(aid), CTX_ANCHOR, sigAnchor, pkAnchor) = true then
+  if verify(aid_bytes(aid), CTX_GUARDIAN, sigGA, gA) = true then
+  if verify(aid_bytes(aid), CTX_GUARDIAN, sigGB, gB) = true then
+  (* Distinguish explicit absence of veto from a supplied veto signature! *)
+  let opt_some(vetoSig) = optVeto in
+    (
+      if verify(aid_bytes(aid), CTX_VETO, vetoSig, pkOldRoot) = true then
+        event VetoCommitted(aid)
+      else if verify(aid_bytes(aid), CTX_DEV_VETO, vetoSig, pkDev) = true then
+        event VetoCommitted(aid)
+      else
+        0 (* Invalid veto signature fails closed — NEVER falls through to Apply! *)
+    )
+  else
+    let opt_none() = optVeto in
+      event RecoveryApplied(aid, newRoot)
+    else
+      0.
+
+process
+  new kRec:sk; new kOldRoot:sk; new kNewRoot:sk;
+  new kAnchor:sk; new kDev:sk;
+  new kG1:sk; new kG2:sk; new kG3:sk;
+  new ep1:epoch; new ep2:epoch;
+  out(c, (pk_of(kRec), pk_of(kOldRoot), pk_of(kNewRoot), pk_of(kAnchor), pk_of(kDev),
+          pk_of(kG1), pk_of(kG2), pk_of(kG3), ep1, ep2));
+  (
+    (* Two simultaneous attempts (different epochs/nonces) + unbounded signer replies *)
+    Coordinator(pk_of(kRec), pk_of(kOldRoot), pk_of(kAnchor), pk_of(kDev),
+                pk_of(kG1), pk_of(kG2), pk_of(kG3), ep1)
+    | Coordinator(pk_of(kRec), pk_of(kOldRoot), pk_of(kAnchor), pk_of(kDev),
+                  pk_of(kG1), pk_of(kG2), pk_of(kG3), ep2)
+    | !RecoveryAuthority(kRec, pk_of(kOldRoot), pk_of(kNewRoot), ep1)
+    | !RecoveryAuthority(kRec, pk_of(kOldRoot), pk_of(kNewRoot), ep2)
+    | !HonestAnchor(kAnchor)
+    | !HonestGuardian(kG1)
+    | !HonestGuardian(kG2)
+    | !HonestGuardian(kG3)
+    | !HonestOwnerRootVeto(kOldRoot)
+    | !HonestOwnerDeviceVeto(kDev)
+  )

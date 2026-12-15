@@ -1,0 +1,77 @@
+(* Sealed V3 — Proactive Committee Epoch Separation & Share Confidentiality Model
+ *
+ * Models proactive committee handoff (native/research/committee.hpp, mvba.hpp,
+ * committee_state.hpp) against an active Dolev-Yao network adversary:
+ *   1. Executable witness (MUST evaluate to FALSE -> trace exists):
+ *      SuccessorAccepted is genuinely reachable for a valid epoch 1 handoff.
+ *   2. Share confidentiality (MUST evaluate to TRUE):
+ *      Secret shares carried over authenticated D2b sessions remain hidden.
+ *   3. Epoch separation & injective handoff authenticity (MUST evaluate to TRUE):
+ *      A handoff packet signed for epoch e1 cannot be accepted in epoch e2,
+ *      and each accepted share corresponds injectively to a source transmission.
+ *
+ * Scope & Limitations:
+ *   - Models one source node and two epoch contexts under a Dolev-Yao adversary.
+ *   - Threshold polynomial algebra, quorum intersection, and Byzantine schedules
+ *     are verified separately by multi-process C++ tests.
+ *)
+
+free c : channel.
+
+type sk.
+type pk.
+type key.
+type epoch_id.
+
+fun pk_of(sk) : pk.
+fun sign(bitstring, bitstring, sk) : bitstring.
+fun verify(bitstring, bitstring, bitstring, pk) : bool
+reduc forall m:bitstring, ctx:bitstring, k:sk;
+  verify(m, ctx, sign(m, ctx, k), pk_of(k)) = true
+otherwise forall m:bitstring, ctx:bitstring, s:bitstring, p:pk;
+  verify(m, ctx, s, p) = false.
+
+fun aead_enc(key, bitstring, bitstring) : bitstring.
+reduc forall k:key, ad:bitstring, pt:bitstring;
+  aead_dec(k, ad, aead_enc(k, ad, pt)) = pt.
+
+const CTX_HANDOFF : bitstring.
+
+free share_e1 : bitstring [private].
+free d2b_session_key : key [private].
+
+event SourceSent(epoch_id, bitstring).
+event SuccessorAccepted(epoch_id, bitstring).
+
+(* 0. Non-vacuity reachability witness: MUST evaluate to FALSE *)
+query ep:epoch_id, s:bitstring; event(SuccessorAccepted(ep, s)).
+
+(* 1. Confidentiality of committee share in transit over D2b channel: MUST be TRUE *)
+query attacker(share_e1).
+
+(* 2. Epoch separation & injective handoff authenticity: MUST be TRUE *)
+query ep:epoch_id, s:bitstring;
+  inj-event(SuccessorAccepted(ep, s)) ==> inj-event(SourceSent(ep, s)).
+
+let SourceNode(kSrc:sk, ep:epoch_id) =
+  let sig = sign((ep, share_e1), CTX_HANDOFF, kSrc) in
+  event SourceSent(ep, share_e1);
+  out(c, aead_enc(d2b_session_key, (ep, CTX_HANDOFF), (ep, share_e1, sig))).
+
+let SuccessorNode(pkSrc:pk, expected_ep:epoch_id) =
+  in(c, ct:bitstring);
+  let (=expected_ep, s:bitstring, sig:bitstring) =
+      aead_dec(d2b_session_key, (expected_ep, CTX_HANDOFF), ct) in
+  if verify((expected_ep, s), CTX_HANDOFF, sig, pkSrc) = true then
+    event SuccessorAccepted(expected_ep, s).
+
+process
+  new kSrc:sk;
+  new ep1:epoch_id;
+  new ep2:epoch_id;
+  out(c, (pk_of(kSrc), ep1, ep2));
+  (
+    SourceNode(kSrc, ep1)
+    | SuccessorNode(pk_of(kSrc), ep1)
+    | SuccessorNode(pk_of(kSrc), ep2)
+  )

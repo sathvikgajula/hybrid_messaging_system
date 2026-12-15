@@ -8,6 +8,8 @@ Sealed is a self-hosted messaging preview for one-to-one text, audio and video. 
 
 **v1.0-alpha · off-grid research.** Start with the [physical validation bench guide](docs/PHYSICAL_VALIDATION.md) for the two-radio setup, Linux build, TPM checks and display requirements. The [architecture checklist](docs/ARCHITECTURE.md#implementation-checklist) covers all six modules. The [Meshtastic veto drill](deploy/preview/PRIVATE_LAN.md#meshtastic-veto-drill) uses disposable identities over USB serial or BlueZ BLE. The committee and guardian tests run in a simulator, and the TPM tests use libtpms. Physical validation is pending. Keep real accounts and keys out of these research targets.
 
+The [workspace benchmarks and research notes](docs/RESEARCH_REFERENCES.md#workspace-predictive-ui--proving-system-research-p1p3) cover local preview scoring and a 16-slot MPC simulation. Prediction stays disabled by default. Only certified state can authorize effects in the workspace demo.
+
 ## Try the desktop preview
 
 Start at the repository root on an Apple Silicon Mac with Xcode command line tools and Homebrew. Building downloads dependencies. The build script checks the SQLCipher source archive, builds the client and services, runs selected tests and packages an ad hoc signed app.

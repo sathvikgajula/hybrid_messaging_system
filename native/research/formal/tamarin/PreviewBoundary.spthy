@@ -1,0 +1,67 @@
+/* Finite-purpose symbolic contract for a single certified parent.
+   Coordinator, local human input and verifier are ideal. Predictions are
+   adversarial public data. No key secrecy or availability claim. */
+theory PreviewBoundary
+begin
+
+rule Begin:
+  [ Fr(~w), Fr(~p), Fr(~policy) ]
+  --[ Began(~w,~p,~policy) ]->
+  [ Head(~w,~p,~policy), !Context(~w,~p,~policy), Out(<~w,~p,~policy>) ]
+
+rule Preview:
+  [ !Context(w,p,c), In(x) ]
+  --[ Previewed(w,p,c,x) ]->
+  [ ]
+
+rule Confirm:
+  [ !Context(w,p,c), In(x), Fr(~id) ]
+  --[ HumanConfirmed(w,p,c,~id,x) ]->
+  [ Pending(w,p,c,~id,x) ]
+
+rule Recheck:
+  [ Pending(w,p,c,id,x) ]
+  --[ PolicyAuthorized(w,p,c,id,x) ]->
+  [ Authorized(w,p,c,id,x) ]
+
+rule VerifyAndCommit:
+  [ Head(w,p,c), Authorized(w,p,c,id,x), Fr(~next) ]
+  --[ VerifiedCommit(w,p,c,id,x,~next) ]->
+  [ ReadyEffect(w,p,c,id,x,~next) ]
+
+rule Retire:
+  [ Head(w,p,c) ]
+  --[ Retired(w,p,c) ]->
+  [ ]
+
+rule Publish:
+  [ ReadyEffect(w,p,c,id,x,n) ]
+  --[ Effect(w,p,c,id,x,n) ]->
+  [ ]
+
+lemma preview_then_success:
+  exists-trace
+  "Ex w p c x id n #i #j. Previewed(w,p,c,x) @i & Effect(w,p,c,id,x,n) @j & #i < #j"
+
+lemma preview_without_effect:
+  exists-trace
+  "Ex w p c x #i #j. Previewed(w,p,c,x) @i & Retired(w,p,c) @j & #i < #j"
+
+lemma confirmed_and_verified_first:
+  "All w p c id x n #r. Effect(w,p,c,id,x,n) @r ==>
+     (Ex #i #j #k. HumanConfirmed(w,p,c,id,x) @i &
+       PolicyAuthorized(w,p,c,id,x) @j & VerifiedCommit(w,p,c,id,x,n) @k &
+       #i < #j & #j < #k & #k < #r)"
+
+lemma at_most_one_effect_per_id:
+  "All w p c id x n w2 p2 c2 x2 n2 #i #j.
+    Effect(w,p,c,id,x,n) @i & Effect(w2,p2,c2,id,x2,n2) @j ==> #i = #j"
+
+lemma no_sibling_commit:
+  "All w p c id x n j2 y m #i #j.
+    VerifiedCommit(w,p,c,id,x,n) @i & VerifiedCommit(w,p,c,j2,y,m) @j ==> #i = #j"
+
+lemma retired_parent_cannot_commit:
+  "All w p c id x n #i #j.
+    Retired(w,p,c) @i & VerifiedCommit(w,p,c,id,x,n) @j ==> F"
+end
