@@ -57,14 +57,21 @@ describe("Sealed V3 React Product UI", () => {
     });
   });
 
-  it("navigates across Calls, Contacts, Recovery, and Settings with honest gate statuses", async () => {
+  it("navigates across Calls, Contacts, Recovery, and Settings (including Audio & Video) with honest gate statuses", async () => {
     const fixture = new SyntheticFixtureBridge({ unlocked: true });
     render(<App bridgeOverride={fixture} />);
 
     await screen.findByText("Conversations");
 
-    fireEvent.click(screen.getByRole("button", { name: /Calls & Studio/i }));
-    expect(await screen.findByText(/Local Device Verification Studio/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^Calls \(/i }));
+    expect(await screen.findByText(/Start an Encrypted Audio or Video Call/i)).toBeInTheDocument();
+    // Raw bundle identity and Local Device Verification Studio moved out of primary Calls into Settings -> Audio & Video
+    expect(screen.queryByText(/Local Device Verification Studio/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/synthetic test fixture/i)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Audio & Video Settings/i }));
+    expect(await screen.findByText(/OS Camera & Microphone Authorization/i)).toBeInTheDocument();
+    expect(screen.getByText(/Local Device Verification Studio/i)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /Contacts & QR/i }));
     expect(await screen.findByText(/Import In-Person Pairing URI/i)).toBeInTheDocument();
@@ -72,9 +79,66 @@ describe("Sealed V3 React Product UI", () => {
     fireEvent.click(screen.getByRole("button", { name: /Recovery & 7-Day Veto/i }));
     expect(await screen.findByText(/604,800 s/i)).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: /Settings/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^Settings \(/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^Appearance$/i }));
     expect(await screen.findByText(/Warm Alabaster/i)).toBeInTheDocument();
     expect(screen.getByText(/True Carbon/i)).toBeInTheDocument();
+  });
+
+  it("renders human-typed literal SCALL1 and Unicode text without frontend prefix filtering", async () => {
+    const fixture = new SyntheticFixtureBridge({ unlocked: true });
+    render(<App bridgeOverride={fixture} />);
+
+    await screen.findAllByText("Bob");
+    const composer = screen.getByLabelText("Message composer");
+    fireEvent.change(composer, { target: { value: "SCALL1 నమస్కారం 🔐" } });
+    fireEvent.click(screen.getByRole("button", { name: /Send encrypted message/i }));
+
+    await waitFor(async () => {
+      const res = await fixture.call<{ messages: { body: string; kind?: string }[] }>(
+        "messages_list",
+        "tok",
+        { peer_hex: "b7e92c40a81f4d0e6c5a3b2f91d8e7c6a5b4c3d2e1f0a9b80123456789abcdef" }
+      );
+      expect(res.messages.some((m) => m.kind === "text" && m.body === "SCALL1 నమస్కారం 🔐")).toBe(true);
+    });
+  });
+
+  it("displays global Incoming Call Overlay from Conversations and transitions to connected on answer", async () => {
+    const base = new SyntheticFixtureBridge({ unlocked: true });
+    let phase = "incoming_ringing";
+    const incomingBridge = {
+      async call<T>(cmd: string, tok: string, args?: Record<string, unknown>): Promise<T> {
+        if (cmd === "call_accept") {
+          phase = "connected";
+        }
+        if (cmd === "call_decline") {
+          phase = "idle";
+        }
+        const res = await base.call<T>(cmd, tok, args);
+        if (cmd === "bootstrap_state" || cmd === "call_accept" || cmd === "call_decline") {
+          const st = res as unknown as { active_call: Record<string, unknown> };
+          st.active_call = {
+            ...st.active_call,
+            active: phase !== "idle",
+            call_id: "inc-call-1",
+            peer_hex: "b7e92c40a81f4d0e6c5a3b2f91d8e7c6a5b4c3d2e1f0a9b80123456789abcdef",
+            peer_label: "Bob",
+            direction: "incoming",
+            video: true,
+            phase,
+            connected_at_s: phase === "connected" ? Math.floor(Date.now() / 1000) : 0,
+            transport_note: "Authenticated SCALL1 offer",
+          };
+        }
+        return res;
+      },
+    };
+    render(<App bridgeOverride={incomingBridge} />);
+
+    expect(await screen.findByRole("dialog", { name: /Incoming encrypted call/i })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^Video$/i }));
+    expect(await screen.findByText(/Connected · SFrame AES-256-GCM/i)).toBeInTheDocument();
   });
 
   it("toggles global appearance via keyboard shortcut Cmd/Ctrl+Shift+L", async () => {

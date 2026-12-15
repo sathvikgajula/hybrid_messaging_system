@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   AlertTriangle,
+  ArrowDown,
   Check,
   CheckCheck,
   Clock,
@@ -86,8 +87,10 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
   const [sending, setSending] = useState(false);
   const [sendErr, setSendErr] = useState<string | null>(null);
   const [listWidth, setListWidth] = useState(288);
+  const [isNearBottom, setIsNearBottom] = useState(true);
   const draggingRef = useRef(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const lastPeerRef = useRef<string | null>(null);
 
   const contacts = state.contacts ?? [];
   const filteredContacts = useMemo(() => {
@@ -124,15 +127,40 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
   const rowVirtualizer = useVirtualizer({
     count: messages.length,
     getScrollElement: () => scrollRef.current,
-    estimateSize: () => 74,
+    estimateSize: (index) => {
+      const m = messages[index];
+      if (m?.kind === "call_event" || m?.kind === "unsupported_binary") return 42;
+      return 78;
+    },
+    paddingStart: 16,
+    paddingEnd: 24,
     overscan: 12,
   });
 
+  const scrollToLatest = () => {
+    if (!scrollRef.current || messages.length === 0) return;
+    rowVirtualizer.scrollToIndex(messages.length - 1, { align: "end" });
+    requestAnimationFrame(() => {
+      if (scrollRef.current) {
+        scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+        setIsNearBottom(true);
+      }
+    });
+  };
+
   useEffect(() => {
-    if (messages.length > 0 && scrollRef.current) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    const switchedPeer = lastPeerRef.current !== selectedPeerHex;
+    lastPeerRef.current = selectedPeerHex;
+    if (messages.length > 0 && (switchedPeer || isNearBottom)) {
+      const raf = requestAnimationFrame(() => {
+        if (scrollRef.current) {
+          rowVirtualizer.scrollToIndex(messages.length - 1, { align: "end" });
+          scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+        }
+      });
+      return () => cancelAnimationFrame(raf);
     }
-  }, [messages.length, selectedPeerHex]);
+  }, [messages.length, selectedPeerHex, isNearBottom, rowVirtualizer]);
 
   const handleSend = async () => {
     if (!selectedPeerHex || !draft.trim() || sending) return;
@@ -308,7 +336,7 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
       />
 
       {/* Main Conversation Canvas */}
-      <section className="flex h-full min-w-0 flex-1 flex-col" style={{ backgroundColor: "var(--bg-canvas)" }}>
+      <section className="flex h-full min-h-0 min-w-0 flex-1 flex-col" style={{ backgroundColor: "var(--bg-canvas)" }}>
         {!selectedContact ? (
           <div className="flex h-full flex-col items-center justify-center px-8 text-center">
             <div className="max-w-sm">
@@ -412,7 +440,11 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
               <div className="flex shrink-0 items-center gap-1">
                 <button
                   type="button"
-                  onClick={() => onStartCall(selectedContact.peer_hex, false)}
+                  onClick={() =>
+                    onStartCall(selectedContact.peer_hex, false).catch((e) =>
+                      setSendErr(e instanceof Error ? e.message : String(e))
+                    )
+                  }
                   title="Start encrypted audio call (preview)"
                   aria-label="Start audio call"
                   className="rounded-lg p-2 transition-colors hover:bg-[var(--bg-hover)]"
@@ -422,7 +454,11 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => onStartCall(selectedContact.peer_hex, true)}
+                  onClick={() =>
+                    onStartCall(selectedContact.peer_hex, true).catch((e) =>
+                      setSendErr(e instanceof Error ? e.message : String(e))
+                    )
+                  }
                   title="Start encrypted video call (preview)"
                   aria-label="Start video call"
                   className="rounded-lg p-2 transition-colors hover:bg-[var(--bg-hover)]"
@@ -501,122 +537,196 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
               </div>
             )}
 
-            {/* Virtualized Message Timeline (10k+ message smooth scroll) */}
-            <div ref={scrollRef} className="flex-1 overflow-y-auto px-6 py-4">
-              {messages.length === 0 ? (
-                <div className="flex h-full flex-col items-center justify-center text-center">
-                  <p className="text-xs font-medium" style={{ color: "var(--ink-secondary)" }}>
-                    No messages with {selectedContact.label} yet.
-                  </p>
-                  <p className="mt-1 max-w-xs text-[11.5px] leading-relaxed" style={{ color: "var(--ink-muted)" }}>
-                    First contact initializes a 0-RTT ML-KEM-768 + ML-DSA-65 session (`SLD2I`) over
-                    your pinned local pure-PQ mailbox.
-                  </p>
-                </div>
-              ) : (
-                <div
+            {/* Virtualized Message Timeline (10k+ message smooth scroll, zero clipping) */}
+            <div className="relative flex min-h-0 flex-1 flex-col">
+              <div
+                ref={scrollRef}
+                onScroll={() => {
+                  const el = scrollRef.current;
+                  if (!el) return;
+                  const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+                  setIsNearBottom(dist < 96);
+                }}
+                className="min-h-0 flex-1 overflow-y-auto px-6"
+              >
+                {messages.length === 0 ? (
+                  <div className="flex h-full flex-col items-center justify-center text-center">
+                    <p className="text-xs font-medium" style={{ color: "var(--ink-secondary)" }}>
+                      No messages with {selectedContact.label} yet.
+                    </p>
+                    <p className="mt-1 max-w-xs text-[11.5px] leading-relaxed" style={{ color: "var(--ink-muted)" }}>
+                      First contact initializes a 0-RTT ML-KEM-768 + ML-DSA-65 session (`SLD2I`) over
+                      your pinned local pure-PQ mailbox.
+                    </p>
+                  </div>
+                ) : (
+                  <div
+                    style={{
+                      height: `${rowVirtualizer.getTotalSize()}px`,
+                      width: "100%",
+                      position: "relative",
+                    }}
+                  >
+                    {rowVirtualizer.getVirtualItems().map((vItem) => {
+                      const m = messages[vItem.index];
+                      const prev = vItem.index > 0 ? messages[vItem.index - 1] : null;
+                      const showDate =
+                        !prev ||
+                        formatDateHeading(prev.timestamp_s) !== formatDateHeading(m.timestamp_s);
+                      const outgoing = m.direction === "outgoing";
+                      const kind = m.kind ?? "text";
+                      return (
+                        <div
+                          key={m.msg_id}
+                          data-index={vItem.index}
+                          ref={rowVirtualizer.measureElement}
+                          style={{
+                            position: "absolute",
+                            top: 0,
+                            left: 0,
+                            width: "100%",
+                            transform: `translateY(${vItem.start}px)`,
+                          }}
+                          className="pb-2.5"
+                        >
+                          {showDate && (
+                            <div className="my-2.5 flex justify-center">
+                              <span
+                                className="rounded-full border px-2.5 py-0.5 text-[11px]"
+                                style={{
+                                  backgroundColor: "var(--bg-surface)",
+                                  borderColor: "var(--border-subtle)",
+                                  color: "var(--ink-muted)",
+                                }}
+                              >
+                                {formatDateHeading(m.timestamp_s)}
+                              </span>
+                            </div>
+                          )}
+
+                          {kind === "call_event" ? (
+                            <div className="my-1 flex justify-center">
+                              <div
+                                className="inline-flex items-center gap-2 rounded-full border px-3 py-1 text-[11.5px]"
+                                style={{
+                                  backgroundColor: "var(--bg-surface)",
+                                  borderColor: "var(--border-subtle)",
+                                  color: "var(--ink-secondary)",
+                                }}
+                              >
+                                {m.call_event?.video ? (
+                                  <Video size={12} style={{ color: "var(--accent)" }} />
+                                ) : (
+                                  <Phone size={12} style={{ color: "var(--accent)" }} />
+                                )}
+                                <span>
+                                  {m.call_event?.summary ?? "Encrypted call event"}
+                                </span>
+                                <span
+                                  className="font-mono-code text-[10.5px]"
+                                  style={{ color: "var(--ink-muted)" }}
+                                >
+                                  {formatShortTime(m.timestamp_s)}
+                                </span>
+                              </div>
+                            </div>
+                          ) : kind === "unsupported_binary" ? (
+                            <div className="my-1 flex justify-center">
+                              <div
+                                className="inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px]"
+                                style={{
+                                  backgroundColor: "var(--warn-soft)",
+                                  borderColor: "var(--warn-border)",
+                                  color: "var(--warn)",
+                                }}
+                              >
+                                <AlertTriangle size={12} />
+                                <span>
+                                  Unsupported binary payload ({m.byte_length ?? 0} B
+                                  {m.diagnostic_reason ? ` · ${m.diagnostic_reason}` : ""})
+                                </span>
+                              </div>
+                            </div>
+                          ) : (
+                            <div className={`flex ${outgoing ? "justify-end" : "justify-start"}`}>
+                              <div
+                                className="max-w-[min(64ch,78%)] rounded-2xl border px-3.5 py-2.5"
+                                style={
+                                  outgoing
+                                    ? {
+                                        backgroundColor: "var(--bubble-out-bg)",
+                                        borderColor: "var(--bubble-out-border)",
+                                        color: "var(--bubble-out-ink)",
+                                      }
+                                    : {
+                                        backgroundColor: "var(--bubble-in-bg)",
+                                        borderColor: "var(--bubble-in-border)",
+                                        color: "var(--bubble-in-ink)",
+                                      }
+                                }
+                              >
+                                {/* Strictly text rendering — NEVER innerHTML (XSS safe!) */}
+                                <p className="whitespace-pre-wrap break-words text-[13.5px] leading-relaxed">
+                                  {m.body}
+                                </p>
+                                <div
+                                  className="font-mono-code mt-1.5 flex items-center justify-end gap-1.5 text-[10.5px]"
+                                  style={{
+                                    color: outgoing ? "var(--bubble-out-meta)" : "var(--bubble-in-meta)",
+                                  }}
+                                >
+                                  <span>{formatShortTime(m.timestamp_s)}</span>
+                                  {outgoing && (
+                                    <span
+                                      className="inline-flex items-center gap-0.5"
+                                      title={
+                                        m.status === "acked"
+                                          ? "Recipient authenticated SLD2A HMAC ACK"
+                                          : m.status === "relay_accepted"
+                                          ? "Accepted by local pure-PQ mailbox"
+                                          : "Queued locally in durable outbox"
+                                      }
+                                    >
+                                      {m.status === "acked" ? (
+                                        <>
+                                          <CheckCheck size={12} /> ACK
+                                        </>
+                                      ) : m.status === "relay_accepted" ? (
+                                        <>
+                                          <Check size={12} /> Relay
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Clock size={11} /> Queued
+                                        </>
+                                      )}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {!isNearBottom && messages.length > 0 && (
+                <button
+                  type="button"
+                  onClick={scrollToLatest}
+                  aria-label="Jump to latest messages"
+                  className="absolute right-6 bottom-3 inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium shadow-md"
                   style={{
-                    height: `${rowVirtualizer.getTotalSize()}px`,
-                    width: "100%",
-                    position: "relative",
+                    backgroundColor: "var(--bg-surface)",
+                    borderColor: "var(--border-strong)",
+                    color: "var(--ink-primary)",
                   }}
                 >
-                  {rowVirtualizer.getVirtualItems().map((vItem) => {
-                    const m = messages[vItem.index];
-                    const prev = vItem.index > 0 ? messages[vItem.index - 1] : null;
-                    const showDate =
-                      !prev ||
-                      formatDateHeading(prev.timestamp_s) !== formatDateHeading(m.timestamp_s);
-                    const outgoing = m.direction === "outgoing";
-                    return (
-                      <div
-                        key={m.msg_id}
-                        data-index={vItem.index}
-                        ref={rowVirtualizer.measureElement}
-                        style={{
-                          position: "absolute",
-                          top: 0,
-                          left: 0,
-                          width: "100%",
-                          transform: `translateY(${vItem.start}px)`,
-                        }}
-                        className="pb-2"
-                      >
-                        {showDate && (
-                          <div className="my-3 flex justify-center">
-                            <span
-                              className="rounded-full border px-2.5 py-0.5 text-[11px]"
-                              style={{
-                                backgroundColor: "var(--bg-surface)",
-                                borderColor: "var(--border-subtle)",
-                                color: "var(--ink-muted)",
-                              }}
-                            >
-                              {formatDateHeading(m.timestamp_s)}
-                            </span>
-                          </div>
-                        )}
-                        <div className={`flex ${outgoing ? "justify-end" : "justify-start"}`}>
-                          <div
-                            className="max-w-[min(64ch,78%)] rounded-2xl border px-3.5 py-2.5"
-                            style={
-                              outgoing
-                                ? {
-                                    backgroundColor: "var(--bubble-out-bg)",
-                                    borderColor: "var(--bubble-out-border)",
-                                    color: "var(--bubble-out-ink)",
-                                  }
-                                : {
-                                    backgroundColor: "var(--bubble-in-bg)",
-                                    borderColor: "var(--bubble-in-border)",
-                                    color: "var(--bubble-in-ink)",
-                                  }
-                            }
-                          >
-                            {/* Strictly text rendering — NEVER innerHTML (XSS safe!) */}
-                            <p className="whitespace-pre-wrap break-words text-[13.5px] leading-relaxed">
-                              {m.body}
-                            </p>
-                            <div
-                              className="font-mono-code mt-1.5 flex items-center justify-end gap-1.5 text-[10.5px]"
-                              style={{
-                                color: outgoing ? "var(--bubble-out-meta)" : "var(--bubble-in-meta)",
-                              }}
-                            >
-                              <span>{formatShortTime(m.timestamp_s)}</span>
-                              {outgoing && (
-                                <span
-                                  className="inline-flex items-center gap-0.5"
-                                  title={
-                                    m.status === "acked"
-                                      ? "Recipient authenticated SLD2A HMAC ACK"
-                                      : m.status === "relay_accepted"
-                                      ? "Accepted by local pure-PQ mailbox"
-                                      : "Queued locally in durable outbox"
-                                  }
-                                >
-                                  {m.status === "acked" ? (
-                                    <>
-                                      <CheckCheck size={12} /> ACK
-                                    </>
-                                  ) : m.status === "relay_accepted" ? (
-                                    <>
-                                      <Check size={12} /> Relay
-                                    </>
-                                  ) : (
-                                    <>
-                                      <Clock size={11} /> Queued
-                                    </>
-                                  )}
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
+                  <ArrowDown size={13} /> Jump to latest
+                </button>
               )}
             </div>
 

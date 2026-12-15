@@ -79,9 +79,32 @@ try {
       await page.goto(`${baseUrl}/?explore=a&theme=${theme}&view=${view}`, { waitUntil: "networkidle" });
       await page.waitForTimeout(150);
       if (view === "conversations") {
+        // Verify first message row is NEVER clipped beneath the conversation header
+        const clipCheck = await page.evaluate(() => {
+          const header = document.querySelector("section header");
+          const firstRow = document.querySelector('[data-index="0"]');
+          if (!header || !firstRow) return { ok: true };
+          const hr = header.getBoundingClientRect();
+          const rr = firstRow.getBoundingClientRect();
+          return { ok: rr.top >= hr.bottom - 1, headerBottom: hr.bottom, rowTop: rr.top };
+        });
+        if (!clipCheck.ok) {
+          throw new Error(
+            `Top message clipped in conversations/${theme}: rowTop=${clipCheck.rowTop} < headerBottom=${clipCheck.headerBottom}`
+          );
+        }
         // Open Peer Identity Inspector on conversations shot so both main canvas & inspector are verified
         await page.click('button[aria-label="Toggle peer inspector"]');
         await page.waitForTimeout(100);
+      }
+      if (view === "settings" && theme === "dark") {
+        await page.click('button:has-text("Audio & Video")');
+        await page.waitForTimeout(120);
+        const avShot = path.join(outDir, "react_settings_audio_video_dark.png");
+        await page.screenshot({ path: avShot, fullPage: false });
+        report.screenshots.push(path.basename(avShot));
+        await page.click('button:has-text("Appearance")');
+        await page.waitForTimeout(80);
       }
       const shot = path.join(outDir, `react_${view}_${theme}.png`);
       await page.screenshot({ path: shot, fullPage: false });

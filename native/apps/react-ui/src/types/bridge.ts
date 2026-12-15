@@ -1,5 +1,15 @@
 export type TrustState = "verified" | "unverified" | "key_changed";
 export type MessageDeliveryStatus = "queued" | "relay_accepted" | "acked" | "received" | "failed";
+export type MessageKind = "text" | "attachment" | "call_event" | "unsupported_binary";
+export type CallPhase =
+  | "idle"
+  | "outgoing_ringing"
+  | "incoming_ringing"
+  | "connecting"
+  | "connected"
+  | "declined"
+  | "ended"
+  | "failed";
 export type MediaAuthCode =
   | "undetermined"
   | "requesting"
@@ -103,6 +113,27 @@ export interface SecurityCapabilities {
   entries: CapabilityEntry[];
 }
 
+export interface CallMediaTelemetry {
+  active: boolean;
+  phase: string;
+  call_id: string;
+  running: boolean;
+  peer_connected: boolean;
+  local_udp_port: number;
+  peer_udp_port: number;
+  tx_audio_frames: number;
+  rx_audio_frames: number;
+  tx_video_frames: number;
+  rx_video_frames: number;
+  tx_bytes: number;
+  rx_bytes: number;
+  decrypt_failures: number;
+  local_mic_rms: number;
+  local_video_jpeg_b64?: string;
+  remote_video_jpeg_b64?: string;
+  last_error: string;
+}
+
 export interface ActiveCallState {
   active: boolean;
   call_id: string;
@@ -110,13 +141,17 @@ export interface ActiveCallState {
   peer_label: string;
   direction: string;
   video: boolean;
-  phase: string;
+  phase: CallPhase | string;
   muted: boolean;
   camera_off: boolean;
   audio_only_fallback: boolean;
+  synthetic_media?: boolean;
+  local_udp_port?: number;
+  peer_udp_port?: number;
   started_at_s: number;
   connected_at_s: number;
   transport_note: string;
+  telemetry?: CallMediaTelemetry;
 }
 
 export interface CallRecordItem {
@@ -173,14 +208,25 @@ export interface BootstrapState {
   recovery_policy: RecoveryPolicy;
 }
 
+export interface CallEventMeta {
+  signal_kind: "offer" | "accept" | "reject" | "end";
+  call_id: string;
+  video: boolean;
+  summary: string;
+}
+
 export interface ChatMessage {
   msg_id: string;
+  kind?: MessageKind;
   direction: "outgoing" | "incoming";
   epoch: number;
   msg_index: number;
   status: MessageDeliveryStatus;
   timestamp_s: number;
   body: string;
+  call_event?: CallEventMeta;
+  byte_length?: number;
+  diagnostic_reason?: string;
 }
 
 export interface MessagesListResponse {

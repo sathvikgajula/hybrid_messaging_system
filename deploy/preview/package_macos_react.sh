@@ -51,7 +51,8 @@ chmod +x "$APP_BUNDLE/Contents/MacOS/Sealed" "$APP_BUNDLE/Contents/Helpers/seale
 # Build macOS .icns icon from 512x512 PNG via native sips + iconutil (zero Python)
 ICON_PNG="$TAURI_DIR/icons/icon.png"
 if [[ -f "$ICON_PNG" ]] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
-  ICONSET="$(mktemp -d)/Sealed.iconset"
+  ICONSET="$OUT_DIR/.tmp-iconset/Sealed.iconset"
+  rm -rf "$OUT_DIR/.tmp-iconset"
   mkdir -p "$ICONSET"
   for sz in 16 32 128 256 512; do
     sips -z "$sz" "$sz" "$ICON_PNG" --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
@@ -61,7 +62,7 @@ if [[ -f "$ICON_PNG" ]] && command -v sips >/dev/null 2>&1 && command -v iconuti
     fi
   done
   iconutil -c icns "$ICONSET" -o "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
-  rm -rf "$(dirname "$ICONSET")"
+  rm -rf "$OUT_DIR/.tmp-iconset"
 fi
 
 # 5. Bundle Homebrew dylibs (OpenSSL 3.5+, nghttp2, nghttp3) inside Contents/Frameworks

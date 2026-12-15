@@ -11,8 +11,11 @@
 #import <CoreMedia/CoreMedia.h>
 #import <Foundation/Foundation.h>
 
+#include <array>
+#include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <deque>
 #include <mutex>
 
 namespace sealed::bridge_media {
@@ -568,6 +571,285 @@ StudioSnapshot NativeMediaStudio::snapshot() const {
   s.camera_jpeg_b64 = impl_->cam_frame_b64;
   s.status_note = impl_->status_note;
   return s;
+}
+
+}  // namespace sealed::bridge_media
+
+@interface SealedCallCameraDelegate : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
+@property(nonatomic, assign) std::mutex* mu;
+@property(nonatomic, assign) sealed::bridge_media::NativeCallHardware::CameraJpegCallback* cb;
+@property(nonatomic, strong) CIContext* ciCtx;
+@property(nonatomic, assign) uint64_t frameCounter;
+@end
+
+@implementation SealedCallCameraDelegate
+- (void)captureOutput:(AVCaptureOutput*)output
+didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
+       fromConnection:(AVCaptureConnection*)connection {
+  (void)output;
+  (void)connection;
+  self.frameCounter += 1;
+  if ((self.frameCounter % 3) != 1) return;  // ~10 fps bounded capture
+  CVImageBufferRef imgBuf = CMSampleBufferGetImageBuffer(sampleBuffer);
+  if (!imgBuf || !self.mu || !self.cb) return;
+  @autoreleasepool {
+    CIImage* ci = [CIImage imageWithCVPixelBuffer:imgBuf];
+    const CGRect extent = ci.extent;
+    if (extent.size.width <= 0 || extent.size.height <= 0) return;
+    const CGFloat scale = 320.0 / extent.size.width;
+    CIImage* scaled =
+        [ci imageByApplyingTransform:CGAffineTransformMakeScale(-scale, scale)];
+    scaled = [scaled imageByApplyingTransform:CGAffineTransformMakeTranslation(
+                                                  -scaled.extent.origin.x,
+                                                  -scaled.extent.origin.y)];
+    if (!self.ciCtx) {
+      self.ciCtx = [CIContext contextWithOptions:nil];
+    }
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    NSData* jpeg =
+        [self.ciCtx JPEGRepresentationOfImage:scaled
+                                   colorSpace:cs
+                                      options:@{
+                                        (id)kCGImageDestinationLossyCompressionQuality : @(0.58)
+                                      }];
+    CGColorSpaceRelease(cs);
+    if (jpeg && jpeg.length >= 4 && jpeg.length <= 65536) {
+      sealed::bridge_media::NativeCallHardware::CameraJpegCallback fn;
+      {
+        std::lock_guard<std::mutex> lk(*self.mu);
+        fn = *self.cb;
+      }
+      if (fn) {
+        fn(static_cast<const std::uint8_t*>(jpeg.bytes), static_cast<std::size_t>(jpeg.length));
+      }
+    }
+  }
+}
+@end
+
+namespace sealed::bridge_media {
+
+struct NativeCallHardware::Impl {
+  std::mutex mu;
+  std::mutex playout_mu;
+  AVAudioEngine* audio_engine = nil;
+  AVCaptureSession* cam_session = nil;
+  SealedCallCameraDelegate* cam_delegate = nil;
+  dispatch_queue_t cam_queue = nullptr;
+  MicPcmCallback mic_cb;
+  CameraJpegCallback cam_cb;
+  std::vector<std::int16_t> mic_accum;
+  std::deque<std::int16_t> playout_ring;
+  std::atomic<bool> active{false};
+};
+
+NativeCallHardware::NativeCallHardware() : impl_(new Impl()) {}
+NativeCallHardware::~NativeCallHardware() {
+  stop_all();
+  delete impl_;
+}
+
+bool NativeCallHardware::start_audio(MicPcmCallback on_mic_frame, std::string& error_out) {
+  if (check_media_permission(MediaKind::Microphone) != MediaAuthState::Granted) {
+    error_out = "Microphone permission is not granted in macOS System Settings.";
+    return false;
+  }
+  @autoreleasepool {
+    AVAudioEngine* eng = [[AVAudioEngine alloc] init];
+    AVAudioInputNode* input = [eng inputNode];
+    AVAudioFormat* in_fmt = [input outputFormatForBus:0];
+    if (!in_fmt || in_fmt.channelCount == 0 || in_fmt.sampleRate <= 0) {
+      error_out = "No active microphone audio format available.";
+      return false;
+    }
+    const double in_sr = in_fmt.sampleRate;
+    {
+      std::lock_guard<std::mutex> lk(impl_->mu);
+      impl_->mic_cb = std::move(on_mic_frame);
+      impl_->mic_accum.clear();
+      impl_->active.store(true);
+    }
+    auto* impl = impl_;
+    [input installTapOnBus:0
+                bufferSize:1024
+                    format:in_fmt
+                     block:^(AVAudioPCMBuffer* buffer, AVAudioTime*) {
+                       if (!impl->active.load() || !buffer || buffer.frameLength == 0 ||
+                           !buffer.floatChannelData) {
+                         return;
+                       }
+                       const float* src = buffer.floatChannelData[0];
+                       const AVAudioFrameCount n = buffer.frameLength;
+                       // Resample/copy to 48 kHz mono int16 960-sample (20 ms) Opus frames
+                       const double ratio = 48000.0 / in_sr;
+                       const std::size_t out_n = static_cast<std::size_t>(std::llround(n * ratio));
+                       std::vector<std::array<std::int16_t, 960>> ready;
+                       MicPcmCallback cb;
+                       {
+                         std::lock_guard<std::mutex> lk(impl->mu);
+                         cb = impl->mic_cb;
+                         for (std::size_t k = 0; k < out_n; ++k) {
+                           const double idx = static_cast<double>(k) / ratio;
+                           const std::size_t i0 = std::min<std::size_t>(static_cast<std::size_t>(idx), n - 1);
+                           const float clamped = std::clamp(src[i0], -1.0f, 1.0f);
+                           impl->mic_accum.push_back(static_cast<std::int16_t>(clamped * 32767.0f));
+                         }
+                         while (impl->mic_accum.size() >= 960) {
+                           std::array<std::int16_t, 960> frame{};
+                           std::copy_n(impl->mic_accum.begin(), 960, frame.begin());
+                           impl->mic_accum.erase(impl->mic_accum.begin(), impl->mic_accum.begin() + 960);
+                           ready.push_back(frame);
+                         }
+                       }
+                       if (cb) {
+                         for (const auto& f : ready) cb(f);
+                       }
+                     }];
+
+    // Playout node for remote decrypted 48 kHz Opus PCM
+    AVAudioFormat* out_fmt = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:48000.0 channels:1];
+    AVAudioSourceNode* playout = [[AVAudioSourceNode alloc]
+        initWithRenderBlock:^OSStatus(BOOL*, const AudioTimeStamp*, AVAudioFrameCount frameCount,
+                                      AudioBufferList* outputData) {
+          std::lock_guard<std::mutex> lk(impl->playout_mu);
+          for (AVAudioFrameCount f = 0; f < frameCount; ++f) {
+            float sample = 0.0f;
+            if (!impl->playout_ring.empty()) {
+              sample = static_cast<float>(impl->playout_ring.front()) / 32768.0f;
+              impl->playout_ring.pop_front();
+            }
+            for (UInt32 b = 0; b < outputData->mNumberBuffers; ++b) {
+              auto* ptr = static_cast<float*>(outputData->mBuffers[b].mData);
+              if (ptr) ptr[f] = sample;
+            }
+          }
+          return noErr;
+        }];
+    [eng attachNode:playout];
+    [eng connect:playout to:[eng mainMixerNode] format:out_fmt];
+
+    NSError* err = nil;
+    if (![eng startAndReturnError:&err]) {
+      [input removeTapOnBus:0];
+      impl_->active.store(false);
+      error_out = err ? std::string([[err localizedDescription] UTF8String])
+                      : "Failed to start AVAudioEngine call audio.";
+      return false;
+    }
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->audio_engine = eng;
+  }
+  return true;
+}
+
+void NativeCallHardware::enqueue_playout_pcm(const std::array<std::int16_t, 960>& pcm) {
+  std::lock_guard<std::mutex> lk(impl_->playout_mu);
+  // Keep bounded <= 120 ms playout jitter queue
+  while (impl_->playout_ring.size() > 4800) {
+    impl_->playout_ring.pop_front();
+  }
+  impl_->playout_ring.insert(impl_->playout_ring.end(), pcm.begin(), pcm.end());
+}
+
+bool NativeCallHardware::start_camera(const std::string& device_id, CameraJpegCallback on_jpeg,
+                                      std::string& error_out) {
+  if (check_media_permission(MediaKind::Camera) != MediaAuthState::Granted) {
+    error_out = "Camera permission is not granted in macOS System Settings.";
+    return false;
+  }
+  stop_camera();
+  @autoreleasepool {
+    AVCaptureDevice* dev = nil;
+    if (!device_id.empty()) {
+      dev = [AVCaptureDevice deviceWithUniqueID:[NSString stringWithUTF8String:device_id.c_str()]];
+    }
+    if (!dev) dev = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
+    if (!dev) {
+      error_out = "No camera hardware detected.";
+      return false;
+    }
+    NSError* err = nil;
+    AVCaptureDeviceInput* input = [AVCaptureDeviceInput deviceInputWithDevice:dev error:&err];
+    if (!input) {
+      error_out = err ? std::string([[err localizedDescription] UTF8String])
+                      : "Unable to open camera for call.";
+      return false;
+    }
+    AVCaptureSession* sess = [[AVCaptureSession alloc] init];
+    if ([sess canSetSessionPreset:AVCaptureSessionPreset640x480]) {
+      sess.sessionPreset = AVCaptureSessionPreset640x480;
+    }
+    if (![sess canAddInput:input]) {
+      error_out = "Camera input rejected by AVCaptureSession.";
+      return false;
+    }
+    [sess addInput:input];
+
+    {
+      std::lock_guard<std::mutex> lk(impl_->mu);
+      impl_->cam_cb = std::move(on_jpeg);
+    }
+    AVCaptureVideoDataOutput* out = [[AVCaptureVideoDataOutput alloc] init];
+    out.alwaysDiscardsLateVideoFrames = YES;
+    out.videoSettings = @{
+      (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA)
+    };
+    SealedCallCameraDelegate* del = [[SealedCallCameraDelegate alloc] init];
+    del.mu = &impl_->mu;
+    del.cb = &impl_->cam_cb;
+    dispatch_queue_t q = dispatch_queue_create("dev.sealed.camera.call", DISPATCH_QUEUE_SERIAL);
+    [out setSampleBufferDelegate:del queue:q];
+    if (![sess canAddOutput:out]) {
+      error_out = "Camera video output rejected.";
+      return false;
+    }
+    [sess addOutput:out];
+    [sess startRunning];
+
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->cam_session = sess;
+    impl_->cam_delegate = del;
+    impl_->cam_queue = q;
+  }
+  return true;
+}
+
+void NativeCallHardware::stop_camera() {
+  @autoreleasepool {
+    AVCaptureSession* sess = nil;
+    {
+      std::lock_guard<std::mutex> lk(impl_->mu);
+      sess = impl_->cam_session;
+      impl_->cam_session = nil;
+      impl_->cam_delegate = nil;
+      impl_->cam_queue = nullptr;
+      impl_->cam_cb = nullptr;
+    }
+    if (sess) [sess stopRunning];
+  }
+}
+
+void NativeCallHardware::stop_all() {
+  stop_camera();
+  @autoreleasepool {
+    AVAudioEngine* eng = nil;
+    {
+      std::lock_guard<std::mutex> lk(impl_->mu);
+      impl_->active.store(false);
+      eng = impl_->audio_engine;
+      impl_->audio_engine = nil;
+      impl_->mic_cb = nullptr;
+      impl_->mic_accum.clear();
+    }
+    if (eng) {
+      [[eng inputNode] removeTapOnBus:0];
+      [eng stop];
+    }
+    {
+      std::lock_guard<std::mutex> lk(impl_->playout_mu);
+      impl_->playout_ring.clear();
+    }
+  }
 }
 
 }  // namespace sealed::bridge_media

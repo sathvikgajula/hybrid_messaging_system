@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   BootstrapState,
   BridgeEnvelope,
+  CallMediaTelemetry,
   ChatMessage,
   MessagesListResponse,
   OutboxEntryItem,
@@ -79,6 +80,7 @@ export class SyntheticFixtureBridge implements BridgeTransport {
     b7e92c40a81f4d0e6c5a3b2f91d8e7c6a5b4c3d2e1f0a9b80123456789abcdef: [
       {
         msg_id: "m1",
+        kind: "text",
         direction: "incoming",
         epoch: 0,
         msg_index: 0,
@@ -88,6 +90,7 @@ export class SyntheticFixtureBridge implements BridgeTransport {
       },
       {
         msg_id: "m2",
+        kind: "text",
         direction: "outgoing",
         epoch: 1,
         msg_index: 0,
@@ -96,10 +99,27 @@ export class SyntheticFixtureBridge implements BridgeTransport {
         body: "Confirmed. All 60 digits of our ML-DSA-65 safety number match out of band.",
       },
       {
-        msg_id: "m3",
-        direction: "incoming",
+        msg_id: "m2b",
+        kind: "call_event",
+        direction: "outgoing",
         epoch: 1,
         msg_index: 1,
+        status: "acked",
+        timestamp_s: 1797338490,
+        body: "",
+        call_event: {
+          signal_kind: "offer",
+          call_id: "c1",
+          video: false,
+          summary: "Audio call",
+        },
+      },
+      {
+        msg_id: "m3",
+        kind: "text",
+        direction: "incoming",
+        epoch: 1,
+        msg_index: 2,
         status: "received",
         timestamp_s: 1797338520,
         body: "Safety number confirmed. Pure-PQ D2b ratchet active.",
@@ -108,6 +128,7 @@ export class SyntheticFixtureBridge implements BridgeTransport {
     c4d19f207b3a8e5c1f0d2b4e6a8c9e0f1a2b3c4d5e6f708192a3b4c5d6e7f809: [
       {
         msg_id: "m4",
+        kind: "attachment",
         direction: "incoming",
         epoch: 0,
         msg_index: 0,
@@ -373,6 +394,7 @@ export class SyntheticFixtureBridge implements BridgeTransport {
         const list = (this.messagesByPeer[ph] ||= []);
         const msg: ChatMessage = {
           msg_id: `m-${Date.now()}-${list.length}`,
+          kind: "text",
           direction: "outgoing",
           epoch: 1,
           msg_index: list.length,
@@ -469,7 +491,79 @@ export class SyntheticFixtureBridge implements BridgeTransport {
       case "diagnostics_tail":
         return { lines: ["[1797338400] Pure-PQ HTTP/2 mailbox connected (MLKEM768+mldsa65)"] } as T;
       case "mailbox_poll":
-        return { new_messages: 0, new_acks: 0, flushed: 0, connectivity: this.state().connectivity } as T;
+        return { new_messages: 0, new_call_events: 0, new_acks: 0, flushed: 0, connectivity: this.state().connectivity } as T;
+      case "call_start": {
+        const ph = String(args.peer_hex || "");
+        const peer = this.contacts.find((c) => c.peer_hex === ph);
+        const video = Boolean(args.video);
+        const now = Math.floor(Date.now() / 1000);
+        this.activeCall = {
+          active: true,
+          call_id: `fixture-call-${now}`,
+          peer_hex: ph,
+          peer_label: peer?.label ?? "Peer",
+          direction: "outgoing",
+          video,
+          phase: "outgoing_ringing",
+          muted: false,
+          camera_off: false,
+          audio_only_fallback: false,
+          local_udp_port: 49200,
+          peer_udp_port: 0,
+          started_at_s: now,
+          connected_at_s: 0,
+          transport_note: "Authenticated D2b SCALL1 offer sent (synthetic fixture)",
+        };
+        return this.state() as T;
+      }
+      case "call_accept": {
+        const now = Math.floor(Date.now() / 1000);
+        this.activeCall = {
+          ...this.activeCall,
+          active: true,
+          phase: "connected",
+          connected_at_s: now,
+          local_udp_port: 49201,
+          peer_udp_port: 49200,
+          transport_note: "Connected: RFC 9605 SFrame AES-256-GCM + libopus 48 kHz (synthetic fixture)",
+        };
+        return this.state() as T;
+      }
+      case "call_toggle_mute":
+        this.activeCall = { ...this.activeCall, muted: !this.activeCall.muted };
+        return this.state() as T;
+      case "call_toggle_camera":
+        this.activeCall = { ...this.activeCall, camera_off: !this.activeCall.camera_off };
+        return this.state() as T;
+      case "call_hangup":
+      case "call_decline":
+        this.activeCall = { ...this.activeCall, active: false, phase: "idle" };
+        return this.state() as T;
+      case "call_poll_media": {
+        const t: CallMediaTelemetry = {
+          active: this.activeCall.active,
+          phase: this.activeCall.phase,
+          call_id: this.activeCall.call_id,
+          running: this.activeCall.phase === "connected",
+          peer_connected: this.activeCall.phase === "connected",
+          local_udp_port: this.activeCall.local_udp_port ?? 0,
+          peer_udp_port: this.activeCall.peer_udp_port ?? 0,
+          tx_audio_frames: this.activeCall.phase === "connected" ? 42 : 0,
+          rx_audio_frames: this.activeCall.phase === "connected" ? 40 : 0,
+          tx_video_frames: this.activeCall.phase === "connected" && this.activeCall.video ? 15 : 0,
+          rx_video_frames: this.activeCall.phase === "connected" && this.activeCall.video ? 14 : 0,
+          tx_bytes: this.activeCall.phase === "connected" ? 18420 : 0,
+          rx_bytes: this.activeCall.phase === "connected" ? 17910 : 0,
+          decrypt_failures: 0,
+          local_mic_rms: this.activeCall.phase === "connected" && !this.activeCall.muted ? 0.28 : 0,
+          local_video_jpeg_b64: "",
+          remote_video_jpeg_b64: "",
+          last_error: "",
+        };
+        return t as T;
+      }
+      case "media_select_devices":
+        return this.state().media_devices as T;
       case "network_health_check":
         return { healthy: true, port: 19660 } as T;
       default:

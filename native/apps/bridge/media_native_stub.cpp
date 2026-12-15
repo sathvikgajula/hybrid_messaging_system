@@ -45,4 +45,19 @@ void NativeMediaStudio::stop_camera() {}
 void NativeMediaStudio::stop_all() {}
 StudioSnapshot NativeMediaStudio::snapshot() const { return {}; }
 
+struct NativeCallHardware::Impl {};
+NativeCallHardware::NativeCallHardware() : impl_(new Impl()) {}
+NativeCallHardware::~NativeCallHardware() { delete impl_; }
+bool NativeCallHardware::start_audio(MicPcmCallback, std::string& error_out) {
+  error_out = "Native OS call audio requires macOS AVFoundation host.";
+  return false;
+}
+void NativeCallHardware::enqueue_playout_pcm(const std::array<std::int16_t, 960>&) {}
+bool NativeCallHardware::start_camera(const std::string&, CameraJpegCallback, std::string& error_out) {
+  error_out = "Native OS call camera requires macOS AVFoundation host.";
+  return false;
+}
+void NativeCallHardware::stop_camera() {}
+void NativeCallHardware::stop_all() {}
+
 }  // namespace sealed::bridge_media

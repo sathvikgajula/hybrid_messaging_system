@@ -12,6 +12,7 @@
 //
 // Non-macOS hosts compile `media_native_stub.cpp` with honest capability reporting.
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -109,6 +110,31 @@ class NativeMediaStudio {
   void stop_camera();
   void stop_all();
   StudioSnapshot snapshot() const;
+
+ private:
+  struct Impl;
+  Impl* impl_ = nullptr;
+};
+
+// Live bidirectional call hardware capture + playout (strictly opt-in, only after OS consent;
+// immediately stopped & released on hangup, decline, lock, or emergency terminate).
+class NativeCallHardware {
+ public:
+  using MicPcmCallback = std::function<void(const std::array<std::int16_t, 960>&)>;
+  using CameraJpegCallback = std::function<void(const std::uint8_t*, std::size_t)>;
+
+  NativeCallHardware();
+  ~NativeCallHardware();
+
+  NativeCallHardware(const NativeCallHardware&) = delete;
+  NativeCallHardware& operator=(const NativeCallHardware&) = delete;
+
+  bool start_audio(MicPcmCallback on_mic_frame, std::string& error_out);
+  void enqueue_playout_pcm(const std::array<std::int16_t, 960>& pcm);
+  bool start_camera(const std::string& device_id, CameraJpegCallback on_jpeg,
+                    std::string& error_out);
+  void stop_camera();
+  void stop_all();
 
  private:
   struct Impl;

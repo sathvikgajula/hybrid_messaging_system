@@ -10,11 +10,14 @@ import {
   Monitor,
   Moon,
   Phone,
+  PhoneIncoming,
+  PhoneOff,
   Settings,
   Shield,
   ShieldCheck,
   Sun,
   Users,
+  Video,
 } from "lucide-react";
 import { createDefaultBridge, isTauriRuntime, type BridgeTransport } from "./bridge/client";
 import { CallsWorkspace } from "./components/CallsWorkspace";
@@ -24,9 +27,10 @@ import { ConversationsWorkspace } from "./components/ConversationsWorkspace";
 import { OnboardingView } from "./components/OnboardingView";
 import { RecoveryView } from "./components/RecoveryView";
 import { QrPairingModal, SafetyNumberModal } from "./components/SafetyNumberModal";
-import { SettingsWorkspace } from "./components/SettingsWorkspace";
+import { SettingsWorkspace, type SettingsTab } from "./components/SettingsWorkspace";
 import type {
   BootstrapState,
+  CallMediaTelemetry,
   ChatMessage,
   MessagesListResponse,
   NavSection,
@@ -85,9 +89,8 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
   const [state, setState] = useState<BootstrapState | null>(null);
   const [bootError, setBootError] = useState<string | null>(null);
   const [section, setSection] = useState<NavSection>(readInitialView);
-  const [settingsTab, setSettingsTab] = useState<
-    "appearance" | "profile" | "privacy" | "devices" | "network" | "diagnostics"
-  >("appearance");
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("appearance");
+  const [incomingCallErr, setIncomingCallErr] = useState<string | null>(null);
   const [selectedPeerHex, setSelectedPeerHex] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [pendingOutboxForPeer, setPendingOutboxForPeer] = useState(0);
@@ -190,25 +193,42 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
     };
   }, [refreshBootstrap]);
 
-  // Live mailbox polling while unlocked in isolated preview mode.
+  // Live mailbox polling while unlocked in isolated preview mode (faster while calling/ringing).
   useEffect(() => {
     if (!state?.unlocked || !state.preview_mode || !token) return;
+    const pollMs = state.active_call.active ? 500 : 1200;
     const id = window.setInterval(async () => {
       try {
-        const res = await bridge.call<{ new_messages: number; new_acks: number; flushed: number }>(
-          "mailbox_poll",
-          token
-        );
-        if (res.new_messages > 0 || res.new_acks > 0 || res.flushed > 0) {
+        const res = await bridge.call<{
+          new_messages: number;
+          new_call_events?: number;
+          new_acks: number;
+          flushed: number;
+        }>("mailbox_poll", token);
+        if (
+          res.new_messages > 0 ||
+          (res.new_call_events ?? 0) > 0 ||
+          res.new_acks > 0 ||
+          res.flushed > 0
+        ) {
           await refreshBootstrap();
           if (selectedPeerHex) await refreshMessages(selectedPeerHex, token);
         }
       } catch {
         // offline/transient poll error handled cleanly by bridge
       }
-    }, 1500);
+    }, pollMs);
     return () => window.clearInterval(id);
-  }, [state?.unlocked, state?.preview_mode, token, selectedPeerHex, bridge, refreshBootstrap, refreshMessages]);
+  }, [
+    state?.unlocked,
+    state?.preview_mode,
+    state?.active_call.active,
+    token,
+    selectedPeerHex,
+    bridge,
+    refreshBootstrap,
+    refreshMessages,
+  ]);
 
   // Global keyboard shortcuts
   useEffect(() => {
@@ -336,7 +356,7 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
             {(
               [
                 ["conversations", "Conversations (⌘1)", <MessageSquare key="c" size={18} />, totalUnread],
-                ["calls", "Calls & Studio (⌘2)", <Phone key="p" size={18} />, 0],
+                ["calls", "Calls (⌘2)", <Phone key="p" size={18} />, state.active_call.active ? 1 : 0],
                 ["contacts", "Contacts & QR (⌘3)", <Users key="u" size={18} />, 0],
                 ["recovery", "Recovery & 7-Day Veto (⌘4)", <ShieldCheck key="r" size={18} />, 0],
                 ["settings", "Settings (⌘,)", <Settings key="s" size={18} />, 0],
@@ -614,27 +634,21 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
                 });
                 setState(next);
               }}
+              onAcceptCall={async (video) => {
+                const next = await bridge.call<BootstrapState>("call_accept", token, { video });
+                setState(next);
+              }}
+              onDeclineCall={async () => {
+                setState(await bridge.call<BootstrapState>("call_decline", token));
+              }}
               onToggleMute={async () => setState(await bridge.call<BootstrapState>("call_toggle_mute", token))}
               onToggleCamera={async () => setState(await bridge.call<BootstrapState>("call_toggle_camera", token))}
               onHangup={async () => setState(await bridge.call<BootstrapState>("call_hangup", token))}
-              onRequestPermission={async (kind) => {
-                await bridge.call("media_permission_request", token, { kind });
-                setTimeout(refreshBootstrap, 400);
+              onPollCallMedia={() => bridge.call<CallMediaTelemetry>("call_poll_media", token)}
+              onOpenAudioVideoSettings={() => {
+                setSettingsTab("audio_video");
+                setSection("settings");
               }}
-              onOpenSettings={async (kind) => {
-                await bridge.call("media_open_settings", token, { kind });
-              }}
-              onStudioAction={async (act) => {
-                const map = {
-                  start_mic: "media_studio_start_mic",
-                  stop_mic: "media_studio_stop_mic",
-                  tone: "media_studio_play_tone",
-                  start_cam: "media_studio_start_camera",
-                  stop_cam: "media_studio_stop_camera",
-                } as const;
-                await bridge.call(map[act], token);
-              }}
-              onPollStudio={() => bridge.call<StudioPollResponse>("media_studio_poll", token)}
             />
           )}
 
@@ -715,6 +729,28 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
               onLoadDiagnostics={async () =>
                 (await bridge.call<{ lines: string[] }>("diagnostics_tail", token)).lines
               }
+              onRequestPermission={async (kind) => {
+                await bridge.call("media_permission_request", token, { kind });
+                setTimeout(refreshBootstrap, 400);
+              }}
+              onOpenSystemSettings={async (kind) => {
+                await bridge.call("media_open_settings", token, { kind });
+              }}
+              onSelectMediaDevices={async (sel) => {
+                await bridge.call("media_select_devices", token, sel);
+                await refreshBootstrap();
+              }}
+              onStudioAction={async (act) => {
+                const map = {
+                  start_mic: "media_studio_start_mic",
+                  stop_mic: "media_studio_stop_mic",
+                  tone: "media_studio_play_tone",
+                  start_cam: "media_studio_start_camera",
+                  stop_cam: "media_studio_stop_camera",
+                } as const;
+                await bridge.call(map[act], token);
+              }}
+              onPollStudio={() => bridge.call<StudioPollResponse>("media_studio_poll", token)}
               onShowMyQr={openMyQr}
               onLock={async () => setState(await bridge.call<BootstrapState>("vault_lock", token))}
               onEmergencyTerminate={async () =>
@@ -723,6 +759,98 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
             />
           )}
         </main>
+
+        {/* Global Incoming Call Overlay (visible from ANY workspace tab) */}
+        {state.active_call.active && state.active_call.phase === "incoming_ringing" && (
+          <div
+            role="dialog"
+            aria-label="Incoming encrypted call"
+            className="fixed top-4 right-4 z-50 w-80 rounded-2xl border p-4 shadow-2xl"
+            style={{
+              backgroundColor: "var(--bg-surface)",
+              borderColor: "var(--accent)",
+              color: "var(--ink-primary)",
+            }}
+          >
+            <div className="flex items-center gap-3">
+              <div
+                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl"
+                style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent)" }}
+              >
+                <PhoneIncoming size={18} />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-sm font-semibold">{state.active_call.peer_label}</div>
+                <div className="text-xs" style={{ color: "var(--ink-secondary)" }}>
+                  Incoming encrypted {state.active_call.video ? "video" : "audio"} call
+                </div>
+              </div>
+            </div>
+            {incomingCallErr && (
+              <div
+                role="alert"
+                className="mt-2.5 rounded-lg border px-2.5 py-1.5 text-[11px]"
+                style={{
+                  backgroundColor: "var(--danger-soft)",
+                  borderColor: "var(--danger-border)",
+                  color: "var(--danger)",
+                }}
+              >
+                {incomingCallErr}
+              </div>
+            )}
+            <div className="mt-3.5 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={async () => {
+                  setIncomingCallErr(null);
+                  try {
+                    const next = await bridge.call<BootstrapState>("call_accept", token, { video: false });
+                    setState(next);
+                    setSection("calls");
+                  } catch (e) {
+                    setIncomingCallErr(e instanceof Error ? e.message : String(e));
+                  }
+                }}
+                className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg px-3 py-2 text-xs font-semibold"
+                style={{ backgroundColor: "var(--ok)", color: "#ffffff" }}
+              >
+                <Phone size={13} /> Audio
+              </button>
+              {state.active_call.video && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setIncomingCallErr(null);
+                    try {
+                      const next = await bridge.call<BootstrapState>("call_accept", token, { video: true });
+                      setState(next);
+                      setSection("calls");
+                    } catch (e) {
+                      setIncomingCallErr(e instanceof Error ? e.message : String(e));
+                    }
+                  }}
+                  className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg px-3 py-2 text-xs font-semibold"
+                  style={{ backgroundColor: "var(--accent)", color: "var(--accent-ink)" }}
+                >
+                  <Video size={13} /> Video
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={async () => {
+                  setIncomingCallErr(null);
+                  setState(await bridge.call<BootstrapState>("call_decline", token));
+                }}
+                className="inline-flex items-center justify-center gap-1 rounded-lg px-3 py-2 text-xs font-semibold"
+                style={{ backgroundColor: "var(--danger)", color: "#ffffff" }}
+                aria-label="Decline incoming call"
+              >
+                <PhoneOff size={13} />
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Modals */}
         <CommandPalette

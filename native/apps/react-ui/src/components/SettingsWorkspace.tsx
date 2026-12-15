@@ -1,11 +1,14 @@
 import React, { useEffect, useState } from "react";
 import {
+  Camera,
   Check,
   ChevronDown,
   ChevronRight,
   Copy,
+  ExternalLink,
   Laptop,
   Lock,
+  Mic,
   Monitor,
   Moon,
   Network,
@@ -18,11 +21,18 @@ import {
   Terminal,
   Trash2,
   User,
+  Volume2,
 } from "lucide-react";
-import type { BootstrapState, OutboxEntryItem, ThemePreference } from "../types/bridge";
+import type {
+  BootstrapState,
+  OutboxEntryItem,
+  StudioPollResponse,
+  ThemePreference,
+} from "../types/bridge";
 
-type SettingsTab =
+export type SettingsTab =
   | "appearance"
+  | "audio_video"
   | "profile"
   | "privacy"
   | "devices"
@@ -47,6 +57,11 @@ interface SettingsWorkspaceProps {
   onRetryOutbox: () => Promise<void>;
   onCancelOutbox: (peerHex: string, seq: number) => Promise<void>;
   onLoadDiagnostics: () => Promise<string[]>;
+  onRequestPermission: (kind: "microphone" | "camera") => Promise<void>;
+  onOpenSystemSettings: (kind: "microphone" | "camera") => Promise<void>;
+  onSelectMediaDevices: (sel: { mic_id?: string; speaker_id?: string; cam_id?: string }) => Promise<void>;
+  onStudioAction: (action: "start_mic" | "stop_mic" | "tone" | "start_cam" | "stop_cam") => Promise<void>;
+  onPollStudio: () => Promise<StudioPollResponse>;
   onShowMyQr: () => void;
   onLock: () => Promise<void>;
   onEmergencyTerminate: () => Promise<void>;
@@ -66,6 +81,11 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
   onRetryOutbox,
   onCancelOutbox,
   onLoadDiagnostics,
+  onRequestPermission,
+  onOpenSystemSettings,
+  onSelectMediaDevices,
+  onStudioAction,
+  onPollStudio,
   onShowMyQr,
   onLock,
   onEmergencyTerminate,
@@ -83,7 +103,16 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
   const [outboxEntries, setOutboxEntries] = useState<OutboxEntryItem[]>([]);
   const [diagLines, setDiagLines] = useState<string[]>([]);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [studioErr, setStudioErr] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [studio, setStudio] = useState<StudioPollResponse>({
+    mic_active: false,
+    mic_rms: 0,
+    tone_active: false,
+    camera_active: false,
+    camera_jpeg_b64: "",
+    status_note: "",
+  });
 
   useEffect(() => {
     setTab(initialTab);
@@ -97,13 +126,36 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
     }
   }, [tab, onListOutbox, onLoadDiagnostics]);
 
+  useEffect(() => {
+    if (tab !== "audio_video" || (!studio.mic_active && !studio.camera_active)) return;
+    const id = window.setInterval(async () => {
+      try {
+        setStudio(await onPollStudio());
+      } catch {
+        // ignore transient poll error
+      }
+    }, 180);
+    return () => window.clearInterval(id);
+  }, [tab, studio.mic_active, studio.camera_active, onPollStudio]);
+
+  const runStudio = async (act: "start_mic" | "stop_mic" | "tone" | "start_cam" | "stop_cam") => {
+    setStudioErr(null);
+    try {
+      await onStudioAction(act);
+      setStudio(await onPollStudio());
+    } catch (e) {
+      setStudioErr(e instanceof Error ? e.message : String(e));
+    }
+  };
+
   const navItems: { id: SettingsTab; label: string; icon: React.ReactNode; keywords: string }[] = [
     { id: "appearance", label: "Appearance", icon: <Palette size={15} />, keywords: "theme dark light system font" },
+    { id: "audio_video", label: "Audio & Video", icon: <Camera size={15} />, keywords: "microphone camera speaker permission tcc studio preview" },
     { id: "profile", label: "Profile & Identity", icon: <User size={15} />, keywords: "account name fingerprint qr lock" },
     { id: "privacy", label: "Privacy & Security", icon: <Shield size={15} />, keywords: "capabilities gate retention emergency" },
     { id: "devices", label: "Linked Devices", icon: <Laptop size={15} />, keywords: "rotate revoke root credential" },
     { id: "network", label: "Network & Outbox", icon: <Network size={15} />, keywords: "relay mailbox pq spki retry queue" },
-    { id: "diagnostics", label: "Diagnostics & About", icon: <Terminal size={15} />, keywords: "logs version flags architecture" },
+    { id: "diagnostics", label: "Diagnostics & About", icon: <Terminal size={15} />, keywords: "logs version flags architecture bundle" },
   ];
 
   const visibleNav = navItems.filter((n) => {
@@ -215,6 +267,241 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
                     </button>
                   );
                 })}
+              </div>
+            </div>
+          )}
+
+          {tab === "audio_video" && (
+            <div className="space-y-5">
+              <div>
+                <h1 className="text-lg font-semibold tracking-tight">Audio &amp; Video</h1>
+                <p className="mt-1 text-xs" style={{ color: "var(--ink-secondary)" }}>
+                  Manage OS camera and microphone permissions, select default hardware, and verify
+                  capture locally before joining an encrypted call.
+                </p>
+              </div>
+
+              {studioErr && (
+                <div
+                  role="alert"
+                  className="rounded-lg border px-3.5 py-2.5 text-xs"
+                  style={{
+                    backgroundColor: "var(--danger-soft)",
+                    borderColor: "var(--danger-border)",
+                    color: "var(--danger)",
+                  }}
+                >
+                  {studioErr}
+                </div>
+              )}
+
+              {/* OS Camera & Microphone Authorization */}
+              <div
+                className="rounded-xl border p-5 space-y-3"
+                style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-subtle)" }}
+              >
+                <div className="flex items-center justify-between">
+                  <h2 className="text-sm font-semibold">OS Camera &amp; Microphone Authorization</h2>
+                  <span className="font-mono-code text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                    Native AVFoundation / TCC
+                  </span>
+                </div>
+                <p className="text-xs" style={{ color: "var(--ink-secondary)" }}>
+                  Permissions are requested only when you explicitly click Request below.
+                </p>
+                <div className="space-y-2.5">
+                  {[
+                    { kind: "microphone" as const, title: "Microphone", perm: state.permissions.microphone },
+                    { kind: "camera" as const, title: "Camera", perm: state.permissions.camera },
+                  ].map(({ kind, title, perm }) => (
+                    <div
+                      key={kind}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3.5 py-2.5"
+                      style={{ backgroundColor: "var(--bg-panel)", borderColor: "var(--border-subtle)" }}
+                    >
+                      <div className="flex items-center gap-2.5">
+                        <span className="text-xs font-medium">{title}</span>
+                        <span
+                          className="rounded-full border px-2 py-0.5 text-[11px] font-medium"
+                          style={
+                            perm.code === "granted"
+                              ? { backgroundColor: "var(--ok-soft)", borderColor: "var(--ok-border)", color: "var(--ok)" }
+                              : perm.code === "denied" || perm.code === "restricted"
+                              ? { backgroundColor: "var(--danger-soft)", borderColor: "var(--danger-border)", color: "var(--danger)" }
+                              : { backgroundColor: "var(--warn-soft)", borderColor: "var(--warn-border)", color: "var(--warn)" }
+                          }
+                        >
+                          {perm.label}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {perm.code === "undetermined" && (
+                          <button
+                            type="button"
+                            onClick={() => onRequestPermission(kind)}
+                            className="rounded-md px-2.5 py-1 text-xs font-semibold"
+                            style={{ backgroundColor: "var(--accent)", color: "var(--accent-ink)" }}
+                          >
+                            Request {title}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => onOpenSystemSettings(kind)}
+                          className="inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium"
+                          style={{ borderColor: "var(--border-strong)", color: "var(--ink-primary)" }}
+                        >
+                          System Settings <ExternalLink size={11} />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Hardware Device Preferences */}
+              <div
+                className="rounded-xl border p-5 space-y-3"
+                style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-subtle)" }}
+              >
+                <h2 className="text-sm font-semibold">Hardware Devices</h2>
+                <div className="grid gap-3 sm:grid-cols-3 text-xs">
+                  <label className="block">
+                    <span style={{ color: "var(--ink-secondary)" }}>Microphone</span>
+                    <select
+                      aria-label="Preferred microphone"
+                      value={state.media_devices.preferred_mic_id}
+                      onChange={(e) => onSelectMediaDevices({ mic_id: e.target.value })}
+                      className="mt-1 w-full rounded-lg border px-2.5 py-1.5"
+                      style={{ backgroundColor: "var(--bg-panel)", borderColor: "var(--border-strong)" }}
+                    >
+                      {state.media_devices.microphones.length === 0 && (
+                        <option value="">System Default</option>
+                      )}
+                      {state.media_devices.microphones.map((d) => (
+                        <option key={d.id} value={d.id}>
+                          {d.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="block">
+                    <span style={{ color: "var(--ink-secondary)" }}>Speaker</span>
+                    <select
+                      aria-label="Preferred speaker"
+                      value={state.media_devices.preferred_speaker_id}
+                      onChange={(e) => onSelectMediaDevices({ speaker_id: e.target.value })}
+                      className="mt-1 w-full rounded-lg border px-2.5 py-1.5"
+                      style={{ backgroundColor: "var(--bg-panel)", borderColor: "var(--border-strong)" }}
+                    >
+                      {state.media_devices.speakers.length === 0 && (
+                        <option value="">System Default</option>
+                      )}
+                      {state.media_devices.speakers.map((d) => (
+                        <option key={d.id} value={d.id}>
+                          {d.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="block">
+                    <span style={{ color: "var(--ink-secondary)" }}>Camera</span>
+                    <select
+                      aria-label="Preferred camera"
+                      value={state.media_devices.preferred_cam_id}
+                      onChange={(e) => onSelectMediaDevices({ cam_id: e.target.value })}
+                      className="mt-1 w-full rounded-lg border px-2.5 py-1.5"
+                      style={{ backgroundColor: "var(--bg-panel)", borderColor: "var(--border-strong)" }}
+                    >
+                      {state.media_devices.cameras.length === 0 && (
+                        <option value="">System Default</option>
+                      )}
+                      {state.media_devices.cameras.map((d) => (
+                        <option key={d.id} value={d.id}>
+                          {d.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              </div>
+
+              {/* Opt-In Local Device Verification Studio */}
+              <div
+                className="rounded-xl border p-5 space-y-4"
+                style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-subtle)" }}
+              >
+                <div>
+                  <h2 className="text-sm font-semibold">Local Device Verification Studio (Opt-In)</h2>
+                  <p className="mt-1 text-xs" style={{ color: "var(--ink-secondary)" }}>
+                    Capture starts only when clicked and releases hardware immediately on Stop or Vault Lock.
+                    Nothing is transmitted over the network.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => runStudio(studio.mic_active ? "stop_mic" : "start_mic")}
+                    className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium"
+                    style={{ borderColor: "var(--border-strong)", color: "var(--ink-primary)" }}
+                  >
+                    <Mic size={13} /> {studio.mic_active ? "Stop Microphone Test" : "Test Microphone"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => runStudio("tone")}
+                    className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium"
+                    style={{ borderColor: "var(--border-strong)", color: "var(--ink-primary)" }}
+                  >
+                    <Volume2 size={13} /> Play 440 Hz Speaker Tone
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => runStudio(studio.camera_active ? "stop_cam" : "start_cam")}
+                    className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium"
+                    style={{ borderColor: "var(--border-strong)", color: "var(--ink-primary)" }}
+                  >
+                    <Camera size={13} /> {studio.camera_active ? "Stop Camera Preview" : "Start Camera Preview"}
+                  </button>
+                </div>
+                <div>
+                  <div className="flex items-center justify-between text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                    <span>Microphone input level</span>
+                    <span className="font-mono-code">{Math.round(studio.mic_rms * 100)}%</span>
+                  </div>
+                  <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full" style={{ backgroundColor: "var(--bg-hover)" }}>
+                    <div
+                      className="h-full rounded-full transition-all duration-100"
+                      style={{
+                        width: `${Math.min(100, Math.round(studio.mic_rms * 100))}%`,
+                        backgroundColor: "var(--accent)",
+                      }}
+                    />
+                  </div>
+                </div>
+                {studio.camera_active && (
+                  <div>
+                    {studio.camera_jpeg_b64 ? (
+                      <img
+                        src={`data:image/jpeg;base64,${studio.camera_jpeg_b64}`}
+                        alt="Local camera preview"
+                        className="h-[180px] w-[320px] rounded-xl border object-cover"
+                        style={{ borderColor: "var(--border-subtle)" }}
+                      />
+                    ) : (
+                      <div
+                        className="flex h-[180px] w-[320px] items-center justify-center rounded-xl border text-xs"
+                        style={{
+                          backgroundColor: "var(--bg-panel)",
+                          borderColor: "var(--border-subtle)",
+                          color: "var(--ink-muted)",
+                        }}
+                      >
+                        {studio.status_note || "Waiting for camera frame…"}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -666,6 +953,9 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
                   calling the authoritative in-process C++23 core (`libsealed-desktop-bridge.a`) +
                   OpenSSL 3.5+ + SQLCipher v7.
                 </p>
+                <div className="font-mono-code mt-2 text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                  App bundle identity: {state.permissions.bundle_identity}
+                </div>
               </div>
               <pre
                 className="font-mono-code max-h-72 overflow-y-auto rounded-xl border p-4 text-[11px] leading-relaxed"

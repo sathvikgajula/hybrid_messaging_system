@@ -18,6 +18,8 @@ fn main() {
     // Link our authoritative C++23 static libraries in dependency order.
     for lib in [
         "sealed-desktop-bridge",
+        "sealed-media-call",
+        "sealed-media",
         "sealed-services",
         "sealed-client",
         "sealed-mailbox",
@@ -68,6 +70,12 @@ fn main() {
         if PathBuf::from("/opt/homebrew/opt/libnghttp3/lib").exists() {
             println!("cargo:rustc-link-search=native=/opt/homebrew/opt/libnghttp3/lib");
             println!("cargo:rustc-link-lib=dylib=nghttp3");
+        }
+        if PathBuf::from("/opt/homebrew/opt/opus/lib").exists() {
+            println!("cargo:rustc-link-search=native=/opt/homebrew/opt/opus/lib");
+            println!("cargo:rustc-link-lib=dylib=opus");
+        } else if PathBuf::from("/opt/homebrew/lib/libopus.dylib").exists() {
+            println!("cargo:rustc-link-lib=dylib=opus");
         }
         println!("cargo:rustc-link-lib=c++");
         for fw in [
