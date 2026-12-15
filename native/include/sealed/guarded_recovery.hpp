@@ -11,11 +11,28 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
+namespace sealed::research::mesh_reliable {
+class ReliableControlLink;
+}
 
 namespace sealed::recovery {
 
@@ -24,20 +41,22 @@ namespace sealed::recovery {
 // frozen notification & guardian policies, roster digests, recovery epoch,
 // fresh challenge nonce, physical anchor, expiry, and SLRR1 digest.
 //
-// Security invariants enforced here:
-//   - Notification enqueue != authenticated recipient acceptance != veto commitment.
+// P0.2 & P0.3 Security Invariants:
+//   - Fresh random `notice_id` is embedded inside `SGN2` BEFORE first D2b encryption,
+//     strictly distinct from `wire_digest = sha256(d2b_wire)`.
+//   - Notification acceptance requires a typed `AuthenticatedReceiptToken` minted ONLY
+//     by an authenticated D2b receive path (`verify_d2b_receipt_wire` / `ReliableControlLink`),
+//     binding exact control class (`recovery_notice`), `notice_id`, `wire_digest`,
+//     `attempt_id`, `epoch`, and peer session identity.
 //   - The full 604,800-second veto window starts ONLY after BOTH:
-//       (a) authenticated D2b acceptance receipts satisfy the frozen notification policy, AND
+//       (a) authenticated D2b acceptance tokens satisfy the frozen notification policy, AND
 //       (b) the physical anchor and guardian threshold/clauses have approved the attempt.
-//   - Required recipients are frozen at enrollment and nonempty; device loss pauses
-//     recovery unless an independent, preauthorized fallback route frozen at enrollment
-//     satisfies the policy. Quorum is NEVER silently lowered.
-//   - A local monotonic clock cannot survive reboot; after reload from durable state,
-//     apply() fails closed unless attempt-bound, signed external elapsed-time evidence
-//     proves >= 604,800 seconds have elapsed without rollback.
-//   - Deterministic deadline tie-breaking: any valid veto ordered at or before apply()
-//     blocks apply(); any veto arriving after State::applied returns
-//     SubmitStatus::late_veto_after_finalization without reverting the applied state.
+//   - `AccountHeadStore` enforces ONE serializable terminal apply per (account_id,
+//     parent_epoch) across competing sibling attempts, holds an exclusive OS writer
+//     lock, and tracks monotonic `generation` + terminal decisions so restarting
+//     against an older validly-signed pending snapshot is rejected/quarantined!
+
+inline constexpr Byte kRecoveryNoticeControlClass = 2;
 
 struct GuardianClause {
   std::uint32_t minimum = 0;
@@ -51,25 +70,19 @@ struct GuardianClause {
   }
 };
 
-// Frozen owner-approved notification policy (bound into AttemptId at enrollment).
 struct NotificationPolicy {
-  // 0 means "all active alert_devices" (resolved to alert_devices.size(); never 0).
-  std::size_t required_acceptances = 0;
-  // Independent preauthorized fallback endpoints frozen at enrollment; used ONLY
-  // when an active alert_device is unavailable/lost. Never lowers required_acceptances.
+  std::size_t required_acceptances = 0;  // 0 -> all active alert_devices (never 0)
   std::vector<Bytes> fallback_alert_devices{};
-  // Independent trusted elapsed-time authority verification keys (ML-DSA-65) used
-  // to authenticate reboot-surviving elapsed-time evidence bound to attempt_id.
   std::vector<Bytes> time_authority_keys{};
 };
 
 struct GuardianPolicy {
-  std::vector<Bytes> guardians;        // verified ML-DSA-65 public keys, in enrollment order
+  std::vector<Bytes> guardians;
   std::size_t threshold = 0;
-  Bytes anchor;                        // separate signing key, custody checked out of band
-  std::vector<Bytes> alert_devices;    // trusted roster of active owner device verification keys
+  Bytes anchor;
+  std::vector<Bytes> alert_devices;
   std::vector<GuardianClause> clauses{};
-  NotificationPolicy notification{};   // frozen notification & fallback policy
+  NotificationPolicy notification{};
 };
 
 enum class Decision { approve, anchor, veto, device_veto };
@@ -89,12 +102,10 @@ enum class ReceiptDisposition : Byte {
   duplicate_accepted = 5
 };
 
-// Compact authenticated delivery receipt (RREC1) carried over the existing
-// authenticated D2b return session (no per-fragment ML-DSA signature).
-// Proves authenticated recipient device acceptance of the exact ciphertext wire
-// digest for (attempt_id, epoch); does NOT establish human awareness or veto.
+// Compact authenticated delivery receipt (RREC1, 175 B plaintext; spans 2 LoRa
+// fragments at 155 B payload even before D2b AEAD overhead).
 struct DeliveryReceipt {
-  Digest logical_id{};
+  Digest logical_id{};  // exact `notice_id` embedded inside SGN2 before first encryption
   Digest wire_digest{};
   Byte control_class = 0;
   Digest sender_device_id{};
@@ -146,7 +157,74 @@ inline DeliveryReceipt decode_delivery_receipt(View in) {
   return r;
 }
 
-// Attempt-bound external elapsed-time evidence required to survive coordinator reboot.
+// Typed acceptance provenance token (P0.2): can ONLY be constructed by an
+// authenticated D2b receive path (`verify_d2b_receipt_wire` or friend
+// `ReliableControlLink`), preventing forged bare-struct acceptance!
+class AuthenticatedReceiptToken {
+  DeliveryReceipt receipt_{};
+  Digest session_id_{};
+  Digest local_dev_{};
+  Digest peer_dev_{};
+  std::uint64_t authenticated_at_s_ = 0;
+
+  AuthenticatedReceiptToken(DeliveryReceipt r, Digest sid, Digest ldev, Digest pdev,
+                            std::uint64_t at_s)
+      : receipt_(std::move(r)),
+        session_id_(sid),
+        local_dev_(ldev),
+        peer_dev_(pdev),
+        authenticated_at_s_(at_s) {}
+
+  friend AuthenticatedReceiptToken verify_d2b_receipt_wire(direct::DirectSession& session,
+                                                           View encrypted_receipt_wire,
+                                                           std::uint64_t now_s);
+  friend class sealed::research::mesh_reliable::ReliableControlLink;
+
+ public:
+  const DeliveryReceipt& receipt() const noexcept { return receipt_; }
+  const Digest& session_id() const noexcept { return session_id_; }
+  const Digest& authenticated_local_device_id() const noexcept { return local_dev_; }
+  const Digest& authenticated_peer_device_id() const noexcept { return peer_dev_; }
+  std::uint64_t authenticated_at_s() const noexcept { return authenticated_at_s_; }
+};
+
+// Decrypt and verify an inbound D2b-encrypted RREC1 return receipt directly from
+// the authenticated peer DirectSession, minting an `AuthenticatedReceiptToken`.
+inline AuthenticatedReceiptToken verify_d2b_receipt_wire(direct::DirectSession& session,
+                                                         View encrypted_receipt_wire,
+                                                         std::uint64_t now_s) {
+  if (!session.is_key_confirmed() || session.is_terminated() || session.is_superseded() ||
+      now_s == 0) {
+    throw Error("invalid session or unavailable clock for receipt verification");
+  }
+  auto opened = session.decrypt_message(encrypted_receipt_wire);
+  auto rcpt = decode_delivery_receipt(opened.plaintext.view());
+  if (rcpt.sender_device_id != session.local_device_id() ||
+      rcpt.recipient_device_id != session.peer_device_id()) {
+    throw Error("authenticated receipt device binding mismatch");
+  }
+  return AuthenticatedReceiptToken(std::move(rcpt), session.session_id(), session.local_device_id(),
+                                   session.peer_device_id(), now_s);
+}
+
+// Wrap a fresh random 32-byte `notice_id` inside the authenticated `SGN2` notice
+// BEFORE its first D2b encryption (distinct from `wire_digest = sha256(d2b_wire)`).
+inline Bytes encode_sgr2_notice_envelope(const Digest& notice_id, View sgr2_challenge) {
+  Bytes out{'S', 'G', 'N', '2'};
+  out.insert(out.end(), notice_id.begin(), notice_id.end());
+  out.insert(out.end(), sgr2_challenge.begin(), sgr2_challenge.end());
+  return out;
+}
+
+inline bool decode_sgr2_notice_envelope(View in, Digest& notice_id_out, View& sgr2_challenge_out) {
+  if (in.size() <= 4 + 32 || in[0] != 'S' || in[1] != 'G' || in[2] != 'N' || in[3] != '2') {
+    return false;
+  }
+  std::copy_n(in.begin() + 4, 32, notice_id_out.begin());
+  sgr2_challenge_out = in.subspan(4 + 32);
+  return true;
+}
+
 struct ElapsedTimeEvidence {
   Digest attempt_id{};
   std::uint64_t window_started_at = 0;
@@ -172,7 +250,12 @@ inline View elapsed_time_context() {
 }
 
 inline View snapshot_context() {
-  static constexpr char kDom[] = "sealed.recovery.snapshot.v2";
+  static constexpr char kDom[] = "sealed.recovery.snapshot.v3";
+  return {reinterpret_cast<const Byte*>(kDom), sizeof(kDom) - 1};
+}
+
+inline View account_head_context() {
+  static constexpr char kDom[] = "sealed.recovery.account-head.v1";
   return {reinterpret_cast<const Byte*>(kDom), sizeof(kDom) - 1};
 }
 
@@ -208,9 +291,6 @@ struct CanonicalAttempt {
   Bytes challenge;
 };
 
-// Canonical domain-separated AttemptId & SGR2 challenge builder.
-// Binds: version ("SGR2"), old_root, new_root, policy_digest, roster_digest,
-// recovery_epoch, fresh_challenge nonce, anchor, expiry, and SLRR1 digest.
 inline CanonicalAttempt build_canonical_attempt(const GuardianPolicy& policy,
                                                 const RootRecoveryTransition& tr,
                                                 const Digest& nonce) {
@@ -233,7 +313,6 @@ inline CanonicalAttempt build_canonical_attempt(const GuardianPolicy& policy,
 
   const Digest anchor_digest = check_unique_key(policy.anchor);
 
-  // 1. Canonical roster digest (guardians + active alert_devices + preauthorized fallback_alert_devices)
   Bytes roster_buf{'S', 'R', 'O', 'S', '2'};
   auto add_to = [](Bytes& dst, View v) { dst.insert(dst.end(), v.begin(), v.end()); };
   codec::append_u64(roster_buf, policy.guardians.size());
@@ -246,7 +325,6 @@ inline CanonicalAttempt build_canonical_attempt(const GuardianPolicy& policy,
   }
   const Digest roster_digest = crypto::sha256(roster_buf);
 
-  // 2. Canonical policy digest (delay, threshold, required_acceptances, clauses, time authorities)
   Bytes pol_buf{'S', 'P', 'O', 'L', '2'};
   codec::append_u64(pol_buf, 604800);
   codec::append_u64(pol_buf, policy.threshold);
@@ -276,7 +354,6 @@ inline CanonicalAttempt build_canonical_attempt(const GuardianPolicy& policy,
   const Digest new_root_digest = crypto::sha256(tr.new_root_verify_key);
   const auto slrr1_digest = crypto::sha384(encode_root_recovery_wire(tr));
 
-  // 3. Domain-separated canonical AttemptId
   Bytes aid_pre{'s', 'e', 'a', 'l', 'e', 'd', '.', 'r', 'e', 'c', 'o', 'v', 'e', 'r', 'y', '.',
                 'a', 't', 't', 'e', 'm', 'p', 't', '-', 'i', 'd', '.', 'v', '2', 0};
   add_to(aid_pre, View(reinterpret_cast<const Byte*>("SGR2"), 4));
@@ -292,7 +369,6 @@ inline CanonicalAttempt build_canonical_attempt(const GuardianPolicy& policy,
   add_to(aid_pre, slrr1_digest);
   const Digest attempt_id = crypto::sha256(aid_pre);
 
-  // 4. Compact SGR2 challenge wire payload (do NOT distribute transferable SLRR1 sig in alerts).
   Bytes out{'S', 'G', 'R', '2'};
   add_to(out, attempt_id);
   add_to(out, nonce);
@@ -315,11 +391,8 @@ inline Bytes recovery_challenge(const GuardianPolicy& policy, const RootRecovery
   return build_canonical_attempt(policy, tr, nonce).challenge;
 }
 
-// Parse AttemptId & recovery_epoch out of a verified SGR2 challenge wire payload.
 inline bool parse_sgr2_challenge_header(View challenge, Digest& attempt_id_out,
                                         std::uint64_t& epoch_out, std::uint64_t& expires_at_out) {
-  // Layout: "SGR2"(4) + attempt_id(32) + nonce(32) + delay(8) + policy_digest(32) +
-  //         roster_digest(32) + account_id(32) + epoch(8) + expires_at(8) + ...
   constexpr std::size_t kMinLen = 4 + 32 + 32 + 8 + 32 + 32 + 32 + 8 + 8 + 32 + 32 + 32 + 48;
   if (challenge.size() != kMinLen || challenge[0] != 'S' || challenge[1] != 'G' ||
       challenge[2] != 'R' || challenge[3] != '2') {
@@ -332,23 +405,240 @@ inline bool parse_sgr2_challenge_header(View challenge, Digest& attempt_id_out,
   return true;
 }
 
+// P0.3 Account-Level Monotonic Head Store:
+//   - Holds an exclusive OS file lock (POSIX flock / Win32 CreateFileW) to reject
+//     concurrent writers.
+//   - Persists signed monotonic `generation`, terminal vetoes, and ONE serializable
+//     parent consumption per (account_id, parent_epoch) across competing sibling attempts.
+//   - Rejects or quarantines any restart against an older validly-signed pending snapshot!
+class AccountHeadStore {
+  std::filesystem::path path_;
+  std::filesystem::path lock_path_;
+#ifndef _WIN32
+  int lock_fd_ = -1;
+#else
+  HANDLE lock_handle_ = INVALID_HANDLE_VALUE;
+#endif
+  const crypto::SigningKey& authority_key_;
+  Bytes authority_vk_;
+  std::uint64_t generation_ = 0;
+  // (account_id, parent_epoch) -> (applied_attempt_id, new_root_digest)
+  std::map<std::pair<Digest, std::uint64_t>, std::pair<Digest, Digest>> applied_parents_;
+  std::set<Digest> vetoed_attempts_;
+  std::map<Digest, std::uint64_t> attempt_min_generation_;
+
+  void acquire_lock() {
+    std::filesystem::create_directories(lock_path_.parent_path());
+#ifndef _WIN32
+    lock_fd_ = ::open(lock_path_.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (lock_fd_ < 0) throw Error("failed to open AccountHeadStore lock");
+    if (::flock(lock_fd_, LOCK_EX | LOCK_NB) != 0) {
+      ::close(lock_fd_);
+      lock_fd_ = -1;
+      throw Error("AccountHeadStore writer lock already held");
+    }
+#else
+    const std::wstring wpath = lock_path_.wstring();
+    lock_handle_ = ::CreateFileW(wpath.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                 OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (lock_handle_ == INVALID_HANDLE_VALUE) {
+      throw Error("AccountHeadStore writer lock already held");
+    }
+#endif
+  }
+
+  void release_lock() noexcept {
+#ifndef _WIN32
+    if (lock_fd_ >= 0) {
+      (void)::flock(lock_fd_, LOCK_UN);
+      ::close(lock_fd_);
+      lock_fd_ = -1;
+    }
+#else
+    if (lock_handle_ != INVALID_HANDLE_VALUE) {
+      ::CloseHandle(lock_handle_);
+      lock_handle_ = INVALID_HANDLE_VALUE;
+    }
+#endif
+  }
+
+  void persist() const {
+    Bytes b{'S', 'A', 'H', '1'};
+    codec::append_u64(b, generation_);
+    codec::append_u32(b, static_cast<std::uint32_t>(applied_parents_.size()));
+    for (const auto& [key, val] : applied_parents_) {
+      b.insert(b.end(), key.first.begin(), key.first.end());
+      codec::append_u64(b, key.second);
+      b.insert(b.end(), val.first.begin(), val.first.end());
+      b.insert(b.end(), val.second.begin(), val.second.end());
+    }
+    codec::append_u32(b, static_cast<std::uint32_t>(vetoed_attempts_.size()));
+    for (const auto& aid : vetoed_attempts_) b.insert(b.end(), aid.begin(), aid.end());
+    codec::append_u32(b, static_cast<std::uint32_t>(attempt_min_generation_.size()));
+    for (const auto& [aid, gen] : attempt_min_generation_) {
+      b.insert(b.end(), aid.begin(), aid.end());
+      codec::append_u64(b, gen);
+    }
+    auto sig = authority_key_.sign(b, account_head_context());
+    Bytes file;
+    codec::append_u32(file, static_cast<std::uint32_t>(b.size()));
+    file.insert(file.end(), b.begin(), b.end());
+    file.insert(file.end(), sig.begin(), sig.end());
+    fs_atomic::write_file_atomic(path_, file);
+  }
+
+  void load() {
+    if (!std::filesystem::exists(path_)) {
+      persist();
+      return;
+    }
+    std::ifstream in(path_, std::ios::binary);
+    if (!in) throw Error("cannot open AccountHeadStore");
+    Bytes file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::size_t off = 0;
+    const auto blen = codec::read_u32(file, off);
+    if (off + blen + direct::kMlDsaSigBytes != file.size()) {
+      throw Error("corrupt AccountHeadStore length");
+    }
+    View body(file.data() + off, blen);
+    View sig(file.data() + off + blen, direct::kMlDsaSigBytes);
+    if (!crypto::VerificationKey::import_raw(authority_vk_)
+             .verify(body, account_head_context(), sig)) {
+      throw Error("AccountHeadStore signature invalid");
+    }
+    if (body.size() < 12 || body[0] != 'S' || body[1] != 'A' || body[2] != 'H' ||
+        body[3] != '1') {
+      throw Error("malformed AccountHeadStore magic");
+    }
+    std::size_t boff = 4;
+    auto read32 = [&](Digest& d) {
+      if (boff + 32 > body.size()) throw Error("truncated AccountHeadStore digest");
+      std::copy_n(body.begin() + static_cast<std::ptrdiff_t>(boff), 32, d.begin());
+      boff += 32;
+    };
+    generation_ = codec::read_u64(body, boff);
+    const auto na = codec::read_u32(body, boff);
+    for (std::uint32_t i = 0; i < na; ++i) {
+      Digest acct{}, aid{}, nrd{};
+      read32(acct);
+      const auto ep = codec::read_u64(body, boff);
+      read32(aid);
+      read32(nrd);
+      applied_parents_.emplace(std::make_pair(acct, ep), std::make_pair(aid, nrd));
+    }
+    const auto nv = codec::read_u32(body, boff);
+    for (std::uint32_t i = 0; i < nv; ++i) {
+      Digest aid{};
+      read32(aid);
+      vetoed_attempts_.insert(aid);
+    }
+    const auto ng = codec::read_u32(body, boff);
+    for (std::uint32_t i = 0; i < ng; ++i) {
+      Digest aid{};
+      read32(aid);
+      const auto gen = codec::read_u64(body, boff);
+      attempt_min_generation_[aid] = gen;
+    }
+    if (boff != body.size()) throw Error("trailing bytes in AccountHeadStore");
+  }
+
+ public:
+  AccountHeadStore(std::filesystem::path path, const crypto::SigningKey& authority_key)
+      : path_(std::move(path)),
+        lock_path_(path_.string() + ".lock"),
+        authority_key_(authority_key),
+        authority_vk_(authority_key.export_public()) {
+    acquire_lock();
+    try {
+      load();
+    } catch (...) {
+      release_lock();
+      throw;
+    }
+  }
+  AccountHeadStore(const AccountHeadStore&) = delete;
+  AccountHeadStore& operator=(const AccountHeadStore&) = delete;
+  ~AccountHeadStore() { release_lock(); }
+
+  std::uint64_t generation() const noexcept { return generation_; }
+
+  std::uint64_t record_snapshot_generation(const Digest& attempt_id) {
+    ++generation_;
+    attempt_min_generation_[attempt_id] = generation_;
+    persist();
+    return generation_;
+  }
+
+  void verify_not_rolled_back(const Digest& account_id, std::uint64_t parent_epoch,
+                              const Digest& attempt_id, std::uint64_t snapshot_gen,
+                              bool snapshot_is_pending) const {
+    if (auto it = attempt_min_generation_.find(attempt_id);
+        it != attempt_min_generation_.end() && snapshot_gen < it->second) {
+      throw Error("rollback detected: stale snapshot generation behind AccountHeadStore");
+    }
+    if (snapshot_is_pending && vetoed_attempts_.contains(attempt_id)) {
+      throw Error("rollback detected: attempt already terminally vetoed in AccountHeadStore");
+    }
+    if (snapshot_is_pending && applied_parents_.contains({account_id, parent_epoch})) {
+      throw Error("rollback detected: parent epoch already consumed in AccountHeadStore");
+    }
+  }
+
+  void commit_veto(const Digest& attempt_id) {
+    ++generation_;
+    vetoed_attempts_.insert(attempt_id);
+    attempt_min_generation_[attempt_id] = generation_;
+    persist();
+  }
+
+  // Consume (account_id, parent_epoch) EXACTLY ONCE across all sibling attempts!
+  void consume_parent_for_apply(const Digest& account_id, std::uint64_t parent_epoch,
+                                const Digest& attempt_id, const Digest& new_root_digest) {
+    if (vetoed_attempts_.contains(attempt_id)) {
+      throw Error("cannot apply: attempt already vetoed in AccountHeadStore");
+    }
+    auto key = std::make_pair(account_id, parent_epoch);
+    if (applied_parents_.contains(key)) {
+      throw Error("sibling attempt blocked: parent epoch already consumed in AccountHeadStore");
+    }
+    ++generation_;
+    applied_parents_.emplace(key, std::make_pair(attempt_id, new_root_digest));
+    attempt_min_generation_[attempt_id] = generation_;
+    persist();
+  }
+
+  bool is_parent_consumed(const Digest& account_id, std::uint64_t parent_epoch) const {
+    return applied_parents_.contains({account_id, parent_epoch});
+  }
+  bool is_attempt_vetoed(const Digest& attempt_id) const {
+    return vetoed_attempts_.contains(attempt_id);
+  }
+};
+
 template <class Clock = std::chrono::steady_clock>
 class GuardedRecovery {
   static_assert(Clock::is_steady);
 
  public:
   enum class State : Byte {
-    notifying = 0,  // enqueuing alerts, collecting authenticated receipts & approvals
-    pending = 1,    // receipts + anchor + guardian quorum satisfied; 604,800 s veto window active
-    vetoed = 2,     // unilateral owner/device veto committed (terminal)
-    applied = 3,    // root rotation committed (terminal)
-    expired = 4     // expired, clock rolled back, or authority invalidated (terminal)
+    notifying = 0,
+    pending = 1,
+    vetoed = 2,
+    applied = 3,
+    expired = 4
   };
 
   GuardedRecovery(PeerIdentityPin pin, GuardianPolicy policy, RootRecoveryTransition tr,
-                  std::uint64_t now)
-      : pin_(std::move(pin)), policy_(std::move(policy)), tr_(std::move(tr)), last_(now) {
+                  std::uint64_t now, AccountHeadStore* head_store = nullptr)
+      : pin_(std::move(pin)),
+        policy_(std::move(policy)),
+        tr_(std::move(tr)),
+        last_(now),
+        head_store_(head_store) {
     validate_transition(now);
+    if (head_store_ && head_store_->is_parent_consumed(pin_.account_id, pin_.recovery_epoch)) {
+      throw Error("parent epoch already consumed in AccountHeadStore");
+    }
     auto random = crypto::random_secret(nonce_.size());
     std::copy_n(random.view().begin(), nonce_.size(), nonce_.begin());
     auto built = build_canonical_attempt(policy_, tr_, nonce_);
@@ -398,20 +688,11 @@ class GuardedRecovery {
     return earliest_;
   }
 
-  // Mark an active alert_device explicitly lost/unreachable. If preauthorized
-  // fallback_alert_devices were frozen at enrollment, notify() will attempt them
-  // without EVER lowering required_acceptances_. If no fallback can cover the
-  // frozen required_acceptances_, recovery remains paused (fail-closed).
   void mark_active_device_lost(const Digest& device_id) {
     std::lock_guard lk(mu_);
     lost_active_devices_.insert(device_id);
   }
 
-  // Enqueue the complete notice on authenticated channels to every active endpoint
-  // (and preauthorized fallback endpoints if active endpoints are lost).
-  // Enqueue success is tracked separately in enqueued_ and NEVER starts the
-  // 604,800-second veto window! Wait for authenticated D2b return receipts via
-  // record_authenticated_receipt() plus required approvals.
   using Route = std::function<direct::DirectSession*(const Digest&)>;
   using Queue = std::function<bool(const Digest&, View)>;
   void notify(const Route& route, const Queue& enqueue, std::uint64_t now) {
@@ -431,20 +712,24 @@ class GuardedRecovery {
       auto* session = route(d);
       if (!session) return;
       if (session->peer_device_id() != d) throw Error("alert route mismatch");
-      // Cache exact encrypted D2b wire record across enqueue retries; never rewind ratchet.
       auto& wire = notices_[d];
-      if (wire.empty()) wire = session->encrypt_message(challenge_);
+      if (wire.empty()) {
+        // P0.2: Fresh random `notice_id` embedded inside authenticated SGN2 BEFORE
+        // first D2b encryption, distinct from `wire_digest = sha256(wire)`!
+        Digest nid{};
+        auto rnd = crypto::random_secret(32);
+        std::copy_n(rnd.view().begin(), 32, nid.begin());
+        notice_ids_[d] = nid;
+        wire = session->encrypt_message(encode_sgr2_notice_envelope(nid, challenge_));
+      }
       if (enqueue(d, wire)) enqueued_.insert(d);
     };
 
-    // Always attempt notification to every non-lost active endpoint!
     for (const auto& vk : policy_.alert_devices) {
       const auto d = direct::derive_device_id(vk);
       if (lost_active_devices_.contains(d)) continue;
       dispatch_to(vk);
     }
-    // If active devices were lost, attempt independent preauthorized fallback routes
-    // frozen at enrollment (never lowers required_acceptances_).
     if (!lost_active_devices_.empty()) {
       for (const auto& fvk : policy_.notification.fallback_alert_devices) {
         dispatch_to(fvk);
@@ -452,7 +737,13 @@ class GuardedRecovery {
     }
   }
 
-  // Helper to obtain the exact cached wire digest for a notified device.
+  std::optional<Digest> notice_id_for(const Digest& device_id) const {
+    std::lock_guard lk(mu_);
+    auto it = notice_ids_.find(device_id);
+    if (it == notice_ids_.end()) return std::nullopt;
+    return it->second;
+  }
+
   std::optional<Digest> notice_wire_digest(const Digest& device_id) const {
     std::lock_guard lk(mu_);
     auto it = notices_.find(device_id);
@@ -460,17 +751,18 @@ class GuardedRecovery {
     return crypto::sha256(it->second);
   }
 
-  // Record an authenticated recipient delivery receipt decrypted over the peer's
-  // D2b DirectSession. Keeps notification acceptance strictly distinct from veto
-  // commitment. Starts the 604,800-second window ONLY once BOTH frozen acceptance
-  // evidence AND required approvals exist!
-  void record_authenticated_receipt(const DeliveryReceipt& receipt,
-                                    const direct::DirectSession& authenticated_session,
-                                    std::uint64_t now) {
+  // P0.2: Requires typed `AuthenticatedReceiptToken` minted ONLY by an
+  // authenticated D2b receive path, binding control class (`recovery_notice`),
+  // exact `notice_id`, `wire_digest`, `attempt_id`, `epoch`, and session identity!
+  void record_authenticated_receipt(const AuthenticatedReceiptToken& token, std::uint64_t now) {
     std::lock_guard lk(mu_);
     check_time_locked(now);
     if (state_ != State::notifying && state_ != State::pending) {
       throw Error("attempt not accepting delivery receipts");
+    }
+    const auto& receipt = token.receipt();
+    if (receipt.control_class != kRecoveryNoticeControlClass) {
+      throw Error("delivery receipt wrong control class");
     }
     if (receipt.disposition != ReceiptDisposition::accepted &&
         receipt.disposition != ReceiptDisposition::duplicate_accepted) {
@@ -479,16 +771,22 @@ class GuardedRecovery {
     if (receipt.attempt_id != attempt_id_ || receipt.epoch != tr_.recovery_epoch) {
       throw Error("delivery receipt attempt or epoch mismatch");
     }
-    if (receipt.recipient_device_id != authenticated_session.peer_device_id() ||
-        receipt.sender_device_id != authenticated_session.local_device_id()) {
+    if (receipt.recipient_device_id != token.authenticated_peer_device_id() ||
+        receipt.sender_device_id != token.authenticated_local_device_id()) {
       throw Error("delivery receipt session identity mismatch");
     }
     if (!is_authorized_alert_recipient_locked(receipt.recipient_device_id)) {
       throw Error("delivery receipt from unauthorized recipient");
     }
+    auto nid_it = notice_ids_.find(receipt.recipient_device_id);
     auto nit = notices_.find(receipt.recipient_device_id);
-    if (nit == notices_.end() || nit->second.empty() ||
-        crypto::sha256(nit->second) != receipt.wire_digest) {
+    if (nid_it == notice_ids_.end() || nit == notices_.end() || nit->second.empty()) {
+      throw Error("no outstanding notice for receipt recipient");
+    }
+    if (receipt.logical_id != nid_it->second) {
+      throw Error("delivery receipt notice_id mismatch");
+    }
+    if (crypto::sha256(nit->second) != receipt.wire_digest) {
       throw Error("delivery receipt wire digest mismatch");
     }
     accepted_receipts_.insert(receipt.recipient_device_id);
@@ -496,9 +794,6 @@ class GuardedRecovery {
     maybe_start_window_locked(now);
   }
 
-  // Submit a guardian approval, physical anchor approval, owner root veto, or
-  // enrolled owner device veto. Returns explicit SubmitStatus (including
-  // SubmitStatus::late_veto_after_finalization if a veto arrives after apply()).
   SubmitStatus submit_checked(Decision role, std::size_t index, View signature,
                               std::uint64_t now) {
     std::lock_guard lk(mu_);
@@ -520,6 +815,7 @@ class GuardedRecovery {
       throw Error("invalid recovery vote");
     }
     if (veto) {
+      if (head_store_) head_store_->commit_veto(attempt_id_);
       state_ = State::vetoed;
       return SubmitStatus::vetoed;
     }
@@ -532,8 +828,6 @@ class GuardedRecovery {
     return SubmitStatus::accepted;
   }
 
-  // Backward-compatible throwing submit wrapper (throws explicit
-  // "late_veto_after_finalization" error if a veto arrives after apply()).
   void submit(Decision role, std::size_t index, View signature, std::uint64_t now) {
     const auto st = submit_checked(role, index, signature, now);
     if (st == SubmitStatus::late_veto_after_finalization) {
@@ -541,20 +835,21 @@ class GuardedRecovery {
     }
   }
 
-  // Verify and attach attempt-bound external elapsed-time evidence (required
-  // after coordinator reboot because local steady_clock cannot survive reboot).
   void supply_elapsed_time_evidence(const ElapsedTimeEvidence& ev, std::uint64_t now) {
     std::lock_guard lk(mu_);
     check_time_locked(now);
     if (state_ != State::pending) throw Error("window not active for elapsed-time evidence");
-    if (ev.attempt_id != attempt_id_ || ev.window_started_at != window_started_at_) {
-      throw Error("elapsed-time evidence attempt mismatch");
+    // Bind elapsed time strictly to the ACTUAL window start after last receipt + approval!
+    if (ev.attempt_id != attempt_id_ || ev.window_started_at != window_started_at_ ||
+        window_started_at_ == 0) {
+      throw Error("elapsed-time evidence attempt or window_started_at mismatch");
     }
     if (ev.authority_index >= policy_.notification.time_authority_keys.size()) {
       throw Error("unknown time authority key");
     }
     if (ev.observed_wall_time < window_started_at_ || ev.observed_wall_time > tr_.expires_at ||
-        ev.observed_wall_time > now) {
+        ev.observed_wall_time > now ||
+        ev.observed_wall_time - window_started_at_ < ev.observed_elapsed_s) {
       throw Error("elapsed-time evidence timestamp out of bounds");
     }
     const auto& auth_vk = policy_.notification.time_authority_keys[ev.authority_index];
@@ -567,12 +862,6 @@ class GuardedRecovery {
     }
   }
 
-  // Commit recovery transition ONLY when:
-  //   - state == pending (notifying, vetoed, applied, expired all fail closed)
-  //   - frozen acceptance receipts + anchor + guardian threshold + all clauses satisfied
-  //   - >= 604,800 seconds elapsed on wall clock AND monotonic clock (or verified
-  //     attempt-bound external elapsed-time evidence after reboot!)
-  //   - underlying SLRR1 transition still verifies cleanly at `now`
   void apply(std::uint64_t now) {
     std::lock_guard lk(mu_);
     check_time_locked(now);
@@ -597,15 +886,17 @@ class GuardedRecovery {
       state_ = State::expired;
       throw Error("recovery authority invalidated");
     }
+    // P0.3: Consume (account_id, parent_epoch) durably BEFORE acknowledging success!
+    if (head_store_) {
+      head_store_->consume_parent_for_apply(pin_.account_id, pin_.recovery_epoch, attempt_id_,
+                                            crypto::sha256(tr_.new_root_verify_key));
+    }
     pin_.apply_recovery(tr_, now);
     state_ = State::applied;
   }
 
-  // Deterministic tie-breaker when a veto and apply arrive concurrently at the
-  // deadline: if an optional valid veto is present before finalization commits,
-  // veto ALWAYS wins! If veto signature is invalid, fails closed (never applies!).
-  SubmitStatus apply_or_veto_atomic(std::uint64_t now,
-                                    std::optional<std::tuple<Decision, std::size_t, View>> veto_opt) {
+  SubmitStatus apply_or_veto_atomic(
+      std::uint64_t now, std::optional<std::tuple<Decision, std::size_t, View>> veto_opt) {
     if (veto_opt) {
       const auto& [role, idx, sig] = *veto_opt;
       if (role != Decision::veto && role != Decision::device_veto) {
@@ -617,9 +908,11 @@ class GuardedRecovery {
     return SubmitStatus::accepted;
   }
 
-  // Persist authenticated, crash-safe recovery state snapshot atomically.
-  void save_state(const std::filesystem::path& path, const crypto::SigningKey& state_key) const {
+  void save_state(const std::filesystem::path& path, const crypto::SigningKey& state_key) {
     std::lock_guard lk(mu_);
+    if (head_store_) {
+      snapshot_gen_ = head_store_->record_snapshot_generation(attempt_id_);
+    }
     Bytes body = encode_snapshot_body_locked();
     auto sig = state_key.sign(body, snapshot_context());
     Bytes file;
@@ -630,12 +923,10 @@ class GuardedRecovery {
     fs_atomic::write_file_atomic(path, file);
   }
 
-  // Reload recovery state after coordinator reboot. Marks `rebooted_ = true`,
-  // invalidating local monotonic elapsed time so apply() fails closed until
-  // signed attempt-bound ElapsedTimeEvidence is supplied!
   static std::unique_ptr<GuardedRecovery> load_after_reboot(
       const std::filesystem::path& path, PeerIdentityPin pin, GuardianPolicy policy,
-      RootRecoveryTransition tr, View state_verify_key, std::uint64_t now) {
+      RootRecoveryTransition tr, View state_verify_key, std::uint64_t now,
+      AccountHeadStore* head_store = nullptr) {
     std::ifstream in(path, std::ios::binary);
     if (!in) throw Error("recovery state snapshot missing");
     Bytes file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -652,20 +943,23 @@ class GuardedRecovery {
       throw Error("recovery snapshot signature invalid");
     }
 
-    auto g = std::unique_ptr<GuardedRecovery>(
-        new GuardedRecovery(std::move(pin), std::move(policy), std::move(tr), now, body));
-    return g;
+    return std::unique_ptr<GuardedRecovery>(new GuardedRecovery(
+        std::move(pin), std::move(policy), std::move(tr), now, body, head_store));
   }
 
  private:
   static constexpr std::uint64_t delay = 7 * 86400;
 
   GuardedRecovery(PeerIdentityPin pin, GuardianPolicy policy, RootRecoveryTransition tr,
-                  std::uint64_t now, View snapshot_body)
-      : pin_(std::move(pin)), policy_(std::move(policy)), tr_(std::move(tr)), last_(now) {
+                  std::uint64_t now, View snapshot_body, AccountHeadStore* head_store)
+      : pin_(std::move(pin)),
+        policy_(std::move(policy)),
+        tr_(std::move(tr)),
+        last_(now),
+        head_store_(head_store) {
     std::size_t off = 0;
     if (snapshot_body.size() < 4 || snapshot_body[0] != 'S' || snapshot_body[1] != 'G' ||
-        snapshot_body[2] != 'S' || snapshot_body[3] != '2') {
+        snapshot_body[2] != 'S' || snapshot_body[3] != '3') {
       throw Error("malformed recovery snapshot magic");
     }
     off = 4;
@@ -673,6 +967,10 @@ class GuardedRecovery {
       if (off + 32 > snapshot_body.size()) throw Error("truncated snapshot digest");
       std::copy_n(snapshot_body.begin() + static_cast<std::ptrdiff_t>(off), 32, d.begin());
       off += 32;
+    };
+    auto read_byte = [&]() -> Byte {
+      if (off >= snapshot_body.size()) throw Error("truncated snapshot byte");
+      return snapshot_body[off++];
     };
     Digest saved_aid{};
     read32(saved_aid);
@@ -687,11 +985,8 @@ class GuardedRecovery {
     challenge_ = std::move(built.challenge);
     required_acceptances_ = effective_required_acceptances(policy_);
 
-    auto read_byte = [&]() -> Byte {
-      if (off >= snapshot_body.size()) throw Error("truncated snapshot byte");
-      return snapshot_body[off++];
-    };
     const auto saved_state = static_cast<State>(read_byte());
+    snapshot_gen_ = codec::read_u64(snapshot_body, off);
     const auto saved_last = codec::read_u64(snapshot_body, off);
     window_started_at_ = codec::read_u64(snapshot_body, off);
     earliest_ = codec::read_u64(snapshot_body, off);
@@ -707,6 +1002,13 @@ class GuardedRecovery {
       accepted_receipts_.insert(d);
       enqueued_.insert(d);
     }
+    const auto n_nids = codec::read_u32(snapshot_body, off);
+    for (std::uint32_t i = 0; i < n_nids; ++i) {
+      Digest d{}, nid{};
+      read32(d);
+      read32(nid);
+      notice_ids_[d] = nid;
+    }
     const auto n_notices = codec::read_u32(snapshot_body, off);
     for (std::uint32_t i = 0; i < n_notices; ++i) {
       Digest d{};
@@ -718,6 +1020,13 @@ class GuardedRecovery {
       off += wlen;
     }
     if (off != snapshot_body.size()) throw Error("trailing bytes in recovery snapshot");
+
+    // P0.3: Verify snapshot is NOT a stale/rolled-back copy behind AccountHeadStore!
+    if (head_store_) {
+      const bool is_open = (saved_state == State::notifying || saved_state == State::pending);
+      head_store_->verify_not_rolled_back(pin_.account_id, pin_.recovery_epoch, attempt_id_,
+                                          snapshot_gen_, is_open);
+    }
 
     state_ = saved_state;
     rebooted_ = true;
@@ -734,10 +1043,11 @@ class GuardedRecovery {
   }
 
   Bytes encode_snapshot_body_locked() const {
-    Bytes out{'S', 'G', 'S', '2'};
+    Bytes out{'S', 'G', 'S', '3'};
     out.insert(out.end(), attempt_id_.begin(), attempt_id_.end());
     out.insert(out.end(), nonce_.begin(), nonce_.end());
     out.push_back(static_cast<Byte>(state_));
+    codec::append_u64(out, snapshot_gen_);
     codec::append_u64(out, last_);
     codec::append_u64(out, window_started_at_);
     codec::append_u64(out, earliest_);
@@ -746,6 +1056,11 @@ class GuardedRecovery {
     for (auto idx : votes_) codec::append_u64(out, idx);
     codec::append_u32(out, static_cast<std::uint32_t>(accepted_receipts_.size()));
     for (const auto& d : accepted_receipts_) out.insert(out.end(), d.begin(), d.end());
+    codec::append_u32(out, static_cast<std::uint32_t>(notice_ids_.size()));
+    for (const auto& [d, nid] : notice_ids_) {
+      out.insert(out.end(), d.begin(), d.end());
+      out.insert(out.end(), nid.begin(), nid.end());
+    }
     codec::append_u32(out, static_cast<std::uint32_t>(notices_.size()));
     for (const auto& [d, w] : notices_) {
       out.insert(out.end(), d.begin(), d.end());
@@ -781,8 +1096,6 @@ class GuardedRecovery {
     if (role == Decision::approve) return policy_.guardians.at(index);
     if (role == Decision::anchor) return policy_.anchor;
     if (role == Decision::veto) return pin_.active_root_verify_key;
-    // device_veto: index 0..alert_devices.size()-1 are active devices;
-    // indices beyond that map to preauthorized fallback_alert_devices!
     if (index < policy_.alert_devices.size()) return policy_.alert_devices[index];
     const std::size_t fb_idx = index - policy_.alert_devices.size();
     return policy_.notification.fallback_alert_devices.at(fb_idx);
@@ -821,7 +1134,7 @@ class GuardedRecovery {
     last_ = now;
   }
 
-  mutable std::mutex mu_;
+  mutable std::recursive_mutex mu_;
   PeerIdentityPin pin_;
   GuardianPolicy policy_;
   RootRecoveryTransition tr_;
@@ -834,9 +1147,12 @@ class GuardedRecovery {
   std::uint64_t last_ = 0;
   std::uint64_t window_started_at_ = 0;
   std::uint64_t earliest_ = 0;
+  std::uint64_t snapshot_gen_ = 0;
   typename Clock::time_point start_{};
   bool rebooted_ = false;
   bool external_time_verified_ = false;
+  AccountHeadStore* head_store_ = nullptr;
+  std::map<Digest, Digest> notice_ids_;
   std::map<Digest, Bytes> notices_;
   std::set<Digest> enqueued_;
   std::set<Digest> accepted_receipts_;

@@ -47,5 +47,12 @@
 - Mahadev, *Classical Verification of Quantum Computations*, arXiv:1804.01082 (classical LWE client, verifiable only).
 
 ## Module H — Cryptographic & Messaging Standards
-- **NIST FIPS 203** (`ML-KEM-768`), **NIST FIPS 204** (`ML-DSA-65`), **NIST FIPS 205** (`SLH-DSA-SHAKE-192s`) — pinned official NIST ACVP vectors (`usnistgov/ACVP-Server` `ML-KEM-keyGen-FIPS203` tcId=26, `ML-DSA-keyGen-FIPS204` tcId=26, `SLH-DSA-keyGen-FIPS205` tcId=51) in `standards_kat_test.cpp`.
-- **RFC 9605** (`SFrame` `0x0005` `AES_256_GCM_SHA512_128`), **RFC 9420** (MLS, isolated draft `0x0021`), **RFC 9497** (OPRF), **RFC 5869** (HKDF), **RFC 8446** (TLS 1.3).
+- **NIST FIPS 203** (`ML-KEM-768`), **NIST FIPS 204** (`ML-DSA-65`), **NIST FIPS 205** (`SLH-DSA-SHAKE-192s`) — pinned official NIST ACVP vectors (`usnistgov/ACVP-Server` KeyGen + `ML-KEM-encapDecap-FIPS203` tgId=2/5, `ML-DSA-sigVer-FIPS204` tgId=3 pass/fail, `SLH-DSA-sigVer-FIPS205` tgId=27 pass/fail) in `standards_kat_test.cpp` + `acvp_extended_kats.hpp`.
+- **RFC 9605** (`SFrame` `0x0005` `AES_256_GCM_SHA512_128`), **RFC 9420** (MLS, isolated draft `0x0021`), **RFC 9497** (VOPRF `ristretto255-SHA512` Appendix A.1.2 vectors pinned in `cts_malicious_test.cpp`), **RFC 9380 / RFC 9496** (`expand_message_xmd`), **RFC 5869** (HKDF), **RFC 8446** (TLS 1.3).
+- **Crypto Agility Standards (P4):** NIST CSWP 39 (upd. 1), NIST SP 800-227 (KEM recommendations), RFC 9794 (PQ/T Hybrid Terminology), TUF (The Update Framework), RFC 9124 — `crypto_agility.hpp`, `crypto_agility_test.cpp`.
+
+## Workspace, Predictive UI & Proving-System Research (P1–P3)
+- **Sun et al. (SADL),** *arXiv:2611.21596* (Eqs. 3–10: log-determinant excitation, regularized canonical-correlation transmission, $q = \sqrt{q_{\text{reg}} q_{\text{exc}}}$, $k = \min(k_{\text{exc}}, k_{\text{tr}})$, penalty $S = \max(0, \log((q+\varepsilon)/(k+\varepsilon)))^2$, stop-gradient endpoints) — `native/research/workspace/predictor_bench.hpp`.
+- **Proving-System & Secret-Shared Backend Comparisons (P3):**
+  - Executed & measured in C++20: **Shamir/Pedersen-VSS + one-time Beaver-triple MPC** (`workspace_mpc.hpp`, `n=4,t=1` and `n=7,t=2`, 48 triples/op, 2 batched rounds).
+  - Documented research comparisons (**unmeasured**; zero external proof-system deps added): **IV-MPC** (`ePrint 2026/2721`), **Collaborative IVC** (`ePrint 2026/410`), **Code-based Collaborative SNARKs** (`ePrint 2026/729`), **VDORAM** (`ePrint 2025/039`), and **HasteBoots** (`USENIX Security '26`).

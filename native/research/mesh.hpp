@@ -276,8 +276,14 @@ class Control {
     auto opened=dm.decrypt_message(*wire);
     auto b=opened.plaintext.view();
     require(b.size()>5);
-    if (crypto::ct_equal(b.first(4),label("SGR1"))) handle(Flow::recovery,b);
-    else {
+    Digest notice_id{};
+    View inner_sgr2{};
+    if (recovery::decode_sgr2_notice_envelope(b, notice_id, inner_sgr2) &&
+        inner_sgr2.size()>=4 && crypto::ct_equal(inner_sgr2.first(4),label("SGR2"))) {
+      handle(Flow::recovery,inner_sgr2);
+    } else if (crypto::ct_equal(b.first(4),label("SGR2"))) {
+      handle(Flow::recovery,b);
+    } else {
       auto f=static_cast<Flow>(b[4]);
       require(crypto::ct_equal(b.first(4),label("SGD1")) && f>=Flow::heartbeat &&
               f<=Flow::trace && f!=Flow::recovery);

@@ -133,29 +133,50 @@ int main(int argc, char** argv) {
         return nullptr;
       };
 
-      // Helper: recipient decrypts notice via D2b and returns authenticated D2b RREC1 receipt.
-      auto deliver_and_receipt = [&](const Digest& d, View wire, Gate& g) -> DeliveryReceipt {
+      // Helper: recipient decrypts SGN2(notice_id || SGR2) notice via D2b and returns
+      // the raw D2b-encrypted RREC1 return receipt wire (to be verified by `verify_d2b_receipt_wire`).
+      auto deliver_and_receipt_wire = [&](const Digest& d, View wire, Gate& g,
+                                          Byte control_cls = kRecoveryNoticeControlClass,
+                                          ReceiptDisposition disp = ReceiptDisposition::accepted,
+                                          bool tamper_wire_digest = false,
+                                          bool tamper_attempt = false,
+                                          bool tamper_notice_id = false) -> Bytes {
         auto& pair = (d == a.first.peer_device_id()) ? a
                      : (d == b.first.peer_device_id()) ? b
                                                        : fb;
         auto opened = pair.second.decrypt_message(wire);
-        expect(crypto::ct_equal(opened.plaintext.view(), g.challenge()), "encrypted SGR2 alert payload");
+        Digest notice_id{};
+        View inner_sgr2{};
+        expect(decode_sgr2_notice_envelope(opened.plaintext.view(), notice_id, inner_sgr2),
+               "encrypted SGN2 notice envelope wraps fresh notice_id + SGR2");
+        expect(notice_id != Digest{} && notice_id != crypto::sha256(wire),
+               "fresh notice_id strictly distinct from wire_digest");
+        expect(crypto::ct_equal(inner_sgr2, g.challenge()), "inner SGR2 alert payload matches challenge");
         Digest aid{};
         std::uint64_t ep = 0, exp_at = 0;
-        expect(parse_sgr2_challenge_header(opened.plaintext.view(), aid, ep, exp_at) &&
+        expect(parse_sgr2_challenge_header(inner_sgr2, aid, ep, exp_at) &&
                aid == g.attempt_id() && ep == 1, "SGR2 challenge header binds attempt_id & epoch");
         DeliveryReceipt rcpt{};
-        rcpt.logical_id = crypto::sha256(wire);
+        rcpt.logical_id = notice_id;
+        if (tamper_notice_id) rcpt.logical_id[0] ^= 0x55;
         rcpt.wire_digest = crypto::sha256(wire);
-        rcpt.control_class = 2;
+        if (tamper_wire_digest) rcpt.wire_digest[0] ^= 0xFF;
+        rcpt.control_class = control_cls;
         rcpt.sender_device_id = pair.second.peer_device_id();
         rcpt.recipient_device_id = pair.second.local_device_id();
         rcpt.attempt_id = aid;
+        if (tamper_attempt) rcpt.attempt_id[0] ^= 0x01;
         rcpt.epoch = ep;
-        rcpt.disposition = ReceiptDisposition::accepted;
-        auto enc_rcpt = pair.second.encrypt_message(encode_delivery_receipt(rcpt));
-        auto dec_rcpt = pair.first.decrypt_message(enc_rcpt);
-        return decode_delivery_receipt(dec_rcpt.plaintext.view());
+        rcpt.disposition = disp;
+        return pair.second.encrypt_message(encode_delivery_receipt(rcpt));
+      };
+      auto deliver_and_receipt = [&](const Digest& d, View wire, Gate& g, std::uint64_t now_s = 2001)
+          -> AuthenticatedReceiptToken {
+        auto& pair = (d == a.first.peer_device_id()) ? a
+                     : (d == b.first.peer_device_id()) ? b
+                                                       : fb;
+        auto enc_rcpt = deliver_and_receipt_wire(d, wire, g);
+        return verify_d2b_receipt_wire(pair.first, enc_rcpt, now_s);
       };
 
       GuardianPolicy policy{{g1.export_public(), g2.export_public(), root3.export_public()},
@@ -193,28 +214,69 @@ int main(int argc, char** argv) {
              gate.state() == Gate::State::notifying,
              "enqueue success alone does NOT start veto window");
 
-      // Forged / mismatched receipts MUST be rejected!
-      auto rcpt_a = deliver_and_receipt(a.first.peer_device_id(), queued_wires[a.first.peer_device_id()], gate);
-      auto forged_wire = rcpt_a;
-      forged_wire.wire_digest[0] ^= 0xFF;
-      expect_throw([&]{ gate.record_authenticated_receipt(forged_wire, a.first, 2001); },
-                   "forged receipt wire digest rejected");
-      auto wrong_attempt = rcpt_a;
-      wrong_attempt.attempt_id[0] ^= 0x01;
-      expect_throw([&]{ gate.record_authenticated_receipt(wrong_attempt, a.first, 2001); },
-                   "replayed wrong-attempt receipt rejected");
-      auto wrong_sess = rcpt_a;
-      expect_throw([&]{ gate.record_authenticated_receipt(wrong_sess, b.first, 2001); },
-                   "receipt over wrong D2b session rejected");
-      auto rejected_disp = rcpt_a;
-      rejected_disp.disposition = ReceiptDisposition::rejected_policy;
-      expect_throw([&]{ gate.record_authenticated_receipt(rejected_disp, a.first, 2001); },
-                   "rejected disposition receipt does not count as accepted");
+      // Forged / mismatched / wrong-class / wrong-notice-id D2b receipts MUST be rejected!
+      auto rcpt_a = deliver_and_receipt(a.first.peer_device_id(), queued_wires[a.first.peer_device_id()], gate, 2001);
+      auto make_bad_token = [&](auto&&... args) {
+        auto rcpt = rcpt_a.receipt();
+        (void)sizeof...(args);
+        return rcpt;
+      };
+      (void)make_bad_token;
+      // Mint authenticated-but-mismatched tokens over the real D2b channel to test every check:
+      auto mint_custom = [&](direct::DirectSession& tx_s, direct::DirectSession& rx_s,
+                             DeliveryReceipt r) {
+        auto wire = rx_s.encrypt_message(encode_delivery_receipt(r));
+        return verify_d2b_receipt_wire(tx_s, wire, 2001);
+      };
+      {
+        auto r = rcpt_a.receipt();
+        r.wire_digest[0] ^= 0xFF;
+        auto tok = mint_custom(a.first, a.second, r);
+        expect_throw([&]{ gate.record_authenticated_receipt(tok, 2001); },
+                     "forged receipt wire digest rejected");
+      }
+      {
+        auto r = rcpt_a.receipt();
+        r.logical_id[0] ^= 0x55;
+        auto tok = mint_custom(a.first, a.second, r);
+        expect_throw([&]{ gate.record_authenticated_receipt(tok, 2001); },
+                     "mismatched notice_id rejected");
+      }
+      {
+        auto r = rcpt_a.receipt();
+        r.control_class = 5;  // committee_heartbeat instead of recovery_notice!
+        auto tok = mint_custom(a.first, a.second, r);
+        expect_throw([&]{ gate.record_authenticated_receipt(tok, 2001); },
+                     "wrong control_class receipt rejected");
+      }
+      {
+        auto r = rcpt_a.receipt();
+        r.attempt_id[0] ^= 0x01;
+        auto tok = mint_custom(a.first, a.second, r);
+        expect_throw([&]{ gate.record_authenticated_receipt(tok, 2001); },
+                     "replayed wrong-attempt receipt rejected");
+      }
+      {
+        auto r = rcpt_a.receipt();
+        r.disposition = ReceiptDisposition::rejected_policy;
+        auto tok = mint_custom(a.first, a.second, r);
+        expect_throw([&]{ gate.record_authenticated_receipt(tok, 2001); },
+                     "rejected disposition receipt does not count as accepted");
+      }
+      {
+        // Receipt minted over b's D2b session claiming a's wire/notice MUST fail!
+        auto r = rcpt_a.receipt();
+        r.sender_device_id = b.first.local_device_id();
+        r.recipient_device_id = b.first.peer_device_id();
+        auto tok = mint_custom(b.first, b.second, r);
+        expect_throw([&]{ gate.record_authenticated_receipt(tok, 2001); },
+                     "receipt over wrong D2b session rejected");
+      }
 
       // Record both authenticated D2b receipts -> still notifying until approvals exist!
-      auto rcpt_b = deliver_and_receipt(b.first.peer_device_id(), queued_wires[b.first.peer_device_id()], gate);
-      gate.record_authenticated_receipt(rcpt_a, a.first, 2001);
-      gate.record_authenticated_receipt(rcpt_b, b.first, 2001);
+      auto rcpt_b = deliver_and_receipt(b.first.peer_device_id(), queued_wires[b.first.peer_device_id()], gate, 2001);
+      gate.record_authenticated_receipt(rcpt_a, 2001);
+      gate.record_authenticated_receipt(rcpt_b, 2001);
       expect(gate.accepted_receipt_count() == 2 && gate.state() == Gate::State::notifying,
              "receipts alone distinct from veto and wait for approvals before starting window");
 
@@ -263,8 +325,8 @@ int main(int argc, char** argv) {
       Gate family(peer_pin, restricted, proposal, 2001);
       std::map<Digest, Bytes> fam_wires;
       family.notify(route, [&](const Digest& d, View w){ fam_wires[d] = Bytes(w.begin(), w.end()); return true; }, 2001);
-      family.record_authenticated_receipt(deliver_and_receipt(a.first.peer_device_id(), fam_wires[a.first.peer_device_id()], family), a.first, 2001);
-      family.record_authenticated_receipt(deliver_and_receipt(b.first.peer_device_id(), fam_wires[b.first.peer_device_id()], family), b.first, 2001);
+      family.record_authenticated_receipt(deliver_and_receipt(a.first.peer_device_id(), fam_wires[a.first.peer_device_id()], family), 2001);
+      family.record_authenticated_receipt(deliver_and_receipt(b.first.peer_device_id(), fam_wires[b.first.peer_device_id()], family), 2001);
       family.submit(Decision::approve, 0, g1.sign(family.challenge(), approve), 2001);
       family.submit(Decision::approve, 1, g2.sign(family.challenge(), approve), 2001);
       family.submit(Decision::anchor, 0, token.sign(family.challenge(), decision_context(Decision::anchor)), 2001);
@@ -279,8 +341,8 @@ int main(int argc, char** argv) {
       Gate missing(peer_pin, policy, proposal, 2001);
       std::map<Digest, Bytes> m_wires;
       missing.notify(route, [&](const Digest& d, View w){ m_wires[d] = Bytes(w.begin(), w.end()); return true; }, 2001);
-      missing.record_authenticated_receipt(deliver_and_receipt(a.first.peer_device_id(), m_wires[a.first.peer_device_id()], missing), a.first, 2001);
-      missing.record_authenticated_receipt(deliver_and_receipt(b.first.peer_device_id(), m_wires[b.first.peer_device_id()], missing), b.first, 2001);
+      missing.record_authenticated_receipt(deliver_and_receipt(a.first.peer_device_id(), m_wires[a.first.peer_device_id()], missing), 2001);
+      missing.record_authenticated_receipt(deliver_and_receipt(b.first.peer_device_id(), m_wires[b.first.peer_device_id()], missing), 2001);
       missing.submit(Decision::approve, 0, g1.sign(missing.challenge(), approve), 2001);
       missing.submit(Decision::approve, 1, g2.sign(missing.challenge(), approve), 2001);
       TestClock::time += std::chrono::seconds(604800);
@@ -294,7 +356,7 @@ int main(int argc, char** argv) {
         std::map<Digest, Bytes> lw;
         lost_no_fb.notify(route, [&](const Digest& d, View w){ lw[d] = Bytes(w.begin(), w.end()); return true; }, 2001);
         expect(lw.size() == 1, "lost active device skipped when no fallback configured");
-        lost_no_fb.record_authenticated_receipt(deliver_and_receipt(a.first.peer_device_id(), lw[a.first.peer_device_id()], lost_no_fb), a.first, 2001);
+        lost_no_fb.record_authenticated_receipt(deliver_and_receipt(a.first.peer_device_id(), lw[a.first.peer_device_id()], lost_no_fb), 2001);
         lost_no_fb.submit(Decision::approve, 0, g1.sign(lost_no_fb.challenge(), approve), 2001);
         lost_no_fb.submit(Decision::approve, 1, g2.sign(lost_no_fb.challenge(), approve), 2001);
         lost_no_fb.submit(Decision::anchor, 0, token.sign(lost_no_fb.challenge(), decision_context(Decision::anchor)), 2001);
@@ -307,8 +369,8 @@ int main(int argc, char** argv) {
         std::map<Digest, Bytes> fbw;
         lost_with_fb.notify(route, [&](const Digest& d, View w){ fbw[d] = Bytes(w.begin(), w.end()); return true; }, 2001);
         expect(fbw.size() == 2 && fbw.contains(fb.first.peer_device_id()), "preauthorized fallback dispatched on device loss");
-        lost_with_fb.record_authenticated_receipt(deliver_and_receipt(a.first.peer_device_id(), fbw[a.first.peer_device_id()], lost_with_fb), a.first, 2001);
-        lost_with_fb.record_authenticated_receipt(deliver_and_receipt(fb.first.peer_device_id(), fbw[fb.first.peer_device_id()], lost_with_fb), fb.first, 2001);
+        lost_with_fb.record_authenticated_receipt(deliver_and_receipt(a.first.peer_device_id(), fbw[a.first.peer_device_id()], lost_with_fb), 2001);
+        lost_with_fb.record_authenticated_receipt(deliver_and_receipt(fb.first.peer_device_id(), fbw[fb.first.peer_device_id()], lost_with_fb), 2001);
         lost_with_fb.submit(Decision::approve, 0, g1.sign(lost_with_fb.challenge(), approve), 2001);
         lost_with_fb.submit(Decision::approve, 1, g2.sign(lost_with_fb.challenge(), approve), 2001);
         lost_with_fb.submit(Decision::anchor, 0, token.sign(lost_with_fb.challenge(), decision_context(Decision::anchor)), 2001);
@@ -322,8 +384,8 @@ int main(int argc, char** argv) {
         Gate pre_reboot(peer_pin, policy, proposal, 2001);
         std::map<Digest, Bytes> rw;
         pre_reboot.notify(route, [&](const Digest& d, View w){ rw[d] = Bytes(w.begin(), w.end()); return true; }, 2001);
-        pre_reboot.record_authenticated_receipt(deliver_and_receipt(a.first.peer_device_id(), rw[a.first.peer_device_id()], pre_reboot), a.first, 2001);
-        pre_reboot.record_authenticated_receipt(deliver_and_receipt(b.first.peer_device_id(), rw[b.first.peer_device_id()], pre_reboot), b.first, 2001);
+        pre_reboot.record_authenticated_receipt(deliver_and_receipt(a.first.peer_device_id(), rw[a.first.peer_device_id()], pre_reboot), 2001);
+        pre_reboot.record_authenticated_receipt(deliver_and_receipt(b.first.peer_device_id(), rw[b.first.peer_device_id()], pre_reboot), 2001);
         pre_reboot.submit(Decision::approve, 0, g1.sign(pre_reboot.challenge(), approve), 2001);
         pre_reboot.submit(Decision::approve, 1, g2.sign(pre_reboot.challenge(), approve), 2001);
         pre_reboot.submit(Decision::anchor, 0, token.sign(pre_reboot.challenge(), decision_context(Decision::anchor)), 2001);
@@ -344,6 +406,12 @@ int main(int argc, char** argv) {
         expect_throw([&]{ reloaded->supply_elapsed_time_evidence(bad_ev, reboot_due); },
                      "wrong-attempt elapsed-time evidence rejected");
 
+        // Stale window_started_at external time evidence rejected!
+        ElapsedTimeEvidence bad_start{reloaded->attempt_id(), 2000, 604800, reboot_due, 0, {}};
+        bad_start.signature = time_auth.sign(bad_start.statement(), elapsed_time_context());
+        expect_throw([&]{ reloaded->supply_elapsed_time_evidence(bad_start, reboot_due); },
+                     "mismatched window_started_at elapsed-time evidence rejected");
+
         // Valid attempt-bound external time evidence unblocks apply() cleanly!
         ElapsedTimeEvidence good_ev{reloaded->attempt_id(), 2001, 604800, reboot_due, 0, {}};
         good_ev.signature = time_auth.sign(good_ev.statement(), elapsed_time_context());
@@ -352,14 +420,95 @@ int main(int argc, char** argv) {
         expect(reloaded->state() == Gate::State::applied, "reboot apply succeeds with verified elapsed-time evidence");
       }
 
+      // 3e-bis. P0.3 AccountHeadStore: exclusive writer lock, single serializable parent
+      //         consumption across competing sibling attempts, AND rollback rejection
+      //         against older validly-signed pending snapshots after veto AND after apply!
+      {
+        const fs::path head_path = work / "account_head.bin";
+        const fs::path pending_snap_a = work / "pending_snap_a.bin";
+        const fs::path pending_snap_v = work / "pending_snap_v.bin";
+        AccountHeadStore head(head_path, state_key);
+
+        // Concurrent writer lock on the same AccountHeadStore MUST fail closed!
+        expect_throw([&]{ AccountHeadStore dup(head_path, state_key); },
+                     "AccountHeadStore exclusive OS writer lock blocks duplicate writer");
+
+        // Case 1: Veto rollback defense — save validly-signed pending snapshot, then commit veto,
+        //         then attempt to restart from the stale pending snapshot!
+        {
+          Gate gv(peer_pin, policy, proposal, 2001, &head);
+          std::map<Digest, Bytes> wv;
+          gv.notify(route, [&](const Digest& d, View w){ wv[d] = Bytes(w.begin(), w.end()); return true; }, 2001);
+          gv.record_authenticated_receipt(deliver_and_receipt(a.first.peer_device_id(), wv[a.first.peer_device_id()], gv), 2001);
+          gv.record_authenticated_receipt(deliver_and_receipt(b.first.peer_device_id(), wv[b.first.peer_device_id()], gv), 2001);
+          gv.submit(Decision::approve, 0, g1.sign(gv.challenge(), approve), 2001);
+          gv.submit(Decision::approve, 1, g2.sign(gv.challenge(), approve), 2001);
+          gv.submit(Decision::anchor, 0, token.sign(gv.challenge(), decision_context(Decision::anchor)), 2001);
+          gv.save_state(pending_snap_v, state_key);  // older validly-signed pending copy!
+
+          // Owner vetoes -> committed durably to AccountHeadStore!
+          gv.submit(Decision::veto, 0, root1.sign(gv.challenge(), decision_context(Decision::veto)), 2002);
+          expect(gv.state() == Gate::State::vetoed && head.is_attempt_vetoed(gv.attempt_id()),
+                 "veto committed durably in AccountHeadStore");
+
+          // Restarting against the older validly-signed pending snapshot MUST be rejected!
+          expect_throw([&]{
+            (void)Gate::load_after_reboot(pending_snap_v, peer_pin, policy, proposal,
+                                          state_key.export_public(), 2001 + 604800, &head);
+          }, "rollback to validly-signed pending snapshot after veto rejected by AccountHeadStore");
+        }
+
+        // Case 2: Two competing sibling attempts for the SAME (account_id, parent_epoch=0) ->
+        //         FIRST sibling applies and consumes parent; SECOND sibling MUST be blocked,
+        //         AND restarting from an older validly-signed pending snapshot MUST be rejected!
+        {
+          auto root_sib = crypto::SigningKey::generate();
+          auto proposal_sib = create_root_recovery(acct, 1, root1.export_public(), root_sib, rec_key,
+                                                   2000, 2000 + 10 * 86400, "competing-sibling");
+          Gate sib1(peer_pin, policy, proposal, 2001, &head);
+          Gate sib2(peer_pin, policy, proposal_sib, 2001, &head);
+          std::map<Digest, Bytes> w1, w2;
+          sib1.notify(route, [&](const Digest& d, View w){ w1[d] = Bytes(w.begin(), w.end()); return true; }, 2001);
+          sib1.record_authenticated_receipt(deliver_and_receipt(a.first.peer_device_id(), w1[a.first.peer_device_id()], sib1), 2001);
+          sib1.record_authenticated_receipt(deliver_and_receipt(b.first.peer_device_id(), w1[b.first.peer_device_id()], sib1), 2001);
+          sib1.submit(Decision::approve, 0, g1.sign(sib1.challenge(), approve), 2001);
+          sib1.submit(Decision::approve, 1, g2.sign(sib1.challenge(), approve), 2001);
+          sib1.submit(Decision::anchor, 0, token.sign(sib1.challenge(), decision_context(Decision::anchor)), 2001);
+          sib1.save_state(pending_snap_a, state_key);
+
+          sib2.notify(route, [&](const Digest& d, View w){ w2[d] = Bytes(w.begin(), w.end()); return true; }, 2001);
+          sib2.record_authenticated_receipt(deliver_and_receipt(a.first.peer_device_id(), w2[a.first.peer_device_id()], sib2), 2001);
+          sib2.record_authenticated_receipt(deliver_and_receipt(b.first.peer_device_id(), w2[b.first.peer_device_id()], sib2), 2001);
+          sib2.submit(Decision::approve, 0, g1.sign(sib2.challenge(), approve), 2001);
+          sib2.submit(Decision::approve, 1, g2.sign(sib2.challenge(), approve), 2001);
+          sib2.submit(Decision::anchor, 0, token.sign(sib2.challenge(), decision_context(Decision::anchor)), 2001);
+
+          TestClock::time += std::chrono::seconds(604800);
+          sib1.apply(2001 + 604800);
+          expect(sib1.state() == Gate::State::applied && head.is_parent_consumed(acct, 0),
+                 "first sibling consumes (account_id, parent_epoch=0)");
+
+          // Competing sibling attempt MUST be blocked by AccountHeadStore!
+          expect_throw([&]{ sib2.apply(2001 + 604800); },
+                       "competing sibling attempt blocked after parent epoch consumed");
+          expect(sib2.state() == Gate::State::pending, "blocked sibling did not apply");
+
+          // Rollback to validly-signed pending snapshot after apply MUST be rejected!
+          expect_throw([&]{
+            (void)Gate::load_after_reboot(pending_snap_a, peer_pin, policy, proposal,
+                                          state_key.export_public(), 2001 + 604800, &head);
+          }, "rollback to validly-signed pending snapshot after apply rejected by AccountHeadStore");
+        }
+      }
+
       // 3f. Concurrent deadline tie-breaking: veto wins at exact 604,800s boundary;
       //     bad veto fails closed; old attempt rejected; device veto before last alert; clock rollback/jump.
       {
         Gate race(peer_pin, policy, proposal, 2001);
         std::map<Digest, Bytes> rw;
         race.notify(route, [&](const Digest& d, View w){ rw[d] = Bytes(w.begin(), w.end()); return true; }, 2001);
-        race.record_authenticated_receipt(deliver_and_receipt(a.first.peer_device_id(), rw[a.first.peer_device_id()], race), a.first, 2001);
-        race.record_authenticated_receipt(deliver_and_receipt(b.first.peer_device_id(), rw[b.first.peer_device_id()], race), b.first, 2001);
+        race.record_authenticated_receipt(deliver_and_receipt(a.first.peer_device_id(), rw[a.first.peer_device_id()], race), 2001);
+        race.record_authenticated_receipt(deliver_and_receipt(b.first.peer_device_id(), rw[b.first.peer_device_id()], race), 2001);
         race.submit(Decision::approve, 0, g1.sign(race.challenge(), approve), 2001);
         race.submit(Decision::approve, 1, g2.sign(race.challenge(), approve), 2001);
         race.submit(Decision::anchor, 0, token.sign(race.challenge(), decision_context(Decision::anchor)), 2001);

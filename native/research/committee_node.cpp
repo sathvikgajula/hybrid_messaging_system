@@ -2,6 +2,7 @@
 // Owns its own isolated state directory, private ML-DSA keypair, durable
 // anti-equivocation journal, DKG state, ACSS storage, MVBA agreement, and
 // masked recovery state. Communicates over framed binary IPC pipes.
+#include "committee_peer_channel.hpp"
 #include "dkg.hpp"
 
 #include <cstdlib>
@@ -348,6 +349,7 @@ int main(int argc, char** argv) try {
   std::map<Index, Certificate> proven_certs;
   std::optional<Share> staged_share;
   std::optional<EpochFinalityCert> staged_fcert;
+  peer_channel::PeerChannelManager peer_ch(my_id, signing);
 
   Byte op = 0;
   Bytes payload;
@@ -681,6 +683,149 @@ int main(int argc, char** argv) try {
         require(off == payload.size());
         journal.lock_plan_vote(parent_id, target_id);
         send_frame(fd_out, 0x00, {});
+      } else if (op == 0x20) {  // PEER_INIT_KEM (P0.1: per-node ML-KEM-768 + roster-authenticated adv)
+        Index off = 0;
+        peer_channel::Context ctx{};
+        ctx.committee_digest = read_digest(payload, off);
+        ctx.parent_digest = read_digest(payload, off);
+        ctx.epoch = codec::read_u64(payload, off);
+        auto sender_roster = decode_roster(payload, off);
+        auto recipient_roster = decode_roster(payload, off);
+        require(off == payload.size());
+        auto adv = peer_ch.init_context(ctx, std::move(sender_roster), std::move(recipient_roster));
+        send_frame(fd_out, 0x00, peer_channel::encode_kem_adv(adv));
+      } else if (op == 0x21) {  // PEER_CONNECT (P0.1: verify adv in roster & encapsulate ML-KEM-768)
+        auto adv = peer_channel::decode_kem_adv(payload);
+        auto conn = peer_ch.connect_to(adv);
+        send_frame(fd_out, 0x00, peer_channel::encode_kem_conn(conn));
+      } else if (op == 0x22) {  // PEER_ACCEPT (P0.1: verify conn in roster & decapsulate ML-KEM-768)
+        auto conn = peer_channel::decode_kem_conn(payload);
+        peer_ch.accept_from(conn);
+        send_frame(fd_out, 0x00, {});
+      } else if (op == 0x23) {  // DKG_DEAL_ENCRYPTED (P0.1: zero plaintext DKG shares on relay!)
+        require(peer_ch.initialized());
+        Index off = 0;
+        auto ep = decode_epoch(payload, off);
+        const auto deg = codec::read_u32(payload, off);
+        const auto plen = codec::read_u32(payload, off);
+        require(off + plen == payload.size());
+        std::string purpose(reinterpret_cast<const char*>(payload.data() + off), plen);
+        dkg_epoch = std::make_unique<Epoch>(std::move(ep));
+        dkg_part = std::make_unique<dkg::Participant>(*dkg_epoch, my_id, deg, purpose, signing);
+        dkg_part->set_lock_hook([&](const Digest& sd) {
+          journal.lock_dkg_set(dkg_part->own_commitment().dkg_id, sd);
+        });
+        const Digest dkg_id = dkg_part->own_commitment().dkg_id;
+        Bytes resp;
+        auto cw = encode_dkg_commit(dkg_part->own_commitment());
+        codec::append_u32(resp, static_cast<std::uint32_t>(cw.size()));
+        append(resp, cw);
+        const auto n = dkg_epoch->roster.size();
+        codec::append_u32(resp, static_cast<std::uint32_t>(n));
+        for (Index j = 1; j <= n; ++j) {
+          auto sw = encode_dkg_share(dkg_part->share_for(j));
+          auto ct = peer_ch.encrypt(j, peer_channel::Purpose::dkg, dkg_id, sw);
+          codec::append_u32(resp, static_cast<std::uint32_t>(j));
+          codec::append_u32(resp, static_cast<std::uint32_t>(ct.size()));
+          append(resp, ct);
+        }
+        send_frame(fd_out, 0x00, resp);
+      } else if (op == 0x24) {  // DKG_RECV_ENCRYPTED (P0.1: decrypt inside peer & accept_share)
+        require(bool(dkg_part) && peer_ch.initialized());
+        Index off = 0;
+        const auto sender_id = codec::read_u32(payload, off);
+        const auto ct_len = codec::read_u32(payload, off);
+        require(off + ct_len == payload.size());
+        auto opened = peer_ch.decrypt(sender_id, peer_channel::Purpose::dkg,
+                                      dkg_part->own_commitment().dkg_id,
+                                      View(payload).subspan(off, ct_len));
+        auto sm = decode_dkg_share(opened.plaintext.view());
+        require(sm.dealer == sender_id && sm.recipient == my_id);
+        auto ack = dkg_part->accept_share(sm);
+        if (ack) {
+          send_frame(fd_out, 0x00, encode_dkg_ack(*ack));
+        } else {
+          require(!dkg_part->accusations().empty());
+          const auto& acc = dkg_part->accusations().back();
+          Bytes resp;
+          auto cw = encode_dkg_commit(acc.commit);
+          auto sw = encode_dkg_share(acc.bad_share);
+          codec::append_u32(resp, static_cast<std::uint32_t>(cw.size()));
+          append(resp, cw);
+          codec::append_u32(resp, static_cast<std::uint32_t>(sw.size()));
+          append(resp, sw);
+          send_frame(fd_out, 0x02, resp);
+        }
+      } else if (op == 0x25) {  // ACSS_DEAL_ENCRYPTED (P0.1: zero plaintext ACSS shares on relay!)
+        require(current_share.has_value() && peer_ch.initialized());
+        Index off = 0;
+        auto plan = decode_plan(payload, off);
+        const Index faulty_target = (off + 4 <= payload.size()) ? codec::read_u32(payload, off) : 0;
+        require(off == payload.size());
+        journal.lock_plan_vote(plan.before.id(), plan.after.id());
+        auto round = Round::handoff(plan);
+        Dealing d(round, *current_share, signing);
+        const Digest pub_digest = d.pub.digest();
+        Bytes resp;
+        auto pw = encode_public(d.pub);
+        codec::append_u32(resp, static_cast<std::uint32_t>(pw.size()));
+        append(resp, pw);
+        const auto n_next = round.target.roster.size();
+        codec::append_u32(resp, static_cast<std::uint32_t>(n_next));
+        for (Index j = 1; j <= n_next; ++j) {
+          auto priv = d.for_peer(j);
+          if (faulty_target != 0 && j == faulty_target) {
+            // Well-formed, validly encrypted, mathematically inconsistent private share!
+            priv.s = priv.s + F(1);
+          }
+          auto vw = encode_private(priv);
+          auto ct = peer_ch.encrypt(j, peer_channel::Purpose::acss, pub_digest, vw);
+          codec::append_u32(resp, static_cast<std::uint32_t>(j));
+          codec::append_u32(resp, static_cast<std::uint32_t>(ct.size()));
+          append(resp, ct);
+        }
+        send_frame(fd_out, 0x00, resp);
+      } else if (op == 0x26) {  // ACSS_RECV_ENCRYPTED (P0.1: decrypt inside target, validate BEFORE lock!)
+        require(active_round && acss_storage && peer_ch.initialized());
+        Index off = 0;
+        const auto pl = codec::read_u32(payload, off);
+        auto pub = decode_public(View(payload).subspan(off, pl));
+        off += pl;
+        const auto ct_len = codec::read_u32(payload, off);
+        require(off + ct_len == payload.size());
+        auto opened = peer_ch.decrypt(pub.dealer, peer_channel::Purpose::acss, pub.digest(),
+                                      View(payload).subspan(off, ct_len));
+        auto priv = decode_private(opened.plaintext.view());
+        // Validate BEFORE locking slot so a well-formed inconsistent peer share
+        // NEVER poisons the dealer slot!
+        verify_public(*active_round, active_parent, pub);
+        validate(*active_round, pub, priv, my_id);
+        journal.lock_acss_store(active_round->id, pub.dealer, pub.digest(), priv);
+        auto ack = acss_storage->store(pub, priv, signing);
+        send_frame(fd_out, 0x00, encode_ack(ack));
+      } else if (op == 0x27) {  // PEER_SEND_OPAQUE (P0.1: purpose-separated opaque encryption)
+        require(peer_ch.initialized());
+        Index off = 0;
+        const auto recipient_id = codec::read_u32(payload, off);
+        require(off < payload.size());
+        const auto purpose = peer_channel::parse_purpose(payload[off++]);
+        const auto inst = read_digest(payload, off);
+        const auto len = codec::read_u32(payload, off);
+        require(off + len == payload.size());
+        auto ct = peer_ch.encrypt(recipient_id, purpose, inst, View(payload).subspan(off, len));
+        send_frame(fd_out, 0x00, ct);
+      } else if (op == 0x28) {  // PEER_RECV_OPAQUE (P0.1: purpose-separated decrypt & digest echo)
+        require(peer_ch.initialized());
+        Index off = 0;
+        const auto sender_id = codec::read_u32(payload, off);
+        require(off < payload.size());
+        const auto purpose = peer_channel::parse_purpose(payload[off++]);
+        const auto inst = read_digest(payload, off);
+        const auto ct_len = codec::read_u32(payload, off);
+        require(off + ct_len == payload.size());
+        auto opened = peer_ch.decrypt(sender_id, purpose, inst, View(payload).subspan(off, ct_len));
+        // Return ONLY sha256(plaintext) so sentinel plaintext NEVER crosses back to relay!
+        send_frame(fd_out, 0x00, crypto::sha256(opened.plaintext.view()));
 #ifdef SEALED_COMMITTEE_WHITEBOX_ORACLE
       } else if (op == 0xFE) {  // AUDIT_LOCAL_SHARE (compiled ONLY in white-box oracle binary!)
         require(current_share.has_value());

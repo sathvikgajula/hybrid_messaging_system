@@ -1,0 +1,207 @@
+/*
+ * Sealed V3 (P0.3) — Account-Head Linear Guarded Recovery Tamarin Model
+ *
+ * Extends RecoveryObserved.spthy with the P0.3 trust-boundary properties:
+ *   1. Linear AccountHead(acct, pkOld, ep) consumed ONCE across competing
+ *      sibling attempts for the same (acct, pkOld, ep) parent!
+ *   2. Explicit separation of authenticated recipient notification acceptance
+ *      (ReceiptAccepted), window start after receipt + approvals, and
+ *      attempt-bound external elapsed-time evidence (ClockElapsed).
+ *   3. Explicit separation of VetoReceived vs VetoCommitted (linearly consuming
+ *      PendingAttempt so Apply cannot succeed on a vetoed attempt).
+ *   4. Reboot invalidates uncertified local timing; recovery after reboot
+ *      requires fresh attempt-bound ClockElapsed evidence.
+ *
+ * Scope & Honest Boundaries:
+ *   - Symbolic trace ordering does NOT measure 604,800 real wall/monotonic
+ *     seconds (tested separately with injected clock in recovery_test.cpp).
+ *   - Does NOT claim a partitioned device can force veto delivery over a
+ *     Dolev-Yao network.
+ */
+
+theory Sealed_Recovery_Account_Head
+begin
+
+functions:
+  pk/1, sign/3, verify/4, true/0,
+  aid/6  /* canonical domain-separated attempt_id(acct, oldR, newR, pol, ep, chal) */
+
+equations:
+  verify(m, ctx, sign(m, ctx, k), pk(k)) = true
+
+/* Setup one account with a SINGLE linear AccountHead(acct, pkOld, ep) capability! */
+rule Setup_Account:
+  [ Fr(~acct), Fr(~kRec), Fr(~kOldRoot), Fr(~kNewRoot1), Fr(~kNewRoot2),
+    Fr(~kAnchor), Fr(~kDev), Fr(~kG1), Fr(~kG2), Fr(~kG3), Fr(~pol), Fr(~ep) ]
+  --[ AccountSetup(~acct, pk(~kOldRoot), ~ep) ]->
+  [ AccountHead(~acct, pk(~kOldRoot), ~ep),
+    !LtkRec(~acct, ~kRec), !LtkOldRoot(~acct, ~kOldRoot),
+    !LtkAnchor(~acct, ~kAnchor), !LtkDev(~acct, ~kDev),
+    !LtkGuardian(~acct, 'G1', ~kG1), !LtkGuardian(~acct, 'G2', ~kG2), !LtkGuardian(~acct, 'G3', ~kG3),
+    !Policy(~acct, pk(~kRec), pk(~kOldRoot), pk(~kAnchor), pk(~kDev),
+            pk(~kG1), pk(~kG2), pk(~kG3), ~pol, ~ep),
+    Out(<~acct, pk(~kRec), pk(~kOldRoot), pk(~kNewRoot1), pk(~kNewRoot2),
+         pk(~kAnchor), pk(~kDev), pk(~kG1), pk(~kG2), pk(~kG3), ~pol, ~ep>) ]
+
+/* Recovery authority signs SLRR1 transition for an incoming root key */
+rule RecoveryAuth_Sign:
+  [ !LtkRec(acct, ~kRec),
+    !Policy(acct, pk(~kRec), pkOld, pkA, pkD, pkG1, pkG2, pkG3, pol, ep),
+    In(pkNew) ]
+  --[ RecoveryAuthSigned(acct, pkOld, pkNew, ep) ]->
+  [ Out(sign(<'SLRR1', acct, pkOld, pkNew, ep>, 'CTX_SLRR1', ~kRec)) ]
+
+/* Coordinator may start MULTIPLE competing sibling attempts for the SAME parent! */
+rule Start_Attempt:
+  let a = aid(acct, pkOld, pkNew, pol, ep, ~chal) in
+  [ !Policy(acct, pkRec, pkOld, pkA, pkD, pkG1, pkG2, pkG3, pol, ep),
+    In(pkNew),
+    Fr(~chal) ]
+  --[ AttemptStarted(acct, a, pkOld, ep) ]->
+  [ PendingAttempt(acct, a, pkRec, pkOld, pkNew, pkA, pkD, pkG1, pkG2, pkG3, ep),
+    NeedReceipt(acct, a, pkD),
+    !AttemptInfo(acct, a, pkOld, pkNew, ep),
+    Out(a) ]
+
+/* Owner device receives authenticated notice and returns D2b receipt RREC1 */
+rule Owner_Device_Accept_Notice:
+  [ !LtkDev(acct, ~kD), !AttemptInfo(acct, a, pkOld, pkNew, ep) ]
+  --[ DeviceReceiptEmitted(a) ]->
+  [ Out(sign(<'RREC1', a, ep>, 'CTX_RECEIPT', ~kD)) ]
+
+/* Coordinator verifies authenticated D2b return receipt (distinct from veto!) */
+rule Coordinator_Accept_Receipt:
+  [ NeedReceipt(acct, a, pkD),
+    !AttemptInfo(acct, a, pkOld, pkNew, ep),
+    In(sigR) ]
+  --[ Eq(verify(<'RREC1', a, ep>, 'CTX_RECEIPT', sigR, pkD), true),
+      ReceiptAccepted(a) ]->
+  [ ReceiptVerified(acct, a) ]
+
+/* Hardware anchor & enrolled guardians approve exact AttemptId */
+rule Anchor_Approve:
+  [ !LtkAnchor(acct, ~kA), In(a) ]
+  --[ AnchorApproved(a) ]->
+  [ Out(sign(a, 'CTX_ANCHOR', ~kA)) ]
+
+rule Guardian_Approve:
+  [ !LtkGuardian(acct, $gid, ~kG), In(a) ]
+  --[ GuardianApproved(pk(~kG), a) ]->
+  [ Out(sign(a, 'CTX_GUARDIAN', ~kG)) ]
+
+/* Window starts & external elapsed-time evidence is bound to AttemptId AFTER receipt! */
+rule Elapsed_Time_Verified:
+  [ ReceiptVerified(acct, a),
+    !AttemptInfo(acct, a, pkOld, pkNew, ep) ]
+  --[ ClockElapsed(a) ]->
+  [ ElapsedToken(acct, a) ]
+
+/* Owner root / enrolled device issues veto on network */
+rule Owner_Issue_Veto:
+  [ !LtkOldRoot(acct, ~kOld), In(a) ]
+  --[ VetoIssued(a) ]->
+  [ Out(sign(a, 'CTX_VETO', ~kOld)) ]
+
+rule Device_Issue_Veto:
+  [ !LtkDev(acct, ~kD), In(a) ]
+  --[ VetoIssued(a) ]->
+  [ Out(sign(a, 'CTX_DEV_VETO', ~kD)) ]
+
+/* Separate VetoReceived -> VetoCommitted steps consuming PendingAttempt permanently! */
+rule Receive_Veto_Root:
+  [ PendingAttempt(acct, a, pkRec, pkOld, pkNew, pkA, pkD, pkG1, pkG2, pkG3, ep),
+    In(sigV) ]
+  --[ Eq(verify(a, 'CTX_VETO', sigV, pkOld), true),
+      VetoReceived(a) ]->
+  [ VetoPendingCommit(acct, a) ]
+
+rule Receive_Veto_Device:
+  [ PendingAttempt(acct, a, pkRec, pkOld, pkNew, pkA, pkD, pkG1, pkG2, pkG3, ep),
+    In(sigV) ]
+  --[ Eq(verify(a, 'CTX_DEV_VETO', sigV, pkD), true),
+      VetoReceived(a) ]->
+  [ VetoPendingCommit(acct, a) ]
+
+rule Commit_Veto:
+  [ VetoPendingCommit(acct, a) ]
+  --[ VetoCommitted(a) ]->
+  [ !TerminalVeto(a) ]
+
+/* Read-only reboot observation */
+rule Coordinator_Reboot:
+  [ !AttemptInfo(acct, a, pkOld, pkNew, ep) ]
+  --[ CoordinatorRebooted(a) ]->
+  [ ]
+
+/* Apply recovery: consumes BOTH linear AccountHead(acct, pkOld, ep) AND
+   linear PendingAttempt(acct, a, ...) AND linear ElapsedToken(acct, a)!
+   No sibling attempt for the same (acct, pkOld, ep) can ever also apply! */
+rule Apply_Recovery:
+  [ AccountHead(acct, pkOld, ep),
+    PendingAttempt(acct, a, pkRec, pkOld, pkNew, pkA, pkD, pkG1, pkG2, pkG3, ep),
+    ElapsedToken(acct, a),
+    In(<sigRec, sigA, gA, sigGA, gB, sigGB>) ]
+  --[ Neq(gA, gB),
+      Enrolled(gA, pkG1, pkG2, pkG3),
+      Enrolled(gB, pkG1, pkG2, pkG3),
+      Eq(verify(<'SLRR1', acct, pkOld, pkNew, ep>, 'CTX_SLRR1', sigRec, pkRec), true),
+      Eq(verify(a, 'CTX_ANCHOR', sigA, pkA), true),
+      Eq(verify(a, 'CTX_GUARDIAN', sigGA, gA), true),
+      Eq(verify(a, 'CTX_GUARDIAN', sigGB, gB), true),
+      Applied(acct, a, pkOld, pkNew, ep) ]->
+  [ !TerminalApplied(acct, a, pkNew, ep) ]
+
+restriction Equality:
+  "All x y #i. Eq(x, y) @i ==> x = y"
+
+restriction Inequality:
+  "All x #i. Neq(x, x) @i ==> F"
+
+restriction GuardianEnrolled:
+  "All g g1 g2 g3 #i. Enrolled(g, g1, g2, g3) @i ==> (g = g1 | g = g2 | g = g3)"
+
+/* 1. Executable witness: legal recovery succeeds after receipt + elapsed clock + reboot */
+lemma executable_legal_recovery:
+  exists-trace
+  "Ex acct a oldR newR ep #r #c #b #k.
+     ReceiptAccepted(a) @r & ClockElapsed(a) @c & CoordinatorRebooted(a) @b &
+     Applied(acct, a, oldR, newR, ep) @k & #r < #c & #c < #k"
+
+/* 2. Executable witness: owner veto received then committed */
+lemma executable_veto_commit:
+  exists-trace
+  "Ex a #i #j #k. VetoIssued(a) @i & VetoReceived(a) @j & VetoCommitted(a) @k & #i < #j & #j < #k"
+
+/* 3. Single serializable apply per (account, oldRoot, epoch) across competing sibling attempts! */
+lemma single_apply_per_account_parent:
+  "All acct oldR ep a1 a2 n1 n2 #i #j.
+     Applied(acct, a1, oldR, n1, ep) @i & Applied(acct, a2, oldR, n2, ep) @j ==> #i = #j"
+
+/* 4. Mutual exclusion between committed veto and apply for an attempt */
+lemma mutual_exclusion_veto_apply:
+  "All acct a oldR newR ep #i #j.
+     VetoCommitted(a) @i & Applied(acct, a, oldR, newR, ep) @j ==> F"
+
+/* 5. Any received valid veto blocks apply for that attempt */
+lemma veto_received_blocks_apply:
+  "All acct a oldR newR ep #i #j.
+     VetoReceived(a) @i & Applied(acct, a, oldR, newR, ep) @j ==> F"
+
+/* 6. Authenticated receipt and elapsed-time evidence strictly precede apply */
+lemma receipt_and_clock_before_apply:
+  "All acct a oldR newR ep #k.
+     Applied(acct, a, oldR, newR, ep) @k ==>
+       (Ex #r #c. ReceiptAccepted(a) @r & ClockElapsed(a) @c & #r < #c & #c < #k)"
+
+/* 7. Full recovery quorum required: SLRR1 + Anchor + 2 distinct enrolled guardians */
+lemma recovery_requires_full_quorum:
+  "All acct a oldR newR ep #k.
+     Applied(acct, a, oldR, newR, ep) @k ==>
+       (Ex #r #an #g1 #g2 pk1 pk2.
+          RecoveryAuthSigned(acct, oldR, newR, ep) @r &
+          AnchorApproved(a) @an &
+          GuardianApproved(pk1, a) @g1 &
+          GuardianApproved(pk2, a) @g2 &
+          not(pk1 = pk2))"
+
+end

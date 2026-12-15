@@ -15,6 +15,11 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #endif
 
 // Module C1: Crash-Safe Classical Hardware Epoch Ratchet Coordinator, External
@@ -147,6 +152,8 @@ class CrashSafeRatchet {
   std::filesystem::path lock_path_;
 #ifndef _WIN32
   int lock_fd_ = -1;
+#else
+  HANDLE lock_handle_ = INVALID_HANDLE_VALUE;
 #endif
   HardwareIdentity pinned_hw_;
   Digest pinned_pcr7_{};
@@ -172,13 +179,21 @@ class CrashSafeRatchet {
   }
 
   void acquire_writer_lock() {
-#ifndef _WIN32
     std::filesystem::create_directories(lock_path_.parent_path());
+#ifndef _WIN32
     lock_fd_ = ::open(lock_path_.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (lock_fd_ < 0) throw std::runtime_error("failed to open ratchet writer lock");
     if (::flock(lock_fd_, LOCK_EX | LOCK_NB) != 0) {
       ::close(lock_fd_);
       lock_fd_ = -1;
+      throw std::runtime_error("ratchet writer lock already held by another writer");
+    }
+#else
+    const std::wstring wpath = lock_path_.wstring();
+    lock_handle_ = ::CreateFileW(wpath.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                 0 /* exclusive: no sharing */, nullptr, OPEN_ALWAYS,
+                                 FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (lock_handle_ == INVALID_HANDLE_VALUE) {
       throw std::runtime_error("ratchet writer lock already held by another writer");
     }
 #endif
@@ -190,6 +205,11 @@ class CrashSafeRatchet {
       (void)::flock(lock_fd_, LOCK_UN);
       ::close(lock_fd_);
       lock_fd_ = -1;
+    }
+#else
+    if (lock_handle_ != INVALID_HANDLE_VALUE) {
+      ::CloseHandle(lock_handle_);
+      lock_handle_ = INVALID_HANDLE_VALUE;
     }
 #endif
   }

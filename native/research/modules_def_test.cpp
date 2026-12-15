@@ -206,6 +206,9 @@ void test_module_e_reliable_offgrid() {
     auto [sess_a, sess_b] = make_confirmed_d2b_pair();
     ReliableControlLink link_a(port_a, sess_a, RegionProfile::us915, kPresetShortFast);
     ReliableControlLink link_b(port_b, sess_b, RegionProfile::us915, kPresetShortFast);
+    link_b.set_accept_validator([](const DeliveredControl&, std::uint64_t) {
+      return recovery::ReceiptDisposition::accepted;
+    });
 
     Digest aid_v{};
     aid_v.fill(0x33);
@@ -272,6 +275,9 @@ void test_module_e_reliable_offgrid() {
     auto [sess_a, sess_b] = make_confirmed_d2b_pair();
     ReliableControlLink link_a(port_a, sess_a, RegionProfile::us915, kPresetShortFast);
     ReliableControlLink link_b(port_b, sess_b, RegionProfile::us915, kPresetShortFast);
+    link_b.set_accept_validator([](const DeliveredControl&, std::uint64_t) {
+      return recovery::ReceiptDisposition::accepted;
+    });
 
     auto id = link_a.enqueue(ControlClass::guardian_approval, Bytes(240, 0x71), 2000, 600);
     // Send all fragments and specifically corrupt the FINAL fragment in port_b's rx_q!
@@ -307,6 +313,9 @@ void test_module_e_reliable_offgrid() {
     auto [urg_a, urg_b] = make_confirmed_d2b_pair();
     ReliableControlLink link_a(port_a, pri_a, RegionProfile::us915, kPresetShortFast, mesh915::mtu, &urg_a);
     ReliableControlLink link_b(port_b, pri_b, RegionProfile::us915, kPresetShortFast, mesh915::mtu, &urg_b);
+    link_b.set_accept_validator([](const DeliveredControl&, std::uint64_t) {
+      return recovery::ReceiptDisposition::accepted;
+    });
 
     // Fill all 56 low-priority slots -> 57th low-priority heartbeat MUST be rejected,
     // while urgent P0 veto MUST STILL be accepted into the 8 reserved urgent slots!
@@ -382,41 +391,156 @@ void test_module_e_reliable_offgrid() {
 
     ReliableControlLink coord_link(port_a, init.session, RegionProfile::us915, kPresetShortFast);
     ReliableControlLink owner_link(port_b, acc.session, RegionProfile::us915, kPresetShortFast);
+    // P0.2: Missing validator or missing clock MUST fail closed on security classes!
+    {
+      auto [ta, tb] = make_confirmed_d2b_pair();
+      decltype(port_a) pa, pb_port;
+      pa.peer = &pb_port;
+      pb_port.peer = &pa;
+      ReliableControlLink tx_nv(pa, ta, RegionProfile::us915, kPresetShortFast);
+      ReliableControlLink rx_nv(pb_port, tb, RegionProfile::us915, kPresetShortFast);
+      // No AcceptValidator installed on rx_nv!
+      auto vid = tx_nv.enqueue(ControlClass::owner_veto, label("veto-no-validator"), 2000, 600);
+      std::optional<DeliveredControl> m;
+      (void)tx_nv.pump_tx(2000, 64);
+      while (rx_nv.poll_rx(m, 2000)) require(!m.has_value());
+      (void)rx_nv.pump_tx(2000, 64);
+      while (tx_nv.poll_rx(m, 2000)) {}
+      require(tx_nv.record_state(vid) == DeliveryState::rejected &&
+              !tx_nv.receipt_token_for(vid).has_value() && rx_nv.auth_failures() >= 1);
+
+      // Unavailable clock (now_s == 0) MUST ALSO fail closed even WITH a validator!
+      rx_nv.set_accept_validator([](const DeliveredControl&, std::uint64_t) {
+        return recovery::ReceiptDisposition::accepted;
+      });
+      auto vid2 = tx_nv.enqueue(ControlClass::owner_veto, label("veto-zero-clock"), 2000, 600);
+      (void)tx_nv.pump_tx(2000, 64);
+      while (rx_nv.poll_rx(m, 0)) require(!m.has_value());
+      (void)rx_nv.pump_tx(2000, 64);
+      while (tx_nv.poll_rx(m, 2000)) {}
+      require(tx_nv.record_state(vid2) == DeliveryState::rejected &&
+              !tx_nv.receipt_token_for(vid2).has_value());
+    }
+
+    // P0.2: SGR2 expiry boundary (`expires_at - 1` accepted, `expires_at` rejected),
+    // late receipt rejection after expiry, and receiver restart with persisted receipt cache!
+    owner_link.set_accept_validator([&](const DeliveredControl& c, std::uint64_t now_s) {
+      if (c.cls == ControlClass::recovery_notice && c.attempt_id == gate.attempt_id() &&
+          c.epoch == 1 && now_s < tr.expires_at) {
+        return recovery::ReceiptDisposition::accepted;
+      }
+      return recovery::ReceiptDisposition::rejected_policy;
+    });
+
     Digest logical_notice_id{};
     gate.notify([&](const Digest&) { return &init.session; },
-                [&](const Digest&, View preenc_wire) {
+                [&](const Digest& dest, View preenc_wire) {
+                  auto nid = gate.notice_id_for(dest);
+                  require(nid.has_value());
                   logical_notice_id = coord_link.enqueue_preencrypted(
-                      ControlClass::recovery_notice, preenc_wire, gate.attempt_id(), 1, 2000, 3600);
+                      ControlClass::recovery_notice, preenc_wire, *nid, gate.attempt_id(), 1, 2000, 3600);
                   return true;
                 },
                 2000);
     require(gate.state() == GuardedRecovery<>::State::notifying && gate.accepted_receipt_count() == 0);
 
+    // Drop the FIRST return receipt, persist receiver's receipt cache, simulate RECEIVER RESTART,
+    // reload cache, and verify duplicate retransmission recovers the exact authenticated receipt
+    // WITHOUT double-delivering or advancing the D2b ratchet!
+    const auto cache_path = std::filesystem::temp_directory_path() / "sealed_p02_rcpt_cache.bin";
+    std::filesystem::remove(cache_path);
+    port_b.drop_next_receipt_frag = true;
     std::optional<DeliveredControl> rx_msg;
-    bool owner_received_notice = false;
-    for (int r = 0; r < 10 && coord_link.pending_records() > 0; ++r) {
-      const std::uint64_t t = 2000 + static_cast<std::uint64_t>(r) * 6;
-      (void)coord_link.pump_tx(t, 64);
-      while (owner_link.poll_rx(rx_msg, t)) {
-        if (rx_msg) {
-          require(rx_msg->preencrypted_notice && rx_msg->attempt_id == gate.attempt_id() &&
-                  crypto::ct_equal(rx_msg->payload, gate.challenge()));
-          owner_received_notice = true;
-        }
+    unsigned owner_received_count = 0;
+    (void)coord_link.pump_tx(2000, 64);
+    while (owner_link.poll_rx(rx_msg, 2000)) {
+      if (rx_msg) {
+        require(rx_msg->preencrypted_notice && rx_msg->logical_id == logical_notice_id &&
+                rx_msg->logical_id != rx_msg->wire_digest &&
+                rx_msg->attempt_id == gate.attempt_id() &&
+                crypto::ct_equal(rx_msg->payload, gate.challenge()));
+        ++owner_received_count;
       }
-      (void)owner_link.pump_tx(t, 64);
+    }
+    (void)owner_link.pump_tx(2000, 64);  // first receipt frag dropped in flight!
+    while (coord_link.poll_rx(rx_msg, 2000)) {}
+    require(owner_received_count == 1 && coord_link.pending_records() == 1);
+    owner_link.save_receipt_cache(cache_path);
+
+    // Construct a fresh restarted receiver link loading the persisted receipt cache!
+    ReliableControlLink owner_restarted(port_b, acc.session, RegionProfile::us915, kPresetShortFast);
+    owner_restarted.set_accept_validator([&](const DeliveredControl&, std::uint64_t) {
+      return recovery::ReceiptDisposition::accepted;
+    });
+    owner_restarted.load_receipt_cache(cache_path);
+    port_b.drop_next_receipt_frag = false;
+    for (int r = 0; r < 10 && coord_link.pending_records() > 0; ++r) {
+      const std::uint64_t t = 2006 + static_cast<std::uint64_t>(r) * 6;
+      (void)coord_link.pump_tx(t, 64);
+      while (owner_restarted.poll_rx(rx_msg, t)) {
+        if (rx_msg) ++owner_received_count;  // MUST stay 1 (suppressed by persisted cache)!
+      }
+      (void)owner_restarted.pump_tx(t, 64);
       while (coord_link.poll_rx(rx_msg, t)) {}
     }
-    require(owner_received_notice &&
+    std::filesystem::remove(cache_path);
+    require(owner_received_count == 1 && owner_restarted.duplicate_suppressed() >= 1 &&
             coord_link.record_state(logical_notice_id) == DeliveryState::authenticated_accepted);
-    auto rcpt = coord_link.receipt_for(logical_notice_id);
-    require(rcpt.has_value());
-    gate.record_authenticated_receipt(*rcpt, init.session, 2010);
+    auto tok = coord_link.receipt_token_for(logical_notice_id);
+    require(tok.has_value());
+    gate.record_authenticated_receipt(*tok, 2010);
     require(gate.accepted_receipt_count() == 1 && gate.state() == GuardedRecovery<>::State::notifying);
     gate.submit(Decision::approve, 0, g1.sign(gate.challenge(), decision_context(Decision::approve)), 2010);
     gate.submit(Decision::approve, 1, g2.sign(gate.challenge(), decision_context(Decision::approve)), 2010);
     gate.submit(Decision::anchor, 0, anc.sign(gate.challenge(), decision_context(Decision::anchor)), 2010);
     require(gate.state() == GuardedRecovery<>::State::pending);
+
+    // P0.2: Exact SGR2 expiry boundary (`now_s == expires_at` -> `rejected_expired`,
+    // `now_s == expires_at - 1` -> `accepted`) + late receipt rejected after sender TTL!
+    {
+      auto [ta, tb] = make_confirmed_d2b_pair();
+      decltype(port_a) pa, pb_port;
+      pa.peer = &pb_port;
+      pb_port.peer = &pa;
+      ReliableControlLink tx_e(pa, ta, RegionProfile::us915, kPresetShortFast);
+      ReliableControlLink rx_e(pb_port, tb, RegionProfile::us915, kPresetShortFast);
+      rx_e.set_accept_validator([](const DeliveredControl&, std::uint64_t) {
+        return recovery::ReceiptDisposition::accepted;
+      });
+      const std::uint64_t exp_at = 2000 + 604800 + 100;
+      auto tr_exp = create_root_recovery(acct, 1, root1.export_public(), root2, rec_key, 2000,
+                                         exp_at, "expiry-boundary");
+      GuardedRecovery<> g_exp(pin, pol, tr_exp, 2000);
+      // 1) Receive at `expires_at - 1` -> MUST be accepted by rx_e,
+      //    EXCEPT if sender receives the receipt LATE (past sender's TTL=50 -> t=2060), sender rejects!
+      auto nid_late = crypto::sha256(label("sgr2-exp-nid-1"));
+      auto wire_late = ta.encrypt_message(encode_sgr2_notice_envelope(nid_late, g_exp.challenge()));
+      auto lid_late = tx_e.enqueue_preencrypted(ControlClass::recovery_notice, wire_late, nid_late,
+                                                g_exp.attempt_id(), 1, 2000, 50);
+      std::optional<DeliveredControl> m;
+      (void)tx_e.pump_tx(2000, 64);
+      bool got_at_before = false;
+      while (rx_e.poll_rx(m, exp_at - 1)) if (m) got_at_before = true;
+      require(got_at_before);
+      (void)rx_e.pump_tx(exp_at - 1, 64);
+      // Sender receives receipt at t=2060 (>= expires_at_s=2050) -> MUST reject late receipt!
+      while (tx_e.poll_rx(m, 2060)) {}
+      require(tx_e.record_state(lid_late) == DeliveryState::expired &&
+              !tx_e.receipt_token_for(lid_late).has_value());
+
+      // 2) Receive a fresh notice at EXACT `expires_at` -> MUST be rejected_expired!
+      auto nid_e = crypto::sha256(label("sgr2-exp-nid-2"));
+      auto wire_e = ta.encrypt_message(encode_sgr2_notice_envelope(nid_e, g_exp.challenge()));
+      auto lid1 = tx_e.enqueue_preencrypted(ControlClass::recovery_notice, wire_e, nid_e,
+                                            g_exp.attempt_id(), 1, 2000, 700000);
+      (void)tx_e.pump_tx(2000, 64);
+      while (rx_e.poll_rx(m, exp_at)) require(!m.has_value());
+      (void)rx_e.pump_tx(exp_at, 64);
+      while (tx_e.poll_rx(m, exp_at)) {}
+      require(tx_e.record_state(lid1) == DeliveryState::rejected &&
+              tx_e.receipt_for(lid1).has_value() &&
+              tx_e.receipt_for(lid1)->disposition == recovery::ReceiptDisposition::rejected_expired);
+    }
   }
 
   // 3. EU868 1% region-specific quota enforcement: low-priority stops at 90%

@@ -1,11 +1,14 @@
 #pragma once
 #include "mesh.hpp"
+#include "sealed/fs_atomic.hpp"
 #include "sealed/guarded_recovery.hpp"
 
 #include <openssl/crypto.h>
 #include <algorithm>
 #include <cmath>
 #include <deque>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <optional>
@@ -304,6 +307,7 @@ class ReliableControlLink {
   std::vector<QueuedRecord> outbox_;
   std::map<Digest, DeliveryState> state_by_logical_;
   std::map<Digest, recovery::DeliveryReceipt> receipts_by_logical_;
+  std::map<Digest, recovery::AuthenticatedReceiptToken> receipt_tokens_by_logical_;
 
   struct PartialRx {
     Assembly assembly{20min};
@@ -318,14 +322,16 @@ class ReliableControlLink {
   std::deque<Bytes> receipt_tx_queue_;
 
   // Authenticated acceptance cache keyed by wire_digest -> exact encrypted return receipt wire
-  // + frame_type. Used ONLY after D2b authentication + policy validation succeed!
+  // + frame_type. Used ONLY after D2b authentication + mandatory policy validation succeed!
   // Duplicate deliveries re-send the cached receipt without re-applying state or
-  // advancing the D2b ratchet.
+  // advancing the D2b ratchet. Persisted across receiver restart via save/load_receipt_cache.
   std::deque<Digest> accepted_order_;
   std::map<Digest, std::pair<Byte, Bytes>> cached_receipt_wires_;
 
-  using AcceptValidator = std::function<recovery::ReceiptDisposition(const DeliveredControl&)>;
+  using AcceptValidator =
+      std::function<recovery::ReceiptDisposition(const DeliveredControl&, std::uint64_t)>;
   AcceptValidator validator_;
+  std::uint64_t last_rx_time_s_ = 0;
 
   Index delivered_count_ = 0;
   Index rejected_count_ = 0;
@@ -334,6 +340,15 @@ class ReliableControlLink {
   Index retransmitted_frags_ = 0;
   Index auth_failures_ = 0;
   Index sack_hint_resets_ = 0;
+  Index receipts_sent_ = 0;
+  Index receipt_bytes_tx_ = 0;
+  Index total_bytes_tx_ = 0;
+  double total_airtime_ms_tx_ = 0.0;
+
+  static bool is_security_control_class(ControlClass c) noexcept {
+    return c == ControlClass::owner_veto || c == ControlClass::security_alert ||
+           c == ControlClass::recovery_notice || c == ControlClass::guardian_approval;
+  }
 
   static Digest fresh_logical_id() {
     auto r = crypto::random_secret(32);
@@ -419,11 +434,22 @@ class ReliableControlLink {
       return;
     }
 
-    // Verify receipt cryptographically matches an active outbox record!
+    // Verify receipt cryptographically matches an active, NON-EXPIRED outbox record!
+    // P0.2: Zero exception for pre-encrypted notices: `rcpt.logical_id` MUST equal
+    // `oit->logical_id` (the fresh `notice_id` embedded in SGN2 before first encryption)!
     for (auto oit = outbox_.begin(); oit != outbox_.end(); ++oit) {
       if (!oit->encrypted) continue;
       if (oit->wire_digest != rcpt.wire_digest) continue;
-      if (!oit->preencrypted && oit->logical_id != rcpt.logical_id) {
+      if (now_s == 0 || now_s >= oit->expires_at_s) {
+        // Late receipt for an expired record MUST be rejected!
+        oit->state = DeliveryState::expired;
+        state_by_logical_[oit->logical_id] = DeliveryState::expired;
+        ++expired_dropped_;
+        ++auth_failures_;
+        outbox_.erase(oit);
+        return;
+      }
+      if (oit->logical_id != rcpt.logical_id) {
         ++auth_failures_;
         return;
       }
@@ -434,13 +460,15 @@ class ReliableControlLink {
         ++auth_failures_;
         return;
       }
-      (void)now_s;
       const bool accepted = (rcpt.disposition == recovery::ReceiptDisposition::accepted ||
                              rcpt.disposition == recovery::ReceiptDisposition::duplicate_accepted);
       oit->state = accepted ? DeliveryState::authenticated_accepted : DeliveryState::rejected;
       state_by_logical_[oit->logical_id] = oit->state;
       receipts_by_logical_[oit->logical_id] = rcpt;
       if (accepted) {
+        recovery::AuthenticatedReceiptToken tok(rcpt, sess.session_id(), sess.local_device_id(),
+                                                sess.peer_device_id(), now_s);
+        receipt_tokens_by_logical_.insert_or_assign(oit->logical_id, std::move(tok));
         ++delivered_count_;
       } else {
         ++rejected_count_;
@@ -481,6 +509,10 @@ class ReliableControlLink {
   Index retransmitted_frags() const noexcept { return retransmitted_frags_; }
   Index auth_failures() const noexcept { return auth_failures_; }
   Index sack_hint_resets() const noexcept { return sack_hint_resets_; }
+  Index receipts_sent() const noexcept { return receipts_sent_; }
+  Index receipt_bytes_tx() const noexcept { return receipt_bytes_tx_; }
+  Index total_bytes_tx() const noexcept { return total_bytes_tx_; }
+  double total_airtime_ms_tx() const noexcept { return total_airtime_ms_tx_; }
 
   DeliveryState record_state(const Digest& logical_id) const {
     auto it = state_by_logical_.find(logical_id);
@@ -491,6 +523,60 @@ class ReliableControlLink {
     auto it = receipts_by_logical_.find(logical_id);
     if (it == receipts_by_logical_.end()) return std::nullopt;
     return it->second;
+  }
+
+  // P0.2: Retrieve the typed `AuthenticatedReceiptToken` minted ONLY when a
+  // valid, non-expired, D2b-authenticated RREC1 receipt matched this outbox record.
+  std::optional<recovery::AuthenticatedReceiptToken> receipt_token_for(
+      const Digest& logical_id) const {
+    auto it = receipt_tokens_by_logical_.find(logical_id);
+    if (it == receipt_tokens_by_logical_.end()) return std::nullopt;
+    return it->second;
+  }
+
+  // P0.2: Persist & reload the receiver's authenticated receipt cache across restarts
+  // so duplicate retransmissions after receiver reboot recover a lost receipt WITHOUT
+  // re-applying state or advancing the D2b ratchet!
+  void save_receipt_cache(const std::filesystem::path& path) const {
+    Bytes out{'R', 'C', 'A', 'C', '1'};
+    codec::append_u64(out, accepted_order_.size());
+    for (const auto& wd : accepted_order_) {
+      auto it = cached_receipt_wires_.find(wd);
+      if (it == cached_receipt_wires_.end()) continue;
+      append(out, wd);
+      out.push_back(it->second.first);
+      codec::append_u64(out, it->second.second.size());
+      append(out, it->second.second);
+    }
+    sealed::fs_atomic::write_file_atomic(path, out);
+  }
+
+  void load_receipt_cache(const std::filesystem::path& path) {
+    if (!std::filesystem::exists(path)) return;
+    std::ifstream in(path, std::ios::binary);
+    require(in.good());
+    Bytes raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    require(raw.size() >= 13 && crypto::ct_equal(View(raw).first(5), label("RCAC1")));
+    Index off = 5;
+    const auto n = codec::read_u64(raw, off);
+    require(n <= 256);
+    accepted_order_.clear();
+    cached_receipt_wires_.clear();
+    for (std::uint64_t i = 0; i < n; ++i) {
+      require(off + 32 + 1 + 8 <= raw.size());
+      Digest wd{};
+      std::copy_n(raw.begin() + static_cast<std::ptrdiff_t>(off), 32, wd.begin());
+      off += 32;
+      const Byte ftype = raw[off++];
+      require(ftype == kFrameReceipt || ftype == kFrameUrgentRcpt);
+      const auto len = codec::read_u64(raw, off);
+      require(len > 0 && len <= 4096 && off + len <= raw.size());
+      Bytes wire(raw.begin() + static_cast<std::ptrdiff_t>(off),
+                 raw.begin() + static_cast<std::ptrdiff_t>(off + len));
+      off += len;
+      remember_accepted_receipt(wd, ftype, std::move(wire));
+    }
+    require(off == raw.size());
   }
 
   // Enqueue a control record into the priority-ordered outbox.
@@ -523,31 +609,34 @@ class ReliableControlLink {
     return logical_id;
   }
 
-  // Enqueue an ALREADY D2b-encrypted notice (e.g., from GuardedRecovery::notify)
-  // WITHOUT encrypting it a second time!
+  // Enqueue an ALREADY D2b-encrypted `SGN2` notice (from `GuardedRecovery::notify`)
+  // WITHOUT encrypting it a second time! Caller passes the exact fresh `notice_id`
+  // embedded inside `SGN2` before encryption so sender and receiver share an
+  // identical `logical_id` distinct from `wire_digest`.
   Digest enqueue_preencrypted(ControlClass cls, View preencrypted_d2b_wire,
-                              const Digest& attempt_id, std::uint64_t epoch, std::uint64_t now_s,
-                              std::uint64_t ttl_s) {
-    require(!preencrypted_d2b_wire.empty() && preencrypted_d2b_wire.size() <= 48000 && ttl_s > 0);
+                              const Digest& notice_id, const Digest& attempt_id,
+                              std::uint64_t epoch, std::uint64_t now_s, std::uint64_t ttl_s) {
+    require(!preencrypted_d2b_wire.empty() && preencrypted_d2b_wire.size() <= 48000 && ttl_s > 0 &&
+            now_s > 0 && notice_id != Digest{});
     check_outbox_capacity(cls);
-    const Digest logical_id = fresh_logical_id();
     QueuedRecord rec{};
     rec.priority = cls;
     rec.state = DeliveryState::queued;
-    rec.logical_id = logical_id;
+    rec.logical_id = notice_id;
     rec.attempt_id = attempt_id;
     rec.epoch = epoch;
     rec.d2b_wire.assign(preencrypted_d2b_wire.begin(), preencrypted_d2b_wire.end());
     rec.wire_digest = crypto::sha256(rec.d2b_wire);
+    require(rec.logical_id != rec.wire_digest);
     rec.fragments = fragment(rec.d2b_wire, app_mtu_ - 1);
     rec.hint_acked.assign(rec.fragments.size(), false);
     rec.expires_at_s = now_s + ttl_s;
     rec.preencrypted = true;
     rec.encrypted = true;
-    state_by_logical_[logical_id] = DeliveryState::queued;
+    state_by_logical_[notice_id] = DeliveryState::queued;
     outbox_.push_back(std::move(rec));
     sort_outbox();
-    return logical_id;
+    return notice_id;
   }
 
   // Drop expired records.
@@ -575,7 +664,11 @@ class ReliableControlLink {
       const auto& rf = receipt_tx_queue_.front();
       if (!limiter_.can_send(rf.size(), ControlClass::owner_veto)) return sent;
       port_.send_fragment(rf);
+      const double before_ms = limiter_.used_ms();
       limiter_.charge(rf.size());
+      total_airtime_ms_tx_ += (limiter_.used_ms() - before_ms);
+      receipt_bytes_tx_ += rf.size();
+      total_bytes_tx_ += rf.size();
       receipt_tx_queue_.pop_front();
       ++sent;
     }
@@ -618,7 +711,10 @@ class ReliableControlLink {
         auto frame = encode_data_frame(rec.fragments[i], ftype);
         if (!limiter_.can_send(frame.size(), rec.priority)) return sent;
         port_.send_fragment(frame);
+        const double before_ms = limiter_.used_ms();
         limiter_.charge(frame.size());
+        total_airtime_ms_tx_ += (limiter_.used_ms() - before_ms);
+        total_bytes_tx_ += frame.size();
         if (rec.retries > 0) ++retransmitted_frags_;
         any_sent = true;
         ++sent;
@@ -774,19 +870,27 @@ class ReliableControlLink {
 
     DeliveredControl ctrl{};
     ctrl.wire_digest = wire_id;
+    std::uint64_t sgr2_expires_at = 0;
     try {
       auto opened = sess.decrypt_message(*wire_opt);
       auto pt = opened.plaintext.view();
       if (ftype == kFrameDataPreEnc) {
-        // Pre-encrypted SGR2 notice: never double-encrypted!
-        std::uint64_t exp_at = 0;
-        if (!recovery::parse_sgr2_challenge_header(pt, ctrl.attempt_id, ctrl.epoch, exp_at)) {
+        // Pre-encrypted SGN2(notice_id || SGR2) notice: never double-encrypted!
+        Digest notice_id{};
+        View inner_sgr2{};
+        if (!recovery::decode_sgr2_notice_envelope(pt, notice_id, inner_sgr2) ||
+            notice_id == Digest{} || notice_id == wire_id) {
+          ++auth_failures_;
+          return true;
+        }
+        if (!recovery::parse_sgr2_challenge_header(inner_sgr2, ctrl.attempt_id, ctrl.epoch,
+                                                   sgr2_expires_at)) {
           ++auth_failures_;
           return true;
         }
         ctrl.cls = ControlClass::recovery_notice;
-        ctrl.logical_id = wire_id;
-        ctrl.payload.assign(pt.begin(), pt.end());
+        ctrl.logical_id = notice_id;
+        ctrl.payload.assign(inner_sgr2.begin(), inner_sgr2.end());
         ctrl.preencrypted_notice = true;
       } else {
         // SRM2 envelope: "SRM2"(4) + cls(1) + logical_id(32) + attempt_id(32) + epoch(8) + payload
@@ -796,6 +900,11 @@ class ReliableControlLink {
         }
         ctrl.cls = static_cast<ControlClass>(pt[4]);
         if (ctrl.cls > ControlClass::committee_heartbeat) {
+          ++auth_failures_;
+          return true;
+        }
+        // Reject lane confusion: urgent lane carries P0/P1 only!
+        if (is_urgent_lane && ctrl.cls > ControlClass::security_alert) {
           ++auth_failures_;
           return true;
         }
@@ -810,10 +919,27 @@ class ReliableControlLink {
       return true;
     }
 
-    // Validate application policy/expiry/authorization BEFORE accepting!
-    recovery::ReceiptDisposition disp = recovery::ReceiptDisposition::accepted;
-    if (validator_) {
-      disp = validator_(ctrl);
+    // P0.2: Enforce trusted monotonic clock & mandatory policy validator BEFORE accepting!
+    // Security control classes MUST NOT auto-accept when validator or clock is absent/rolled back.
+    recovery::ReceiptDisposition disp = recovery::ReceiptDisposition::rejected_auth;
+    const bool clock_valid = (now_s > 0 && now_s >= last_rx_time_s_);
+    if (clock_valid) {
+      last_rx_time_s_ = now_s;
+    }
+    if (!clock_valid) {
+      ++auth_failures_;
+      disp = recovery::ReceiptDisposition::rejected_auth;
+    } else if (ctrl.preencrypted_notice && now_s >= sgr2_expires_at) {
+      // Exact SGR2 expiry boundary: expires_at - 1 allowed, expires_at rejected!
+      disp = recovery::ReceiptDisposition::rejected_expired;
+    } else if (is_security_control_class(ctrl.cls) && !validator_) {
+      // Fail closed: security classes require an installed record-specific AcceptValidator!
+      ++auth_failures_;
+      disp = recovery::ReceiptDisposition::rejected_auth;
+    } else if (validator_) {
+      disp = validator_(ctrl, now_s);
+    } else {
+      disp = recovery::ReceiptDisposition::accepted;
     }
 
     // Build compact authenticated D2b return receipt (RREC1, 175 B) bound to
@@ -832,6 +958,7 @@ class ReliableControlLink {
     Bytes rcpt_wire = sess.encrypt_message(recovery::encode_delivery_receipt(rcpt));
     remember_accepted_receipt(wire_id, rcpt_ftype, rcpt_wire);
     enqueue_receipt_fragments(rcpt_ftype, rcpt_wire);
+    ++receipts_sent_;
 
     if (disp == recovery::ReceiptDisposition::accepted ||
         disp == recovery::ReceiptDisposition::duplicate_accepted) {

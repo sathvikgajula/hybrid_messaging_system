@@ -7,6 +7,7 @@
 //   - NIST FIPS 205 SLH-DSA-SHAKE-192s exact wire sizes & tamper rejection
 //   - RFC 9605 SFrame 0x0005 (AES_256_GCM_SHA512_128) header/IV/AAD checks
 //   - Security capability status honesty & QR pairing URI checksum verification
+#include "acvp_extended_kats.hpp"
 #include "sealed/codec.hpp"
 #include "sealed/crypto.hpp"
 #include "sealed/security_status.hpp"
@@ -187,6 +188,89 @@ void test_fips_203_204_205_standards() {
     auto imp = crypto::RecoverySigningKey::import_private(expected_sk);
     expect(crypto::ct_equal(imp.export_public(), expected_pk),
            "RecoverySigningKey::import_private reproduces official ACVP pk");
+  }
+
+  // 4. Official NIST ACVP ML-KEM-encapDecap-FIPS203 (ML-KEM-768):
+  //    (a) Deterministic encapsulation AFT (ek, m -> exact c & k)
+  //    (b) Decapsulation VAL (dk, c -> exact k)
+  {
+    auto ek = codec::hex_decode(acvp_kats::kMlKem768EncapEk);
+    auto m = codec::hex_decode(acvp_kats::kMlKem768EncapM);
+    auto exp_c = codec::hex_decode(acvp_kats::kMlKem768EncapC);
+    auto exp_k = codec::hex_decode(acvp_kats::kMlKem768EncapK);
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> ek_key(
+        EVP_PKEY_new_raw_public_key_ex(nullptr, "ML-KEM-768", nullptr, ek.data(), ek.size()),
+        EVP_PKEY_free);
+    expect(ek_key != nullptr, "NIST ACVP ML-KEM-768 encap import raw ek");
+    std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> ectx(
+        EVP_PKEY_CTX_new_from_pkey(nullptr, ek_key.get(), nullptr), EVP_PKEY_CTX_free);
+    OSSL_PARAM eparams[] = {
+        OSSL_PARAM_construct_octet_string("ikme", m.data(), m.size()),
+        OSSL_PARAM_construct_end()};
+    expect(ectx != nullptr && EVP_PKEY_encapsulate_init(ectx.get(), eparams) == 1,
+           "NIST ACVP ML-KEM-768 deterministic encap init");
+    std::size_t ct_len = 0, ss_len = 0;
+    expect(EVP_PKEY_encapsulate(ectx.get(), nullptr, &ct_len, nullptr, &ss_len) == 1 &&
+               ct_len == 1088 && ss_len == 32,
+           "NIST ACVP ML-KEM-768 encap sizes");
+    crypto::Bytes got_c(ct_len), got_k(ss_len);
+    expect(EVP_PKEY_encapsulate(ectx.get(), got_c.data(), &ct_len, got_k.data(), &ss_len) == 1,
+           "NIST ACVP ML-KEM-768 encap run");
+    expect(crypto::ct_equal(got_c, exp_c) && crypto::ct_equal(got_k, exp_k),
+           "NIST ACVP ML-KEM-768 encapDecap tgId=2 deterministic Encap matches official c & k");
+
+    auto dk = codec::hex_decode(acvp_kats::kMlKem768DecapDk);
+    auto c_dec = codec::hex_decode(acvp_kats::kMlKem768DecapC);
+    auto exp_k_dec = codec::hex_decode(acvp_kats::kMlKem768DecapK);
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> dk_key(
+        EVP_PKEY_new_raw_private_key_ex(nullptr, "ML-KEM-768", nullptr, dk.data(), dk.size()),
+        EVP_PKEY_free);
+    expect(dk_key != nullptr, "NIST ACVP ML-KEM-768 decap import raw dk");
+    std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> dctx(
+        EVP_PKEY_CTX_new_from_pkey(nullptr, dk_key.get(), nullptr), EVP_PKEY_CTX_free);
+    expect(dctx != nullptr && EVP_PKEY_decapsulate_init(dctx.get(), nullptr) == 1,
+           "NIST ACVP ML-KEM-768 decap init");
+    std::size_t dss_len = 32;
+    crypto::Bytes got_dk_k(dss_len);
+    expect(EVP_PKEY_decapsulate(dctx.get(), got_dk_k.data(), &dss_len, c_dec.data(),
+                                c_dec.size()) == 1 &&
+               dss_len == 32 && crypto::ct_equal(got_dk_k, exp_k_dec),
+           "NIST ACVP ML-KEM-768 encapDecap tgId=5 Decap matches official k");
+  }
+
+  // 5. Official NIST ACVP ML-DSA-sigVer-FIPS204 (ML-DSA-65 external pure, tgId=3: pass & fail)
+  {
+    auto ok_pk = codec::hex_decode(acvp_kats::kMlDsa65SigVerOkPk);
+    auto ok_msg = codec::hex_decode(acvp_kats::kMlDsa65SigVerOkMsg);
+    auto ok_ctx = codec::hex_decode(acvp_kats::kMlDsa65SigVerOkCtx);
+    auto ok_sig = codec::hex_decode(acvp_kats::kMlDsa65SigVerOkSig);
+    expect(crypto::VerificationKey::import_raw(ok_pk).verify(ok_msg, ok_ctx, ok_sig),
+           "NIST ACVP ML-DSA-65 sigVer tgId=3 valid vector passes");
+
+    auto fail_pk = codec::hex_decode(acvp_kats::kMlDsa65SigVerFailPk);
+    auto fail_msg = codec::hex_decode(acvp_kats::kMlDsa65SigVerFailMsg);
+    auto fail_ctx = codec::hex_decode(acvp_kats::kMlDsa65SigVerFailCtx);
+    auto fail_sig = codec::hex_decode(acvp_kats::kMlDsa65SigVerFailSig);
+    expect(!crypto::VerificationKey::import_raw(fail_pk).verify(fail_msg, fail_ctx, fail_sig),
+           "NIST ACVP ML-DSA-65 sigVer tgId=3 invalid vector rejected");
+  }
+
+  // 6. Official NIST ACVP SLH-DSA-sigVer-FIPS205 (SLH-DSA-SHAKE-192s external pure, tgId=27: pass & fail)
+  {
+    auto ok_pk = codec::hex_decode(acvp_kats::kSlhDsa192sSigVerOkPk);
+    auto ok_msg = codec::hex_decode(acvp_kats::kSlhDsa192sSigVerOkMsg);
+    auto ok_ctx = codec::hex_decode(acvp_kats::kSlhDsa192sSigVerOkCtx);
+    auto ok_sig = codec::hex_decode(acvp_kats::kSlhDsa192sSigVerOkSig);
+    expect(crypto::RecoveryVerificationKey::import_raw(ok_pk).verify(ok_msg, ok_ctx, ok_sig),
+           "NIST ACVP SLH-DSA-SHAKE-192s sigVer tgId=27 valid vector passes");
+
+    auto fail_pk = codec::hex_decode(acvp_kats::kSlhDsa192sSigVerFailPk);
+    auto fail_msg = codec::hex_decode(acvp_kats::kSlhDsa192sSigVerFailMsg);
+    auto fail_ctx = codec::hex_decode(acvp_kats::kSlhDsa192sSigVerFailCtx);
+    auto fail_sig = codec::hex_decode(acvp_kats::kSlhDsa192sSigVerFailSig);
+    expect(!crypto::RecoveryVerificationKey::import_raw(fail_pk).verify(fail_msg, fail_ctx,
+                                                                        fail_sig),
+           "NIST ACVP SLH-DSA-SHAKE-192s sigVer tgId=27 invalid vector rejected");
   }
 
   // === Part B: Wire Sizes, Round-Trip & Prescribed Failure Semantics ===
