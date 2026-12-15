@@ -216,6 +216,63 @@ int main() try {
            "replacement ML-DSA-65 operational key accepted post-recovery");
   }
 
+  // 4. Section 8: Full disk-image restoration rollback, interrupted migration,
+  //    and frozen offline client contiguous catch-up vs skipped-generation refusal!
+  {
+    const auto work_s8 = work / "section8_rewind";
+    std::filesystem::create_directories(work_s8);
+    const auto h_live = work_s8 / "head.bin";
+    const auto h_backup_gen1 = work_s8 / "head_gen1_disk_backup.bin";
+
+    auto m1 = make_manifest(1, Digest{}, 0x2001u, 100, 500, kat_v1);
+    sign_manifest_operational(m1, op_k1);
+    auto m2 = make_manifest(2, m1.digest(), 0x2002u, 200, 900, kat_v2);
+    sign_manifest_operational(m2, op_k1);
+    auto m3 = make_manifest(3, m2.digest(), 0x2003u, 300, 1500, kat_v2);
+    sign_manifest_operational(m3, op_k1);
+
+    // (a) Interrupted migration: stage m2 then restart WITHOUT activating -> staged m2 MUST NOT auto-activate!
+    {
+      AgilityMigrationEngine e(h_live, op_k1.export_public(), slh_emergency.export_public(), 1, kats, codes);
+      e.stage_manifest(m1.encode());
+      e.activate_staged(100, 0);
+      std::filesystem::copy_file(h_live, h_backup_gen1, std::filesystem::copy_options::overwrite_existing);
+      e.stage_manifest(m2.encode());
+      expect(e.has_staged_manifest() && e.pinned_generation() == 1, "m2 staged prior to crash");
+    }
+    {
+      AgilityMigrationEngine after_crash(h_live, op_k1.export_public(), slh_emergency.export_public(), 1, kats, codes);
+      expect(!after_crash.has_staged_manifest() && after_crash.pinned_generation() == 1 &&
+                 after_crash.active_suite_id() == 0x2001u,
+             "interrupted pre-activation staged manifest does not silently activate after restart");
+      // Frozen offline client rejects skipping gen=2 straight to gen=3!
+      expect_throw([&] { after_crash.stage_manifest(m3.encode()); },
+                   "frozen offline client rejects skipped-generation jump gen=1 -> gen=3");
+      // Contiguous catch-up gen=1 -> gen=2 -> gen=3 succeeds cleanly!
+      after_crash.stage_manifest(m2.encode());
+      after_crash.activate_staged(200, 0);
+      after_crash.stage_manifest(m3.encode());
+      after_crash.activate_staged(300, 0);
+      expect(after_crash.pinned_generation() == 3 && after_crash.active_suite_id() == 0x2003u,
+             "frozen offline client catches up via contiguous signed manifest chain gen=1->2->3");
+    }
+
+    // (b) Full disk-image restoration rollback: overwrite `h_live` with old `h_backup_gen1`!
+    //     An independent external freshness witness floor (gen=3, m3.digest()) MUST catch it!
+    std::filesystem::copy_file(h_backup_gen1, h_live, std::filesystem::copy_options::overwrite_existing);
+    {
+      AgilityMigrationEngine rewound(h_live, op_k1.export_public(), slh_emergency.export_public(), 1, kats, codes);
+      expect(rewound.pinned_generation() == 1, "disk image restored to old gen=1 snapshot");
+      expect_throw([&] { rewound.verify_external_freshness_floor(3, m3.digest()); },
+                   "independent external freshness witness detects full disk-image restoration rollback");
+      // Forked digest at same generation also caught!
+      Digest wrong_dig = m1.digest();
+      wrong_dig[0] ^= 0xFF;
+      expect_throw([&] { rewound.verify_external_freshness_floor(1, wrong_dig); },
+                   "external freshness witness detects forked head digest at same generation");
+    }
+  }
+
   std::filesystem::remove_all(work);
   std::cout << "ALL P4 CRYPTOGRAPHIC AGILITY & OFFLINE RECOVERY TESTS PASSED\n";
   return 0;

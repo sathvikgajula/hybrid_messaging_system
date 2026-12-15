@@ -484,6 +484,327 @@ void test_p04_rfc9497_vectors_and_relation_checker() {
   std::cout << "P0.4 official RFC 9497 A.1.2 VOPRF(ristretto255, SHA-512) vectors + OPRF-to-Pedersen-VSS relation checker PASS\n";
 }
 
+void test_section4_paired_transcript_canonical_sovs2_and_atomic_ledger() {
+  using namespace sealed::research::oprf_vss;
+  auto owner = Key::generate();
+  Team team(owner, 4, 0x44);
+  auto roster = team.roster(owner);
+  auto roster2 = Team(owner, 4, 0x45).roster(owner);
+  const Digest acct = crypto::sha256(owner.export_public());
+  const Digest committee_id = roster.id();
+  const Digest pol_d = crypto::sha256(label("sec4-policy-v2"));
+  const Digest image_id = crypto::sha256(label("sec4-pinned-verifier-image-v2"));
+
+  // Disposable server key derived deterministically for RFC 9497 mode 0x01
+  const auto srv_seed = crypto::sha256(label("sec4-disposable-server-seed"));
+  auto [skS, pkS] = derive_key_pair(srv_seed, label("sec4-server"));
+
+  // ==========================================================================
+  // Step 1: Lock existing encodings — same-fixture cross-path mismatch test!
+  // Never prints guardian secrets, blinds, coordinates, or openings!
+  // ==========================================================================
+  {
+    const Bytes disp_secret(32, 0x7A);
+    // Path A: legacy GuardianNode (MCE1 + HKDF + sealed.oprf.dleq.v1)
+    enroll::Server legacy_srv;
+    EnrollmentBinding bind_a{acct, committee_id, 1, pol_d, 2, legacy_srv.pin(), false};
+    GuardianNode g_legacy(roster, bind_a, 1, team.key(1), disp_secret);
+    const auto req_a = g_legacy.oprf_request();
+    const auto rep_a = legacy_srv.evaluate(req_a);
+    const auto cm_a = g_legacy.complete_oprf(rep_a, team.key(1));
+
+    // Path B: P0.4 SOVR1 (SOPRF1 + RFC 9497 VOPRF)
+    const Digest cer_id = bind_a.context_hash();
+    const Bytes m_b = build_guardian_oprf_input(cer_id, 1, roster.id(), pol_d, disp_secret);
+    const Scalar blind_b = Scalar::random_nonzero();
+    const RPoint B_b = hash_to_group(m_b).mul(blind_b);
+    const RPoint E_b = B_b.mul(skS);
+    const DleqProof dleq_b = generate_proof_single(skS, pkS, B_b, E_b, Scalar::random_nonzero());
+    const RPoint N_b = E_b.mul(blind_b.inv());
+    const auto out_b = finalize_voprf(m_b, N_b);
+    const Scalar x_b = derive_vss_coordinate(out_b, cer_id, 1);
+    const Scalar r_b = Scalar::random_nonzero();
+    const RPoint C_b = pedersen_commit(x_b, r_b);
+
+    // Cross-path incompatibility MUST fail explicitly!
+    // (a) Legacy GuardianNode blinded/evaluated points + legacy server pin fed into SOVR1 MUST fail!
+    OprfVssStatement cross_stmt{};
+    cross_stmt.ceremony_id = cer_id;
+    cross_stmt.member_id = 1;
+    cross_stmt.roster_digest = roster.id();
+    cross_stmt.policy_digest = pol_d;
+    cross_stmt.server_pk = RPoint::from_bytes(legacy_srv.pin());
+    cross_stmt.blinded_element = RPoint::from_bytes(req_a.blinded);
+    cross_stmt.evaluated_element = RPoint::from_bytes(rep_a.evaluated);
+    cross_stmt.dleq_proof = dleq_b;  // RFC 9497 DLEQ does not verify legacy reply!
+    cross_stmt.pedersen_commitment = RPoint::from_bytes(cm_a.C);
+    cross_stmt.vss_constant_commit = RPoint::from_bytes(cm_a.C);
+    cross_stmt.transcript_digest = cross_stmt.compute_transcript_digest();
+
+    OprfVssWitness cross_wit{disp_secret, blind_b, r_b, x_b, N_b, out_b};
+    std::string cross_reason;
+    require(!verify_oprf_vss_relation(cross_stmt, cross_wit, &cross_reason) &&
+            !cross_reason.empty());
+    // (b) Public lengths & public hashes recorded (ZERO secrets printed!):
+    const Digest pub_hash_a = crypto::sha256(cm_a.C);
+    const Digest pub_hash_b = crypto::sha256(C_b.bytes);
+    require(pub_hash_a != pub_hash_b && m_b.size() == 6 + 32 + 4 + 32 + 32 + 4 + 32);
+    // (c) Feeding RFC 9497 reply points into legacy GuardianNode MUST fail!
+    GuardianNode g_legacy_2(roster, bind_a, 1, team.key(1), disp_secret);
+    enroll::Reply foreign_rep{};
+    foreign_rep.evaluated = E_b.bytes;
+    foreign_rep.a = B_b.bytes;
+    foreign_rep.b = C_b.bytes;
+    foreign_rep.z = dleq_b.s.bytes;
+    rejects([&] { (void)g_legacy_2.complete_oprf(foreign_rep, team.key(1)); });
+  }
+
+  // ==========================================================================
+  // Steps 2, 3, 4 & 6: Unified Canonical SOVS2 Statement, Pre-Enrolled
+  // Credential Binding, Fail-Closed Operational Verifier, and Atomic Ledger!
+  // ==========================================================================
+  auto make_pre_cred = [&](Index mid, Bytes& secret_out, Bytes& salt_out) {
+    auto s = crypto::random_secret(32);
+    auto sl = crypto::random_secret(32);
+    secret_out.assign(s.view().begin(), s.view().end());
+    salt_out.assign(sl.view().begin(), sl.view().end());
+    const Bytes dvk = team.key(mid).export_public();
+    PreEnrolledCredential pc{};
+    pc.member_id = mid;
+    pc.device_vk = dvk;
+    pc.credential_commit = compute_preenrolled_credential_commit(acct, dvk, salt_out, secret_out);
+    return pc;
+  };
+
+  Bytes sec1, salt1, sec2, salt2, sec3, salt3;
+  const auto pc1 = make_pre_cred(1, sec1, salt1);
+  const auto pc2 = make_pre_cred(2, sec2, salt2);
+  const auto pc3 = make_pre_cred(3, sec3, salt3);
+
+  struct BuiltEnrollment {
+    CanonicalEnrollmentStatement stmt;
+    Bytes wire;
+    std::vector<RPoint> vss_commits;
+    CanonicalEnrollmentWitness wit;
+  };
+
+  auto build_sovs2 = [&](Index mid, const PreEnrolledCredential& pc, View use_secret, View use_salt,
+                         const Roster& use_roster, std::uint64_t epoch, const Digest& nonce,
+                         const Digest& use_pol, const Digest& use_img,
+                         std::optional<RPoint> force_C = std::nullopt) -> BuiltEnrollment {
+    CanonicalEnrollmentStatement st{};
+    st.version = kCanonicalEnrollmentSuiteVersion;
+    st.account_id = acct;
+    st.ordered_roster_digest = use_roster.id();
+    st.committee_id = committee_id;
+    st.epoch = epoch;
+    st.ceremony_nonce = nonce;
+    st.member_id = mid;
+    st.device_enrollment_digest = pc.enrollment_record_digest();
+    st.server_pin = pkS;
+    st.policy_digest = use_pol;
+    st.threshold = 2;
+    st.verifier_image_id = use_img;
+
+    const Digest ctx_d = st.context_digest();
+    const Bytes m = derive_sovs2_oprf_input(ctx_d, use_secret);
+    const Scalar blind = Scalar::random_nonzero();
+    const RPoint B = hash_to_group(m).mul(blind);
+    const RPoint E = B.mul(skS);
+    const DleqProof dleq = generate_proof_single(skS, pkS, B, E, Scalar::random_nonzero());
+    const RPoint N = E.mul(blind.inv());
+    const auto out = finalize_voprf(m, N);
+    const Scalar x = derive_sovs2_vss_coordinate(out, ctx_d, mid);
+    const Scalar r = Scalar::random_nonzero();
+    const RPoint C = force_C.has_value() ? *force_C : pedersen_commit(x, r);
+
+    std::vector<RPoint> vss{C, pedersen_commit(Scalar::random_nonzero(), Scalar::random_nonzero())};
+    st.vss_commit_list_digest = compute_vss_commit_list_digest(vss);
+    st.blinded_element = B;
+    st.evaluated_element = E;
+    st.dleq_proof = dleq;
+    st.pedersen_commitment = C;
+    st.vss_constant_commit = C;
+    st.ceremony_auth_sig = team.key(mid).sign(st.unsigned_body(), sovs2_ceremony_auth_domain());
+
+    CanonicalEnrollmentWitness wit{Bytes(use_secret.begin(), use_secret.end()),
+                                   Bytes(use_salt.begin(), use_salt.end()),
+                                   blind, r, x, N, out};
+    return {st, st.encode(), std::move(vss), std::move(wit)};
+  };
+
+  const Digest nonce1 = crypto::sha256(label("sec4-nonce-1"));
+  const Digest nonce2 = crypto::sha256(label("sec4-nonce-2"));
+  const Digest nonce3 = crypto::sha256(label("sec4-nonce-3"));
+  auto e1 = build_sovs2(1, pc1, sec1, salt1, roster, 1, nonce1, pol_d, image_id);
+  require(e1.wire.size() == CanonicalEnrollmentStatement::kEncodedBytes);
+
+  // Strict canonical decode negative tests (truncation, trailing byte, bad magic, identity point):
+  {
+    auto dec = CanonicalEnrollmentStatement::decode(e1.wire);
+    require(dec.statement_digest() == e1.stmt.statement_digest());
+    Bytes trunc = e1.wire;
+    trunc.pop_back();
+    rejects([&] { (void)CanonicalEnrollmentStatement::decode(trunc); });
+    Bytes trail = e1.wire;
+    trail.push_back(0x00);
+    rejects([&] { (void)CanonicalEnrollmentStatement::decode(trail); });
+    Bytes bad_magic = e1.wire;
+    bad_magic[0] = 'X';
+    rejects([&] { (void)CanonicalEnrollmentStatement::decode(bad_magic); });
+  }
+
+  // Step 3: Valid SOVS2 witness passes synthetic relation checker, while an ATTACKER-CHOSEN
+  //         credential secret (valid device sig + valid VOPRF + valid Pedersen opening, but
+  //         does NOT open pre-enrolled H_cred!) MUST BE REJECTED!
+  {
+    std::string why;
+    require(verify_sovs2_synthetic_witness_relation(e1.stmt, pc1, e1.vss_commits, e1.wit, &why));
+    const Bytes attacker_sec(32, 0xEE);
+    const Bytes attacker_salt(32, 0xDD);
+    auto e_attacker = build_sovs2(1, pc1, attacker_sec, attacker_salt, roster, 1,
+                                  crypto::sha256(label("sec4-nonce-atk")), pol_d, image_id);
+    require(!verify_sovs2_synthetic_witness_relation(e_attacker.stmt, pc1, e_attacker.vss_commits,
+                                                     e_attacker.wit, &why));
+  }
+
+  // Step 4: Operational verifier FAILS CLOSED on missing proof, dev/mock proof, unknown image,
+  //         AND any unreviewed operational proof!
+  {
+    ClosedOperationalProofVerifier closed_ver(image_id);
+    AtomicEnrollmentLedger op_ledger(acct, roster, committee_id, 1, pol_d, 2, pkS, image_id,
+                                     closed_ver);
+    op_ledger.register_pre_enrolled(pc1);
+    const Digest head0 = op_ledger.board_head_digest();
+    std::string why;
+    // Missing proof
+    EnrollmentProofEnvelope empty_env{image_id, e1.stmt.statement_digest(), {}, false};
+    require(!op_ledger.submit_enrollment(e1.wire, e1.vss_commits, empty_env, &why));
+    // Dev/mock proof
+    EnrollmentProofEnvelope dev_env{image_id, e1.stmt.statement_digest(), Bytes(64, 0xAB), true};
+    require(!op_ledger.submit_enrollment(e1.wire, e1.vss_commits, dev_env, &why));
+    // Non-empty non-dev proof still FAILS CLOSED because no reviewed ZK backend is installed!
+    EnrollmentProofEnvelope closed_env{image_id, e1.stmt.statement_digest(), Bytes(64, 0xAB), false};
+    require(!op_ledger.submit_enrollment(e1.wire, e1.vss_commits, closed_env, &why));
+    require(op_ledger.accepted_count() == 0 && op_ledger.board_head_digest() == head0);
+  }
+
+  // Step 6: Atomic board-head acceptance & EVERY invalid-path isolation test (ledger receives
+  //         ZERO plaintext witness; test-only verifier hook validates pre-registered receipt tag!).
+  {
+    class TestOnlyReceiptVerifier final : public EnrollmentProofVerifier {
+     public:
+      std::set<Digest> valid_receipt_digests;
+      Digest expected_image{};
+      bool verify(const CanonicalEnrollmentStatement& stmt, const EnrollmentProofEnvelope& env,
+                  std::string* reason_out) const override {
+        if (env.is_dev_or_mock_mode || env.proof_bytes.empty() || env.image_id != expected_image ||
+            env.statement_digest != stmt.statement_digest()) {
+          if (reason_out) *reason_out = "envelope rejected";
+          return false;
+        }
+        if (!valid_receipt_digests.contains(crypto::sha256(env.proof_bytes))) {
+          if (reason_out) *reason_out = "invalid receipt proof";
+          return false;
+        }
+        return true;
+      }
+    } test_ver;
+    test_ver.expected_image = image_id;
+
+    AtomicEnrollmentLedger ledger(acct, roster, committee_id, 1, pol_d, 2, pkS, image_id, test_ver);
+    ledger.register_pre_enrolled(pc1);
+    ledger.register_pre_enrolled(pc2);
+    ledger.register_pre_enrolled(pc3);
+
+    auto mint_test_env = [&](const BuiltEnrollment& b, const PreEnrolledCredential& pc) {
+      // Test-only prover side checks the full SOVS2 witness relation BEFORE emitting an opaque
+      // receipt byte string (ledger NEVER sees `b.wit`!).
+      std::string r;
+      const bool wit_ok = verify_sovs2_synthetic_witness_relation(b.stmt, pc, b.vss_commits, b.wit, &r);
+      Bytes proof_blob{'T', 'P', 'R', 'F'};
+      auto sd = b.stmt.statement_digest();
+      append(proof_blob, sd);
+      if (wit_ok) test_ver.valid_receipt_digests.insert(crypto::sha256(proof_blob));
+      return EnrollmentProofEnvelope{b.stmt.verifier_image_id, sd, std::move(proof_blob), false};
+    };
+
+    std::string why;
+    const Digest head0 = ledger.board_head_digest();
+
+    // (1) Missing proof -> rejected, state unchanged
+    require(!ledger.submit_enrollment(e1.wire, e1.vss_commits,
+                                      {image_id, e1.stmt.statement_digest(), {}, false}, &why));
+    require(ledger.board_head_digest() == head0);
+
+    // (2) Unknown image_id -> rejected, state unchanged
+    const Digest bad_img = crypto::sha256(label("unknown-guest-image"));
+    auto e1_bad_img = build_sovs2(1, pc1, sec1, salt1, roster, 1, nonce1, pol_d, bad_img);
+    require(!ledger.submit_enrollment(e1_bad_img.wire, e1_bad_img.vss_commits,
+                                      mint_test_env(e1_bad_img, pc1), &why));
+    require(ledger.board_head_digest() == head0);
+
+    // (3) Attacker-chosen credential (does NOT open pre-enrolled H_cred) -> rejected!
+    auto e1_atk = build_sovs2(1, pc1, Bytes(32, 0xEE), Bytes(32, 0xDD), roster, 1,
+                              crypto::sha256(label("atk-nonce")), pol_d, image_id);
+    require(!ledger.submit_enrollment(e1_atk.wire, e1_atk.vss_commits,
+                                      mint_test_env(e1_atk, pc1), &why));
+    require(ledger.board_head_digest() == head0);
+
+    // (4) Stale proof from another roster -> rejected!
+    auto e1_roster2 = build_sovs2(1, pc1, sec1, salt1, roster2, 1, nonce1, pol_d, image_id);
+    require(!ledger.submit_enrollment(e1_roster2.wire, e1_roster2.vss_commits,
+                                      mint_test_env(e1_roster2, pc1), &why));
+    require(ledger.board_head_digest() == head0);
+
+    // (5) Valid member 1 enrollment commits atomically!
+    auto env1 = mint_test_env(e1, pc1);
+    require(ledger.submit_enrollment(e1.wire, e1.vss_commits, env1, &why));
+    const Digest head1 = ledger.board_head_digest();
+    require(head1 != head0 && ledger.accepted_count() == 1 &&
+            ledger.committed_statement_for(1) == e1.stmt.statement_digest());
+
+    // (6) Replay of consumed nonce / lost-response retry -> rejected cleanly, state unchanged;
+    //     caller checks idempotent `committed_statement_for(1)` to recover lost response!
+    require(!ledger.submit_enrollment(e1.wire, e1.vss_commits, env1, &why));
+    require(ledger.board_head_digest() == head1 && ledger.accepted_count() == 1);
+
+    // (7) Duplicate commitment C in a sibling member 2 package -> rejected!
+    auto e2_dup_c = build_sovs2(2, pc2, sec2, salt2, roster, 1, nonce2, pol_d, image_id,
+                                e1.stmt.pedersen_commitment);
+    require(!ledger.submit_enrollment(e2_dup_c.wire, e2_dup_c.vss_commits,
+                                      {image_id, e2_dup_c.stmt.statement_digest(), Bytes(32, 1), false},
+                                      &why));
+    require(ledger.board_head_digest() == head1);
+
+    // (8) Member 2 revoked WHILE proving -> proof created before revocation MUST be rejected!
+    auto e2 = build_sovs2(2, pc2, sec2, salt2, roster, 1, nonce2, pol_d, image_id);
+    auto env2 = mint_test_env(e2, pc2);
+    ledger.revoke_member(2);
+    require(!ledger.submit_enrollment(e2.wire, e2.vss_commits, env2, &why));
+    require(ledger.board_head_digest() == head1 && ledger.accepted_count() == 1);
+
+    // (9) Epoch transition OR policy change DURING proof verification -> stale proof rejected!
+    auto e3 = build_sovs2(3, pc3, sec3, salt3, roster, 1, nonce3, pol_d, image_id);
+    auto env3 = mint_test_env(e3, pc3);
+    ledger.advance_epoch(2);
+    const Digest head_ep2 = ledger.board_head_digest();
+    require(!ledger.submit_enrollment(e3.wire, e3.vss_commits, env3, &why));
+    require(ledger.board_head_digest() == head_ep2 && ledger.accepted_count() == 1);
+
+    // Fresh proof for epoch 2, then policy changes mid-flight -> rejected!
+    auto e3_ep2 = build_sovs2(3, pc3, sec3, salt3, roster, 2, crypto::sha256(label("sec4-n3-ep2")),
+                              pol_d, image_id);
+    auto env3_ep2 = mint_test_env(e3_ep2, pc3);
+    ledger.update_policy(crypto::sha256(label("sec4-policy-v3")));
+    const Digest head_pol3 = ledger.board_head_digest();
+    require(!ledger.submit_enrollment(e3_ep2.wire, e3_ep2.vss_commits, env3_ep2, &why));
+    require(ledger.board_head_digest() == head_pol3 && ledger.accepted_count() == 1);
+  }
+
+  std::cout << "Section 4 paired cross-path lock, canonical SOVS2 statement, pre-enrolled credential binding, fail-closed ZK verifier & atomic board-head ledger PASS\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) try {
@@ -494,6 +815,7 @@ int main(int argc, char** argv) try {
   test_malicious_cts_and_rotation(reg_path);
   test_multiprocess_guardian_oprf_isolation();
   test_p04_rfc9497_vectors_and_relation_checker();
+  test_section4_paired_transcript_canonical_sovs2_and_atomic_ledger();
   std::cout << "ALL MODULE B MALICIOUS PRIVATE ENROLLMENT & TRACING TESTS PASSED\n";
   return 0;
 } catch (const std::exception& e) {

@@ -201,6 +201,42 @@ int main() try {
     require(sm_col.q_reg == 0 && sm_col.k_exc == 0 && sm_col.penalty_S == 0);
   }
 
+  // 7. Section 3 reversible-motion conditional odd-symmetry unit check &
+  //    explicit refusal of sign-reversal on non-reversible security actions!
+  {
+    enum class UiActionKind { reversible_scroll, reversible_pane_pan, send_msg, delete_msg, approve_rec, veto_rec, rotate_key };
+    auto is_reversible_view_action = [](UiActionKind k) {
+      return k == UiActionKind::reversible_scroll || k == UiActionKind::reversible_pane_pan;
+    };
+    // Conditional odd map m(z, l, c, t) = J(z, l) * gamma(t) * v(c) with v(-c) == -v(c)
+    auto reversible_motion = [&](UiActionKind k, double z_scale, double locus_w, double tempo,
+                                 const std::array<double, 6>& c) -> std::array<double, 6> {
+      require(is_reversible_view_action(k));  // NEVER apply sign reversal to security/stateful actions!
+      require(tempo > 0.0);
+      std::array<double, 6> out{};
+      const double gain = (z_scale + 0.5 * locus_w) * tempo;
+      for (std::size_t i = 0; i < 6; ++i) {
+        const double vc = c[i] * c[i] * c[i];  // odd cubic map: (-c)^3 == -(c^3)
+        out[i] = gain * vc;
+      }
+      return out;
+    };
+    const std::array<double, 6> c_pos{0.4, -0.25, 0.8, 0.1, -0.6, 0.33};
+    std::array<double, 6> c_neg{};
+    for (std::size_t i = 0; i < 6; ++i) c_neg[i] = -c_pos[i];
+    const auto m_pos = reversible_motion(UiActionKind::reversible_scroll, 1.2, 0.7, 1.5, c_pos);
+    const auto m_neg = reversible_motion(UiActionKind::reversible_scroll, 1.2, 0.7, 1.5, c_neg);
+    for (std::size_t i = 0; i < 6; ++i) {
+      require(std::abs(m_pos[i] + m_neg[i]) < 1e-12);
+    }
+    for (UiActionKind forbidden : {UiActionKind::send_msg, UiActionKind::delete_msg,
+                                   UiActionKind::approve_rec, UiActionKind::veto_rec,
+                                   UiActionKind::rotate_key}) {
+      require(!is_reversible_view_action(forbidden));
+      rejects([&] { (void)reversible_motion(forbidden, 1.0, 1.0, 1.0, c_pos); });
+    }
+  }
+
   std::cout << "ALL P2 BASELINE (B0/B1/B2/J1-sim) & SADL BENCHMARK TESTS PASSED\n";
   return 0;
 } catch (const std::exception& e) {

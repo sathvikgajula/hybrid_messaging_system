@@ -375,6 +375,7 @@ class AgilityMigrationEngine {
 
   std::uint64_t pinned_generation() const noexcept { return pinned_generation_; }
   const Digest& head_manifest_digest() const noexcept { return head_manifest_digest_; }
+  bool has_staged_manifest() const noexcept { return staged_.has_value(); }
   std::optional<std::uint32_t> active_suite_id() const noexcept {
     return active_ ? std::optional<std::uint32_t>(active_->suite_id) : std::nullopt;
   }
@@ -382,6 +383,22 @@ class AgilityMigrationEngine {
   bool is_rekeyed_for_active() const noexcept { return rekeyed_for_active_; }
   bool is_inventory_verified() const noexcept { return inventory_verified_for_active_; }
   const std::array<Byte, 32>& active_session_key() const noexcept { return active_session_key_; }
+
+  // Section 8: Independent external freshness witness verification.
+  // Defeats full disk-image restoration rollback (when local `agility_head.bin`
+  // itself is rewound to an older validly-signed snapshot)!
+  void verify_external_freshness_floor(std::uint64_t external_min_generation,
+                                       const std::optional<Digest>& expected_head_at_gen = std::nullopt) const {
+    if (pinned_generation_ < external_min_generation) {
+      throw std::runtime_error(
+          "full-disk rollback detected: local agility head generation behind external freshness witness");
+    }
+    if (expected_head_at_gen.has_value() && pinned_generation_ == external_min_generation &&
+        head_manifest_digest_ != *expected_head_at_gen) {
+      throw std::runtime_error(
+          "forked agility head detected: digest disagrees with external freshness witness");
+    }
+  }
 
   // Step 1: Stage & verify signed manifest (rejects rollback, downgrade, stripping,
   // mixed-epoch, unverified KATs, untrusted prediction weights, revoked keys!).
