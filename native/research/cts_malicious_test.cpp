@@ -25,19 +25,35 @@ std::pair<PublicBoard, std::vector<GuardianState>> run_ceremony(
   const Index t = 2;  // privacy threshold 2*t < n (for n=5, t=2)
   const auto ctx = binding.context_hash();
   MaliciousMpc mpc(ctx, n, t);
+  auto sign_by = [&](Index party, View stmt, View dom) { return team.key(party).sign(stmt, dom); };
+
+  // Separately derived domain-bound guardian secrets (NEVER exporting ML-DSA signing seeds!)
+  std::vector<Bytes> guardian_secrets;
+  for (Index i = 1; i <= n; ++i) {
+    auto s = crypto::random_secret(32);
+    guardian_secrets.emplace_back(s.view().begin(), s.view().end());
+  }
 
   // 1. Private OPRF enrollment for each guardian: owner/server NEVER sees x_i!
   std::vector<std::unique_ptr<GuardianNode>> guardians;
   std::vector<enroll::Commitment> commits;
   for (Index i = 1; i <= n; ++i) {
-    auto g = std::make_unique<GuardianNode>(roster, binding, i, team.key(i));
+    auto g = std::make_unique<GuardianNode>(roster, binding, i, team.key(i), guardian_secrets[i - 1]);
     auto req = g->oprf_request();
     auto reply = server.evaluate(req);
     if (test_active_attacks && i == 1) {
       // Impostor OPRF server MUST be rejected by DLEQ verification!
       enroll::Server impostor;
-      GuardianNode check_bad(roster, binding, i, team.key(i));
-      rejects([&] { (void)check_bad.complete_oprf(impostor.evaluate(check_bad.oprf_request()), team.key(i)); });
+      GuardianNode check_bad(roster, binding, i, team.key(i), guardian_secrets[i - 1]);
+      rejects([&] {
+        (void)check_bad.complete_oprf(impostor.evaluate(check_bad.oprf_request()), team.key(i));
+      });
+      // Fail-closed OPRF-to-VSS gate: binding with allow_unproven_oprf_to_vss_link == false MUST refuse MPC entry!
+      auto strict_bind = binding;
+      strict_bind.allow_unproven_oprf_to_vss_link = false;
+      GuardianNode strict_g(roster, strict_bind, i, team.key(i), guardian_secrets[i - 1]);
+      auto strict_cm = strict_g.complete_oprf(server.evaluate(strict_g.oprf_request()), team.key(i));
+      rejects([&] { (void)strict_g.share_into_mpc(mpc, team.key(i), strict_cm); });
     }
     auto cm = g->complete_oprf(reply, team.key(i));
     enroll::verify(roster, k, binding.server_pin, cm);
@@ -45,21 +61,29 @@ std::pair<PublicBoard, std::vector<GuardianState>> run_ceremony(
     guardians.push_back(std::move(g));
   }
 
-  // 2. Active Input Consistency Proof attacks (B1):
+  // 2. Active Input Consistency Proof attacks (B1) with SIGNED, publicly checkable IdentifiableAbort:
   if (test_active_attacks) {
-    // 2a. Malicious guardian tries to substitute a different x'_1 != x_1 into MPC
-    //     against their real enrolled Pedersen commitment commits[0].C!
-    //     V_{1,0} != C_1 -> caught with IdentifiableAbort naming guardian 1!
     rejects([&] {
       (void)mpc.verified_guardian_input(roster, 1, team.key(1), commits[0].C,
                                         guardians[0]->local_x() + Scalar::from_u64(1),
                                         Scalar::random_nonzero());
     });
-    require(mpc.last_abort() && mpc.last_abort()->accused_member == 1);
+    require(mpc.last_abort() && mpc.last_abort()->accused_member == 1 &&
+            verify_abort_evidence(roster, ctx, *mpc.last_abort()));
 
-    // 2b. Malicious guardian sends a corrupted VSS share to recipient 3!
+    // Empty evidence or relabeled abort MUST fail verify_abort_evidence!
+    auto empty_ab = *mpc.last_abort();
+    empty_ab.signed_statement.clear();
+    require(!verify_abort_evidence(roster, ctx, empty_ab));
+    auto relabeled_ab = *mpc.last_abort();
+    relabeled_ab.kind = AbortKind::mul_proof_bad;
+    require(!verify_abort_evidence(roster, ctx, relabeled_ab));
+
+    // Malicious guardian sends corrupted VSS share to recipient 3 -> signed complaint
+    // commits to share digest WITHOUT publishing reusable secret shares!
     rejects([&] { (void)guardians[1]->share_into_mpc(mpc, team.key(2), commits[1], 3); });
-    require(mpc.last_abort() && mpc.last_abort()->accused_member == 2);
+    require(mpc.last_abort() && mpc.last_abort()->accused_member == 2 &&
+            verify_abort_evidence(roster, ctx, *mpc.last_abort()));
   }
 
   // 3. Construct shared secret polynomial P(Z) of degree n with P(0)=secret
@@ -77,7 +101,6 @@ std::pair<PublicBoard, std::vector<GuardianState>> run_ceremony(
   board.d0 = mpc.open_verified(q_poly[0]);
   require(!(board.d0 == secret));
 
-  // Public auxiliary points (n + 1 - k points evaluated via malicious-secure MPC).
   for (Index i = 0; i < n + 1 - k; ++i) {
     auto ax = Scalar::random_nonzero();
     auto ay = mpc.eval_poly_verified(p_poly, mpc.constant(ax));
@@ -85,20 +108,23 @@ std::pair<PublicBoard, std::vector<GuardianState>> run_ceremony(
   }
   const auto dom = board.domain();
 
-  // 4. Malicious multiplication & opening attack checks (Identifiable Abort!):
+  // 4. Malicious multiplication & opening attack checks with signed verifiable IdentifiableAbort!
   if (test_active_attacks) {
     auto wa = mpc.joint_random();
     auto wb = mpc.joint_random();
-    // Corrupt party 4 injects +1 into its local multiplication product -> Sigma proof catches party 4!
-    rejects([&] { (void)mpc.multiply(wa, wb, 4); });
-    require(mpc.last_abort() && mpc.last_abort()->accused_member == 4);
-    // Corrupt party 3 tampers with its share opening -> Pedersen commitment catches party 3!
-    rejects([&] { (void)mpc.open_verified(wa, 3); });
-    require(mpc.last_abort() && mpc.last_abort()->accused_member == 3);
+    // Each peer only inspects its own PeerWireShare:
+    auto p1_share = wa.share_for_peer(1);
+    require(pedersen_commit(p1_share.s, p1_share.r) == wa.commits[0]);
+
+    rejects([&] { (void)mpc.multiply(wa, wb, 4, sign_by); });
+    require(mpc.last_abort() && mpc.last_abort()->accused_member == 4 &&
+            verify_abort_evidence(roster, ctx, *mpc.last_abort()));
+    rejects([&] { (void)mpc.open_verified(wa, 3, sign_by); });
+    require(mpc.last_abort() && mpc.last_abort()->accused_member == 3 &&
+            verify_abort_evidence(roster, ctx, *mpc.last_abort()));
   }
 
-  // 5. Each guardian enters its OPRF-committed x_i via Pedersen-VSS (verified
-  //    against C_i!) and receives its private y_i = P(x_i) and d_i = Q(u_i).
+  // 5. Each guardian enters its OPRF-committed x_i via Pedersen-VSS
   std::vector<GuardianState> states;
   std::vector<VerifiedWire> x_wires, y_wires;
   for (Index i = 1; i <= n; ++i) {
@@ -126,17 +152,15 @@ std::pair<PublicBoard, std::vector<GuardianState>> run_ceremony(
   return {std::move(board), std::move(states)};
 }
 
-// Multi-process isolation check (B1): run a guardian in a separate OS process
-// over pipes; verify the parent (owner/OPRF server) ONLY receives the blinded
-// OPRF point and signed Pedersen commitment — NEVER the guardian's private x_i!
 void test_multiprocess_guardian_oprf_isolation() {
   auto owner = Key::generate();
   Team team(owner, 3, 99);
   auto roster = team.roster(owner);
   enroll::Server server;
   EnrollmentBinding binding{crypto::sha256(owner.export_public()), roster.id(), 1, {0x42}, 2,
-                            server.pin()};
+                            server.pin(), true};
   const auto ctx = binding.context_hash();
+  auto g1_sec = crypto::random_secret(32);
 
   int p2c[2]{}, c2p[2]{};
   require(::pipe(p2c) == 0 && ::pipe(c2p) == 0);
@@ -145,9 +169,8 @@ void test_multiprocess_guardian_oprf_isolation() {
   if (pid == 0) {
     ::close(p2c[1]);
     ::close(c2p[0]);
-    GuardianNode g(roster, binding, 1, team.key(1));
+    GuardianNode g(roster, binding, 1, team.key(1), g1_sec.view());
     auto req = g.oprf_request();
-    // Send ONLY (ctx, blinded) to parent OPRF server.
     require(::write(c2p[1], req.blinded.data(), req.blinded.size()) == 32);
     enroll::Reply rep{};
     require(::read(p2c[0], rep.evaluated.data(), 32) == 32);
@@ -155,7 +178,6 @@ void test_multiprocess_guardian_oprf_isolation() {
     require(::read(p2c[0], rep.b.data(), 32) == 32);
     require(::read(p2c[0], rep.z.data(), 32) == 32);
     auto cm = g.complete_oprf(rep, team.key(1));
-    // Verify child has nonzero local_x and send ONLY public Pedersen commitment C + proof!
     require(!g.local_x().is_zero());
     require(::write(c2p[1], cm.C.data(), 32) == 32);
     require(::write(c2p[1], cm.T.data(), 32) == 32);
@@ -186,37 +208,37 @@ void test_multiprocess_guardian_oprf_isolation() {
   ::close(p2c[1]);
   ::close(c2p[0]);
   enroll::verify(roster, 2, server.pin(), cm);
-  std::cout << "Multi-process guardian OPRF + Pedersen enrollment isolation PASS\n";
+  std::cout << "Multi-process guardian OPRF + Pedersen enrollment isolation (no seed export) PASS\n";
 }
 
-void test_malicious_cts_and_rotation() {
+void test_malicious_cts_and_rotation(const std::filesystem::path& reg_path) {
+  std::filesystem::remove(reg_path);
   auto owner = Key::generate();
   Team team(owner, 5, 17);
   auto roster = team.roster(owner);
+  auto sign_by = [&](Index party, View stmt, View dom) { return team.key(party).sign(stmt, dom); };
   enroll::Server server;
   EnrollmentBinding epoch1_bind{crypto::sha256(owner.export_public()), roster.id(), 1, {0x55}, 3,
-                                server.pin()};
+                                server.pin(), true};
   const auto secret = Scalar::random_nonzero();
 
   auto [board1, states1] = run_ceremony(roster, team, server, epoch1_bind, secret, true);
-  PublicTracer tracer1(board1, roster);
+  RetirementRegistry reg(reg_path);
+  PublicTracer tracer1(board1, roster, &reg);
   require(tracer1.status() == CeremonyStatus::active);
 
-  // Test owner framing resistance (non-imputability): even knowing server.pin()
-  // and board1, guessing/forging a proof for honest guardian 2 MUST fail!
+  // Malicious owner framing resistance (non-imputability) & relabeled proof rejection!
   rejects([&] {
     tracer1.verify_proof(
         {{EvidenceKind::leaked_share_preimage, board1.domain(), 2, Scalar::random_nonzero(),
           Scalar::random_nonzero(), false}});
   });
 
-  // Test collaborative tracing with forged collaborator credential -> IdentifiableAbort!
   int oracle_calls = 0;
   auto noisy_box = [&](SPoints pts) {
     pts.push_back(states1[0].share);  // leaked guardian 1
     pts.push_back(states1[4].share);  // leaked guardian 5
     auto ans = reconstruct_plain_s(board1, pts);
-    // Inject 1 adversarial corrupted oracle answer on call #4!
     return (++oracle_calls == 4) ? (ans + Scalar::from_u64(1)) : ans;
   };
   {
@@ -224,44 +246,58 @@ void test_malicious_cts_and_rotation() {
     bad_col.d_i = bad_col.d_i + Scalar::from_u64(1);
     std::optional<IdentifiableAbort> blame;
     rejects([&] {
-      (void)tracer1.collaborative_trace({states1[1], bad_col, states1[3]}, 2, 1, noisy_box, &blame);
+      (void)tracer1.collaborative_trace({states1[1], bad_col, states1[3]}, 2, 1, noisy_box, &blame,
+                                        sign_by);
     });
-    require(blame && blame->accused_member == 3 && oracle_calls == 0);
+    require(blame && blame->accused_member == 3 && oracle_calls == 0 &&
+            verify_abort_evidence(roster, board1.domain(), *blame));
   }
 
   // Genuine collaborative tracing by k=3 honest collaborators {2,3,4} with 1 oracle error!
-  auto proof = tracer1.collaborative_trace({states1[1], states1[2], states1[3]}, 2, 1, noisy_box);
+  auto proof = tracer1.collaborative_trace({states1[1], states1[2], states1[3]}, 2, 1, noisy_box,
+                                           nullptr, sign_by);
   require(proof.size() == 2 && proof[0].member == 1 && proof[1].member == 5);
   require(proof[0].kind == EvidenceKind::oracle_trace_evidence &&
           !proof[0].coalition_identifiable_from_reconstructed_bytes_alone);
-  // Independent public verifier (ZERO secrets!) verifies the trace proof:
-  PublicTracer independent(board1, roster);
-  independent.verify_proof(proof);
+  // Relabeled proof MUST be rejected!
+  auto relabeled = proof;
+  relabeled[0].kind = EvidenceKind::signed_recovery_participation;
+  rejects([&] { tracer1.verify_proof(relabeled); });
 
-  // Post-disclosure retirement: ceremony 1 MUST now be retired and refuse further tracing!
+  // Persistent retirement across restart & independent verifiers (replayed board MUST be retired!):
   require(tracer1.status() == CeremonyStatus::retired_after_disclosure);
-  rejects([&] {
-    (void)tracer1.collaborative_trace({states1[1], states1[2], states1[3]}, 2, 1, noisy_box);
-  });
+  {
+    RetirementRegistry reloaded_reg(reg_path);
+    PublicTracer independent(board1, roster, &reloaded_reg);
+    independent.verify_proof(proof);
+    require(independent.status() == CeremonyStatus::retired_after_disclosure);
+    rejects([&] {
+      (void)independent.collaborative_trace({states1[1], states1[2], states1[3]}, 2, 1, noisy_box);
+    });
+  }
 
   // Rotate credentials into Epoch 2 after disclosure -> fresh domain, fresh OPRF coordinates!
   EnrollmentBinding epoch2_bind = epoch1_bind;
   epoch2_bind.epoch = 2;
   auto [board2, states2] = run_ceremony(roster, team, server, epoch2_bind, secret, false);
   require(board2.domain() != board1.domain());
-  // Disclosed Epoch 1 coordinates MUST NOT match Epoch 2 credentials!
   require(!(states2[0].share.x == states1[0].share.x));
-  PublicTracer tracer2(board2, roster);
+  PublicTracer tracer2(board2, roster, &reg);
+  require(tracer2.status() == CeremonyStatus::active);
   rejects([&] { tracer2.verify_proof(proof); });  // Old proof rejected on rotated epoch!
 
-  std::cout << "Malicious-secure OPRF+Pedersen-VSS MPC, Identifiable Abort, Public CTS & Epoch Rotation PASS\n";
+  std::filesystem::remove(reg_path);
+  std::cout << "Malicious-secure OPRF+Pedersen-VSS MPC, Signed Identifiable Abort, Persistent Board Retirement & Epoch Rotation PASS\n";
 }
 
 }  // namespace
 
-int main() try {
+int main(int argc, char** argv) try {
   require(sodium_init() >= 0);
-  test_malicious_cts_and_rotation();
+  const std::filesystem::path reg_path =
+      (argc >= 2) ? (std::filesystem::path(argv[1]) / "cts_retired.bin")
+                  : (std::filesystem::current_path() / "cts_retired_tmp.bin");
+  test_malicious_cts_and_rotation(reg_path);
   test_multiprocess_guardian_oprf_isolation();
   std::cout << "ALL MODULE B MALICIOUS PRIVATE ENROLLMENT & TRACING TESTS PASSED\n";
   return 0;

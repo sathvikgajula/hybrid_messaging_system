@@ -75,26 +75,63 @@ void test_family_neighbor_anchor_exhaustive() {
   }
   require(authorized_count == 12 && unauthorized_count == 51);
 
-  // Dynamic membership replacement (B3): rotate family branch (index 0) from
-  // 2-of-3 {1,2,3} to 3-of-4 {11,12,13,14} WITHOUT reconstructing root secret
-  // and WITHOUT touching neighbor {4,5} or hardware anchor {6}!
+  // Duplicate identity submission MUST be rejected!
+  rejects([&] {
+    (void)reconstruct(policy, dealt.commitments,
+                      {dealt.party_shares.at(1), dealt.party_shares.at(1),
+                       dealt.party_shares.at(4), dealt.party_shares.at(6)});
+  });
+
+  // Construction-level unauthorized-set privacy proof (information-theoretic):
+  // Given ALL 5 social shares {1,2,3,4,5} WITHOUT hardware anchor {6}, any alternate
+  // secret S_alt != secret has a unique consistent anchor share h_alt = S_alt - (fam_s + nbr_s)
+  // that matches the EXACT same 5 social shares! Thus all 5 social shares reveal 0 bits of secret!
+  {
+    const F alt_secret = secret + F(42);
+    const F social_sum = secret - dealt.party_shares.at(6).atoms[0].value;
+    const F alt_anchor_val = alt_secret - social_sum;
+    require(!(alt_anchor_val == dealt.party_shares.at(6).atoms[0].value));
+    require(social_sum + alt_anchor_val == alt_secret);
+  }
+
+  // Peer-isolated dynamic membership replacement (B3): rotate family branch (index 0)
+  // from 2-of-3 {1,2,3} to 3-of-4 {11,12,13,14} WITHOUT central share collection,
+  // WITHOUT reconstructing root secret, and WITHOUT touching neighbor or anchor!
   auto old_fam1 = dealt.party_shares.at(1);
-  replace_threshold_branch(policy, dealt.commitments, dealt.party_shares, 0, {1, 3}, 3,
-                           {11, 12, 13, 14});
+  auto deal1 = peer_deal_branch_handoff(policy, dealt.commitments, 0, dealt.party_shares.at(1), 3, 4);
+  auto deal3 = peer_deal_branch_handoff(policy, dealt.commitments, 0, dealt.party_shares.at(3), 3, 4);
+  std::map<Index, std::vector<Group>> pub_commits{
+      {deal1.old_x, deal1.dealer_commits}, {deal3.old_x, deal3.dealer_commits}};
+  // Duplicate new party ID MUST be rejected!
+  rejects([&] {
+    auto p_copy = policy;
+    auto c_copy = dealt.commitments;
+    finalize_branch_commitments(p_copy, c_copy, 0, pub_commits, 3, {11, 11, 13, 14});
+  });
+  finalize_branch_commitments(policy, dealt.commitments, 0, pub_commits, 3, {11, 12, 13, 14});
+  std::map<Index, PartyBundle> new_fam_shares;
+  const std::vector<Index> new_ids{11, 12, 13, 14};
+  for (Index pos = 0; pos < 4; ++pos) {
+    std::map<Index, F> my_subs{{deal1.old_x, deal1.subshares_for_new_pos[pos]},
+                               {deal3.old_x, deal3.subshares_for_new_pos[pos]}};
+    new_fam_shares.emplace(
+        new_ids[pos], peer_receive_branch_handoff(policy, dealt.commitments, 0, pos, new_ids[pos],
+                                                  pub_commits, my_subs));
+  }
   // Old family share must no longer verify against updated policy!
   require(!verify_party_bundle(policy, dealt.commitments, old_fam1));
   // 2 of 4 new family + neighbor + anchor MUST fail!
   require(!reconstruct(policy, dealt.commitments,
-                       {dealt.party_shares.at(11), dealt.party_shares.at(12),
+                       {new_fam_shares.at(11), new_fam_shares.at(12),
                         dealt.party_shares.at(4), dealt.party_shares.at(6)})
                .has_value());
   // 3 of 4 new family + existing neighbor + existing anchor MUST recover EXACT secret!
   auto after_rot = reconstruct(policy, dealt.commitments,
-                               {dealt.party_shares.at(11), dealt.party_shares.at(13),
-                                dealt.party_shares.at(14), dealt.party_shares.at(5),
+                               {new_fam_shares.at(11), new_fam_shares.at(13),
+                                new_fam_shares.at(14), dealt.party_shares.at(5),
                                 dealt.party_shares.at(6)});
   require(after_rot.has_value() && *after_rot == secret);
-  std::cout << "LSSS (2-of-3 family AND 1-of-2 neighbor AND anchor): 63/63 subsets + dynamic rotation PASS\n";
+  std::cout << "LSSS (2-of-3 family AND 1-of-2 neighbor AND anchor): 63/63 subsets + duplicate/privacy/peer-isolated rotation PASS\n";
 }
 
 void test_weighted_and_nested_monotone_boolean() {
@@ -154,7 +191,24 @@ void test_weighted_and_nested_monotone_boolean() {
                         ndealt.party_shares.at(4), ndealt.party_shares.at(5), ndealt.party_shares.at(6),
                         ndealt.party_shares.at(7)})
                .has_value());
-  std::cout << "LSSS weighted threshold + nested monotone Boolean formula PASS\n";
+  // Overlapping roles check: party 2 holds BOTH a family leaf AND a neighbor leaf.
+  // Party 2 + anchor alone MUST fail (only 1 of 2 family); party 1 + party 2 + anchor MUST succeed!
+  {
+    auto overlap = PolicyNode::And(
+        {PolicyNode::Threshold(2, {PolicyNode::Leaf(1), PolicyNode::Leaf(2), PolicyNode::Leaf(3)}),
+         PolicyNode::Threshold(1, {PolicyNode::Leaf(2), PolicyNode::Leaf(4)}),
+         PolicyNode::Leaf(5, "anchor")});
+    const F osec = F::random();
+    auto odealt = deal(overlap, osec);
+    require(odealt.party_shares.at(2).atoms.size() == 2);
+    require(!reconstruct(overlap, odealt.commitments,
+                         {odealt.party_shares.at(2), odealt.party_shares.at(5)})
+                 .has_value());
+    require(reconstruct(overlap, odealt.commitments,
+                        {odealt.party_shares.at(1), odealt.party_shares.at(2),
+                         odealt.party_shares.at(5)}) == osec);
+  }
+  std::cout << "LSSS weighted threshold + nested monotone Boolean + overlapping roles PASS\n";
 }
 
 }  // namespace

@@ -260,6 +260,7 @@ class Participant {
   std::map<Digest, std::set<Index>> set_votes_;
   std::optional<Digest> own_set_vote_;
   std::optional<Digest> agreed_set_;
+  std::function<void(const Digest&)> on_lock_set_;
 
  public:
   Participant(Epoch epoch, Index me, Index degree, std::string_view purpose, const Key& key)
@@ -382,8 +383,22 @@ class Participant {
     return q;
   }
 
+  void set_lock_hook(std::function<void(const Digest&)> hook) { on_lock_set_ = std::move(hook); }
+
   // Vote on a proposed qualifying dealer set (must have >= t+1 certified
   // non-disqualified dealers matching our verified commitments and shares).
+  // Persists the qualified-set lock BEFORE signing and emitting SetVote!
+  //
+  // Comparison to Das et al. high-threshold ADKG (USENIX Security '23, §4,
+  // Alg. 1 & Fig. 2):
+  //   - Das et al. run n parallel ACSS instances with low-degree paired sharing,
+  //     then run MVBA/ABA over n-t qualified instances and extract the target
+  //     degree; genesis coin bootstrap uses an independent genesis instance so
+  //     later MVBA coins have no circularity.
+  //   - Here we run n Feldman VSS instances with signed availability ACKs and
+  //     durable quorum SetVote agreement on >= t+1 certified dealers (sufficient
+  //     for honest-majority genesis and coin bootstrap; full asynchronous
+  //     liveness under adversarial scheduling requires pairing with ABA/MVBA).
   SetVote vote_set(const std::map<Index, Digest>& proposed) {
     require(proposed.size() >= epoch_.t + 1);
     for (const auto& [d, dig] : proposed) {
@@ -391,13 +406,15 @@ class Participant {
               commits_.at(d).digest() == dig);
     }
     SetVote v{dkg_id_, proposed, me_, {}};
-    v.signature = signing_.sign(v.body(), set_vote_tag());
     const auto sd = v.set_digest();
     if (own_set_vote_) {
       require(*own_set_vote_ == sd);
     } else {
+      // Persist durable qualified-set lock BEFORE a signature leaves this peer!
+      if (on_lock_set_) on_lock_set_(sd);
       own_set_vote_ = sd;
     }
+    v.signature = signing_.sign(v.body(), set_vote_tag());
     candidate_sets_.try_emplace(sd, proposed);
     set_votes_[sd].insert(me_);
     if (set_votes_[sd].size() >= quorum_) agreed_set_ = sd;
@@ -423,15 +440,15 @@ class Participant {
     return candidate_sets_.at(*agreed_set_);
   }
 
-  // Recover a missing dealer share from degree+1 Feldman-verified helper shares
-  // (e.g. if a node missed direct delivery from dealer d in Q during a partition).
+#ifdef SEALED_COMMITTEE_WHITEBOX_ORACLE
+  // White-box test helper ONLY: recovers a dealer share via raw polynomial
+  // interpolation. Disabled in real committee node binaries so raw dealer
+  // polynomials are never reconstructed outside masked recovery.
   void recover_dealer_share(Index dealer, const Points& helper_shares) {
     require(!disqualified_.contains(dealer) && commits_.contains(dealer) &&
             helper_shares.size() == degree_ + 1);
     const auto& coeffs = commits_.at(dealer).coeffs;
     for (const auto& pt : helper_shares) {
-      // Verify every helper's point against the dealer's committed polynomial!
-      // Convert pt.x to index check via Horner evaluation in F:
       Group expected;
       for (auto it = coeffs.rbegin(); it != coeffs.rend(); ++it)
         expected = expected.power(pt.x).times(*it);
@@ -442,6 +459,7 @@ class Participant {
     require(Group::commit(y) == evaluate(coeffs, me_));
     verified_shares_.emplace(dealer, std::move(y));
   }
+#endif
 
   // Finalize aggregate public polynomial, commitment vector, and local share.
   DkgOutput finalize() const {

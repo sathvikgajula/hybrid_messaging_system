@@ -2,17 +2,18 @@
  *
  * Models proactive committee handoff (native/research/committee.hpp, mvba.hpp,
  * committee_state.hpp) against an active Dolev-Yao network adversary:
- *   1. Share confidentiality: secret shares carried over authenticated D2b
- *      sessions between old and successor committee members remain hidden from
- *      the network adversary.
- *   2. Epoch separation: a handoff packet signed for epoch e cannot be accepted
- *      as a valid packet for epoch e+1.
- *   3. Agreement safety: a successor only installs an epoch after verifying
- *      the approved plan digest bound to (parent_epoch, next_epoch, roster).
+ *   1. Executable witness (MUST evaluate to FALSE -> trace exists):
+ *      SuccessorAccepted is genuinely reachable for a valid epoch 1 handoff.
+ *   2. Share confidentiality (MUST evaluate to TRUE):
+ *      Secret shares carried over authenticated D2b sessions remain hidden.
+ *   3. Epoch separation & injective handoff authenticity (MUST evaluate to TRUE):
+ *      A handoff packet signed for epoch e1 cannot be accepted in epoch e2,
+ *      and each accepted share corresponds injectively to a source transmission.
  *
  * Scope & Limitations:
- *   - Symbolic Dolev-Yao model; threshold polynomial algebra and Byzantine
- *     quorum intersection are verified separately by multi-process C++ tests.
+ *   - Models one source node and two epoch contexts under a Dolev-Yao adversary.
+ *   - Threshold polynomial algebra, quorum intersection, and Byzantine schedules
+ *     are verified separately by multi-process C++ tests.
  *)
 
 free c : channel.
@@ -24,8 +25,11 @@ type epoch_id.
 
 fun pk_of(sk) : pk.
 fun sign(bitstring, bitstring, sk) : bitstring.
+fun verify(bitstring, bitstring, bitstring, pk) : bool
 reduc forall m:bitstring, ctx:bitstring, k:sk;
-  verify(m, ctx, sign(m, ctx, k), pk_of(k)) = true.
+  verify(m, ctx, sign(m, ctx, k), pk_of(k)) = true
+otherwise forall m:bitstring, ctx:bitstring, s:bitstring, p:pk;
+  verify(m, ctx, s, p) = false.
 
 fun aead_enc(key, bitstring, bitstring) : bitstring.
 reduc forall k:key, ad:bitstring, pt:bitstring;
@@ -39,10 +43,13 @@ free d2b_session_key : key [private].
 event SourceSent(epoch_id, bitstring).
 event SuccessorAccepted(epoch_id, bitstring).
 
-(* 1. Confidentiality of committee share in transit over D2b channel *)
+(* 0. Non-vacuity reachability witness: MUST evaluate to FALSE *)
+query ep:epoch_id, s:bitstring; event(SuccessorAccepted(ep, s)).
+
+(* 1. Confidentiality of committee share in transit over D2b channel: MUST be TRUE *)
 query attacker(share_e1).
 
-(* 2. Epoch separation & injective handoff authenticity *)
+(* 2. Epoch separation & injective handoff authenticity: MUST be TRUE *)
 query ep:epoch_id, s:bitstring;
   inj-event(SuccessorAccepted(ep, s)) ==> inj-event(SourceSent(ep, s)).
 

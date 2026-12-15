@@ -1,12 +1,11 @@
-// Module A1-A4: Real Multi-Process Distributed Committee Test Harness.
-// Spawns independent OS processes (sealed-committee-node) for 4-node and 7-node
-// committees over authenticated IPC pipes. Exercises:
-//   - Dealerless DKG for master secret (d=t) & threshold common coin (d=n-t-1)
-//   - Malicious DKG dealer corruption -> publicly verifiable Accusation & disqualification
-//   - Full committee churn (disjoint successor processes) with NO central secret assembly
-//   - Adversarial network scheduler: delays, duplicates, reordering, partitions, Byzantine faults
-//   - Real SIGKILL crash + respawn verifying durable vote locking & batched masked recovery
-//   - EpochFinalityCert verification & honest end-to-end serialized byte accounting
+// Module A1-A4 — WHITE-BOX ARITHMETIC MULTI-PROCESS FIXTURE (4 & 7 OS processes).
+// EXPLICIT SCOPE LABEL: This fixture invokes `sealed-committee-node-whitebox`
+// (compiled with -DSEALED_COMMITTEE_WHITEBOX_ORACLE) and uses synthetic seed
+// inspection + opcode 0xFE to verify polynomial arithmetic and secret
+// preservation across Epoch 0 -> Epoch 1. It CANNOT demonstrate independent
+// custody! See `committee_blackbox_test.cpp` (`research-committee-blackbox`)
+// using the real-mode `sealed-committee-node` binary (NO 0xFE oracle, NO
+// plaintext secret files, public-only scheduler) for independent custody tests.
 #include "dkg.hpp"
 #include "test_team.hpp"
 
@@ -442,6 +441,7 @@ void run_committee_scenario(const std::string& node_bin, const std::filesystem::
   //    recover its missing shares via Batched Masked Recovery after crash/restart!
   std::map<Index, Bytes> cert_wires;
   std::map<Index, Certificate> certs;
+  std::vector<Bytes> node1_deal_reqs;
   const Index first_dealer = fallback_timeout ? (t + 1) : 1;
   for (Index i = first_dealer; i <= n; ++i) {
     auto [rc, resp] = old_grp.procs[i - 1]->rpc(0x10, plan_wire);
@@ -479,6 +479,7 @@ void run_committee_scenario(const std::string& node_bin, const std::filesystem::
       metrics.acss_private_bytes += priv_wires.at(j).size();
       auto [arc, ack_w] = new_grp.procs[j - 1]->rpc(0x12, deal_req);
       require(arc == 0x00);
+      if (j == 1) node1_deal_reqs.push_back(deal_req);
       metrics.acss_ack_cert_bytes += ack_w.size();
       cert.acks.push_back(decode_ack(ack_w));
     }
@@ -506,6 +507,12 @@ void run_committee_scenario(const std::string& node_bin, const std::filesystem::
     append_digest(conflict_req, fake_target);
     auto [crc, __] = new_grp.procs[0]->rpc(0x19, conflict_req);
     require(crc == 0x7F);
+    // Re-deliver already-locked ACSS deals after SIGKILL so in-memory ACSS shares
+    // are restored (raw ACSS shares are never written plaintext to committee_journal.bin).
+    for (const auto& dr : node1_deal_reqs) {
+      auto [rrc, ___] = new_grp.procs[0]->rpc(0x12, dr);
+      require(rrc == 0x00);
+    }
   }
 
   // 7. Feed certificates and timeouts to successor processes and run deterministic
@@ -658,6 +665,22 @@ void run_committee_scenario(const std::string& node_bin, const std::filesystem::
   verify_finality_cert(round, secret_commit, fcert);
   metrics.finality_bytes += encode_finality_cert(fcert).size() * n;
 
+  // 9b. Deliver the quorum EpochFinalityCert to every live successor via 0x1A
+  //     ACTIVATE_EPOCH so each node verifies the quorum cert BEFORE committing!
+  Bytes act_req;
+  codec::append_u32(act_req, static_cast<std::uint32_t>(fcert.votes.size()));
+  for (const auto& fv : fcert.votes) {
+    codec::append_u32(act_req, static_cast<std::uint32_t>(fv.signer));
+    append_sig(act_req, fv.signature);
+  }
+  for (Index j = 1; j <= n; ++j) if (!is_silent(j)) {
+    auto [arc, aresp] = new_grp.procs[j - 1]->rpc(0x1A, act_req);
+    require(arc == 0x00 && aresp.size() == 32);
+    Digest got{};
+    std::copy_n(aresp.begin(), 32, got.begin());
+    require(got == common_fdigest);
+  }
+
   // 10. Test-only oracle check: verify the distributed secret across Epoch 0
   //     (old OS processes) and Epoch 1 (new OS processes) is IDENTICAL, while
   //     shares were refreshed and no process ever held the master secret!
@@ -678,7 +701,9 @@ void run_committee_scenario(const std::string& node_bin, const std::filesystem::
   require(Group::commit(old_secret) == secret_commit);
   for (const auto& pt : new_pts) require(eval(new_poly, pt.x) == pt.y);
 
-  std::cout << "multiprocess n=" << n << " fallback=" << fallback_timeout
+  std::cout << "whitebox-multiprocess n=" << n << " fallback=" << fallback_timeout
+            << " bootstrap_bytes=" << metrics.bootstrap_bytes()
+            << " recurring_handoff_bytes=" << metrics.recurring_handoff_bytes()
             << " total_wire_bytes=" << metrics.total_bytes()
             << " (dkg=" << metrics.dkg_bytes
             << " acss_core=" << metrics.acss_core_bytes

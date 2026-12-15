@@ -52,7 +52,7 @@ class Drill {
       transmit(accepted.session.encrypt_message(dv));
       Control c(link,accepted.session);
       await_control(c,[&](Flow flow,View msg) {
-        require(flow==Flow::recovery && msg.size()>=4 && crypto::ct_equal(msg.first(4),label("SGR1")));
+        require(flow==Flow::recovery && msg.size()>=4 && crypto::ct_equal(msg.first(4),label("SGR2")));
         c.send(Flow::veto,device.sign(msg,decision_context(Decision::device_veto)));
       });
       return;
@@ -77,7 +77,7 @@ class Drill {
     Gate gate(pin,policy,proposal,time);
     gate.notify([&](auto&){return &init.session;},
       [&](auto& dest,View b){return c.notification(dest,b);},time);
-    require(gate.state()==Gate::State::pending);
+    require(gate.state()==Gate::State::notifying && gate.enqueued_count()==1);
     await_control(c,[&](Flow flow,View sig) {
       require(flow==Flow::veto);
       gate.submit(Decision::device_veto,0,sig,static_cast<std::uint64_t>(std::time(nullptr)));

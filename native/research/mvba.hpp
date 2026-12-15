@@ -33,10 +33,21 @@ inline bool proves_mvba_conflict(const Round& r,const Digest& instance,const Mvb
   auto vk=crypto::VerificationKey::import_raw(r.target.roster.key(e.a.sender));
   if (!vk.verify(e.a.wire(),msg_domain(),e.a.sig) || !vk.verify(e.b.wire(),msg_domain(),e.b.sig))
     return false;
+  // Rule 1: Same sender + same sequence with different payload is ALWAYS equivocation.
   if (e.a.sequence==e.b.sequence && e.a.wire()!=e.b.wire()) return true;
-  if (e.a.slot==e.b.slot && e.a.step==e.b.step && e.a.type==e.b.type &&
-      e.a.type!=Type::value && e.a.wire()!=e.b.wire()) return true;
-  return false;
+  // Rule 2: Per-message-kind conflict rules matching Cachin & Zanolini (arXiv:2005.08795,
+  //         §§4 & 6, Algorithms 3-4):
+  //   - Type::value and Type::aux: an honest node MAY emit BOTH bit 0 and bit 1
+  //     in the same (slot, step), so only duplicate/conflicting emissions for the
+  //     SAME (slot, step, type, bit) are equivocations!
+  //   - Type::coin: at most ONE coin share per (slot, step).
+  //   - Type::decide: at most ONE decision bit per slot (across all steps).
+  if (e.a.type!=e.b.type || e.a.slot!=e.b.slot) return false;
+  if (e.a.type==Type::decide) return e.a.bit!=e.b.bit;
+  if (e.a.step!=e.b.step) return false;
+  if (e.a.type==Type::coin) return e.a.wire()!=e.b.wire();
+  // Type::value or Type::aux: honest peer emits each (slot, step, type, bit) at most once.
+  return e.a.bit==e.b.bit && e.a.sequence!=e.b.sequence;
 }
 struct CoinKey { Coeff public_key; F secret_share; };
 class Agreement {
@@ -202,12 +213,36 @@ class Agreement {
   bool fallback() const { return votes[0].result==0; }
   const std::vector<MvbaConflict>& conflicts() const { return detected_conflicts; }
   void set_emit_hook(std::function<void(const Message&)> hook) { on_emit=std::move(hook); }
-  // Rehydrate previously emitted sequence watermark and state after crash restart.
+  // Rehydrate FULL pre-crash consensus state (votes, estimates, sent/delivered
+  // masks, coin-release flags, announcements, and sequence watermarks) BEFORE
+  // any further signing so restart never re-emits or equivocates!
   void replay_own_emitted(const std::vector<Message>& prior) {
     for (const auto& m:prior) {
       require(m.instance==instance && m.sender==me && m.sequence==next+1 &&
+              m.slot<votes.size() && m.bit<2 && m.type<=Type::decide &&
               crypto::VerificationKey::import_raw(r.target.roster.key(me))
                   .verify(m.wire(),msg_domain(),m.sig));
+      auto& v=votes[m.slot];
+      v.started=true;
+      if (m.type==Type::decide) {
+        v.announced=true;
+        v.decisions.emplace(me,m.bit);
+      } else {
+        if (m.step>v.step) v.step=m.step;
+        auto& s=v.pending[m.step];
+        if (m.type==Type::value) {
+          s.sent|=1u<<m.bit;
+          s.values[m.bit].insert(me);
+        } else if (m.type==Type::aux) {
+          s.delivered|=1u<<m.bit;
+          s.aux[me]|=1u<<m.bit;
+        } else if (m.type==Type::coin) {
+          s.released=true;
+          s.coins.emplace(me,m.share?m.share->value:Group{});
+        }
+      }
+      seen_by_seq.emplace(std::make_pair(me,m.sequence),m);
+      last[me]=m.sequence;
       next=m.sequence;
       out.push_back(m);
     }

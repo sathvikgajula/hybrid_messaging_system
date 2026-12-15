@@ -30,33 +30,47 @@ inline const char* state_label(CapabilityState s) noexcept {
 struct CapabilityEntry {
   std::string name;
   CapabilityState state;
+  bool compiled = false;
+  bool available = false;
+  bool enabled = false;
+  bool negotiated = false;
+  bool verified = false;
   std::string detail;
 };
 
 // Transparent, cross-platform security capability inventory for CLI, Desktop,
-// and Mobile UIs. Never fabricates hardware capabilities or audit claims.
+// and Mobile UIs. Separates compiled, available, enabled, negotiated, and
+// verified states honestly. Never fabricates hardware capabilities or audits.
 inline std::vector<CapabilityEntry> collect_capability_status(bool has_media_call,
                                                               bool has_services_transport) {
   std::vector<CapabilityEntry> out;
   out.push_back({"Post-quantum KEM (FIPS 203 ML-KEM-768)", CapabilityState::active,
+                 true, true, true, true, true,
                  "OpenSSL 3.5+ pure-PQ; zero classical/hybrid fallback"});
   out.push_back({"Post-quantum signatures (FIPS 204 ML-DSA-65)", CapabilityState::active,
+                 true, true, true, true, true,
                  "Mandatory domain-separation contexts"});
   out.push_back({"Offline recovery root (FIPS 205 SLH-DSA-192s)", CapabilityState::active,
-                 "SLRA1/SLRR1 anchor + 7-day GuardedRecovery veto gate"});
+                 true, true, true, true, true,
+                 "SLRA1/SLRR1 anchor + SGR2 7-day GuardedRecovery veto gate"});
   out.push_back({"Direct messaging (sealed.v3.d2b.v1 FS/PCS)", CapabilityState::unverified,
-                 "Implemented & ProVerif 18/18 CI-verified; production Gate D awaits external audit"});
+                 true, true, false, false, false,
+                 "Compiled & ProVerif CI-verified; production Gate D awaits external audit (enabled=false)"});
   out.push_back({"Local encrypted vault (SQLCipher v7 + Argon2id)", CapabilityState::active,
+                 true, true, true, true, true,
                  "Separate active/history keys; SLWK v2 >= 64 MiB Argon2id"});
   out.push_back({"Streaming files (Tink AEAD + 3-of-5 RS)", CapabilityState::active,
+                 true, true, true, true, true,
                  "Up to 4 GiB striped erasure coding + NoClobber"});
   out.push_back({"Audio/Video calls (RFC 9605 SFrame + libopus)",
                  has_media_call ? CapabilityState::unverified : CapabilityState::unavailable,
-                 has_media_call ? "Private LAN preview active; WAN/Gate D external review pending"
+                 has_media_call, has_media_call, has_media_call, false, false,
+                 has_media_call ? "Private LAN preview compiled; negotiated per call; external review pending"
                                 : "Built without SEALED_RESEARCH_MEDIA / libopus"});
   out.push_back({"Pure-PQ TLS 1.3 + HTTP/2/3 transport",
                  has_services_transport ? CapabilityState::active : CapabilityState::unavailable,
-                 has_services_transport ? "SPKI-pinned MLKEM768 + mldsa65; 0-RTT/tickets disabled"
+                 has_services_transport, has_services_transport, has_services_transport, false, true,
+                 has_services_transport ? "SPKI-pinned MLKEM768 + mldsa65; negotiated per peer; 0-RTT disabled"
                                         : "Built without nghttp2/services"});
 #if defined(__linux__)
   const bool has_tpm = std::filesystem::exists("/dev/tpmrm0");
@@ -65,13 +79,17 @@ inline std::vector<CapabilityEntry> collect_capability_status(bool has_media_cal
 #endif
   out.push_back({"Hardware epoch ratchet (TPM 2.0 NV+PCR)",
                  has_tpm ? CapabilityState::unverified : CapabilityState::unavailable,
+                 true, has_tpm, false, false, false,
                  has_tpm ? "/dev/tpmrm0 detected; physical qualification pending"
                          : "No Linux /dev/tpmrm0 device on this host (hardware pending)"});
   out.push_back({"Off-grid LoRa control plane (Meshtastic)", CapabilityState::unavailable,
+                 true, false, false, false, false,
                  "Software reliable driver tested; physical US915/EU868 radio bench pending"});
   out.push_back({"Confidential GPU + HDCP 2.3 protected scanout", CapabilityState::unavailable,
-                 "Commodity host display pipeline; photon-to-eye & OS capture boundaries apply"});
+                 false, false, false, false, false,
+                 "Commodity host display pipeline; upstream exposure & photon-to-eye boundaries apply"});
   out.push_back({"Quantum erasure-free OSS / VBQC delegation", CapabilityState::unavailable,
+                 true, false, false, false, false,
                  "Research interfaces fail closed; quantum hardware & iO/WE unavailable"});
   return out;
 }
@@ -79,13 +97,21 @@ inline std::vector<CapabilityEntry> collect_capability_status(bool has_media_cal
 inline std::string format_capability_status(bool has_media_call, bool has_services_transport) {
   std::ostringstream oss;
   for (const auto& e : collect_capability_status(has_media_call, has_services_transport)) {
-    oss << "[" << state_label(e.state) << "] " << e.name << " — " << e.detail << "\n";
+    oss << "[" << state_label(e.state)
+        << " c=" << (e.compiled ? 1 : 0)
+        << " a=" << (e.available ? 1 : 0)
+        << " e=" << (e.enabled ? 1 : 0)
+        << " n=" << (e.negotiated ? 1 : 0)
+        << " v=" << (e.verified ? 1 : 0)
+        << "] " << e.name << " — " << e.detail << "\n";
   }
   return oss.str();
 }
 
 // Canonical in-person QR pairing URI (sealed://pair/v1?acct=...&dev=...&rvk=...&chk=...)
-// Allows clean out-of-band / QR device identity exchange prior to safety-number comparison.
+// IMPORTANT: The 64-bit `chk` tag detects transcription / QR-scan mistakes ONLY.
+// It is NOT cryptographic identity authentication; callers MUST still perform
+// independent out-of-band identity & 60-digit safety-number verification!
 struct PairingUriPayload {
   std::array<crypto::Byte, 32> account_id{};
   std::array<crypto::Byte, 32> device_id{};

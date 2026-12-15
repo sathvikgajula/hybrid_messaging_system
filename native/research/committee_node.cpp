@@ -4,6 +4,7 @@
 // masked recovery state. Communicates over framed binary IPC pipes.
 #include "dkg.hpp"
 
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -124,6 +125,9 @@ Vector decode_vector(View in, Index& off) {
   return v;
 }
 
+#ifdef SEALED_COMMITTEE_WHITEBOX_ORACLE
+// White-box test fixture persistence ONLY (restricted volatile test directory).
+// NEVER compiled into the real-mode sealed-committee-node binary!
 Key load_or_create_key(const std::filesystem::path& dir) {
   const auto kp = dir / "identity_seed.bin";
   if (std::filesystem::exists(kp)) {
@@ -180,6 +184,114 @@ std::optional<CoinKey> load_coin(const std::filesystem::path& dir) {
   require(off == b.size());
   return CoinKey{std::move(pk), std::move(sk)};
 }
+#else
+// Real-mode committee node: NEVER writes raw plaintext identity seeds, epoch
+// shares, coin keys, or ACSS private shares to disk! Secrets remain in memory
+// unless an explicit 32-byte volatile AEAD sealing key is supplied for an
+// authenticated restart drill.
+std::optional<std::array<Byte, 32>> read_volatile_seal_key() {
+  const char* hex = std::getenv("SEALED_NODE_VOLATILE_SEAL_KEY");
+  if (!hex || std::strlen(hex) != 64) return std::nullopt;
+  std::array<Byte, 32> key{};
+  auto hex_nibble = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+  };
+  for (Index i = 0; i < 32; ++i) {
+    int hi = hex_nibble(hex[2 * i]), lo = hex_nibble(hex[2 * i + 1]);
+    require(hi >= 0 && lo >= 0);
+    key[i] = static_cast<Byte>((hi << 4) | lo);
+  }
+  return key;
+}
+
+void write_sealed_blob(const std::filesystem::path& p, View seal_key, View aad, View pt) {
+  auto nonce = crypto::random_secret(12);
+  auto sealed_ct = crypto::seal(seal_key, nonce.view(), aad, pt);
+  Bytes out{'S', 'E', 'A', 'L'};
+  append(out, nonce.view());
+  append(out, sealed_ct.tag);
+  append(out, sealed_ct.ciphertext);
+  sealed::fs_atomic::write_file_atomic(p, out);
+}
+
+std::optional<crypto::Secret> read_sealed_blob(const std::filesystem::path& p, View seal_key,
+                                               View aad) {
+  if (!std::filesystem::exists(p)) return std::nullopt;
+  std::ifstream in(p, std::ios::binary);
+  require(bool(in));
+  Bytes raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  require(raw.size() >= 4 + 12 + 16 && crypto::ct_equal(View(raw).first(4), label("SEAL")));
+  View nonce(raw.data() + 4, 12);
+  View tag(raw.data() + 16, 16);
+  View ct(raw.data() + 32, raw.size() - 32);
+  return crypto::open(seal_key, nonce, aad, ct, tag);
+}
+
+Key load_or_create_key(const std::filesystem::path& dir,
+                       const std::optional<std::array<Byte, 32>>& seal_key) {
+  const auto kp = dir / "identity_sealed.bin";
+  if (seal_key) {
+    if (auto sec = read_sealed_blob(kp, *seal_key, label("sealed.node.id.v1"))) {
+      require(sec->view().size() == 32);
+      return Key::import_seed(sec->view());
+    }
+    auto k = Key::generate();
+    auto seed = k.export_seed();
+    write_sealed_blob(kp, *seal_key, label("sealed.node.id.v1"), seed.view());
+    return k;
+  }
+  return Key::generate();
+}
+
+void save_share(const std::filesystem::path& dir, const std::string& name, const Share& s,
+                const std::optional<std::array<Byte, 32>>& seal_key) {
+  if (!seal_key) return;  // ephemeral RAM-only mode: zero secret bytes written to disk!
+  Bytes b;
+  append_digest(b, s.epoch);
+  codec::append_u32(b, static_cast<std::uint32_t>(s.owner));
+  append_field(b, s.value);
+  write_sealed_blob(dir / (name + ".sealed"), *seal_key, label("sealed.node.share.v1"), b);
+}
+
+std::optional<Share> load_share(const std::filesystem::path& dir, const std::string& name,
+                                const std::optional<std::array<Byte, 32>>& seal_key) {
+  if (!seal_key) return std::nullopt;
+  auto sec = read_sealed_blob(dir / (name + ".sealed"), *seal_key, label("sealed.node.share.v1"));
+  if (!sec) return std::nullopt;
+  View b = sec->view();
+  Index off = 0;
+  auto ep = read_digest(b, off);
+  auto own = codec::read_u32(b, off);
+  auto val = read_field(b, off);
+  require(off == b.size());
+  return Share{ep, own, val};
+}
+
+void save_coin(const std::filesystem::path& dir, const CoinKey& ck,
+               const std::optional<std::array<Byte, 32>>& seal_key) {
+  if (!seal_key) return;
+  Bytes b;
+  append_coeff(b, ck.public_key);
+  append_field(b, ck.secret_share);
+  write_sealed_blob(dir / "coin_key.sealed", *seal_key, label("sealed.node.coin.v1"), b);
+}
+
+std::optional<CoinKey> load_coin(const std::filesystem::path& dir,
+                                 const std::optional<std::array<Byte, 32>>& seal_key) {
+  if (!seal_key) return std::nullopt;
+  auto sec = read_sealed_blob(dir / "coin_key.sealed", *seal_key, label("sealed.node.coin.v1"));
+  if (!sec) return std::nullopt;
+  View b = sec->view();
+  Index off = 0;
+  auto pk = read_coeff(b, off, 33);
+  auto sk = read_field(b, off);
+  require(off == b.size());
+  return CoinKey{std::move(pk), std::move(sk)};
+}
+#endif
 
 Bytes encode_msg_list(const std::vector<Message>& msgs) {
   Bytes out;
@@ -209,10 +321,22 @@ int main(int argc, char** argv) try {
   require(my_id >= 1 && my_id <= 32 && !state_dir.empty());
   std::filesystem::create_directories(state_dir);
 
+#ifdef SEALED_COMMITTEE_WHITEBOX_ORACLE
   auto signing = load_or_create_key(state_dir);
-  DurableCommitteeJournal journal(state_dir);
+  DurableCommitteeJournal journal(state_dir, &signing);
   std::optional<Share> current_share = load_share(state_dir, "epoch_share.bin");
   std::optional<CoinKey> current_coin = load_coin(state_dir);
+  auto persist_share = [&](const Share& s) { save_share(state_dir, "epoch_share.bin", s); };
+  auto persist_coin = [&](const CoinKey& c) { save_coin(state_dir, c); };
+#else
+  auto seal_key = read_volatile_seal_key();
+  auto signing = load_or_create_key(state_dir, seal_key);
+  DurableCommitteeJournal journal(state_dir, &signing);
+  std::optional<Share> current_share = load_share(state_dir, "epoch_share.bin", seal_key);
+  std::optional<CoinKey> current_coin = load_coin(state_dir, seal_key);
+  auto persist_share = [&](const Share& s) { save_share(state_dir, "epoch_share.bin", s, seal_key); };
+  auto persist_coin = [&](const CoinKey& c) { save_coin(state_dir, c, seal_key); };
+#endif
 
   std::unique_ptr<Epoch> dkg_epoch;
   std::unique_ptr<dkg::Participant> dkg_part;
@@ -222,6 +346,8 @@ int main(int argc, char** argv) try {
   std::unique_ptr<Storage> acss_storage;
   std::unique_ptr<Agreement> agreement;
   std::map<Index, Certificate> proven_certs;
+  std::optional<Share> staged_share;
+  std::optional<EpochFinalityCert> staged_fcert;
 
   Byte op = 0;
   Bytes payload;
@@ -238,6 +364,10 @@ int main(int argc, char** argv) try {
         std::string purpose(reinterpret_cast<const char*>(payload.data() + off), plen);
         dkg_epoch = std::make_unique<Epoch>(std::move(ep));
         dkg_part = std::make_unique<dkg::Participant>(*dkg_epoch, my_id, deg, purpose, signing);
+        // Persist qualified-set lock BEFORE any signed SetVote leaves this node!
+        dkg_part->set_lock_hook([&](const Digest& sd) {
+          journal.lock_dkg_set(dkg_part->own_commitment().dkg_id, sd);
+        });
         Bytes resp;
         auto cw = encode_dkg_commit(dkg_part->own_commitment());
         codec::append_u32(resp, static_cast<std::uint32_t>(cw.size()));
@@ -312,11 +442,11 @@ int main(int argc, char** argv) try {
         auto res = dkg_part->finalize();
         if (role == 0) {
           current_share = res.as_epoch_share(*dkg_epoch, my_id);
-          save_share(state_dir, "epoch_share.bin", *current_share);
+          persist_share(*current_share);
           journal.commit_epoch(dkg_epoch->number, dkg_epoch->id());
         } else {
           current_coin = res.as_coin_key();
-          save_coin(state_dir, *current_coin);
+          persist_coin(*current_coin);
         }
         Bytes resp;
         append_coeff(resp, res.public_coeffs);
@@ -326,6 +456,24 @@ int main(int argc, char** argv) try {
           append(resp, g.bytes());
         }
         send_frame(fd_out, 0x00, resp);
+      } else if (op == 0x0A) {  // DKG_READY_DEALERS (black-box public query)
+        require(bool(dkg_part));
+        auto ready = dkg_part->ready_dealers();
+        Bytes resp;
+        codec::append_u32(resp, static_cast<std::uint32_t>(ready.size()));
+        for (const auto& [d, dig] : ready) {
+          codec::append_u32(resp, static_cast<std::uint32_t>(d));
+          append_digest(resp, dig);
+        }
+        send_frame(fd_out, 0x00, resp);
+      } else if (op == 0x0B) {  // SIGN_ENROLLMENT_POP (device signs its own pairing PoP)
+        require(payload.size() == direct::kMlDsaPkBytes + 32);
+        View owner_pk(payload.data(), direct::kMlDsaPkBytes);
+        Digest cer{};
+        std::copy_n(payload.begin() + direct::kMlDsaPkBytes, 32, cer.begin());
+        auto b = enrollment(owner_pk, signing.export_public(), cer);
+        auto pop = signing.sign(b, label("sealed.research.accept.v1"));
+        send_frame(fd_out, 0x00, pop);
       } else if (op == 0x10) {  // START_SOURCE_DEAL
         require(current_share.has_value());
         Index off = 0;
@@ -374,7 +522,11 @@ int main(int argc, char** argv) try {
         auto priv = decode_private(View(payload).subspan(off, vl));
         off += vl;
         require(off == payload.size());
-        // Durable anti-equivocation check BEFORE signing Ack!
+        // VALIDATE public & private ACSS equations BEFORE locking the slot in
+        // DurableCommitteeJournal so a bad first submission can NEVER poison a
+        // valid dealer slot!
+        verify_public(*active_round, active_parent, pub);
+        validate(*active_round, pub, priv, my_id);
         journal.lock_acss_store(active_round->id, pub.dealer, pub.digest(), priv);
         auto ack = acss_storage->store(pub, priv, signing);
         send_frame(fd_out, 0x00, encode_ack(ack));
@@ -437,7 +589,7 @@ int main(int argc, char** argv) try {
         }
         resp.signature = signing.sign(resp.body(), batch_help_tag());
         send_frame(fd_out, 0x00, encode_batch_help(resp));
-      } else if (op == 0x18) {  // INSTALL_AND_SIGN_FINALITY
+      } else if (op == 0x18) {  // STAGE_AND_SIGN_FINALITY (does NOT activate epoch yet!)
         require(active_round && agreement && agreement->selected().has_value());
         Index off = 0;
         const auto nh = codec::read_u32(payload, off);
@@ -470,21 +622,57 @@ int main(int argc, char** argv) try {
             local.emplace(d, rec.finish());
           }
         }
-        current_share = agreement->install(local);
-        save_share(state_dir, "epoch_share.bin", *current_share);
-        journal.commit_epoch(active_round->target.number, active_round->target.id());
-
-        auto next_vec = derive_next_vector_from_certs(*active_round, *agreement->selected(), proven_certs);
-        check_local(*active_round, next_vec, *current_share);
+        Share candidate = agreement->install(local);
+        auto next_vec =
+            derive_next_vector_from_certs(*active_round, *agreement->selected(), proven_certs);
+        check_local(*active_round, next_vec, candidate);
         EpochFinalityCert fcert{active_round->id, active_round->target.id(),
                                 active_round->target.number, *agreement->selected(), next_vec, {}};
+        // Lock finality vote durably BEFORE signing, keeping current_share
+        // (parent epoch) intact and usable until quorum finality cert is verified!
+        journal.lock_finality_vote(active_round->id, fcert.digest());
         auto fvote = sign_finality(*active_round, fcert, my_id, signing);
+        staged_share = std::move(candidate);
+        staged_fcert = std::move(fcert);
         Bytes resp;
         codec::append_u32(resp, static_cast<std::uint32_t>(fvote.signer));
         append_sig(resp, fvote.signature);
         codec::append_u32(resp, static_cast<std::uint32_t>(agreement->selected()->size()));
         for (auto d : *agreement->selected()) codec::append_u32(resp, static_cast<std::uint32_t>(d));
-        append_digest(resp, fcert.digest());
+        append_digest(resp, staged_fcert->digest());
+        send_frame(fd_out, 0x00, resp);
+      } else if (op == 0x1A) {  // ACTIVATE_EPOCH (verify quorum EpochFinalityCert BEFORE commit!)
+        require(active_round && staged_share.has_value() && staged_fcert.has_value());
+        Index off = 0;
+        const auto nv = codec::read_u32(payload, off);
+        EpochFinalityCert verify_cert = *staged_fcert;
+        verify_cert.votes.clear();
+        for (Index i = 0; i < nv; ++i) {
+          const auto signer = codec::read_u32(payload, off);
+          const auto sig = read_sig(payload, off);
+          verify_cert.votes.push_back({signer, sig});
+        }
+        require(off == payload.size());
+        verify_finality_cert(*active_round, at(active_parent, 0), verify_cert);
+        check_local(*active_round, verify_cert.commitment_vector, *staged_share);
+        current_share = std::move(*staged_share);
+        staged_share.reset();
+        staged_fcert.reset();
+        persist_share(*current_share);
+        journal.commit_epoch(active_round->target.number, active_round->target.id());
+        send_frame(fd_out, 0x00, verify_cert.digest());
+      } else if (op == 0x1B) {  // SIGN_PLAN_VOTE (independent per-node plan signature)
+        require(payload.size() >= 1);
+        const auto side = static_cast<Side>(payload[0]);
+        Index off = 1;
+        auto plan = decode_plan(payload, off);
+        require(off == payload.size());
+        journal.lock_plan_vote(plan.before.id(), plan.after.id());
+        auto vote = plan.sign(side, my_id, signing);
+        Bytes resp;
+        resp.push_back(static_cast<Byte>(vote.side));
+        codec::append_u32(resp, static_cast<std::uint32_t>(vote.signer));
+        append_sig(resp, vote.signature);
         send_frame(fd_out, 0x00, resp);
       } else if (op == 0x19) {  // LOCK_PLAN_VOTE
         Index off = 0;
@@ -493,11 +681,13 @@ int main(int argc, char** argv) try {
         require(off == payload.size());
         journal.lock_plan_vote(parent_id, target_id);
         send_frame(fd_out, 0x00, {});
-      } else if (op == 0xFE) {  // AUDIT_LOCAL_SHARE (test verifier oracle only)
+#ifdef SEALED_COMMITTEE_WHITEBOX_ORACLE
+      } else if (op == 0xFE) {  // AUDIT_LOCAL_SHARE (compiled ONLY in white-box oracle binary!)
         require(current_share.has_value());
         Bytes resp;
         append_field(resp, current_share->value);
         send_frame(fd_out, 0x00, resp);
+#endif
       } else if (op == 0xFF) {  // SHUTDOWN
         send_frame(fd_out, 0x00, {});
         return 0;

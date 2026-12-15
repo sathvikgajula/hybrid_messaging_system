@@ -483,19 +483,30 @@ inline Bytes encode_finality_cert(const EpochFinalityCert& c) {
 // acknowledgments + shares, and emitted MVBA votes BEFORE sending on the wire.
 class DurableCommitteeJournal {
   std::filesystem::path dir_;
+  const Key* auth_key_ = nullptr;
   std::uint64_t current_epoch_ = 0;
   Digest current_epoch_id_{};
+  std::map<Digest, Digest> dkg_set_locks_;                // dkg_id -> locked qualified set_digest
   std::map<Digest, Digest> parent_plan_locks_;            // parent_epoch_id -> locked target_epoch_id
   std::map<Digest, std::map<Index, Digest>> acss_locks_;  // round_id -> dealer -> pub_digest
-  std::map<Digest, std::map<Index, Bytes>> acss_shares_;  // round_id -> dealer -> encoded Private
+  std::map<Digest, Digest> finality_locks_;               // round_id -> locked finality cert digest
   std::map<Digest, std::vector<Bytes>> mvba_emitted_;     // instance -> encoded emitted Messages
 
+  // Private ACSS shares stay strictly in memory (NEVER written raw to committee_journal.bin!).
+  std::map<Digest, std::map<Index, Bytes>> acss_shares_mem_;
+
+  static View journal_sig_domain() { return label("sealed.research.committee-journal.v2"); }
   std::filesystem::path journal_path() const { return dir_ / "committee_journal.bin"; }
 
   void persist() const {
-    Bytes b{'C', 'J', 'R', '1'};
+    Bytes b{'C', 'J', 'R', '2'};
     codec::append_u64(b, current_epoch_);
     append_digest(b, current_epoch_id_);
+    codec::append_u32(b, static_cast<std::uint32_t>(dkg_set_locks_.size()));
+    for (const auto& [k, v] : dkg_set_locks_) {
+      append_digest(b, k);
+      append_digest(b, v);
+    }
     codec::append_u32(b, static_cast<std::uint32_t>(parent_plan_locks_.size()));
     for (const auto& [k, v] : parent_plan_locks_) {
       append_digest(b, k);
@@ -510,15 +521,10 @@ class DurableCommitteeJournal {
         append_digest(b, dig);
       }
     }
-    codec::append_u32(b, static_cast<std::uint32_t>(acss_shares_.size()));
-    for (const auto& [rid, m] : acss_shares_) {
+    codec::append_u32(b, static_cast<std::uint32_t>(finality_locks_.size()));
+    for (const auto& [rid, fdig] : finality_locks_) {
       append_digest(b, rid);
-      codec::append_u32(b, static_cast<std::uint32_t>(m.size()));
-      for (const auto& [d, raw] : m) {
-        codec::append_u32(b, static_cast<std::uint32_t>(d));
-        codec::append_u32(b, static_cast<std::uint32_t>(raw.size()));
-        append(b, raw);
-      }
+      append_digest(b, fdig);
     }
     codec::append_u32(b, static_cast<std::uint32_t>(mvba_emitted_.size()));
     for (const auto& [inst, msgs] : mvba_emitted_) {
@@ -529,7 +535,17 @@ class DurableCommitteeJournal {
         append(b, raw);
       }
     }
-    fs_atomic::write_file_atomic(journal_path(), b);
+    Bytes file;
+    codec::append_u32(file, static_cast<std::uint32_t>(b.size()));
+    append(file, b);
+    if (auth_key_) {
+      auto sig = auth_key_->sign(b, journal_sig_domain());
+      file.push_back(1);
+      append(file, sig);
+    } else {
+      file.push_back(0);
+    }
+    fs_atomic::write_file_atomic(journal_path(), file);
   }
 
   void load() {
@@ -537,11 +553,33 @@ class DurableCommitteeJournal {
     if (!std::filesystem::exists(p)) return;
     std::ifstream in(p, std::ios::binary);
     require(bool(in));
-    Bytes b((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    require(b.size() >= 4 + 8 + 32 && crypto::ct_equal(View(b).first(4), label("CJR1")));
+    Bytes file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    Index foff = 0;
+    const auto blen = codec::read_u32(file, foff);
+    require(foff + blen + 1 <= file.size());
+    View b(file.data() + foff, blen);
+    foff += blen;
+    const Byte has_sig = file[foff++];
+    if (auth_key_) {
+      // Fail closed if persisted anti-equivocation journal is unsigned or tampered!
+      require(has_sig == 1 && foff + direct::kMlDsaSigBytes == file.size());
+      View sig(file.data() + foff, direct::kMlDsaSigBytes);
+      require(crypto::VerificationKey::import_raw(auth_key_->export_public())
+                  .verify(b, journal_sig_domain(), sig));
+    } else {
+      require(has_sig == 0 && foff == file.size());
+    }
+
+    require(b.size() >= 4 + 8 + 32 && crypto::ct_equal(b.first(4), label("CJR2")));
     Index off = 4;
     current_epoch_ = codec::read_u64(b, off);
     current_epoch_id_ = read_digest(b, off);
+    const auto ndl = codec::read_u32(b, off);
+    for (Index i = 0; i < ndl; ++i) {
+      auto k = read_digest(b, off);
+      auto v = read_digest(b, off);
+      dkg_set_locks_.emplace(k, v);
+    }
     const auto npl = codec::read_u32(b, off);
     for (Index i = 0; i < npl; ++i) {
       auto k = read_digest(b, off);
@@ -558,18 +596,11 @@ class DurableCommitteeJournal {
         acss_locks_[rid].emplace(d, dig);
       }
     }
-    const auto nas = codec::read_u32(b, off);
-    for (Index i = 0; i < nas; ++i) {
+    const auto nfl = codec::read_u32(b, off);
+    for (Index i = 0; i < nfl; ++i) {
       auto rid = read_digest(b, off);
-      const auto cnt = codec::read_u32(b, off);
-      for (Index j = 0; j < cnt; ++j) {
-        auto d = codec::read_u32(b, off);
-        const auto len = codec::read_u32(b, off);
-        require(off + len <= b.size());
-        acss_shares_[rid].emplace(d, Bytes(b.begin() + static_cast<std::ptrdiff_t>(off),
-                                           b.begin() + static_cast<std::ptrdiff_t>(off + len)));
-        off += len;
-      }
+      auto fdig = read_digest(b, off);
+      finality_locks_.emplace(rid, fdig);
     }
     const auto nmv = codec::read_u32(b, off);
     for (Index i = 0; i < nmv; ++i) {
@@ -588,7 +619,8 @@ class DurableCommitteeJournal {
   }
 
  public:
-  explicit DurableCommitteeJournal(std::filesystem::path state_dir) : dir_(std::move(state_dir)) {
+  explicit DurableCommitteeJournal(std::filesystem::path state_dir, const Key* auth_key = nullptr)
+      : dir_(std::move(state_dir)), auth_key_(auth_key) {
     std::filesystem::create_directories(dir_);
     load();
   }
@@ -611,6 +643,17 @@ class DurableCommitteeJournal {
     persist();
   }
 
+  // Persist qualified-set lock BEFORE emitting a signed DKG SetVote!
+  void lock_dkg_set(const Digest& dkg_id, const Digest& set_digest) {
+    require(dkg_id != Digest{} && set_digest != Digest{});
+    auto [it, inserted] = dkg_set_locks_.emplace(dkg_id, set_digest);
+    if (!inserted) {
+      require(it->second == set_digest);
+      return;
+    }
+    persist();
+  }
+
   // Enforce one successor plan per parent epoch across restarts (A2).
   void lock_plan_vote(const Digest& parent_id, const Digest& target_id) {
     require(parent_id != Digest{} && target_id != Digest{});
@@ -622,25 +665,39 @@ class DurableCommitteeJournal {
     persist();
   }
 
-  // Enforce one ACSS transcript acknowledgment per (round, dealer) across restarts.
+  // Enforce one validated ACSS transcript acknowledgment per (round, dealer) across restarts.
+  // Callers MUST validate public & private ACSS equations BEFORE calling lock_acss_store!
+  // Only the public digest is written to committee_journal.bin; private shares remain in memory.
   void lock_acss_store(const Digest& round_id, Index dealer, const Digest& pub_digest,
                        const Private& part) {
     auto& rmap = acss_locks_[round_id];
     auto [it, inserted] = rmap.emplace(dealer, pub_digest);
     if (!inserted) {
       require(it->second == pub_digest);
+      acss_shares_mem_[round_id][dealer] = encode_private(part);
       return;
     }
-    acss_shares_[round_id][dealer] = encode_private(part);
+    acss_shares_mem_[round_id][dealer] = encode_private(part);
     persist();
   }
 
   std::optional<Private> load_acss_share(const Digest& round_id, Index dealer) const {
-    auto rit = acss_shares_.find(round_id);
-    if (rit == acss_shares_.end()) return std::nullopt;
+    auto rit = acss_shares_mem_.find(round_id);
+    if (rit == acss_shares_mem_.end()) return std::nullopt;
     auto dit = rit->second.find(dealer);
     if (dit == rit->second.end()) return std::nullopt;
     return decode_private(dit->second);
+  }
+
+  // Enforce one finality vote per handoff round across restarts (conflicting children blocked!).
+  void lock_finality_vote(const Digest& round_id, const Digest& fcert_digest) {
+    require(round_id != Digest{} && fcert_digest != Digest{});
+    auto [it, inserted] = finality_locks_.emplace(round_id, fcert_digest);
+    if (!inserted) {
+      require(it->second == fcert_digest);
+      return;
+    }
+    persist();
   }
 
   void record_mvba_emitted(const Message& m) {
@@ -652,9 +709,20 @@ class DurableCommitteeJournal {
         require(prev.wire() == m.wire());
         return;
       }
-      if (prev.slot == m.slot && prev.step == m.step && prev.type == m.type &&
-          prev.type != Type::value) {
-        require(prev.wire() == m.wire());
+      // Per-type conflict rules matching Cachin & Zanolini §§4, 6 Algs 3-4:
+      // Type::value and Type::aux may honestly emit BOTH bit 0 and bit 1 in the
+      // same (slot, step); only same-(slot, step, type, bit) duplicate or
+      // conflicting coin/decide emissions are forbidden!
+      if (prev.slot == m.slot && prev.type == m.type) {
+        if (m.type == Type::decide) {
+          require(prev.bit == m.bit && prev.wire() == m.wire());
+        } else if (prev.step == m.step) {
+          if (m.type == Type::coin) {
+            require(prev.wire() == m.wire());
+          } else if (prev.bit == m.bit) {
+            require(prev.wire() == m.wire());
+          }
+        }
       }
     }
     vec.push_back(std::move(raw));
@@ -671,7 +739,8 @@ class DurableCommitteeJournal {
   }
 };
 
-// Honest end-to-end serialized network byte accounting (A3).
+// Honest end-to-end serialized network byte accounting (A3), explicitly
+// separating one-time bootstrap (DKG) from recurring epoch handoff traffic!
 struct CommMetrics {
   Index dkg_bytes = 0;
   Index acss_core_bytes = 0;
@@ -683,10 +752,12 @@ struct CommMetrics {
   Index finality_bytes = 0;
   Index retransmit_bytes = 0;
 
-  Index total_bytes() const {
-    return dkg_bytes + acss_core_bytes + acss_repair_poly_bytes + acss_private_bytes +
+  Index bootstrap_bytes() const noexcept { return dkg_bytes; }
+  Index recurring_handoff_bytes() const noexcept {
+    return acss_core_bytes + acss_repair_poly_bytes + acss_private_bytes +
            acss_ack_cert_bytes + mvba_bytes + recovery_bytes + finality_bytes + retransmit_bytes;
   }
+  Index total_bytes() const noexcept { return bootstrap_bytes() + recurring_handoff_bytes(); }
 };
 
 }  // namespace sealed::research::acss

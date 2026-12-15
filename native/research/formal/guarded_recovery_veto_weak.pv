@@ -1,0 +1,88 @@
+(* Deliberately weakened negative-control ProVerif fixture for CI falsification test.
+ * OMITS the distinct-guardian check (gA <> gB) so a single guardian signature
+ * duplicated twice satisfies the weakened Coordinator!
+ *
+ * verify_proverif.sh MUST confirm that the two-distinct-guardians safety query
+ * EVALUATES TO FALSE on this weakened model (proving our query is non-vacuous
+ * and catches duplicate-guardian regressions!).
+ *)
+
+free c : channel.
+
+type sk.
+type pk.
+type nonce.
+type epoch.
+type attempt_id.
+type opt_sig.
+
+fun pk_of(sk) : pk.
+fun sign(bitstring, bitstring, sk) : bitstring.
+fun verify(bitstring, bitstring, bitstring, pk) : bool
+reduc forall m:bitstring, ctx:bitstring, k:sk;
+  verify(m, ctx, sign(m, ctx, k), pk_of(k)) = true
+otherwise forall m:bitstring, ctx:bitstring, s:bitstring, p:pk;
+  verify(m, ctx, s, p) = false.
+
+fun opt_none() : opt_sig [data].
+fun opt_some(bitstring) : opt_sig [data].
+fun make_attempt_id(bitstring, pk, pk, bitstring, bitstring, epoch, nonce, pk, bitstring) : attempt_id [data].
+fun aid_bytes(attempt_id) : bitstring [data].
+
+const VER_SGR2     : bitstring.
+const CTX_SLRR1    : bitstring.
+const CTX_GUARDIAN : bitstring.
+const CTX_ANCHOR   : bitstring.
+const POLICY_DIG   : bitstring.
+const ROSTER_DIG   : bitstring.
+const EXPIRY_10D   : bitstring.
+
+event GuardianApproved(pk, attempt_id).
+event AnchorApproved(attempt_id).
+event RecoveryApplied(attempt_id, pk).
+
+(* MUST evaluate to FALSE because gA <> gB was deliberately omitted! *)
+query aid:attempt_id, newR:pk, g1:pk, g2:pk;
+  event(RecoveryApplied(aid, newR)) ==>
+    (event(AnchorApproved(aid)) &&
+     event(GuardianApproved(g1, aid)) &&
+     event(GuardianApproved(g2, aid)) &&
+     g1 <> g2).
+
+let HonestGuardian(kG:sk) =
+  in(c, aid:attempt_id);
+  event GuardianApproved(pk_of(kG), aid);
+  out(c, sign(aid_bytes(aid), CTX_GUARDIAN, kG)).
+
+let HonestAnchor(kA:sk) =
+  in(c, aid:attempt_id);
+  event AnchorApproved(aid);
+  out(c, sign(aid_bytes(aid), CTX_ANCHOR, kA)).
+
+let WeakCoordinator(pkRec:pk, pkOldRoot:pk, pkAnchor:pk, pkG1:pk, pkG2:pk, targetEpoch:epoch) =
+  in(c, newRoot:pk);
+  new chal:nonce;
+  let aid = make_attempt_id(VER_SGR2, pkOldRoot, newRoot, POLICY_DIG, ROSTER_DIG,
+                            targetEpoch, chal, pkAnchor, EXPIRY_10D) in
+  out(c, aid);
+  in(c, (sigRec:bitstring, sigAnchor:bitstring, gA:pk, sigGA:bitstring, gB:pk, sigGB:bitstring));
+  (* BUG (intentional negative control): omits `if gA <> gB then`! *)
+  if (gA = pkG1 || gA = pkG2) then
+  if (gB = pkG1 || gB = pkG2) then
+  if verify((VER_SGR2, pkOldRoot, newRoot, targetEpoch), CTX_SLRR1, sigRec, pkRec) = true then
+  if verify(aid_bytes(aid), CTX_ANCHOR, sigAnchor, pkAnchor) = true then
+  if verify(aid_bytes(aid), CTX_GUARDIAN, sigGA, gA) = true then
+  if verify(aid_bytes(aid), CTX_GUARDIAN, sigGB, gB) = true then
+    event RecoveryApplied(aid, newRoot).
+
+process
+  new kRec:sk; new kOldRoot:sk; new kNewRoot:sk;
+  new kAnchor:sk; new kG1:sk; new kG2:sk;
+  new ep1:epoch;
+  out(c, (pk_of(kRec), pk_of(kOldRoot), pk_of(kNewRoot), pk_of(kAnchor), pk_of(kG1), pk_of(kG2), ep1));
+  out(c, sign((VER_SGR2, pk_of(kOldRoot), pk_of(kNewRoot), ep1), CTX_SLRR1, kRec));
+  (
+    WeakCoordinator(pk_of(kRec), pk_of(kOldRoot), pk_of(kAnchor), pk_of(kG1), pk_of(kG2), ep1)
+    | !HonestAnchor(kAnchor)
+    | !HonestGuardian(kG1)
+  )

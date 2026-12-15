@@ -405,103 +405,148 @@ inline std::optional<F> reconstruct(const PolicyNode& policy, const CommitmentNo
   return reconstruct_node(policy, croot, {}, by_id);
 }
 
-// Dynamic membership replacement (B3): replace the guardian membership of a
-// top-level Threshold branch (child `branch_index` of a root AND policy)
-// using scalar handoff from k old branch members to m' new branch members
-// WITHOUT reconstructing the root secret or touching any other branch!
-inline void replace_threshold_branch(PolicyNode& root_policy, CommitmentNode& root_commit,
-                                     std::map<Index, PartyBundle>& all_shares, Index branch_index,
-                                     const std::vector<Index>& participating_old_parties,
-                                     Index new_threshold, const std::vector<Index>& new_parties) {
-  require(root_policy.kind == GateKind::all_and && branch_index < root_policy.children.size());
-  auto& branch = root_policy.children[branch_index];
-  auto& bcommit = root_commit.children[branch_index];
-  require(branch.kind == GateKind::threshold && participating_old_parties.size() == branch.threshold &&
-          new_threshold >= 1 && new_threshold <= new_parties.size());
+// Peer-isolated dynamic membership replacement (B3):
+// Splits branch rotation into three decoupled roles so NO central coordinator
+// ever collects all old or new private shares:
+//   1. `peer_deal_branch_handoff`: runs independently on ONE old branch member
+//      with ONLY its own `PartyBundle`.
+//   2. `finalize_branch_commitments`: updates ONLY public policy & Feldman
+//      commitments from dealers' public commitments (zero secrets touched).
+//   3. `peer_receive_branch_handoff`: runs independently on ONE new branch
+//      member with ONLY the sub-shares addressed to it.
+struct PeerBranchDeal {
+  Index old_x = 0;                       // 1-based Shamir x-index of old member in branch
+  std::vector<Group> dealer_commits;     // public Feldman commitments of f_i(X)
+  std::vector<F> subshares_for_new_pos;  // length == new_member_count; element j sent ONLY to new peer j+1
+};
 
-  // Map old participating parties to their Shamir x-index (1-based) and local share.
-  std::map<Index, F> old_x_shares;
+inline PeerBranchDeal peer_deal_branch_handoff(const PolicyNode& root_policy,
+                                               const CommitmentNode& root_commit,
+                                               Index branch_index, const PartyBundle& my_bundle,
+                                               Index new_threshold, Index new_member_count) {
+  require(root_policy.kind == GateKind::all_and && branch_index < root_policy.children.size());
+  const auto& branch = root_policy.children[branch_index];
+  const auto& bcommit = root_commit.children[branch_index];
+  require(branch.kind == GateKind::threshold && new_threshold >= 1 &&
+          new_threshold <= new_member_count);
+  require(verify_party_bundle(root_policy, root_commit, my_bundle));
+
+  Index my_old_x = 0;
+  F my_share;
+  bool found = false;
   for (Index i = 0; i < branch.children.size(); ++i) {
     require(branch.children[i].kind == GateKind::leaf);
-    const auto pid = branch.children[i].party_id;
-    if (std::find(participating_old_parties.begin(), participating_old_parties.end(), pid) !=
-        participating_old_parties.end()) {
-      const auto& bundle = all_shares.at(pid);
-      std::vector<Index> expected_path{branch_index, i};
-      for (const auto& atom : bundle.atoms) {
-        if (atom.path == expected_path) {
-          require(Group::commit(atom.value) == eval_commit(bcommit.poly_commits, i + 1));
-          old_x_shares.emplace(i + 1, atom.value);
-        }
+    if (branch.children[i].party_id != my_bundle.party_id) continue;
+    std::vector<Index> expected_path{branch_index, i};
+    for (const auto& atom : my_bundle.atoms) {
+      if (atom.path == expected_path) {
+        require(Group::commit(atom.value) == eval_commit(bcommit.poly_commits, i + 1));
+        my_old_x = i + 1;
+        my_share = atom.value;
+        found = true;
       }
     }
   }
-  require(old_x_shares.size() == branch.threshold);
+  require(found && my_old_x >= 1);
 
-  // Each old holder i independently reshares its share s_i into a degree-(k'-1)
-  // polynomial f_i(X) with f_i(0) = s_i, sends f_i(j) to new member j, and new
-  // member j takes the Lagrange combination at 0 without EVER reconstructing
-  // the branch secret or the root secret!
-  std::map<Index, Poly> reshared;
-  std::map<Index, std::vector<Group>> dealer_commits;
-  for (const auto& [old_x, s_i] : old_x_shares) {
-    Poly f{s_i};
-    for (Index d = 1; d < new_threshold; ++d) f.push_back(F::random());
-    std::vector<Group> c;
-    for (const auto& a : f) c.push_back(Group::commit(a));
-    dealer_commits.emplace(old_x, std::move(c));
-    reshared.emplace(old_x, std::move(f));
+  Poly f{my_share};
+  for (Index d = 1; d < new_threshold; ++d) f.push_back(F::random());
+  PeerBranchDeal out{};
+  out.old_x = my_old_x;
+  out.dealer_commits.reserve(new_threshold);
+  for (const auto& a : f) out.dealer_commits.push_back(Group::commit(a));
+  out.subshares_for_new_pos.reserve(new_member_count);
+  for (Index j = 0; j < new_member_count; ++j) {
+    out.subshares_for_new_pos.push_back(eval(f, F(j + 1)));
   }
+  return out;
+}
 
-  // Compute Lagrange weights lambda_i at 0 for the old_x_shares set.
+inline std::map<Index, F> branch_lagrange_weights(const std::vector<Index>& old_xs) {
   std::map<Index, F> lambda;
-  for (const auto& [xi, _] : old_x_shares) {
+  std::set<Index> uniq;
+  for (auto xi : old_xs) require(xi >= 1 && uniq.insert(xi).second);
+  for (auto xi : old_xs) {
     F w(1);
-    for (const auto& [xj, __] : old_x_shares) if (xj != xi) w = w * (F(xj) / (F(xj) - F(xi)));
+    for (auto xj : old_xs) if (xj != xi) w = w * (F(xj) / (F(xj) - F(xi)));
     lambda.emplace(xi, w);
   }
+  return lambda;
+}
 
-  // Update public Feldman commitments of the branch in the exponent:
-  // new_C[d] = prod_i dealer_commits[i][d]^{lambda_i}.
+// Public-only commitment & policy update (touches ZERO secret shares!).
+inline void finalize_branch_commitments(
+    PolicyNode& root_policy, CommitmentNode& root_commit, Index branch_index,
+    const std::map<Index, std::vector<Group>>& public_dealer_commits, Index new_threshold,
+    const std::vector<Index>& new_parties) {
+  require(root_policy.kind == GateKind::all_and && branch_index < root_policy.children.size());
+  auto& branch = root_policy.children[branch_index];
+  auto& bcommit = root_commit.children[branch_index];
+  require(branch.kind == GateKind::threshold && public_dealer_commits.size() == branch.threshold &&
+          new_threshold >= 1 && new_threshold <= new_parties.size());
+  // Reject duplicate identities in the new branch roster!
+  std::set<Index> uniq_new(new_parties.begin(), new_parties.end());
+  require(uniq_new.size() == new_parties.size());
+
+  std::vector<Index> old_xs;
+  for (const auto& [xi, commits] : public_dealer_commits) {
+    require(xi >= 1 && xi <= branch.children.size() && commits.size() == new_threshold &&
+            commits.front() == eval_commit(bcommit.poly_commits, xi));
+    old_xs.push_back(xi);
+  }
+  const auto lambda = branch_lagrange_weights(old_xs);
+
   std::vector<Group> new_poly_commits(new_threshold);
   for (Index d = 0; d < new_threshold; ++d) {
     Group acc;
-    for (const auto& [xi, c] : dealer_commits) acc = acc.times(c[d].power(lambda.at(xi)));
+    for (const auto& [xi, c] : public_dealer_commits) acc = acc.times(c[d].power(lambda.at(xi)));
     new_poly_commits[d] = acc;
   }
   require(new_poly_commits.front() == bcommit.secret_commit);
 
-  // Remove old branch atoms from old parties.
-  for (Index i = 0; i < branch.children.size(); ++i) {
-    const auto old_pid = branch.children[i].party_id;
-    if (auto it = all_shares.find(old_pid); it != all_shares.end()) {
-      auto& atoms = it->second.atoms;
-      std::erase_if(atoms, [&](const ShareAtom& a) {
-        return a.path.size() == 2 && a.path[0] == branch_index && a.path[1] == i;
-      });
-      if (atoms.empty()) all_shares.erase(it);
-    }
-  }
-
-  // Install new branch structure, commitments, and new party shares.
   branch.threshold = new_threshold;
   branch.children.clear();
   bcommit.poly_commits = std::move(new_poly_commits);
   bcommit.children.clear();
   for (Index j = 0; j < new_parties.size(); ++j) {
-    const auto npid = new_parties[j];
-    branch.children.push_back(PolicyNode::Leaf(npid));
-    F new_val;
-    for (const auto& [xi, f] : reshared) new_val = new_val + lambda.at(xi) * eval(f, F(j + 1));
-    require(Group::commit(new_val) == eval_commit(bcommit.poly_commits, j + 1));
+    branch.children.push_back(PolicyNode::Leaf(new_parties[j]));
     CommitmentNode lc;
-    lc.secret_commit = Group::commit(new_val);
+    lc.secret_commit = eval_commit(bcommit.poly_commits, j + 1);
     bcommit.children.push_back(std::move(lc));
-    auto& bundle = all_shares[npid];
-    bundle.party_id = npid;
-    bundle.atoms.push_back({{branch_index, j}, npid, j + 1, std::move(new_val)});
   }
   require(verify_commitment_tree(root_policy, root_commit));
+}
+
+// Executed independently by ONE new branch member using ONLY sub-shares sent to it.
+inline PartyBundle peer_receive_branch_handoff(
+    const PolicyNode& new_root_policy, const CommitmentNode& new_root_commit, Index branch_index,
+    Index new_pos, Index new_party_id,
+    const std::map<Index, std::vector<Group>>& public_dealer_commits,
+    const std::map<Index, F>& received_subshares_for_me) {
+  require(new_root_policy.kind == GateKind::all_and &&
+          branch_index < new_root_policy.children.size());
+  const auto& branch = new_root_policy.children[branch_index];
+  const auto& bcommit = new_root_commit.children[branch_index];
+  require(new_pos < branch.children.size() && branch.children[new_pos].party_id == new_party_id &&
+          received_subshares_for_me.size() == public_dealer_commits.size());
+
+  std::vector<Index> old_xs;
+  for (const auto& [xi, _] : public_dealer_commits) old_xs.push_back(xi);
+  const auto lambda = branch_lagrange_weights(old_xs);
+
+  F new_val;
+  for (const auto& [xi, sub] : received_subshares_for_me) {
+    // Verify each old dealer's sub-share against its public Feldman commitment!
+    require(Group::commit(sub) == eval_commit(public_dealer_commits.at(xi), new_pos + 1));
+    new_val = new_val + lambda.at(xi) * sub;
+  }
+  require(Group::commit(new_val) == eval_commit(bcommit.poly_commits, new_pos + 1));
+
+  PartyBundle bundle;
+  bundle.party_id = new_party_id;
+  bundle.atoms.push_back({{branch_index, new_pos}, new_party_id, new_pos + 1, std::move(new_val)});
+  require(verify_party_bundle(new_root_policy, new_root_commit, bundle));
+  return bundle;
 }
 
 }  // namespace sealed::research::lsss

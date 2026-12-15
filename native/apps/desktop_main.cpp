@@ -950,6 +950,23 @@ int main(int argc, char** argv) {
     }
     if (shell->emergency_terminate_btn) {
       QObject::connect(shell->emergency_terminate_btn, &QPushButton::clicked, &window, [&]() {
+        // Emergency session termination: stop active audio/video capture & media
+        // workers, clear cached UI/contact state, and lock the vault (releasing
+        // in-memory keys so resumption requires fresh authentication).
+#if defined(SEALED_HAVE_MEDIA_CALL) && defined(SEALED_HAVE_QT_MULTIMEDIA)
+        if (active_call) {
+          active_call->hangup();
+          active_call->deleteLater();
+          active_call = nullptr;
+          active_call_peer = {};
+          active_call_id = {};
+        }
+        if (active_call_view) {
+          active_call_view->close();
+          active_call_view = nullptr;
+        }
+#endif
+        cached_contacts.clear();
         shell->composer->clear();
         shell->timeline->clear_messages();
         if (core->unlocked()) {

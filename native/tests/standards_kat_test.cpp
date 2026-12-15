@@ -108,6 +108,88 @@ void test_rfc5869_hkdf_kats() {
 }
 
 void test_fips_203_204_205_standards() {
+  // === Part A: Official NIST ACVP Known-Answer Tests (usnistgov/ACVP-Server) ===
+  // 1. Official NIST ACVP ML-KEM-keyGen-FIPS203 (ML-KEM-768, tcId=26):
+  //    d || z (64 B) -> exact 1184 B encapsulation key `ek` (head/tail + SHA-256).
+  {
+    auto seed = codec::hex_decode(
+        "662F991D44C84D2580DD89393968EC2DDD33B905195C3596EC5293CD714F78CB"
+        "C843F5583D31B7593C28859DA3A127764D124352B6A7CC5B87D74FFC22894E05");
+    auto kem = crypto::KemPrivate::import_seed(seed);
+    auto ek = kem.export_public();
+    expect(ek.size() == 1184, "NIST ACVP ML-KEM-768 tcId=26 ek length == 1184 B");
+    auto ek_head = codec::hex_decode("7CA3A46E7B9AC463825E3C21A1D15A8044536999C8150218A945C7E9E3B8FE5B");
+    auto ek_tail = codec::hex_decode("C6C1338D98A84C6295B0E93DFF4E20E74771130BD4BE793164992E1B51E46C07");
+    auto ek_sha = codec::hex_decode("1d36fae0368a910719b0a7f18524d0c4d4bad9f531a6b83d1b61ad2c37e1b165");
+    auto got_sha = crypto::sha256(ek);
+    expect(crypto::ct_equal(crypto::View(ek.data(), 32), ek_head) &&
+               crypto::ct_equal(crypto::View(ek.data() + ek.size() - 32, 32), ek_tail) &&
+               crypto::ct_equal(got_sha, ek_sha),
+           "NIST ACVP ML-KEM-768 tcId=26 deterministic KeyGen(d||z) matches official ek KAT");
+  }
+
+  // 2. Official NIST ACVP ML-DSA-keyGen-FIPS204 (ML-DSA-65, tcId=26):
+  //    seed (32 B) -> exact 1952 B verification key `pk` (head/tail + SHA-256).
+  {
+    auto seed = codec::hex_decode("89FA68C4FB91EF4B99881FEEC9C101B9B58387D20AC49067FCD0948EE63ABDF7");
+    auto dsa = crypto::SigningKey::import_seed(seed);
+    auto pk = dsa.export_public();
+    expect(pk.size() == 1952, "NIST ACVP ML-DSA-65 tcId=26 pk length == 1952 B");
+    auto pk_head = codec::hex_decode("27E3AEB52F14AB40D7C3650E4958D93AB6258114C62E0F434F48D5EC942AE99D");
+    auto pk_tail = codec::hex_decode("6C80324128971E235F7427E396FCD2F49D28B54BD54261FD26F1B775890FC89F");
+    auto pk_sha = codec::hex_decode("2e1ce7bf4fa9e8fe95222ee73e72656b3fda0c15b5f0fc0f5906f4a20254c9e7");
+    auto got_sha = crypto::sha256(pk);
+    expect(crypto::ct_equal(crypto::View(pk.data(), 32), pk_head) &&
+               crypto::ct_equal(crypto::View(pk.data() + pk.size() - 32, 32), pk_tail) &&
+               crypto::ct_equal(got_sha, pk_sha),
+           "NIST ACVP ML-DSA-65 tcId=26 deterministic KeyGen(seed) matches official pk KAT");
+  }
+
+  // 3. Official NIST ACVP SLH-DSA-keyGen-FIPS205 (SLH-DSA-SHAKE-192s, tcId=51):
+  //    skSeed || skPrf || pkSeed (72 B) -> exact 96 B sk and 48 B pk!
+  {
+    auto seed72 = codec::hex_decode(
+        "4714A7BFA4DDBCF724A11B7CD6006B664B9E9F533A487115"
+        "E5F3A9EA93B669D91175FCB484F614893B5E8AC276AA9A76"
+        "FB6F1C24674CC50CDB8827F5B9C4005C6EF76358D2D8E1B8");
+    auto expected_sk = codec::hex_decode(
+        "4714A7BFA4DDBCF724A11B7CD6006B664B9E9F533A487115"
+        "E5F3A9EA93B669D91175FCB484F614893B5E8AC276AA9A76"
+        "FB6F1C24674CC50CDB8827F5B9C4005C6EF76358D2D8E1B8"
+        "9C153106848C16A7B9B207B4EBAC125DA62F1BAD86BE5908");
+    auto expected_pk = codec::hex_decode(
+        "FB6F1C24674CC50CDB8827F5B9C4005C6EF76358D2D8E1B8"
+        "9C153106848C16A7B9B207B4EBAC125DA62F1BAD86BE5908");
+    // Derive via OpenSSL 3.5+ deterministic SLH-DSA KeyGen from (skSeed||skPrf||pkSeed):
+    std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> kctx(
+        EVP_PKEY_CTX_new_from_name(nullptr, "SLH-DSA-SHAKE-192s", nullptr), EVP_PKEY_CTX_free);
+    expect(kctx != nullptr && EVP_PKEY_keygen_init(kctx.get()) == 1, "SLH-DSA keygen init");
+    OSSL_PARAM params[] = {
+        OSSL_PARAM_construct_octet_string("seed", seed72.data(), seed72.size()),
+        OSSL_PARAM_construct_end()};
+    expect(EVP_PKEY_CTX_set_params(kctx.get(), params) == 1, "SLH-DSA set ACVP seed");
+    EVP_PKEY* raw_pkey = nullptr;
+    expect(EVP_PKEY_generate(kctx.get(), &raw_pkey) == 1 && raw_pkey != nullptr,
+           "SLH-DSA deterministic KeyGen");
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> pkey(raw_pkey, EVP_PKEY_free);
+    std::size_t sk_len = 0, pk_len = 0;
+    expect(EVP_PKEY_get_raw_private_key(pkey.get(), nullptr, &sk_len) == 1 && sk_len == 96,
+           "SLH-DSA raw sk len");
+    expect(EVP_PKEY_get_raw_public_key(pkey.get(), nullptr, &pk_len) == 1 && pk_len == 48,
+           "SLH-DSA raw pk len");
+    crypto::Bytes got_sk(sk_len), got_pk(pk_len);
+    expect(EVP_PKEY_get_raw_private_key(pkey.get(), got_sk.data(), &sk_len) == 1 &&
+               EVP_PKEY_get_raw_public_key(pkey.get(), got_pk.data(), &pk_len) == 1,
+           "SLH-DSA extract raw keys");
+    expect(crypto::ct_equal(got_sk, expected_sk) && crypto::ct_equal(got_pk, expected_pk),
+           "NIST ACVP SLH-DSA-SHAKE-192s tcId=51 deterministic KeyGen matches official sk/pk KAT");
+    // Also verify RecoverySigningKey::import_private matches exact official pk:
+    auto imp = crypto::RecoverySigningKey::import_private(expected_sk);
+    expect(crypto::ct_equal(imp.export_public(), expected_pk),
+           "RecoverySigningKey::import_private reproduces official ACVP pk");
+  }
+
+  // === Part B: Wire Sizes, Round-Trip & Prescribed Failure Semantics ===
   // FIPS 203 ML-KEM-768 exact wire lengths & implicit rejection property!
   {
     auto kem = crypto::KemPrivate::generate();
@@ -174,15 +256,24 @@ void test_rfc9605_sframe_and_security_status() {
   expect(!bad_open.has_value(), "RFC 9605 SFrame rejects tampered external metadata");
 #endif
 
-  // Security capabilities honesty & QR pairing URI round-trip/tamper checks!
+  // Security capabilities honesty (compiled/available/enabled/negotiated/verified) & QR pairing URI!
   auto caps = security::collect_capability_status(true, true);
   expect(caps.size() >= 10, "security capability status inventory populated");
   bool saw_quantum_unavailable = false;
+  bool saw_gate_d_disabled = false;
   for (const auto& c : caps) {
-    if (c.name.find("Quantum") != std::string::npos && c.state == security::CapabilityState::unavailable)
+    if (c.name.find("Quantum") != std::string::npos &&
+        c.state == security::CapabilityState::unavailable && c.compiled && !c.available &&
+        !c.enabled && !c.verified) {
       saw_quantum_unavailable = true;
+    }
+    if (c.name.find("Direct messaging") != std::string::npos &&
+        c.compiled && c.available && !c.enabled && !c.verified) {
+      saw_gate_d_disabled = true;
+    }
   }
   expect(saw_quantum_unavailable, "security status honestly marks unavailable quantum hardware");
+  expect(saw_gate_d_disabled, "security status distinguishes compiled/available from enabled/verified");
 
   security::PairingUriPayload p{};
   p.account_id.fill(0x11);

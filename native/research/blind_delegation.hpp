@@ -18,6 +18,9 @@
 //     no built-in verifiability.
 //   - VBQC (Fitzsimons-Kashefi, arXiv:1203.5217): adds randomized isolated trap
 //     qubits for unconditional verifiability; still requires quantum client.
+//   - Leichtle et al. (arXiv:2109.04042): verifiable delegated quantum computation
+//     in the presence of bounded hardware noise via repeated trap/computation rounds
+//     and majority-vote / threshold acceptance rules (trades repetitions for noise tolerance).
 //   - CVQC (Mahadev, arXiv:1804.01082): purely classical client under LWE
 //     post-quantum assumption; verifies quantum computation but not blind alone.
 //   - UVCQC (ePrint 2025/734): classical-client universal blind & verifiable
@@ -27,8 +30,12 @@
 //   No real quantum hardware provider exists in this repository. Production
 //   delegation MUST remain disabled whenever an attested provider cannot
 //   establish its required guarantees. The QOTP/trap verification engine below
-//   is a provider-independent client state machine + classical reference
-//   verification harness.
+//   is a provider-independent client state machine + classical shuffled-bit
+//   reference harness. For one uniformly chosen flipped output position among
+//   `d` data wires and `t` trap wires, EXACTLY `d` positions corrupt data
+//   without hitting any trap (accepted-wrong fraction = d / (d + t), e.g.,
+//   128 / 256 = 1/2 at d = t = 128 — NEVER 2^(-t)!). Exponential soundness in
+//   real VBQC requires quantum graph hiding and independent repetition rounds.
 namespace sealed::research::blind_compute {
 using namespace grid;
 
@@ -139,6 +146,7 @@ class QotpTrapClient {
   Digest job_nonce_{};
   Digest circuit_commit_{};
   Digest req_digest_{};
+  Digest input_salt_{};             // fresh 256-bit blinding salt for hiding input commitment
   Index data_len_ = 0;
   Index trap_count_ = 0;
   std::vector<QotpKey> qotp_keys_;
@@ -154,6 +162,7 @@ class QotpTrapClient {
       k.z_pad = 0;
     }
     qotp_keys_.clear();
+    OPENSSL_cleanse(input_salt_.data(), input_salt_.size());
     if (!expected_trap_plain_.empty()) {
       OPENSSL_cleanse(expected_trap_plain_.data(), expected_trap_plain_.size());
       expected_trap_plain_.clear();
@@ -179,11 +188,17 @@ class QotpTrapClient {
   QotpTrapClient(const QotpTrapClient&) = delete;
   ~QotpTrapClient() { zeroize(); }
 
-  // Soundness parameter: with `trap_count` independent randomized 1-bit traps
-  // where a cheating deviation is detected with probability >= 1/2 per touched
-  // trap, residual cheating probability per blind trap set is 2^(-trap_count).
-  double residual_error_bound() const noexcept {
-    return std::pow(2.0, -static_cast<double>(trap_count_));
+  // Exact single-flip accepted-wrong probability for this classical shuffled-wire
+  // harness: flipping 1 uniformly chosen wire among `d` data wires and `t` trap
+  // wires hits a data wire (accepted wrong!) with probability d / (d + t), and
+  // hits a trap wire (detected!) with probability t / (d + t). At d = t = 128
+  // this is 128/256 = 0.5 — NEVER 2^(-t)!
+  double single_flip_accepted_wrong_prob() const noexcept {
+    const Index total = data_len_ + trap_count_;
+    return (total == 0) ? 1.0 : static_cast<double>(data_len_) / static_cast<double>(total);
+  }
+  double single_flip_detection_prob() const noexcept {
+    return 1.0 - single_flip_accepted_wrong_prob();
   }
 
   // Prepare a QOTP-blinded + trap-embedded request for binary input bits.
@@ -234,8 +249,15 @@ class QotpTrapClient {
       }
     }
 
+    // Hiding commitment using a fresh 256-bit secret blinding salt so an
+    // adversary observing (job_nonce, input_commitment) cannot offline-guess
+    // low-entropy plain_input_bits!
+    auto salt_sec = crypto::random_secret(32);
+    std::copy_n(salt_sec.view().begin(), 32, input_salt_.begin());
     Bytes in_com_buf;
+    append(in_com_buf, label("sealed.research.blind-commit.v2"));
     append(in_com_buf, job_nonce_);
+    append(in_com_buf, input_salt_);
     append(in_com_buf, plain_input_bits);
     BlindedRequest req{job_nonce_, circuit_commit_, crypto::sha256(in_com_buf), total,
                        std::move(blinded), {}};

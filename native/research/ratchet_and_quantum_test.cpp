@@ -103,39 +103,73 @@ void test_crash_safe_ratchet(const std::filesystem::path& work) {
   };
 
   Digest tip0{0xA0};
-  CrashSafeRatchet coord(jpath, tpm.id, tpm.pcr7, authority.export_public(), 0, tpm.nv_counter,
-                         tip0, tpm.pcr15);
-
   std::vector<EpochRecord> chain;
-
-  // 1. Normal advance Epoch 0 -> 1.
   Digest tip1{0xA1};
-  auto t01 = make_transition(tip0, tip1);
-  auto q01 = tpm.make_quote(t01);
-  auto c01 = authority.sign(authorization(t01), label("sealed.tpm.advance.v1"));
-  auto rec1 = coord.advance(tpm, t01, q01, c01, sign_rec);
-  chain.push_back(rec1);
-  require(coord.current_epoch() == 1 && coord.current_nv() == 11 && coord.current_tip() == tip1);
-  auto cached_epoch1 = tpm.authorize_key(rec1.opaque_handle);
-  require(tpm.use_cached_session(cached_epoch1));
+  EpochRecord rec1{};
+  SimTpmDriver::CachedPolicySession cached_epoch1{};
 
-  // 2. Crash AFTER staging (BEFORE NV_Increment) -> clean rollback, zero NV wasted!
-  Digest tip2{0xA2};
-  auto t12 = make_transition(tip1, tip2);
-  auto q12 = tpm.make_quote(t12);
-  auto c12 = authority.sign(authorization(t12), label("sealed.tpm.advance.v1"));
-  rejects([&] {
-    (void)coord.advance(tpm, t12, q12, c12, sign_rec, CrashSafeRatchet::CrashPoint::after_stage);
-  });
+  // 1. Normal advance Epoch 0 -> 1 + duplicate writer lock rejection!
+  {
+    CrashSafeRatchet coord(jpath, tpm.id, tpm.pcr7, authority.export_public(), 0, tpm.nv_counter,
+                           tip0, tpm.pcr15);
+    // Duplicate concurrent writer on the same journal path MUST fail closed via flock!
+    rejects([&] {
+      CrashSafeRatchet dup(jpath, tpm.id, tpm.pcr7, authority.export_public(), 0, tpm.nv_counter,
+                           tip0, tpm.pcr15);
+    });
+    auto t01 = make_transition(tip0, tip1);
+    auto q01 = tpm.make_quote(t01);
+    auto c01 = authority.sign(authorization(t01), label("sealed.tpm.advance.v1"));
+    rec1 = coord.advance(tpm, t01, q01, c01, sign_rec);
+    chain.push_back(rec1);
+    require(coord.current_epoch() == 1 && coord.current_nv() == 11 && coord.current_tip() == tip1 &&
+            coord.last_record_digest() == rec1.digest());
+    cached_epoch1 = tpm.authorize_key(rec1.opaque_handle);
+    require(tpm.use_cached_session(cached_epoch1));
+
+    // 2. Crash AFTER staging (BEFORE NV_Increment) -> clean rollback, zero NV wasted!
+    Digest tip2{0xA2};
+    auto t12 = make_transition(tip1, tip2);
+    auto q12 = tpm.make_quote(t12);
+    auto c12 = authority.sign(authorization(t12), label("sealed.tpm.advance.v1"));
+    rejects([&] {
+      (void)coord.advance(tpm, t12, q12, c12, sign_rec, CrashSafeRatchet::CrashPoint::after_stage);
+    });
+  }  // simulated crash exit (releases OS lock)
+
+  // Substituted hardware/PCR7 pin check: reloading journal with mismatched caller-pinned
+  // hw_id or pcr7 MUST fail closed (journal bytes can NEVER overwrite caller pins!).
+  {
+    auto fake_hw = tpm.id;
+    fake_hw.ak_name[0] ^= 0xFF;
+    rejects([&] {
+      CrashSafeRatchet bad_pin(jpath, fake_hw, tpm.pcr7, authority.export_public(), 0, 0, tip0, {});
+    });
+    Digest fake_pcr7 = tpm.pcr7;
+    fake_pcr7[0] ^= 0xFF;
+    rejects([&] {
+      CrashSafeRatchet bad_pcr(jpath, tpm.id, fake_pcr7, authority.export_public(), 0, 0, tip0, {});
+    });
+  }
+
+  // Reconcile pre-increment crash -> clean rollback!
   {
     CrashSafeRatchet restarted(jpath, tpm.id, tpm.pcr7, authority.export_public(), 0, 0, tip0, {});
-    require(restarted.reconcile_after_crash(tpm) ==
-            CrashSafeRatchet::RecoveryOutcome::rolled_back_pre_increment);
+    auto res = restarted.reconcile_after_crash(tpm, sign_rec);
+    require(res.outcome == CrashSafeRatchet::RecoveryOutcome::rolled_back_pre_increment &&
+            !res.finalized_record.has_value());
     require(restarted.current_epoch() == 1 && restarted.current_nv() == 11 && tpm.nv_counter == 11);
   }
 
   // 3. Crash IN THE EXACT WINDOW between NV_Increment and PCR_Extend(15)!
-  //    Restart reconciles by completing PCR_Extend(15), invalidating cached_epoch1!
+  //    First test authority OFFLINE during recovery: completes PCR15 barrier
+  //    WITHOUT double-incrementing NV, stays pending_authority_record (does NOT
+  //    activate without signed EpochRecord!), then authority returns and unified
+  //    idempotent finalization produces verified EpochRecord chaining last_record_digest!
+  Digest tip2{0xA2};
+  auto t12 = make_transition(tip1, tip2);
+  auto q12 = tpm.make_quote(t12);
+  auto c12 = authority.sign(authorization(t12), label("sealed.tpm.advance.v1"));
   {
     CrashSafeRatchet r2(jpath, tpm.id, tpm.pcr7, authority.export_public(), 0, 0, tip0, {});
     rejects([&] {
@@ -143,18 +177,42 @@ void test_crash_safe_ratchet(const std::filesystem::path& work) {
                        CrashSafeRatchet::CrashPoint::after_nv_increment);
     });
     require(tpm.nv_counter == 12);  // NV incremented, PCR15 not yet extended!
+  }
+  {
     CrashSafeRatchet restarted(jpath, tpm.id, tpm.pcr7, authority.export_public(), 0, 0, tip0, {});
-    require(restarted.reconcile_after_crash(tpm) ==
-            CrashSafeRatchet::RecoveryOutcome::repaired_pcr15_window);
-    require(restarted.current_epoch() == 2 && restarted.current_nv() == 12 &&
-            restarted.current_tip() == tip2);
-    // Pre-crash cached session MUST now be invalidated by the completed PCR15 barrier!
+    // Authority offline -> repairs PCR15 barrier, invalidates old cached session,
+    // stays pending without activating or double-incrementing NV!
+    auto pending = restarted.reconcile_after_crash(tpm, nullptr);
+    require(pending.outcome == CrashSafeRatchet::RecoveryOutcome::pending_authority_record &&
+            !pending.finalized_record.has_value());
+    require(restarted.phase() == JournalPhase::committing && restarted.current_epoch() == 1 &&
+            tpm.nv_counter == 12);
     require(!tpm.use_cached_session(cached_epoch1));
-    // Re-authorizing old epoch1 key MUST fail!
     rejects([&] { (void)tpm.authorize_key(rec1.opaque_handle); });
+
+    // Authority returns with rogue signature -> STILL stays pending (verifies locally!)
+    Key rogue = Key::generate();
+    auto bad_sign = [&](View stmt) { return rogue.sign(stmt, record_domain()); };
+    auto still_pending = restarted.reconcile_after_crash(tpm, bad_sign);
+    require(still_pending.outcome == CrashSafeRatchet::RecoveryOutcome::pending_authority_record &&
+            restarted.current_epoch() == 1 && tpm.nv_counter == 12);
+
+    // Real authority returns -> unified idempotent finalization produces verified EpochRecord
+    // chaining directly from rec1.digest() WITHOUT incrementing NV twice!
+    auto done = restarted.reconcile_after_crash(tpm, sign_rec);
+    require(done.outcome == CrashSafeRatchet::RecoveryOutcome::finalized_post_barrier &&
+            done.finalized_record.has_value());
+    chain.push_back(*done.finalized_record);
+    require(restarted.current_epoch() == 2 && restarted.current_nv() == 12 &&
+            tpm.nv_counter == 12 && restarted.current_tip() == tip2 &&
+            restarted.last_record_digest() == done.finalized_record->digest());
+    // Current key (epoch 2) authorizes cleanly while old key (epoch 1) stays rejected!
+    auto cached_epoch2 = tpm.authorize_key(done.finalized_record->opaque_handle);
+    require(tpm.use_cached_session(cached_epoch2));
   }
 
-  // 4. Crash AFTER PCR_Extend(15) before final journal commit -> idempotent commit!
+  // 4. Crash AFTER PCR_Extend(15) before final journal commit -> idempotent commit
+  //    producing chained EpochRecord #3, then verify the ENTIRE 3-epoch chain offline!
   Digest tip3{0xA3};
   auto t23 = make_transition(tip2, tip3);
   auto q23 = tpm.make_quote(t23);
@@ -165,49 +223,49 @@ void test_crash_safe_ratchet(const std::filesystem::path& work) {
       (void)r3.advance(tpm, t23, q23, c23, sign_rec,
                        CrashSafeRatchet::CrashPoint::after_pcr15_extend);
     });
+  }
+  {
     CrashSafeRatchet restarted(jpath, tpm.id, tpm.pcr7, authority.export_public(), 0, 0, tip0, {});
-    require(restarted.reconcile_after_crash(tpm) ==
-            CrashSafeRatchet::RecoveryOutcome::finalized_post_barrier);
+    auto done3 = restarted.reconcile_after_crash(tpm, sign_rec);
+    require(done3.outcome == CrashSafeRatchet::RecoveryOutcome::finalized_post_barrier &&
+            done3.finalized_record.has_value());
+    chain.push_back(*done3.finalized_record);
     require(restarted.current_epoch() == 3 && restarted.current_nv() == 13 &&
             tpm.nv_counter == 13 && restarted.current_tip() == tip3);
   }
+  // Independent offline verification of the FULL chain (including crash-recovered records #2 & #3)!
+  verify_epoch_chain(authority.export_public(), tpm.id, tpm.pcr7, chain);
 
-  // 5. Normal chained advances to verify independent offline EpochRecord chain!
+  // 5. Tampered journal MAC MUST be rejected on reload!
   {
-    const auto chain_path = work / "chain_wal.bin";
-    SimTpmDriver tpm2;
-    CrashSafeRatchet r(chain_path, tpm2.id, tpm2.pcr7, authority.export_public(), 0,
-                       tpm2.nv_counter, tip0, tpm2.pcr15);
-    std::vector<EpochRecord> full_chain;
-    Digest cur = tip0;
-    for (Byte step = 1; step <= 3; ++step) {
-      Digest nxt{};
-      nxt.fill(static_cast<Byte>(0xB0 + step));
-      auto tr = make_transition(cur, nxt);
-      auto qt = tpm2.make_quote(tr);
-      auto ct = authority.sign(authorization(tr), label("sealed.tpm.advance.v1"));
-      full_chain.push_back(r.advance(tpm2, tr, qt, ct, sign_rec));
-      cur = nxt;
-    }
-    // Independent offline verification without touching tpm2!
-    verify_epoch_chain(authority.export_public(), tpm2.id, tpm2.pcr7, full_chain);
-    // Tampered record MUST fail independent verification!
-    auto bad_chain = full_chain;
-    bad_chain[1].nv_counter += 1;
-    rejects([&] { verify_epoch_chain(authority.export_public(), tpm2.id, tpm2.pcr7, bad_chain); });
+    const auto tamper_path = work / "tamper_wal.bin";
+    std::filesystem::copy_file(jpath, tamper_path, std::filesystem::copy_options::overwrite_existing);
+    std::ifstream in(tamper_path, std::ios::binary);
+    Bytes raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    raw[8] ^= 0xFF;
+    sealed::fs_atomic::write_file_atomic(tamper_path, raw);
+    rejects([&] {
+      CrashSafeRatchet tampered(tamper_path, tpm.id, tpm.pcr7, authority.export_public(), 0, 0,
+                                tip0, {});
+    });
   }
 
-  // 6. Rollback detection & TPM replacement quarantine + authorized replacement ceremony!
+  // 6. Distinguish process restart vs TPM reset (PCR7 or volatile PCR15 changed -> quarantine!)
+  //    + TPM replacement quarantine & authorized hardware replacement ceremony!
   {
     CrashSafeRatchet r(jpath, tpm.id, tpm.pcr7, authority.export_public(), 0, 0, tip0, {});
-    // Simulate unexpected external TPM replacement (different parent_name/ak_name):
+    // TPM reset changes PCR7 boot measurement -> quarantined!
+    auto saved_pcr7 = tpm.pcr7;
+    tpm.pcr7[0] ^= 0xAA;
+    auto reset_res = r.reconcile_after_crash(tpm, sign_rec);
+    tpm.pcr7 = saved_pcr7;
+    require(reset_res.outcome == CrashSafeRatchet::RecoveryOutcome::quarantined &&
+            r.phase() == JournalPhase::quarantined);
+    // While quarantined, normal advance MUST fail closed!
     SimTpmDriver replacement_tpm;
     replacement_tpm.id = {{0x91}, {0x92}, {0x93}};
     replacement_tpm.nv_counter = 1;
-    require(r.reconcile_after_crash(replacement_tpm) ==
-            CrashSafeRatchet::RecoveryOutcome::quarantined);
-    require(r.phase() == JournalPhase::quarantined);
-    // While quarantined, normal advance MUST fail closed!
     Digest tip4{0xA4};
     auto t34 = make_transition(tip3, tip4);
     rejects([&] {
@@ -239,7 +297,7 @@ void test_crash_safe_ratchet(const std::filesystem::path& work) {
   }
 
   std::filesystem::remove_all(work);
-  std::cout << "Crash-safe hardware ratchet (3-phase WAL, NV/PCR15 window repair, offline chain, quarantine & TPM replacement) PASS\n";
+  std::cout << "Crash-safe hardware ratchet (caller-pinned HW/PCR7, RWL2 MAC, flock writer lock, unified idempotent finalization, authority-offline pending, TPM reset quarantine & replacement) PASS\n";
 }
 
 void test_quantum_erasure_interfaces() {

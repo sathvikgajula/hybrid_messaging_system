@@ -1,8 +1,11 @@
 #pragma once
 #include "private_enrollment.hpp"
+#include "sealed/fs_atomic.hpp"
 
 #include <algorithm>
 #include <array>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <optional>
@@ -175,6 +178,14 @@ inline SPoly interpolate_scalar(const SPoints& pts) {
 
 // Ceremony binding covers account, committee/roster, epoch, policy digest,
 // threshold, and pinned OPRF server key (B1).
+//
+// SECURITY BOUNDARY NOTE:
+//   - A DLEQ proof validates the blinded OPRF server evaluation (RFC 9497 §3/§5).
+//   - Matching V_{i,0} == C_i checks VSS-to-Pedersen consistency.
+//   - NEITHER alone proves the committed scalar x_i came from the authenticated
+//     OPRF output H(input || unblinded_eval) without an additional zero-knowledge
+//     relation proof! `allow_unproven_oprf_to_vss_link` defaults to FALSE (fail
+//     closed) until that reviewed ZK consistency relation is implemented.
 struct EnrollmentBinding {
   Digest account_id{};
   Digest committee_id{};
@@ -182,6 +193,7 @@ struct EnrollmentBinding {
   Digest policy_digest{};
   Index threshold = 0;
   Element server_pin{};
+  bool allow_unproven_oprf_to_vss_link = false;
 
   Digest context_hash() const {
     enroll::point(server_pin);
@@ -198,12 +210,49 @@ struct EnrollmentBinding {
   }
 };
 
-// Publicly verifiable Identifiable Abort record naming the exact cheating party.
+enum class AbortKind : Byte {
+  vss_commit_mismatch = 1,
+  vss_share_bad = 2,
+  mul_proof_bad = 3,
+  wire_opening_bad = 4,
+  collab_cred_bad = 5
+};
+
+// Publicly verifiable, SIGNED Identifiable Abort record naming the exact
+// cheating party. NEVER carries empty evidence and NEVER publishes reusable
+// secret share coordinates in complaint evidence!
 struct IdentifiableAbort {
+  AbortKind kind = AbortKind::vss_commit_mismatch;
+  Digest ceremony_ctx{};
   Index accused_member = 0;
   std::string reason;
-  Bytes evidence;
+  std::string domain_tag;
+  Bytes signed_statement;     // offending public transcript / digest (NEVER reusable secret shares!)
+  Signature accused_signature{};
 };
+
+inline bool verify_abort_evidence(const Roster& roster, const Digest& expected_ctx,
+                                  const IdentifiableAbort& ab) {
+  if (ab.ceremony_ctx != expected_ctx || ab.accused_member < 1 ||
+      ab.accused_member > roster.size() || ab.signed_statement.empty() ||
+      ab.domain_tag.empty()) {
+    return false;
+  }
+  const char* expected_tag = nullptr;
+  switch (ab.kind) {
+    case AbortKind::vss_commit_mismatch: expected_tag = "sealed.mcts.vss-commit.v1"; break;
+    case AbortKind::vss_share_bad: expected_tag = "sealed.mcts.vss-share-claim.v1"; break;
+    case AbortKind::mul_proof_bad: expected_tag = "sealed.mcts.mul-claim.v1"; break;
+    case AbortKind::wire_opening_bad: expected_tag = "sealed.mcts.open-claim.v1"; break;
+    case AbortKind::collab_cred_bad: expected_tag = "sealed.mcts.collab-claim.v1"; break;
+    default: return false;
+  }
+  if (ab.domain_tag != expected_tag) return false;
+  return crypto::VerificationKey::import_raw(roster.key(ab.accused_member))
+      .verify(ab.signed_statement,
+              View(reinterpret_cast<const Byte*>(ab.domain_tag.data()), ab.domain_tag.size()),
+              ab.accused_signature);
+}
 
 // Explicit Evidence Taxonomy (B2, ePrint 2025/1980 & 2026/181):
 // Never conflate mathematical share leakage, oracle probing, signed recovery
@@ -336,12 +385,26 @@ inline bool verify_mul_consistency(const Digest& ctx, Index party, const Scalar&
   return eq1 && eq2;
 }
 
-// Verifiable Pedersen-committed secret wire across n guardian processes.
+// Single-peer private share view (each peer holds ONLY its own (s, r) pair,
+// separated from the central test wire).
+struct PeerWireShare {
+  Index member = 0;
+  Scalar s;
+  Scalar r;
+};
+
+// Verifiable Pedersen-committed secret wire (in-process test carrier; use
+// PeerWireShare for per-peer isolation).
 struct VerifiedWire {
   std::vector<Scalar> s;        // per-party value shares (each party owns ONLY s[j-1])
   std::vector<Scalar> r;        // per-party blinding shares (each party owns ONLY r[j-1])
   std::vector<RPoint> commits;  // public Pedersen commitments Com_j = s_j*G + r_j*H
   RPoint constant_commit;       // public Pedersen commitment to the underlying secret
+
+  PeerWireShare share_for_peer(Index member) const {
+    require(member >= 1 && member <= s.size());
+    return {member, s[member - 1], r[member - 1]};
+  }
 };
 
 // Malicious-secure Pedersen-VSS MPC Engine over F_l with Identifiable Abort.
@@ -415,8 +478,9 @@ class MaliciousMpc {
     InputVssCommit cm{ctx_, member, pc, {}};
     cm.signature = dev_key.sign(cm.body(), vss_commit_tag());
     if (!verify_vss_commit(roster, ctx_, t_, enrolled_C, cm)) {
-      abort_ = IdentifiableAbort{member, "VSS constant does not match enrolled Pedersen C_i",
-                                 cm.body()};
+      abort_ = IdentifiableAbort{AbortKind::vss_commit_mismatch, ctx_, member,
+                                 "VSS constant does not match enrolled Pedersen C_i",
+                                 "sealed.mcts.vss-commit.v1", cm.body(), cm.signature};
       throw std::runtime_error("identifiable abort: input commitment mismatch");
     }
     const auto cdig = cm.digest();
@@ -425,8 +489,18 @@ class MaliciousMpc {
       if (corrupt_recipient && j == corrupt_recipient) sh.val_share = sh.val_share + Scalar::from_u64(1);
       sh.signature = dev_key.sign(sh.body(), vss_share_tag());
       if (!verify_vss_share(roster, ctx_, cm, sh)) {
-        abort_ = IdentifiableAbort{member, "VSS share inconsistent with signed commitment polynomial",
-                                   sh.body()};
+        // Signed public complaint commits to the offending share digest WITHOUT
+        // publishing reusable secret share coordinates!
+        Bytes claim{'V', 'S', 'C', '1'};
+        append(claim, ctx_);
+        append(claim, cdig);
+        codec::append_u32(claim, static_cast<std::uint32_t>(member));
+        codec::append_u32(claim, static_cast<std::uint32_t>(j));
+        append(claim, crypto::sha256(sh.body()));
+        auto csig = dev_key.sign(claim, label("sealed.mcts.vss-share-claim.v1"));
+        abort_ = IdentifiableAbort{AbortKind::vss_share_bad, ctx_, member,
+                                   "VSS share inconsistent with signed commitment polynomial",
+                                   "sealed.mcts.vss-share-claim.v1", std::move(claim), csig};
         throw std::runtime_error("identifiable abort: invalid VSS input share");
       }
     }
@@ -495,8 +569,11 @@ class MaliciousMpc {
   // Malicious-secure multiplication with verifiable Pedersen-VSS degree
   // reduction AND per-party Sigma multiplication-consistency proof!
   // If `corrupt_party` (1-based) injects a wrong local product, the Sigma proof
-  // catches them with IdentifiableAbort!
-  VerifiedWire multiply(const VerifiedWire& a, const VerifiedWire& b, Index corrupt_party = 0) {
+  // catches them with signed IdentifiableAbort (when `signer_for_party` is given)!
+  // Note: For full asynchronous distributed MPC preprocessing/online tradeoffs,
+  // compare Dumbo-MPC (USENIX Security '25, Su & Yuan) before adding network costs.
+  VerifiedWire multiply(const VerifiedWire& a, const VerifiedWire& b, Index corrupt_party = 0,
+                        const std::function<Signature(Index, View, View)>& sign_fn = nullptr) {
     require(a.s.size() == n_ && b.s.size() == n_);
     VerifiedWire sum;
     sum.s.assign(n_, Scalar());
@@ -513,7 +590,19 @@ class MaliciousMpc {
                                       b.s[i - 1], b.r[i - 1], rho, b.commits[i - 1], pc[0]);
       if (!verify_mul_consistency(ctx_, i, weights_[i - 1], a.commits[i - 1], b.commits[i - 1],
                                   pc[0], pf)) {
-        abort_ = IdentifiableAbort{i, "malicious MPC multiplication proof rejected", {}};
+        Bytes stmt{'M', 'P', 'C', '1'};
+        append(stmt, ctx_);
+        codec::append_u32(stmt, static_cast<std::uint32_t>(i));
+        append(stmt, a.commits[i - 1].bytes);
+        append(stmt, b.commits[i - 1].bytes);
+        append(stmt, pc[0].bytes);
+        append(stmt, pf.T1.bytes);
+        append(stmt, pf.T2.bytes);
+        Signature sig{};
+        if (sign_fn) sig = sign_fn(i, stmt, label("sealed.mcts.mul-claim.v1"));
+        abort_ = IdentifiableAbort{AbortKind::mul_proof_bad, ctx_, i,
+                                   "malicious MPC multiplication proof rejected",
+                                   "sealed.mcts.mul-claim.v1", std::move(stmt), sig};
         throw std::runtime_error("identifiable abort: invalid multiplication proof");
       }
       sum = add_wires(sum, part);
@@ -523,14 +612,26 @@ class MaliciousMpc {
 
   // Verifiably open a wire: every party checks each peer's opening against
   // its public Pedersen commitment Com_j, catching any cheating opener!
-  Scalar open_verified(const VerifiedWire& w, Index corrupt_opener = 0) {
+  Scalar open_verified(const VerifiedWire& w, Index corrupt_opener = 0,
+                       const std::function<Signature(Index, View, View)>& sign_fn = nullptr) {
     require(w.s.size() == n_);
     Scalar val_sum, blind_sum;
     for (Index j = 1; j <= n_; ++j) {
       Scalar sj = w.s[j - 1];
       if (corrupt_opener == j) sj = sj + Scalar::from_u64(1);
       if (!(pedersen_commit(sj, w.r[j - 1]) == w.commits[j - 1])) {
-        abort_ = IdentifiableAbort{j, "corrupted share opening failed Pedersen verification", {}};
+        // Signed public complaint commits to the digest of the bad opening + Com_j
+        // (NEVER exposes the underlying blinding or honest shares!).
+        Bytes stmt{'W', 'O', 'P', '1'};
+        append(stmt, ctx_);
+        codec::append_u32(stmt, static_cast<std::uint32_t>(j));
+        append(stmt, w.commits[j - 1].bytes);
+        append(stmt, crypto::sha256(sj.bytes));
+        Signature sig{};
+        if (sign_fn) sig = sign_fn(j, stmt, label("sealed.mcts.open-claim.v1"));
+        abort_ = IdentifiableAbort{AbortKind::wire_opening_bad, ctx_, j,
+                                   "corrupted share opening failed Pedersen verification",
+                                   "sealed.mcts.open-claim.v1", std::move(stmt), sig};
         throw std::runtime_error("identifiable abort: bad wire opening");
       }
       val_sum = val_sum + weights_[j - 1] * sj;
@@ -735,13 +836,15 @@ class GuardianNode {
   Digest ctx_;
 
  public:
-  GuardianNode(Roster roster, EnrollmentBinding binding, Index me, const Key& dev_key)
+  // GuardianNode derives its OPRF input from an explicitly provided, domain-bound
+  // `guardian_secret` (>= 32 B) — NEVER exports operational ML-DSA signing seeds!
+  GuardianNode(Roster roster, EnrollmentBinding binding, Index me, const Key& dev_key,
+               View guardian_secret)
       : roster_(std::move(roster)), binding_(std::move(binding)), me_(me),
         ctx_(binding_.context_hash()) {
-    require(roster_.key(me_) == dev_key.export_public());
-    // Domain-separated derivation from device seed bound to full enrollment context.
-    auto seed = dev_key.export_seed();
-    auto secret = crypto::hkdf_sha384(seed.view(), ctx_, label("sealed.mcts.device-input.v1"), 32);
+    require(roster_.key(me_) == dev_key.export_public() && guardian_secret.size() >= 32);
+    auto secret =
+        crypto::hkdf_sha384(guardian_secret, ctx_, label("sealed.mcts.guardian-input.v2"), 32);
     std::copy_n(secret.view().begin(), 32, input_.begin());
     blind_ = enroll::random();
   }
@@ -781,10 +884,11 @@ class GuardianNode {
   }
 
   // Only enters the guardian's own Pedersen-VSS sharing into the malicious MPC!
-  // Owner NEVER receives x_ or r_!
+  // Fails closed unless the caller explicitly acknowledged the missing ZK
+  // OPRF-to-VSS consistency proof via `binding_.allow_unproven_oprf_to_vss_link`.
   VerifiedWire share_into_mpc(MaliciousMpc& mpc, const Key& dev_key, const enroll::Commitment& cm,
                               Index corrupt_recipient = 0) const {
-    require(enrolled_ && cm.member == me_);
+    require(enrolled_ && cm.member == me_ && binding_.allow_unproven_oprf_to_vss_link);
     return mpc.verified_guardian_input(roster_, me_, dev_key, cm.C, x_, r_, corrupt_recipient);
   }
 
@@ -792,14 +896,57 @@ class GuardianNode {
   Scalar local_x() const { require(enrolled_); return x_; }
 };
 
+// Persistent post-disclosure board retirement registry shared across restarts
+// and independent public verifiers (prevents replaying a retired board!).
+class RetirementRegistry {
+  std::filesystem::path path_;
+  std::set<Digest> retired_;
+
+  void load() {
+    if (!std::filesystem::exists(path_)) return;
+    std::ifstream in(path_, std::ios::binary);
+    require(bool(in));
+    Bytes b((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    require(b.size() >= 8 && crypto::ct_equal(View(b).first(4), label("MCR1")));
+    Index off = 4;
+    const auto cnt = codec::read_u32(b, off);
+    require(off + cnt * 32 == b.size());
+    for (Index i = 0; i < cnt; ++i) {
+      Digest d{};
+      std::copy_n(b.begin() + static_cast<std::ptrdiff_t>(off), 32, d.begin());
+      off += 32;
+      retired_.insert(d);
+    }
+  }
+
+  void persist() const {
+    Bytes b{'M', 'C', 'R', '1'};
+    codec::append_u32(b, static_cast<std::uint32_t>(retired_.size()));
+    for (const auto& d : retired_) append(b, d);
+    fs_atomic::write_file_atomic(path_, b);
+  }
+
+ public:
+  explicit RetirementRegistry(std::filesystem::path path) : path_(std::move(path)) {
+    std::filesystem::create_directories(path_.parent_path());
+    load();
+  }
+  bool is_retired(const Digest& board_domain) const { return retired_.contains(board_domain); }
+  void retire(const Digest& board_domain) {
+    if (retired_.insert(board_domain).second) persist();
+  }
+};
+
 // Publicly verifiable registry enforcing non-imputability, collaborative tracing
-// with identifiable abort, error-tolerant decoding, and post-disclosure retirement.
+// with signed identifiable abort, error-tolerant Berlekamp-Welch decoding, and
+// persistent post-disclosure retirement across independent verifiers & restarts!
 class PublicTracer {
   const PublicBoard board_;
   const Roster roster_;
   const Digest dom_;
   std::map<CredId, Index> cred_map_;
   CeremonyStatus status_ = CeremonyStatus::active;
+  RetirementRegistry* registry_ = nullptr;
 
   static Scalar norm_prod(const SPoints& known, const Scalar& x) {
     Scalar h = Scalar::from_u64(1);
@@ -808,8 +955,8 @@ class PublicTracer {
   }
 
  public:
-  PublicTracer(PublicBoard b, Roster r)
-      : board_(std::move(b)), roster_(std::move(r)), dom_(board_.domain()) {
+  PublicTracer(PublicBoard b, Roster r, RetirementRegistry* registry = nullptr)
+      : board_(std::move(b)), roster_(std::move(r)), dom_(board_.domain()), registry_(registry) {
     require(board_.members == roster_.size() && board_.entries.size() == roster_.size() &&
             board_.binding.threshold >= 2 && board_.binding.threshold <= roster_.size() &&
             board_.auxiliary.size() == roster_.size() + 1 - board_.binding.threshold);
@@ -825,6 +972,9 @@ class PublicTracer {
       append(reg, ent.id);
       require(crypto::VerificationKey::import_raw(roster_.key(i))
                   .verify(reg, label("sealed.mcts.board-reg.v1"), ent.signature));
+    }
+    if (registry_ && registry_->is_retired(dom_)) {
+      status_ = CeremonyStatus::retired_after_disclosure;
     }
   }
 
@@ -853,7 +1003,11 @@ class PublicTracer {
   using SOracle = std::function<Scalar(const SPoints&)>;
   std::vector<TypedTraceEvidence> collaborative_trace(
       const std::vector<GuardianState>& collaborators, Index hidden_f, Index errors,
-      const SOracle& box, std::optional<IdentifiableAbort>* blame = nullptr) {
+      const SOracle& box, std::optional<IdentifiableAbort>* blame = nullptr,
+      const std::function<Signature(Index, View, View)>& sign_fn = nullptr) {
+    if (registry_ && registry_->is_retired(dom_)) {
+      status_ = CeremonyStatus::retired_after_disclosure;
+    }
     require(status_ == CeremonyStatus::active);
     const auto k = board_.binding.threshold;
     require(collaborators.size() == k && hidden_f >= 1 && hidden_f < k && errors <= 8);
@@ -866,7 +1020,15 @@ class PublicTracer {
       if (col.u_i.is_zero() || !seen.insert(col.member).second || it == cred_map_.end() ||
           it->second != col.member) {
         if (blame) {
-          *blame = IdentifiableAbort{col.member, "forged or duplicate collaborator credential", {}};
+          Bytes stmt{'C', 'O', 'L', '1'};
+          append(stmt, dom_);
+          codec::append_u32(stmt, static_cast<std::uint32_t>(col.member));
+          append(stmt, cid);
+          Signature sig{};
+          if (sign_fn) sig = sign_fn(col.member, stmt, label("sealed.mcts.collab-claim.v1"));
+          *blame = IdentifiableAbort{AbortKind::collab_cred_bad, dom_, col.member,
+                                     "forged or duplicate collaborator credential",
+                                     "sealed.mcts.collab-claim.v1", std::move(stmt), sig};
         }
         throw std::runtime_error("identifiable abort: invalid collaborator tracing credential");
       }
@@ -908,8 +1070,9 @@ class PublicTracer {
               [](const auto& a, const auto& b) { return a.member < b.member; });
     require(proof.size() == hidden_f);
     verify_proof(proof);
-    // Automatically retire ceremony after coordinate disclosure (B2)!
+    // Automatically retire ceremony after coordinate disclosure and persist across restarts (B2)!
     status_ = CeremonyStatus::retired_after_disclosure;
+    if (registry_) registry_->retire(dom_);
     return proof;
   }
 };
