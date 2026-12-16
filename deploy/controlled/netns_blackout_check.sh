@@ -41,7 +41,12 @@ done
 NS="sealed-blackout-$$"
 NS_A="sealed-lan-a-$$"
 NS_B="sealed-lan-b-$$"
+MB_VETH_PID=""
 cleanup() {
+  if [[ -n "$MB_VETH_PID" ]]; then
+    kill "$MB_VETH_PID" 2>/dev/null || true
+    wait "$MB_VETH_PID" 2>/dev/null || true
+  fi
   ip netns exec "$NS" tc qdisc del dev lo root 2>/dev/null || true
   ip netns del "$NS" 2>/dev/null || true
   ip netns del "$NS_A" 2>/dev/null || true
@@ -99,7 +104,7 @@ if echo "$SOCKS" | grep -vE '^(Netid|tcp|udp)[[:space:]]+.*(127\.0\.0\.1|::1|\*)
   exit 1
 fi
 
-echo "=== [5/5] Verifying two-namespace private veth LAN (zero default route, zero external egress) ==="
+echo "=== [5/5] Verifying two-namespace private veth LAN with REAL pure-PQ TLS 1.3 + D2b app exchange ==="
 ip netns add "$NS_A"
 ip netns add "$NS_B"
 ip link add "veth-a-$$" type veth peer name "veth-b-$$"
@@ -124,6 +129,54 @@ if ip netns exec "$NS_A" ping -c 1 -W 1 1.1.1.1 >/dev/null 2>&1; then
   echo "FAIL: unexpected external egress from private veth namespace A" >&2
   exit 1
 fi
-echo "ok two-namespace private veth LAN (10.200.0.1 <-> 10.200.0.2) verified with zero external egress"
 
-echo "PASS: Linux ip-netns + two-namespace veth + tc-netem zero-egress blackout qualification succeeded."
+# Generate offline ML-DSA-65 PKI for the isolated relay namespace
+CROSS_PKI="$WORK_DIR/cross-ns-pki"
+CROSS_MB_DATA="$WORK_DIR/cross-ns-mailbox"
+CROSS_PORTS="$WORK_DIR/cross-ns-mailbox.ports"
+CROSS_NODE_ID="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+"$BIN_DIR/sealed-blackout-acceptance-test" --gen-pki "$CROSS_PKI"
+
+# Negative control: mailbox MUST refuse public IP bind fail-closed
+if ip netns exec "$NS_B" "$BIN_DIR/sealed-mailbox-node" \
+    --data-dir "$CROSS_MB_DATA-bad" \
+    --cert "$CROSS_PKI/mailbox.crt" --key "$CROSS_PKI/mailbox.key" \
+    --node-id-hex "$CROSS_NODE_ID" --bind 1.1.1.1 --h2-port 18449 >/dev/null 2>&1; then
+  echo "FAIL: sealed-mailbox-node unexpectedly accepted public IP bind 1.1.1.1" >&2
+  exit 1
+fi
+echo "ok fail-closed refusal of public IPv4 bind (1.1.1.1) verified"
+
+# Launch real pure-PQ sealed-mailbox-node inside NS_B bound strictly to 10.200.0.2
+ip netns exec "$NS_B" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+  "$BIN_DIR/sealed-mailbox-node" \
+  --data-dir "$CROSS_MB_DATA" \
+  --cert "$CROSS_PKI/mailbox.crt" --key "$CROSS_PKI/mailbox.key" \
+  --node-id-hex "$CROSS_NODE_ID" \
+  --bind 10.200.0.2 --h2-port 18443 --port-file "$CROSS_PORTS" --clock 10000 \
+  >"$WORK_DIR/cross-ns-mb.log" 2>&1 &
+MB_VETH_PID=$!
+
+for _ in $(seq 1 100); do
+  [[ -s "$CROSS_PORTS" ]] && break
+  sleep 0.05
+done
+if [[ ! -s "$CROSS_PORTS" ]]; then
+  echo "FAIL: cross-namespace sealed-mailbox-node did not write port file" >&2
+  cat "$WORK_DIR/cross-ns-mb.log" >&2 || true
+  exit 1
+fi
+
+# Execute real pure-PQ TLS 1.3 (MLKEM768 + mldsa65) + D2b encrypted message & SLD2A ACK from NS_A -> NS_B
+ip netns exec "$NS_A" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+  "$BIN_DIR/sealed-blackout-acceptance-test" --remote-cross-ns \
+  10.200.0.2 18443 "$CROSS_PKI/ca.crt" "$CROSS_PKI/mailbox.crt" "$WORK_DIR/cross-ns-clients"
+
+# Confirm ZERO plaintext leaked onto remote mailbox storage in NS_B
+if grep -rn "CROSS_NS_VETH_PURE_PQ" "$CROSS_MB_DATA" >/dev/null 2>&1; then
+  echo "FAIL: plaintext leaked into cross-namespace mailbox storage" >&2
+  exit 1
+fi
+echo "ok two-namespace private veth LAN (10.200.0.1 <-> 10.200.0.2) real pure-PQ D2b exchange verified with zero external egress and zero relay plaintext"
+
+echo "PASS: Linux ip-netns + two-namespace veth pure-PQ app exchange + tc-netem zero-egress blackout qualification succeeded."

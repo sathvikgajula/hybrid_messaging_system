@@ -60,11 +60,16 @@ struct ServerConfig {
   std::size_t max_body = 1024U * 1024U + 4096U;
   std::size_t max_connections = 64;
   std::chrono::milliseconds idle_timeout = std::chrono::milliseconds(30000);
+  // Strictly 127.0.0.1 loopback or explicit RFC 1918 private LAN host IPv4 ONLY.
+  // Fails closed on 0.0.0.0, public IPs, broadcast/network addresses, or hostnames.
+  std::string bind_host = "127.0.0.1";
 };
 
 struct ClientConfig {
   std::size_t max_body = 1024U * 1024U + 4096U;
   std::chrono::milliseconds connect_timeout = default_timeout;
+  // Strictly 127.0.0.1 loopback or explicit RFC 1918 private LAN host IPv4 ONLY.
+  std::string connect_host = "127.0.0.1";
 };
 
 // Single POST request/response over an established pure-PQ TLS pair (compat helper).

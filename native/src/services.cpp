@@ -1122,6 +1122,7 @@ RpcHandler make_mailbox_handler(mailbox::Node& mb, ShardStore& shards, std::mute
 
 struct ServiceClient::Impl {
   Protocol proto = Protocol::Http2;
+  std::string host = "127.0.0.1";
   std::uint16_t port = 0;
   std::chrono::milliseconds timeout{10000};
   X509Ptr ca_cert;
@@ -1136,9 +1137,10 @@ struct ServiceClient::Impl {
 ServiceClient::ServiceClient(Protocol proto, std::uint16_t port,
                              const std::filesystem::path& ca_cert_pem,
                              const transport::SpkiDigest& expected_spki,
-                             std::chrono::milliseconds timeout)
+                             std::chrono::milliseconds timeout, std::string host)
     : impl_(std::make_unique<Impl>()) {
   impl_->proto = proto;
+  impl_->host = host.empty() ? std::string("127.0.0.1") : std::move(host);
   impl_->port = port;
   impl_->timeout = timeout;
   impl_->ca_cert = load_x509_pem(ca_cert_pem);
@@ -1161,11 +1163,16 @@ bool ServiceClient::ensure_connected(transport::Negotiated* negotiated_out) {
     if (impl_->h2 && impl_->h2->is_open()) return true;
     impl_->h2 = http2::Client::connect_loopback(
         impl_->ctx.get(), impl_->port,
-        {.max_body = kMaxShardChunkBytes + 4096U, .connect_timeout = impl_->timeout},
+        {.max_body = kMaxShardChunkBytes + 4096U,
+         .connect_timeout = impl_->timeout,
+         .connect_host = impl_->host},
         negotiated_out);
     return impl_->h2.has_value();
   }
 #if defined(SEALED_HAVE_NGHTTP3)
+  if (impl_->host != "127.0.0.1") {
+    return false;
+  }
   if (impl_->h3 && impl_->h3->is_open()) return true;
   impl_->h3 = http3::Client::connect_loopback(
       impl_->ctx.get(), impl_->port,
@@ -1491,37 +1498,46 @@ void serve_loopback_rpc(const LoopbackServiceConfig& cfg, RpcHandler rpc, std::a
         auto resp = rpc({r.method, r.path, r.body});
         return http2::Response{std::move(resp.status), std::move(resp.body)};
       },
-      {.max_body = cfg.max_body});
+      {.max_body = cfg.max_body, .bind_host = cfg.bind_host});
 
   std::uint16_t bound_h3 = 0;
 #if defined(SEALED_HAVE_NGHTTP3)
-  auto h3_ctx = transport::make_context({
-      .role = transport::Role::server,
-      .certificate = cert.get(),
-      .private_key = key.get(),
-      .alpn = transport::http3_alpn,
-      .quic = true,
-  });
-  auto h3_srv = http3::Server::bind_loopback(
-      h3_ctx.get(), cfg.h3_port,
-      [&rpc](const http3::Request& r) {
-        auto resp = rpc({r.method, r.path, r.body});
-        return http3::Response{std::move(resp.status), std::move(resp.body)};
-      },
-      {.max_body = cfg.max_body});
-  bound_h3 = h3_srv.port();
+  std::optional<http3::Server> h3_srv;
+  transport::SslContext h3_ctx{nullptr, &SSL_CTX_free};
+  if (cfg.bind_host.empty() || cfg.bind_host == "127.0.0.1") {
+    h3_ctx = transport::make_context({
+        .role = transport::Role::server,
+        .certificate = cert.get(),
+        .private_key = key.get(),
+        .alpn = transport::http3_alpn,
+        .quic = true,
+    });
+    h3_srv = http3::Server::bind_loopback(
+        h3_ctx.get(), cfg.h3_port,
+        [&rpc](const http3::Request& r) {
+          auto resp = rpc({r.method, r.path, r.body});
+          return http3::Response{std::move(resp.status), std::move(resp.body)};
+        },
+        {.max_body = cfg.max_body});
+    bound_h3 = h3_srv->port();
+  }
 #endif
 
   if (!cfg.port_file.empty()) {
     write_port_file(cfg.port_file, h2_srv.port(), bound_h3);
   }
-  std::cerr << cfg.service_name << " listening loopback h2=" << h2_srv.port()
+  std::cerr << cfg.service_name << " listening host="
+            << (cfg.bind_host.empty() ? "127.0.0.1" : cfg.bind_host) << " h2=" << h2_srv.port()
             << " h3=" << bound_h3 << '\n';
 
 #if defined(SEALED_HAVE_NGHTTP3)
-  std::thread h3_thread([&] { h3_srv.serve_until(stop); });
-  h2_srv.serve_until(stop);
-  h3_thread.join();
+  if (h3_srv) {
+    std::thread h3_thread([&] { h3_srv->serve_until(stop); });
+    h2_srv.serve_until(stop);
+    h3_thread.join();
+  } else {
+    h2_srv.serve_until(stop);
+  }
 #else
   h2_srv.serve_until(stop);
 #endif
