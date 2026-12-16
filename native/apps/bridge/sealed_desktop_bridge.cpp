@@ -398,6 +398,9 @@ struct SealedDesktopBridge {
   std::optional<PendingIncomingOffer> pending_incoming_offer;
 #if defined(SEALED_HAVE_MEDIA_CALL)
   std::shared_ptr<sealed::bridge_call::NativeCallSession> call_session;
+  std::mutex media_slot_mu;
+  std::weak_ptr<sealed::bridge_call::NativeCallSession> media_slot_session;
+  std::string media_slot_token;
 #endif
   std::vector<CallRecord> call_history;
 
@@ -695,6 +698,11 @@ struct SealedDesktopBridge {
     call_hw.stop_all();
 #if defined(SEALED_HAVE_MEDIA_CALL)
     if (call_session) {
+      {
+        std::lock_guard<std::mutex> mlk(media_slot_mu);
+        media_slot_session.reset();
+        media_slot_token.clear();
+      }
       call_session->stop();
       call_session.reset();
     }
@@ -789,6 +797,40 @@ struct SealedDesktopBridge {
               });
   }
 
+  void start_call_camera_locked() {
+#if defined(SEALED_HAVE_MEDIA_CALL)
+    if (!call_session || active_call.synthetic_media || active_call.camera_off) return;
+    std::weak_ptr<sealed::bridge_call::NativeCallSession> weak_sess = call_session;
+    std::string verr;
+    call_session->set_rate_update_callback([this](int bitrate_bps, int fps, bool need_kf) {
+      call_hw.set_video_bitrate(bitrate_bps);
+      call_hw.set_target_fps(fps);
+      if (need_kf) call_hw.request_video_keyframe();
+    });
+    if (call_hw.start_camera_h264(
+            preferred_cam_id, call_session->target_bitrate_bps(),
+            [weak_sess](const std::uint8_t* data, std::size_t len, bool is_kf,
+                        std::uint32_t, std::uint32_t) {
+              if (auto s = weak_sess.lock()) s->send_video_h264({data, len}, is_kf);
+            },
+            [weak_sess](const std::uint8_t* rgba, std::uint32_t w, std::uint32_t h) {
+              if (auto s = weak_sess.lock()) s->update_local_rgba(rgba, w, h);
+            },
+            verr)) {
+      return;
+    }
+    if (!call_hw.start_camera(
+            preferred_cam_id,
+            [weak_sess](const std::uint8_t* data, std::size_t len) {
+              if (auto s = weak_sess.lock()) s->send_video_jpeg({data, len});
+            },
+            verr)) {
+      log_diag("Call camera hardware start note: " + verr);
+      active_call.audio_only_fallback = true;
+    }
+#endif
+  }
+
   void start_call_hardware_locked(bool want_video) {
 #if defined(SEALED_HAVE_MEDIA_CALL)
     if (!call_session || active_call.synthetic_media) return;
@@ -806,16 +848,7 @@ struct SealedDesktopBridge {
       log_diag("Call audio hardware start note: " + aerr);
     }
     if (want_video && !active_call.camera_off) {
-      std::string verr;
-      if (!call_hw.start_camera(
-              preferred_cam_id,
-              [weak_sess](const std::uint8_t* data, std::size_t len) {
-                if (auto s = weak_sess.lock()) s->send_video_jpeg({data, len});
-              },
-              verr)) {
-        log_diag("Call camera hardware start note: " + verr);
-        active_call.audio_only_fallback = true;
-      }
+      start_call_camera_locked();
     }
 #else
     (void)want_video;
@@ -937,7 +970,7 @@ struct SealedDesktopBridge {
   std::string build_call_telemetry_json(bool include_frames) const {
 #if defined(SEALED_HAVE_MEDIA_CALL)
     sealed::bridge_call::CallMediaTelemetry t{};
-    if (call_session) t = call_session->telemetry();
+    if (call_session) t = call_session->telemetry(include_frames);
     std::ostringstream oss;
     oss << "{"
         << "\"active\":" << (active_call.active ? "true" : "false")
@@ -954,6 +987,15 @@ struct SealedDesktopBridge {
         << ",\"tx_bytes\":" << t.tx_bytes
         << ",\"rx_bytes\":" << t.rx_bytes
         << ",\"decrypt_failures\":" << t.decrypt_failures
+        << ",\"audio_plc_frames\":" << t.audio_plc_frames
+        << ",\"audio_fec_frames\":" << t.audio_fec_frames
+        << ",\"video_incomplete_drops\":" << t.video_incomplete_drops
+        << ",\"reordered_fragments\":" << t.reordered_fragments
+        << ",\"target_bitrate_bps\":" << t.target_bitrate_bps
+        << ",\"target_fps\":" << t.target_fps
+        << ",\"jitter_ms\":" << t.jitter_ms
+        << ",\"loss_permille\":" << t.loss_permille
+        << ",\"video_codec\":" << json_escape(t.video_codec)
         << ",\"local_mic_rms\":" << std::fixed << std::setprecision(4) << t.local_mic_rms;
     if (include_frames) {
       oss << ",\"local_video_jpeg_b64\":" << json_escape(t.local_video_jpeg_b64)
@@ -1955,6 +1997,11 @@ struct SealedDesktopBridge {
       call_session = std::make_shared<sealed::bridge_call::NativeCallSession>(
           core->account().device, peer, call_id, session_id, 1, 2, offer.secret, actual_video);
       bound_port = call_session->local_port();
+      {
+        std::lock_guard<std::mutex> mlk(media_slot_mu);
+        media_slot_session = call_session;
+        media_slot_token = profile_token;
+      }
       offer.udp_port = bound_port;
 #endif
       try {
@@ -1987,16 +2034,7 @@ struct SealedDesktopBridge {
       active_call_id_bytes = call_id_copy;
 #if defined(SEALED_HAVE_MEDIA_CALL)
       if (actual_video && !synthetic_media && call_session) {
-        std::weak_ptr<sealed::bridge_call::NativeCallSession> weak_sess = call_session;
-        std::string verr;
-        if (!call_hw.start_camera(
-                preferred_cam_id,
-                [weak_sess](const std::uint8_t* data, std::size_t len) {
-                  if (auto s = weak_sess.lock()) s->send_video_jpeg({data, len});
-                },
-                verr)) {
-          log_diag("Local ringing camera preview note: " + verr);
-        }
+        start_call_camera_locked();
       }
 #endif
       upsert_call_history_locked(cid, active_call.peer_hex, lbl, "outgoing", actual_video,
@@ -2052,6 +2090,11 @@ struct SealedDesktopBridge {
       call_session = std::make_shared<sealed::bridge_call::NativeCallSession>(
           core->account().device, peer, call_id, session_id, 2, 1, secret_copy, actual_video);
       bound_port = call_session->local_port();
+      {
+        std::lock_guard<std::mutex> mlk(media_slot_mu);
+        media_slot_session = call_session;
+        media_slot_token = profile_token;
+      }
 #endif
       OPENSSL_cleanse(const_cast<std::uint8_t*>(secret_copy.data()), secret_copy.size());
 
@@ -2126,14 +2169,7 @@ struct SealedDesktopBridge {
         if (active_call.camera_off) {
           call_hw.stop_camera();
         } else if (!active_call.synthetic_media && call_session) {
-          std::weak_ptr<sealed::bridge_call::NativeCallSession> weak_sess = call_session;
-          std::string verr;
-          (void)call_hw.start_camera(
-              preferred_cam_id,
-              [weak_sess](const std::uint8_t* data, std::size_t len) {
-                if (auto s = weak_sess.lock()) s->send_video_jpeg({data, len});
-              },
-              verr);
+          start_call_camera_locked();
         }
 #endif
       }
@@ -2142,16 +2178,22 @@ struct SealedDesktopBridge {
     }
 
     if (cmd == "call_hangup" || cmd == "call_decline") {
-      if (active_call.active) {
-        const bool is_decline = (cmd == "call_decline");
-        const auto cid = active_call.call_id;
-        const auto peer = active_call_peer;
-        const auto cid_bytes = active_call_id_bytes;
-        const bool had_video = active_call.video;
-        const auto peer_hex = active_call.peer_hex;
-        const auto peer_label = active_call.peer_label;
-        const auto dir = active_call.direction;
+      // Immediately tear down local hardware & session keys before network signaling
+      // so unavailable/partitioned relays can NEVER delay local camera/mic stop!
+      const bool was_active = active_call.active;
+      const bool is_decline = (cmd == "call_decline");
+      const auto cid = active_call.call_id;
+      const auto peer = active_call_peer;
+      const auto cid_bytes = active_call_id_bytes;
+      const bool had_video = active_call.video;
+      const auto peer_hex = active_call.peer_hex;
+      const auto peer_label = active_call.peer_label;
+      const auto dir = active_call.direction;
 
+      studio.stop_all();
+      stop_call_media_locked();
+
+      if (was_active) {
         sealed::preview_call::CallSignal fin{};
         fin.kind = is_decline ? sealed::preview_call::SignalKind::reject
                               : sealed::preview_call::SignalKind::end;
@@ -2169,14 +2211,12 @@ struct SealedDesktopBridge {
                                    is_decline ? "declined" : "ended", unix_now_s());
         log_diag(std::string(is_decline ? "Declined" : "Ended") + " call " + cid.substr(0, 12));
       }
-      studio.stop_all();
-      stop_call_media_locked();
       ++state_version;
       return build_bootstrap_json();
     }
 
     if (cmd == "call_poll_media") {
-      return build_call_telemetry_json(true);
+      return build_call_telemetry_json(args.boolean("include_frames", true));
     }
 
     if (cmd == "call_send_synthetic_frame") {
@@ -2317,6 +2357,45 @@ int sealed_bridge_invoke(SealedDesktopBridge* bridge,
 
 void sealed_bridge_free_string(char* str) {
   std::free(str);
+}
+
+int sealed_bridge_poll_video_frame(SealedDesktopBridge* bridge,
+                                   const char* profile_token,
+                                   uint32_t last_remote_seq,
+                                   uint32_t last_local_seq,
+                                   uint8_t** out_buf,
+                                   size_t* out_len) {
+  if (!out_buf || !out_len) return -1;
+  *out_buf = nullptr;
+  *out_len = 0;
+  if (!bridge || !profile_token) return -1;
+#if defined(SEALED_HAVE_MEDIA_CALL)
+  std::shared_ptr<sealed::bridge_call::NativeCallSession> sess;
+  {
+    std::lock_guard<std::mutex> mlk(bridge->media_slot_mu);
+    if (bridge->media_slot_token.empty() || bridge->media_slot_token != profile_token) {
+      return 0;
+    }
+    sess = bridge->media_slot_session.lock();
+  }
+  if (!sess) return 0;
+  const auto bytes = sess->poll_binary_frames(last_remote_seq, last_local_seq);
+  if (bytes.empty()) return 0;
+  auto* dup = static_cast<uint8_t*>(std::malloc(bytes.size()));
+  if (!dup) return -2;
+  std::memcpy(dup, bytes.data(), bytes.size());
+  *out_buf = dup;
+  *out_len = bytes.size();
+  return 0;
+#else
+  (void)last_remote_seq;
+  (void)last_local_seq;
+  return 0;
+#endif
+}
+
+void sealed_bridge_free_bytes(uint8_t* buf) {
+  std::free(buf);
 }
 
 }  // extern "C"

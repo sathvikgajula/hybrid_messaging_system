@@ -193,6 +193,19 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
     };
   }, [refreshBootstrap]);
 
+  const pollCallMedia = useCallback(
+    () => bridge.call<CallMediaTelemetry>("call_poll_media", token, { include_frames: false }),
+    [bridge, token]
+  );
+
+  const pollVideoFrames = useCallback(
+    (lastRemoteSeq: number, lastLocalSeq: number) =>
+      bridge.pollVideoFrames
+        ? bridge.pollVideoFrames(token, lastRemoteSeq, lastLocalSeq)
+        : Promise.resolve(null),
+    [bridge, token]
+  );
+
   // Live mailbox polling while unlocked in isolated preview mode (faster while calling/ringing).
   useEffect(() => {
     if (!state?.unlocked || !state.preview_mode || !token) return;
@@ -644,7 +657,8 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
               onToggleMute={async () => setState(await bridge.call<BootstrapState>("call_toggle_mute", token))}
               onToggleCamera={async () => setState(await bridge.call<BootstrapState>("call_toggle_camera", token))}
               onHangup={async () => setState(await bridge.call<BootstrapState>("call_hangup", token))}
-              onPollCallMedia={() => bridge.call<CallMediaTelemetry>("call_poll_media", token)}
+              onPollCallMedia={pollCallMedia}
+              onPollVideoFrames={pollVideoFrames}
               onOpenAudioVideoSettings={() => {
                 setSettingsTab("audio_video");
                 setSection("settings");

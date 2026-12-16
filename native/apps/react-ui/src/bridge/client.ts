@@ -17,6 +17,11 @@ export function isTauriRuntime(): boolean {
 
 export interface BridgeTransport {
   call<T>(command: string, token: string, args?: Record<string, unknown>): Promise<T>;
+  pollVideoFrames?(
+    token: string,
+    lastRemoteSeq: number,
+    lastLocalSeq: number
+  ): Promise<ArrayBuffer | null>;
 }
 
 let corrCounter = 0;
@@ -35,6 +40,19 @@ class TauriNativeBridge implements BridgeTransport {
       throw new Error(env.error || `Native bridge error (${env.error_code ?? "UNKNOWN"})`);
     }
     return env.data;
+  }
+
+  async pollVideoFrames(
+    token: string,
+    lastRemoteSeq: number,
+    lastLocalSeq: number
+  ): Promise<ArrayBuffer | null> {
+    const buf = await invoke<ArrayBuffer>("sealed_poll_video_frame", {
+      profileToken: token,
+      lastRemoteSeq,
+      lastLocalSeq,
+    });
+    return buf && buf.byteLength >= 16 ? buf : null;
   }
 }
 

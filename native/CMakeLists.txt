@@ -268,8 +268,20 @@ if(SEALED_SQLCIPHER_DIR)
   endif()
   if(APPLE)
     target_link_libraries(sealed-desktop-bridge PUBLIC
-      "-framework AVFoundation" "-framework AppKit" "-framework CoreAudio"
-      "-framework CoreImage" "-framework CoreMedia" "-framework CoreVideo" "-framework Foundation")
+      "-framework Accelerate" "-framework AVFoundation" "-framework AppKit" "-framework CoreAudio"
+      "-framework CoreImage" "-framework CoreMedia" "-framework CoreVideo" "-framework Foundation"
+      "-framework VideoToolbox")
+  endif()
+  if(TARGET sealed-media-call)
+    add_executable(sealed-media-quality-test tests/media_quality_acceptance_test.cpp)
+    target_include_directories(sealed-media-quality-test PRIVATE apps/bridge include)
+    target_link_libraries(sealed-media-quality-test PRIVATE sealed-media-call)
+    if(APPLE)
+      target_link_libraries(sealed-media-quality-test PRIVATE
+        "-framework Accelerate" "-framework CoreFoundation" "-framework CoreMedia"
+        "-framework CoreVideo" "-framework VideoToolbox")
+    endif()
+    add_test(NAME media-quality-acceptance COMMAND sealed-media-quality-test)
   endif()
   if(BUILD_TESTING)
     add_executable(sealed-bridge-test tests/desktop_bridge_test.cpp)

@@ -26,6 +26,15 @@ extern "C" {
         out_json: *mut *mut c_char,
     ) -> c_int;
     fn sealed_bridge_free_string(s: *mut c_char);
+    fn sealed_bridge_poll_video_frame(
+        bridge: *mut SealedDesktopBridge,
+        profile_token: *const c_char,
+        last_remote_seq: u32,
+        last_local_seq: u32,
+        out_buf: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> c_int;
+    fn sealed_bridge_free_bytes(buf: *mut u8);
 }
 
 struct BridgeHolder(*mut SealedDesktopBridge);
@@ -42,6 +51,41 @@ impl Drop for BridgeHolder {
 
 struct AppState {
     bridge: Mutex<BridgeHolder>,
+    bridge_raw: usize,
+}
+
+#[tauri::command]
+fn sealed_poll_video_frame(
+    state: tauri::State<'_, AppState>,
+    profile_token: String,
+    last_remote_seq: u32,
+    last_local_seq: u32,
+) -> Result<tauri::ipc::Response, String> {
+    let c_tok = CString::new(profile_token).map_err(|_| "Invalid token string".to_string())?;
+    let mut out_ptr: *mut u8 = std::ptr::null_mut();
+    let mut out_len: usize = 0;
+    let rc = unsafe {
+        sealed_bridge_poll_video_frame(
+            state.bridge_raw as *mut SealedDesktopBridge,
+            c_tok.as_ptr(),
+            last_remote_seq,
+            last_local_seq,
+            &mut out_ptr,
+            &mut out_len,
+        )
+    };
+    if rc != 0 {
+        return Err("Binary video poll failed".to_string());
+    }
+    if out_ptr.is_null() || out_len == 0 {
+        return Ok(tauri::ipc::Response::new(Vec::new()));
+    }
+    let bytes = unsafe {
+        let v = std::slice::from_raw_parts(out_ptr, out_len).to_vec();
+        sealed_bridge_free_bytes(out_ptr);
+        v
+    };
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[tauri::command]
@@ -168,12 +212,13 @@ fn main() {
     }
 
     let state = AppState {
+        bridge_raw: bridge_ptr as usize,
         bridge: Mutex::new(BridgeHolder(bridge_ptr)),
     };
 
     tauri::Builder::default()
         .manage(state)
-        .invoke_handler(tauri::generate_handler![sealed_invoke])
+        .invoke_handler(tauri::generate_handler![sealed_invoke, sealed_poll_video_frame])
         .on_window_event(|window, event| {
             if let WindowEvent::Focused(true) = event {
                 let _ = window.emit("sealed://window-focused", ());

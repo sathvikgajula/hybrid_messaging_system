@@ -66,6 +66,9 @@ struct MediaPacketHeader {
 inline constexpr std::size_t kMediaHeaderBytes = 17;
 inline constexpr std::uint8_t kVideoFlagKeyframe = 0x01;
 inline constexpr std::uint8_t kVideoFlagEndOfFrame = 0x02;
+inline constexpr std::uint8_t kVideoFlagCodecH264 = 0x04;
+inline constexpr std::uint8_t kVideoFlagStartOfFrame = 0x08;
+inline constexpr std::uint8_t kAudioFlagFeedback = 0x08;
 inline constexpr std::size_t kMaxVideoFragmentBytes = 1150;
 
 Bytes encode_media_header(const MediaPacketHeader& h);
@@ -95,6 +98,8 @@ class OpusCodec {
 
   Bytes encode_frame(const std::array<std::int16_t, kFrameSamples>& pcm);
   std::array<std::int16_t, kFrameSamples> decode_frame(View opus_packet);
+  // Opus in-band LBRR FEC recovery from the subsequent packet when `decode_fec=1`.
+  std::array<std::int16_t, kFrameSamples> decode_fec(View next_opus_packet);
   // Opus Packet Loss Concealment (PLC) when an audio packet is lost on the wire.
   std::array<std::int16_t, kFrameSamples> decode_plc();
 
@@ -147,16 +152,20 @@ class CallParticipant {
   bool is_ended() const noexcept { return ended_; }
   std::uint32_t current_epoch() const noexcept { return local_epoch_; }
 
-  EncryptedMediaPacket encrypt_audio_frame(View encoded_audio, std::uint32_t timestamp_ms);
+  EncryptedMediaPacket encrypt_audio_frame(View encoded_audio, std::uint32_t timestamp_ms,
+                                           std::uint8_t flags = 0);
   std::vector<EncryptedMediaPacket> encrypt_video_frame(View encoded_video,
                                                         std::uint32_t timestamp_ms,
-                                                        bool is_keyframe);
+                                                        bool is_keyframe,
+                                                        std::uint8_t codec_flags = 0);
 
   struct DecryptedMedia {
     MediaPacketHeader header{};
     Bytes payload;
   };
   std::optional<DecryptedMedia> decrypt_packet(View wire);
+  std::optional<DecryptedMedia> decrypt_audio_packet(View wire);
+  std::optional<DecryptedMedia> decrypt_video_packet(View wire);
 
  private:
   CallId call_id_{};
@@ -170,12 +179,146 @@ class CallParticipant {
   struct Receiver {
     DeviceId device;
     std::uint32_t epoch;
-    media::Context keys;
+    media::Context audio_keys;
+    media::Context video_keys;
     bool retired = false;
   };
   std::map<std::uint16_t, Receiver> receivers_;
   bool sending_ = false;
-  media::Context sframe_{media::cipher_suite_aes_256_gcm_sha512};
+  media::Context sframe_audio_{media::cipher_suite_aes_256_gcm_sha512};
+  media::Context sframe_video_{media::cipher_suite_aes_256_gcm_sha512};
+};
+
+// Bounded, out-of-order-tolerant video frame reassembler for both JPEG and H.264 Annex-B frames.
+class LossTolerantFrameAssembler {
+ public:
+  static constexpr std::size_t kMaxFrameBytes = 512 * 1024;
+  struct AssembledFrame {
+    std::uint32_t timestamp_ms = 0;
+    bool is_keyframe = false;
+    bool is_h264 = false;
+    Bytes payload;
+  };
+
+  void clear() {
+    active_ts_ = 0;
+    has_active_ = false;
+    sof_seen_ = false;
+    eof_seen_ = false;
+    is_keyframe_ = false;
+    is_h264_ = false;
+    min_seq_ = 0;
+    eof_seq_ = 0;
+    total_bytes_ = 0;
+    frags_.clear();
+  }
+
+  std::uint64_t dropped_incomplete() const noexcept { return dropped_incomplete_; }
+  std::uint64_t reordered_fragments() const noexcept { return reordered_frags_; }
+
+  std::optional<AssembledFrame> push(const CallParticipant::DecryptedMedia& m) {
+    if (m.header.track != TrackKind::video || m.payload.empty() ||
+        m.payload.size() > kMaxVideoFragmentBytes) {
+      return std::nullopt;
+    }
+    if (!has_active_ || m.header.timestamp_ms != active_ts_) {
+      if (has_active_) {
+        // Ignore stale late fragments from an already superseded frame when timestamps wrap forward.
+        const std::int32_t delta = static_cast<std::int32_t>(m.header.timestamp_ms - active_ts_);
+        if (delta < 0) return std::nullopt;
+        ++dropped_incomplete_;
+      }
+      clear();
+      has_active_ = true;
+      active_ts_ = m.header.timestamp_ms;
+      min_seq_ = m.header.seq;
+    }
+    if (m.header.seq < min_seq_) {
+      // Fragment arrived earlier than our initial guess for this frame's start seq.
+      if (min_seq_ - m.header.seq > 512) return std::nullopt;
+      min_seq_ = m.header.seq;
+      ++reordered_frags_;
+    } else if (!frags_.empty() && m.header.seq < frags_.rbegin()->first) {
+      ++reordered_frags_;
+    }
+    if (frags_.size() >= 512 || total_bytes_ + m.payload.size() > kMaxFrameBytes) {
+      clear();
+      ++dropped_incomplete_;
+      return std::nullopt;
+    }
+    if (frags_.find(m.header.seq) == frags_.end()) {
+      total_bytes_ += m.payload.size();
+      frags_.emplace(m.header.seq, m.payload);
+    }
+    if ((m.header.flags & kVideoFlagKeyframe) != 0) is_keyframe_ = true;
+    if ((m.header.flags & kVideoFlagCodecH264) != 0) is_h264_ = true;
+    if ((m.header.flags & kVideoFlagStartOfFrame) != 0) sof_seen_ = true;
+    if ((m.header.flags & kVideoFlagEndOfFrame) != 0) {
+      eof_seen_ = true;
+      eof_seq_ = m.header.seq;
+    }
+    if (!sof_seen_ || !eof_seen_ || eof_seq_ < min_seq_) return std::nullopt;
+    const std::size_t expected_count = static_cast<std::size_t>(eof_seq_ - min_seq_) + 1;
+    if (frags_.size() != expected_count) return std::nullopt;
+    for (std::uint32_t s = min_seq_; s <= eof_seq_; ++s) {
+      if (frags_.find(s) == frags_.end()) return std::nullopt;
+    }
+    AssembledFrame out;
+    out.timestamp_ms = active_ts_;
+    out.is_keyframe = is_keyframe_;
+    out.is_h264 = is_h264_;
+    out.payload.reserve(total_bytes_);
+    for (std::uint32_t s = min_seq_; s <= eof_seq_; ++s) {
+      const auto& frag = frags_.at(s);
+      out.payload.insert(out.payload.end(), frag.begin(), frag.end());
+    }
+    clear();
+    if (!out.is_h264) {
+      if (out.payload.size() < 4 || out.payload[0] != 0xFF || out.payload[1] != 0xD8) {
+        return std::nullopt;
+      }
+    }
+    return out;
+  }
+
+ private:
+  std::uint32_t active_ts_ = 0;
+  bool has_active_ = false;
+  bool sof_seen_ = false;
+  bool eof_seen_ = false;
+  bool is_keyframe_ = false;
+  bool is_h264_ = false;
+  std::uint32_t min_seq_ = 0;
+  std::uint32_t eof_seq_ = 0;
+  std::size_t total_bytes_ = 0;
+  std::map<std::uint32_t, Bytes> frags_;
+  std::uint64_t dropped_incomplete_ = 0;
+  std::uint64_t reordered_frags_ = 0;
+};
+
+// Bounded deterministic AIMD rate controller for encrypted A/V media (RFC 8836).
+class AimdRateController {
+ public:
+  static constexpr int kMinBitrateBps = 200000;
+  static constexpr int kMaxBitrateBps = 2000000;
+
+  int target_bitrate_bps() const noexcept { return bitrate_bps_; }
+  int target_fps() const noexcept {
+    if (bitrate_bps_ >= 500000) return 30;
+    if (bitrate_bps_ >= 300000) return 20;
+    return 15;
+  }
+
+  void on_feedback(std::uint16_t loss_permille, std::uint16_t jitter_ms) noexcept {
+    if (loss_permille > 30 || jitter_ms > 55) {
+      bitrate_bps_ = std::max(kMinBitrateBps, static_cast<int>(bitrate_bps_ * 0.85));
+    } else if (loss_permille <= 10 && jitter_ms < 25) {
+      bitrate_bps_ = std::min(kMaxBitrateBps, bitrate_bps_ + 60000);
+    }
+  }
+
+ private:
+  int bitrate_bps_ = 900000;
 };
 
 }  // namespace sealed::media_call
