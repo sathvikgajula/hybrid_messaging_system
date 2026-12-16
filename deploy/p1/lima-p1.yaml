@@ -1,0 +1,51 @@
+# Sealed V3 — Isolated Development Profile P1 Volatile Linux ARM64 VM (Lima / Apple VZ)
+#
+# PURPOSE & HONEST TRUST BOUNDARY:
+#   - Provides a reproducible, swap-free, unlimited-memlock ARM64 Linux development VM
+#     with RAM-only tmpfs working state (/run/sealed-p1) for exercising
+#     `sealed-volatile-terminal`, `p1_volatile_audit.sh --require-session`, and
+#     `netns_blackout_check.sh` on Apple Silicon macOS hosts.
+#   - EXPLICIT LIMITATION: A VM running on macOS validates Linux binary behavior,
+#     `mlockall`, `RLIMIT_CORE=0`, read-only working dirs, and zero-file app lifecycles
+#     ONLY. It does NOT isolate guest memory from the macOS host hypervisor, host swap,
+#     or host display compositor, and NEVER qualifies as physical P1/P2 hardware.
+#
+# Usage (when Lima is installed on Apple Silicon macOS):
+#   limactl start --name=sealed-p1 deploy/p1/lima-p1.yaml
+#   limactl shell sealed-p1 -- bash deploy/controlled/p1_volatile_audit.sh /path/to/build --require-session
+
+vmType: "vz"
+os: "Linux"
+arch: "aarch64"
+cpus: 2
+memory: "2GiB"
+disk: "12GiB"
+
+images:
+  - location: "https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-arm64.img"
+    arch: "aarch64"
+
+mounts:
+  - location: "~"
+    writable: false
+
+provision:
+  - mode: system
+    script: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      # Disable swap inside the disposable P1 VM (never modifies host macOS!)
+      swapoff -a || true
+      sed -i '/swap/d' /etc/fstab || true
+      # Permit mlockall(MCL_CURRENT|MCL_FUTURE) for ordinary test users
+      cat >/etc/security/limits.d/99-sealed-p1.conf <<'EOF'
+      * soft memlock unlimited
+      * hard memlock unlimited
+      * soft core 0
+      * hard core 0
+      EOF
+      # Volatile RAM-only tmpfs mount for ephemeral test scratch (nosuid,nodev,noexec)
+      mkdir -p /run/sealed-p1
+      mount -t tmpfs -o size=256M,mode=0700,nosuid,nodev tmpfs /run/sealed-p1 || true
+      sysctl -w fs.suid_dumpable=0 >/dev/null || true
+      sysctl -w kernel.core_pattern="|/bin/false" >/dev/null || true

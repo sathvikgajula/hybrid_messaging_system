@@ -1,12 +1,17 @@
 // Isolated Research Benchmark & Policy Guardrail (MOD-A-IMPOSS / MOD-A-TSIG / MOD-B4-PQ):
-//   1. Enforces ePrint 2026/2018 Asynchronous PSS resilience invariant (n >= 3t + 1) across
-//      committee sizes n in {4, 5, 6, 7, 10}, rejecting over-threshold configs fail-closed.
-//   2. Measures real local OpenSSL ML-DSA-65 explicit quorum certificates for n=4,t=1 (q=3)
-//      and n=7,t=2 (q=5) as the state-reuse-free comparator against threshold ML-DSA
-//      (Quorus 2.0 2026/3044, Triptych 2026/3084, Beskar 2026/3023).
-//   3. Enforces fail-closed PQ recovery composition rules across SOVS2, BeaverDam (2026/2794),
-//      T-LeOPaRd (2026/3292), AESOP (2026/3223), Gold (2026/1953), and PQ PVSS (2026/813),
-//      keeping operational ZK enrollment closed until reviewed composition proofs exist.
+//   1. Enforces exact Blum et al. ePrint 2026/2018 Table 1 Asynchronous PSS resilience bounds
+//      across ALL FOUR mobile-corruption models (BOTH/SINGLE x partially_malicious/malicious)
+//      strictly separated from static BFT (n >= 3f + 1):
+//        - BOTH   + partially malicious : f_max = floor((n-1)/3), t = 2f, n >= 3f + 1
+//        - SINGLE + partially malicious : f_max = floor((n-1)/4), t = 3f, n >= 4f + 1
+//        - BOTH   + malicious           : f_max = floor((n-1)/5), t = 3f, n >= 5f + 1
+//        - SINGLE + malicious           : f_max = floor((n-1)/6), t = 4f, n >= 6f + 1
+//      (So in SINGLE + malicious, n=7 tolerates at most f=1; n=13 is required for f=2.)
+//   2. Measures real local OpenSSL ML-DSA-65 EXPLICIT QUORUM CERTIFICATES (non-threshold
+//      comparative baseline — NOT a threshold signature scheme) for n=4 (q=3) and n=7 (q=5).
+//   3. Enforces fail-closed PQ social recovery composition guardrails across SOVS2,
+//      BeaverDam (2026/2794), T-LeOPaRd (2026/3292), AESOP (2026/3223), Gold (2026/1953),
+//      and PQ PVSS (2026/813), keeping operational ZK enrollment CLOSED.
 
 #include "sealed/crypto.hpp"
 
@@ -30,17 +35,57 @@ void expect(bool ok, const char* msg) {
   std::cout << "ok " << msg << '\n';
 }
 
-// 1. ePrint 2026/2018 Asynchronous PSS exact resilience check:
-//    In an asynchronous network with mobile Byzantine corruption, tolerating t active
-//    Byzantine faults requires n >= 3t + 1 (quorum size q = n - t >= 2t + 1).
-struct AsyncPssCommitteePolicy {
-  std::size_t n = 0;
-  std::size_t t = 0;
-  bool valid_async_byzantine() const noexcept { return n >= 4 && t >= 1 && n >= 3 * t + 1; }
-  std::size_t quorum_size() const noexcept { return valid_async_byzantine() ? (n - t) : 0; }
+// 1. Exact separation of Static BFT vs. Blum et al. ePrint 2026/2018 Table 1 Mobile APSS models.
+enum class CommitteeFaultModel : std::uint8_t {
+  static_bft = 0,                 // Non-mobile static Byzantine faults: n >= 3f + 1
+  apss_both_partially_malicious,  // 2026/2018 Table 1: n >= 3f + 1, t = 2f
+  apss_single_partially_malicious,// 2026/2018 Table 1: n >= 4f + 1, t = 3f
+  apss_both_malicious,            // 2026/2018 Table 1: n >= 5f + 1, t = 3f
+  apss_single_malicious,          // 2026/2018 Table 1: n >= 6f + 1, t = 4f
 };
 
-// 2. Explicit Quorum Certificate of individual ML-DSA-65 signatures (zero threshold nonce-reuse).
+struct ApssTable1Bound {
+  std::size_t divisor = 3;      // n >= divisor * f + 1
+  std::size_t t_multiplier = 1; // feasible reconstruction threshold t = t_multiplier * f (t+1 shares)
+};
+
+constexpr ApssTable1Bound table1_bound(CommitteeFaultModel m) noexcept {
+  switch (m) {
+    case CommitteeFaultModel::static_bft: return {3, 1};
+    case CommitteeFaultModel::apss_both_partially_malicious: return {3, 2};
+    case CommitteeFaultModel::apss_single_partially_malicious: return {4, 3};
+    case CommitteeFaultModel::apss_both_malicious: return {5, 3};
+    case CommitteeFaultModel::apss_single_malicious: return {6, 4};
+  }
+  return {6, 4};
+}
+
+struct CommitteePolicy {
+  CommitteeFaultModel model = CommitteeFaultModel::apss_single_malicious;
+  std::size_t n = 0;  // total committee members
+  std::size_t f = 0;  // per-epoch corruption budget
+
+  std::size_t max_feasible_f() const noexcept {
+    if (n == 0) return 0;
+    return (n - 1) / table1_bound(model).divisor;
+  }
+
+  std::size_t required_n_for_f() const noexcept {
+    return table1_bound(model).divisor * f + 1;
+  }
+
+  // Feasible sharing degree t (reconstruction needs t + 1 shares) per 2026/2018 Table 1.
+  std::size_t feasible_reconstruction_t() const noexcept {
+    return valid() ? (table1_bound(model).t_multiplier * f) : 0;
+  }
+
+  bool valid() const noexcept {
+    return f >= 1 && n >= required_n_for_f();
+  }
+};
+
+// 2. Explicit Quorum Certificate of individual ML-DSA-65 signatures
+//    (comparative baseline ONLY — NOT a threshold signature scheme).
 struct MemberSig {
   std::uint32_t member_id = 0;
   Signature sig{};
@@ -50,9 +95,9 @@ struct ExplicitQuorumCert {
   std::uint64_t epoch = 0;
   std::array<Byte, 32> payload_digest{};
   std::vector<MemberSig> sigs;
+  static constexpr bool kIsThresholdSignatureScheme = false;
 
   std::size_t wire_bytes() const noexcept {
-    // 8 B epoch + 32 B digest + 4 B count + per-signer (4 B id + ML-DSA-65 sig)
     std::size_t total = 8 + 32 + 4;
     for (const auto& ms : sigs) total += 4 + ms.sig.size();
     return total;
@@ -79,7 +124,7 @@ bool verify_quorum_cert(const ExplicitQuorumCert& qc, const std::vector<Verifica
   std::size_t valid = 0;
   for (const auto& ms : qc.sigs) {
     if (ms.member_id >= roster.size()) return false;
-    if (!seen.insert(ms.member_id).second) return false;  // Reject duplicate signer ID!
+    if (!seen.insert(ms.member_id).second) return false;
     if (!roster[ms.member_id].verify(body, ctx, ms.sig)) return false;
     ++valid;
   }
@@ -94,7 +139,7 @@ struct RecoveryCandidateSpec {
   bool is_threshold_capable;
   bool has_reviewed_vss_composition_proof;
   bool local_artifact_executed;
-  const char* external_paper_cost_note;  // Explicitly separated from local measurements!
+  const char* external_paper_cost_note;
 
   bool qualifies_as_post_quantum_recovery() const noexcept { return !uses_classical_dl; }
   bool operational_zk_enrollment_allowed() const noexcept {
@@ -106,32 +151,62 @@ struct RecoveryCandidateSpec {
 
 int main() {
   try {
-    // Part 1: Enforce ePrint 2026/2018 async PSS resilience bounds.
-    struct Case {
+    // Part 1: Exhaustive Table 1 regression checks for Blum et al. ePrint 2026/2018.
+    // Explicitly verifies ALL FOUR mobile APSS regimes + static BFT separation!
+    struct Table1Case {
+      CommitteeFaultModel model;
       std::size_t n;
-      std::size_t t;
-      bool expect_ok;
-      std::size_t expect_q;
+      std::size_t f;
+      bool expect_valid;
+      std::size_t expect_f_max;
+      std::size_t expect_t;
     };
-    const std::vector<Case> cases = {
-        {4, 1, true, 3},   {4, 2, false, 0}, {5, 1, true, 4},   {5, 2, false, 0},
-        {6, 1, true, 5},   {6, 2, false, 0}, {7, 2, true, 5},   {7, 3, false, 0},
-        {10, 3, true, 7},  {10, 4, false, 0}, {3, 1, false, 0},
+    const std::vector<Table1Case> table1_cases = {
+        // Static BFT (non-mobile): n >= 3f + 1
+        {CommitteeFaultModel::static_bft, 4, 1, true, 1, 1},
+        {CommitteeFaultModel::static_bft, 7, 2, true, 2, 2},
+        {CommitteeFaultModel::static_bft, 4, 2, false, 1, 0},
+        // BOTH + partially malicious: n >= 3f + 1, f_max = floor((n-1)/3), t = 2f
+        {CommitteeFaultModel::apss_both_partially_malicious, 4, 1, true, 1, 2},
+        {CommitteeFaultModel::apss_both_partially_malicious, 7, 2, true, 2, 4},
+        {CommitteeFaultModel::apss_both_partially_malicious, 6, 2, false, 1, 0},
+        // SINGLE + partially malicious: n >= 4f + 1, f_max = floor((n-1)/4), t = 3f
+        {CommitteeFaultModel::apss_single_partially_malicious, 4, 1, false, 0, 0},
+        {CommitteeFaultModel::apss_single_partially_malicious, 5, 1, true, 1, 3},
+        {CommitteeFaultModel::apss_single_partially_malicious, 9, 2, true, 2, 6},
+        // BOTH + malicious: n >= 5f + 1, f_max = floor((n-1)/5), t = 3f
+        {CommitteeFaultModel::apss_both_malicious, 5, 1, false, 0, 0},
+        {CommitteeFaultModel::apss_both_malicious, 6, 1, true, 1, 3},
+        {CommitteeFaultModel::apss_both_malicious, 11, 2, true, 2, 6},
+        // SINGLE + malicious: n >= 6f + 1, f_max = floor((n-1)/6), t = 4f
+        // Critical check: n=4 supports ZERO malicious mobile faults; n=7 supports f<=1; n=13 required for f=2!
+        {CommitteeFaultModel::apss_single_malicious, 4, 1, false, 0, 0},
+        {CommitteeFaultModel::apss_single_malicious, 6, 1, false, 0, 0},
+        {CommitteeFaultModel::apss_single_malicious, 7, 1, true, 1, 4},
+        {CommitteeFaultModel::apss_single_malicious, 7, 2, false, 1, 0},
+        {CommitteeFaultModel::apss_single_malicious, 12, 2, false, 1, 0},
+        {CommitteeFaultModel::apss_single_malicious, 13, 2, true, 2, 8},
     };
-    for (const auto& c : cases) {
-      AsyncPssCommitteePolicy p{c.n, c.t};
-      if (p.valid_async_byzantine() != c.expect_ok || p.quorum_size() != c.expect_q) {
-        throw std::runtime_error("APSS resilience bound check mismatch");
+    for (const auto& c : table1_cases) {
+      CommitteePolicy p{c.model, c.n, c.f};
+      if (p.valid() != c.expect_valid || p.max_feasible_f() != c.expect_f_max ||
+          p.feasible_reconstruction_t() != c.expect_t) {
+        throw std::runtime_error("ePrint 2026/2018 Table 1 bound check mismatch");
       }
     }
-    expect(true, "ePrint 2026/2018 async PSS n>=3t+1 resilience bounds enforced across n={3..10}");
+    expect(true,
+           "Blum et al. ePrint 2026/2018 Table 1 bounds verified across all 4 mobile APSS models "
+           "(3f+1, 4f+1, 5f+1, 6f+1; n=7->f<=1 and n=13->f=2 in SINGLE+malicious)");
 
-    // Part 2: Benchmark real OpenSSL ML-DSA-65 explicit quorum certificates (n=4,t=1 & n=7,t=2).
+    // Part 2: Benchmark real OpenSSL ML-DSA-65 EXPLICIT QUORUM certificates
+    // (explicitly non-threshold comparative baseline for static BFT n=4,q=3 & n=7,q=5).
+    static_assert(!ExplicitQuorumCert::kIsThresholdSignatureScheme,
+                  "explicit quorum cert must not claim to be a threshold signature scheme");
     const Bytes ctx{'s', 'e', 'a', 'l', 'e', 'd', '.', 'p', 'q', '.', 'q', 'c', '1'};
-    for (auto [n, t] : std::vector<std::pair<std::size_t, std::size_t>>{{4, 1}, {7, 2}}) {
-      AsyncPssCommitteePolicy pol{n, t};
-      expect(pol.valid_async_byzantine(), "committee satisfies n >= 3t+1");
-      const std::size_t q = pol.quorum_size();
+    for (auto [n, f, q] : std::vector<std::tuple<std::size_t, std::size_t, std::size_t>>{
+             {4, 1, 3}, {7, 2, 5}}) {
+      CommitteePolicy pol{CommitteeFaultModel::static_bft, n, f};
+      expect(pol.valid() && q == (n - f), "static-BFT explicit quorum satisfies n >= 3f+1, q = n-f");
 
       std::vector<SigningKey> sks;
       std::vector<VerificationKey> vks;
@@ -171,40 +246,39 @@ int main() {
       }
 
       std::cout << std::fixed << std::setprecision(2)
-                << "bench mldsa65_explicit_quorum n=" << n << " t=" << t << " q=" << q
-                << " wire_bytes=" << last_qc.wire_bytes()
+                << "bench mldsa65_explicit_quorum_non_threshold n=" << n << " f_static=" << f
+                << " q=" << q << " wire_bytes=" << last_qc.wire_bytes()
                 << " sign_quorum_us=" << (sign_us_total / kRuns)
                 << " verify_quorum_us=" << (ver_us_total / kRuns) << '\n';
 
-      // Negative controls on explicit quorum certificate:
       auto dup = last_qc;
       dup.sigs.back() = dup.sigs.front();
       expect(!verify_quorum_cert(dup, vks, q, epoch, digest),
-             "duplicate signer ID in quorum cert rejected");
+             "duplicate signer ID in explicit quorum cert rejected");
 
       auto tampered = last_qc;
       tampered.sigs[0].sig[0] ^= 0x01;
       expect(!verify_quorum_cert(tampered, vks, q, epoch, digest),
-             "1-bit tampered ML-DSA-65 signature in quorum cert rejected");
+             "1-bit tampered ML-DSA-65 signature in explicit quorum cert rejected");
 
       auto under = last_qc;
       under.sigs.pop_back();
       expect(!verify_quorum_cert(under, vks, q, epoch, digest),
-             "sub-quorum (< n-t) certificate rejected fail-closed");
+             "sub-quorum (< n-f) certificate rejected fail-closed");
 
       expect(!verify_quorum_cert(last_qc, vks, q, epoch + 1, digest),
-             "wrong-epoch quorum certificate rejected fail-closed");
+             "wrong-epoch explicit quorum certificate rejected fail-closed");
     }
 
-    // Part 3: Fail-closed PQ social recovery comparator guardrails (honest separation).
+    // Part 3: Fail-closed PQ social recovery composition guardrails.
     const std::vector<RecoveryCandidateSpec> candidates = {
         {"SOVS2-Ristretto255", "RFC 9497 + ePrint 2026/181", true, true, false, true,
          "local Ristretto255 classical DL; ML-DSA auth does NOT make OPRF PQ"},
         {"BeaverDam", "CCS 2026 / ePrint 2026/2794", false, true, false, false,
          "external report: symmetric one-time threshold OPRF; needs SOVS2 composition"},
-        {"T-LeOPaRd", "ePrint 2026/3292 (Dec 2026)", false, true, false, false,
+        {"T-LeOPaRd", "ePrint 2026/3292 (Dec 10/13 2026)", false, true, false, false,
          "external report: ~1s / 78KB per party (AVX-512+Python artifact, K=200)"},
-        {"AESOP", "ePrint 2026/3223 (Dec 2026)", false, false, false, false,
+        {"AESOP", "ePrint 2026/3223 (Dec 5/9 2026)", false, false, false, false,
          "external report: 2-party only, 14ms / 775KB single (not threshold VSS)"},
         {"Distributed-Gold-PRF", "ePrint 2026/1953", false, true, false, false,
          "external report: small-committee PQ OPRF; separate composition needed"},
@@ -220,12 +294,11 @@ int main() {
       if (std::string(c.name) == "AESOP") {
         expect(!c.is_threshold_capable, "AESOP honestly classified as 2-party (non-threshold)");
       }
-      // Every candidate MUST keep operational_zk_enrollment_allowed == false until reviewed proof!
       expect(!c.operational_zk_enrollment_allowed(),
              "operational ZK enrollment gate stays CLOSED without reviewed composition proof");
     }
 
-    std::cout << "PASS: research-pq-recovery-compare (APSS bounds + ML-DSA-65 quorum bench + PQ comparator)\n";
+    std::cout << "PASS: research-pq-recovery-compare (ePrint 2026/2018 Table 1 + explicit ML-DSA-65 quorum + PQ guardrails)\n";
     return 0;
   } catch (const std::exception& ex) {
     std::cerr << "FATAL: " << ex.what() << '\n';

@@ -11,7 +11,7 @@ This ledger records **exact commands, git commit SHAs, build modes, host environ
 | **Release Native Suite** | `ctest --test-dir build/v3-work --output-on-failure --no-tests=error` | Apple Clang 17 Release, OpenSSL 3.6.2 (local) / 3.5.10 (CI), SQLCipher 4.21.0 | **59/59 PASS** (`be7c9c5`, `58.07 s`); updated to **62/62 PASS** on current branch | Single-host / multi-process / loopback & software simulators (NOT physical TPM/LoRa/multi-host) |
 | **Clang ASan + UBSan Suite** | `build/v3-asan/sealed-bridge-test build/v3-asan/tmp` + research sanitizer targets | Clang ASan + UBSan (`-fno-sanitize-recover=all`), HTTP/2 + HTTP/3 + Opus + SQLCipher | `desktop-bridge-security` **146/146 PASS** (including `#73` pre-outbox crash recovery & live SFrame/Opus/JPEG threads); `research-anamorphic-duress` **20/20 PASS** | Memory & UB safety on Apple Silicon arm64 + Ubuntu x86_64 CI |
 | **ProVerif 2.05 Symbolic Models** | `PATH="$PWD/build/proverif-bin:$PATH" bash native/tools/verify_proverif.sh` | ProVerif 2.05 | **27/27 assertions PASS** across 7 models (including weakened negative control `guarded_recovery_veto_weak.pv` confirmed falsified) | Symbolic Dolev–Yao model; NOT a QROM computational proof |
-| **Tamarin 1.12.0 + Maude 3.5.1** | `PATH="$PWD/build/tamarin-bin/tamarin-prover/1.12.0/bin:$PWD/build/tamarin-bin/maude:$PWD/build/tamarin-bin/shims:$PATH" bash native/tools/verify_tamarin.sh` | Tamarin 1.12.0 + Maude 3.5.1 | **33 lemmas across 6 models verified (including 2 expected negative falsifications) + `bounds.cpp` == `bounds.csv`** (`RecoveryObserved`, `RecoveryRelaxed`, `RecoveryAccountHead`, `PreviewBoundary`, `NegativePreviewBoundary`, `NegativeStaleCopy`) | Symbolic multiset-rewriting model; bounded protocol abstraction |
+| **Tamarin 1.12.0 + Maude 3.5.1** | `PATH="$PWD/build/tamarin-bin/tamarin-prover/1.12.0/bin:$PWD/build/tamarin-bin/maude:$PWD/build/tamarin-bin/shims:$PATH" bash native/tools/verify_tamarin.sh` | Tamarin 1.12.0 + Maude 3.5.1 | **39 lemmas across 7 models verified (37 positive verified + 2 expected negative falsifications) + `bounds.cpp` == `bounds.csv`** (`RecoveryObserved` 6, `RecoveryRelaxed` 7, `RecoveryAccountHead` 7, `PreviewBoundary` 6, `NegativePreviewBoundary` 6 [1 expected falsified], `NegativeStaleCopy` 1 [expected falsified; file has 7 total], `CheckerVeto` 6). Legacy unrun `.spthy` files honestly accounted: `formal/guarded_recovery_veto.spthy` exhausts 1050 MB heap (superseded by `tamarin/Recovery*.spthy` + `CheckerVeto.spthy`), `formal/gate_d_d2b.spthy` hits a wellformedness warning (D2b verified in ProVerif `gate_d_d2b.pv`). | Symbolic multiset-rewriting model; bounded protocol abstraction |
 | **NIST FIPS 203/204/205 + RFC 9605 + RFC 5869 KATs** | `build/v3-work/sealed-standards-kat-test` | OpenSSL 3.6.2 / 3.5.10 | PASS (`ML-KEM-768` tgId=2/5, `ML-DSA-65` tgId=3 pass/fail, `SLH-DSA-SHAKE-192s` tgId=27 pass/fail, RFC 9605 `0x0005`, RFC 5869) | Selected official ACVP vectors; no FIPS 140-3 certification implied |
 | **React 19 UI + SBOM + Zero-Python** | `npm --prefix native/apps/react-ui test`, `./build/v3-work/sealed-sbom-gen --verify`, `git ls-files '*.py'` | Node 22 / Vitest / CycloneDX 1.5 | Vitest **7/7 PASS**, SBOM `sbom-verify-ok components=296`, `0` tracked `.py` files | Product build & static UI; macOS `Sealed.app` (`21 MB` bundle / `8.5 MB` zip) |
 
@@ -27,29 +27,50 @@ This ledger records **exact commands, git commit SHAs, build modes, host environ
   - Pure-PQ layered routing overhead (`ML-KEM-768` + `AES-256-GCM` = `1,104 B/hop`): fail-closed operator-diversity selection enforced (`AdmissionPolicy.permissionless == false`).
 - **Negative Finding / Architectural Conflict:** Offline PIR hint size grows linearly with $\sqrt{N} \cdot n_{\text{lwe}}$, directly conflicting with `P1`/`P2` zero-local-persistence statelessness unless re-downloaded per ephemeral session; furthermore, PIR hides query indices ONLY and does NOT provide network/timing anonymity.
 
-### 2.2 Verifiable PIR (`research-verifiable-pir`)
-- **Command:** `build/v3-work/sealed-verifiable-pir-test` (CTest `research-verifiable-pir`)
-- **What is measured:** Complete LWE SimplePIR round-trip (`mod 2^32`, `n_lwe=128`, `Delta=2^24`) augmented with a VeriSimplePIR-style random linear integrity check (`C * ans == V * q` across 16 rows, ML-DSA-65 signed offline manifest) across `1,000`, `4,000`, and `16,000` 64-byte records, plus 7 negative tamper controls.
-- **Measured Results (Apple M1 arm64, Clang 17 Release, OpenSSL 3.6.2):**
-  - `n=1,000` (`64,000 B` DB): hint `129,536 B` + check `16,192 B` (`2.28x` DB), online wire `2,024 B`, query `3.25 µs`, server `3.58 µs`, verify+decrypt `0.85 µs`
-  - `n=4,000` (`256,000 B` DB): hint `259,072 B` + check `32,384 B` (`1.14x` DB), online wire `4,048 B`, query `5.67 µs`, server `12.59 µs`, verify+decrypt `1.50 µs`
-  - `n=16,000` (`1,024,000 B` DB): hint `518,144 B` + check `64,768 B` (`0.57x` DB), online wire `8,096 B`, query `11.76 µs`, server `51.32 µs`, verify+decrypt `2.78 µs`
-  - **Negative Controls (7/7 PASS):** 1-bit target row flip, 1-bit non-target row flip, post-preprocessing DB cell substitution, forged ML-DSA-65 manifest sig, stale epoch hint, tampered check matrix `V`, and truncated answer vector all rejected fail-closed.
+### 2.2 Verifiable PIR & Upstream `ahenzinger/simplepir` Reproduction (`research-verifiable-pir`)
+- **Commands:** `build/v3-work/sealed-verifiable-pir-test` (CTest `research-verifiable-pir`) + isolated scratch reproduction of upstream [`ahenzinger/simplepir`](https://github.com/ahenzinger/simplepir) (`e9020b03bf2872c75b8954e749e32408b5db87ed`, MIT, `pir/pir.c` & `pir/params.csv`)
+- **Scope & Soundness Honesty:** `n_lwe=128` is a toy experimental functional/negative harness (NOT 128-bit LWE security). Forcing odd check multipliers $C_{m,r} \in \mathbb{Z}_{2^{32}}^\times$ catches ALL single-row tampering (including MSB-only `0x80000000` zero-divisors), but correlated multi-row zero-divisor tampering still has collision bound $\le 2^{-16}$ over 16 rows (NOT 128-bit VeriSimplePIR SIS soundness).
+- **Measured Local Results (Apple M1 arm64, Clang 17 Release):**
+  - Toy `n_lwe=128`: `1K` (`64 KB` DB → `129.5 KiB` hint + `16.2 KiB` check = `2.28x`, `3.86 µs` server), `4K` (`1.14x`, `14.42 µs`), `16K` (`0.57x`, `59.27 µs`).
+  - Concrete `n_lwe=1024` (`n=1,000`, `64 KB` DB): **`hint = 1,036,288 B` (`1.01 MiB`, `16.45x` DB)**, `query = 24.04 µs`, `server = 4.08 µs`, `verify+decrypt = 0.96 µs` — quantifying the exact `P1`/`P2` stateless hint conflict.
+  - **Upstream `ahenzinger/simplepir` (`e9020b03`) C `matMulVec` (exact `params.csv` `n=1024, logq=32, sigma=6.4`):**
+    - `128×64` (`32 KiB` DB, `512 KiB` hint = `16.0x`): `0.48 µs` (**`68.27 GB/s`**)
+    - `256×128` (`128 KiB` DB, `1.00 MiB` hint = `8.0x`): `2.08 µs` (**`63.02 GB/s`**)
+    - `512×256` (`512 KiB` DB, `2.00 MiB` hint = `4.0x`): `10.94 µs` (**`47.92 GB/s`**)
+  - **Negative Controls (8/8 PASS):** target 1-bit flip, non-target 1-bit flip, MSB-only `0x80000000` zero-divisor flip, DB cell substitution, forged ML-DSA-65 manifest, stale epoch, tampered `V`, truncated answer.
 
-### 2.3 Independent Offline RATS (`RFC 9334`) / EAT (`RFC 9711`) Attestation & 11-Node `P2` Graph (`research-attestation-rats`)
+### 2.3 Independent Offline RATS Verifier & 11-Core + 2-A/V (13-Node) `P2` Graph (`research-attestation-rats`)
 - **Command:** `build/v3-work/sealed-attestation-verifier-test` (CTest `research-attestation-rats`)
-- **What is verified:** Offline ML-DSA-65 signed reference-value & revocation-list collateral (zero cloud calls), challenge-nonce freshness, TTL expiration, revocation-epoch monotonicity, mid-session revocation, complete 13-node `P2` path (`boot_root -> firmware -> memory_controller_puf -> cpu_tee -> input_iommu -> pcie_transfer -> gpu_vram -> compositor -> scanout -> display_bus -> panel_controller` + `audio_capture_render` + `camera_capture`), exact `first_unqualified_node` reporting on every single broken boundary, and strict refusal of `P2` admission for `UnavailableProvider` and `SimulatorOnly`.
-- **Measured Results (Apple M1 arm64, Release & Clang ASan+UBSan):** **PASS** (all 13 individual missing-node tests + `UnavailableProvider`/`SimulatorOnly` refusal + replay/expiry/tamper/forged-manifest/mid-session-revocation/CRL-rollback/revoked-key-digest tests).
+- **What is verified:** Offline ML-DSA-65 signed reference-value & revocation-list collateral with `max_collateral_age_s` staleness rejection (zero cloud calls), non-empty hardware provenance enforcement, internal binary prototype `SEAT1` (explicitly NOT RFC 9711 CBOR/COSE EAT), 11 core display/compute nodes (`boot_root -> firmware -> memory_controller_puf -> cpu_tee -> input_iommu -> pcie_transfer -> gpu_vram -> compositor -> scanout -> display_bus -> panel_controller`) + 2 mandatory A/V branches (`audio_capture_render`, `camera_capture`), exact `first_unqualified_node` across all 13 boundaries, and refusal of `UnavailableProvider` / `SimulatorOnly`.
+- **Measured Results (Apple M1 arm64, Release & Clang ASan+UBSan):** **PASS** (all 13 missing-node checks + `UnavailableProvider`/`SimulatorOnly` refusal + missing provenance + stale collateral age + replay/expiry/tamper/forged-manifest/mid-session-revocation/CRL-rollback/revoked-key-digest).
 
-### 2.4 Comparative PQ Recovery, Quorum Signatures & `ePrint 2026/2018` APSS Bounds (`research-pq-recovery-compare`)
+### 2.4 Corrected `ePrint 2026/2018` Table 1 APSS Bounds & Non-Threshold ML-DSA-65 Quorum Comparator (`research-pq-recovery-compare`)
 - **Command:** `build/v3-work/sealed-pq-recovery-compare-test` (CTest `research-pq-recovery-compare`)
-- **Measured Results (Apple M1 arm64, Clang 17 Release, OpenSSL 3.6.2):**
-  - `ePrint 2026/2018` async PSS resilience invariant ($n \ge 3t+1$) enforced across $n \in \{3,4,5,6,7,10\}$ (over-threshold policies rejected fail-closed).
-  - **Explicit OpenSSL ML-DSA-65 Quorum Certificates** (zero threshold nonce-reuse exposure; comparator vs `Quorus 2.0`/`Triptych`/`Beskar`):
-    - `n=4, t=1, q=3`: `9,983 B` wire, `2,086.84 µs` sign (all 3), `382.56 µs` verify (`0.38 ms`)
-    - `n=7, t=2, q=5`: `16,609 B` wire, `3,351.83 µs` sign (all 5), `689.38 µs` verify (`0.69 ms`)
-    - Duplicate signer ID, 1-bit tampered sig, sub-quorum (`< n-t`), and wrong-epoch certificates all rejected fail-closed.
-  - **PQ Recovery Comparator Guardrails:** `SOVS2-Ristretto255` classified honestly as classical (NOT PQ), `AESOP` as 2-party (non-threshold), and `operational_zk_enrollment_allowed == false` across all candidates (`BeaverDam`, `T-LeOPaRd`, `AESOP`, `Gold`, `PQ PVSS`, `SOVS2`) until reviewed composition proofs exist.
+- **Measured Results (Apple M1 arm64, Clang 17 Release):**
+  - **Blum et al. `ePrint 2026/2018` Table 1 (18 regression cases PASS):** Strictly separates static BFT ($n \ge 3f+1$) from all 4 mobile APSS regimes: `BOTH+part.mal` ($3f+1, t=2f$), `SINGLE+part.mal` ($4f+1, t=3f$), `BOTH+mal` ($5f+1, t=3f$), `SINGLE+mal` ($6f+1, t=4f$; confirming $n=7 \implies f \le 1$ and $n=13$ needed for $f=2$).
+  - **Non-Threshold Explicit OpenSSL ML-DSA-65 Quorum Certificates** (comparative baseline ONLY — NOT a threshold signature scheme):
+    - `n=4, f_static=1, q=3`: `9,983 B` wire, `2,361.11 µs` sign (all 3), `488.71 µs` verify (`0.49 ms`)
+    - `n=7, f_static=2, q=5`: `16,609 B` wire, `3,587.54 µs` sign (all 5), `670.15 µs` verify (`0.67 ms`)
+  - **PQ Recovery Comparator Guardrails:** `SOVS2-Ristretto255` classified honestly as classical (NOT PQ), `AESOP` as 2-party (non-threshold), and `operational_zk_enrollment_allowed == false` across all candidates.
+
+### 2.5 Upstream High-Assurance PQCA Reproduction (`mlkem-native` & `mldsa-native` vs OpenSSL)
+- **Pinned Upstream Commits (isolated scratch, Apache-2.0/ISC/MIT):** `pq-code-package/mlkem-native` (`e03f864b922a3162f31f32d62b49080a4ad9919c`) & `pq-code-package/mldsa-native` (`dc29c507bb0d9bae4e6c64b8095dc0518f5c58d2`), compiled with AArch64 NEON assembly on Apple M1 arm64 (`-O3`, 500 runs each).
+- **Live Cross-Implementation Interoperability:**
+  - `mlkem-native` KeyGen + OpenSSL Encap → `mlkem-native` Decap: **byte-identical 32-byte shared secret PASS**.
+  - `mldsa-native` KeyGen + Sign → OpenSSL Verify (+ 1-bit tamper rejection): **PASS**.
+- **Head-to-Head Latency (M1 arm64, `-O3`, 500 runs):**
+  - `ML-KEM-768`: `mlkem-native` (`29.22 / 29.37 / 23.84 µs`) vs OpenSSL (`107.23 / 44.40 / 69.04 µs`) — **1.51–3.67× faster**.
+  - `ML-DSA-65`: `mldsa-native` (`108.83 / 227.08 / 67.86 µs`) vs OpenSSL (`235.32 / 1,224.07 / 296.01 µs`) — **2.16–5.39× faster**.
+- **Scope Boundary:** CBMC + HOL-Light formal verification in upstream `mlkem-native`/`mldsa-native` is NOT FIPS 140-3 module validation; OpenSSL 3.5.10 remains Sealed's single operational provider.
+
+### 2.6 Multi-Party Relay-Only SFrame SFU Scale (`#80`) & Interrupted 256 MiB Shard-Loss Soak (`#77`)
+- **Relay-Only SFrame SFU (`./build/v3-work/sealed-media-relay-test`, independent SFU OS process holding ZERO keys, loopback UDP):**
+  - `2 participants`: `50/50` deliveries, `p50=0.087 ms`, `p95=0.137 ms`, `0.00%` drop
+  - `6 participants`: `250/250` deliveries, `p50=0.098 ms`, `p95=0.159 ms`, `0.00%` drop
+  - `25 participants`: `1,200/1,200` deliveries, `p50=0.161 ms`, `p95=0.371 ms`, `0.00%` drop
+  - `50 participants`: `2,450/2,450` deliveries, `p50=0.295 ms`, `p95=0.597 ms`, `0.00%` drop
+- **Interrupted 256 MiB Streaming File Transfer + 2-of-5 Shard Loss Repair (`./build/v3-work/sealed-files-4gib-soak --bytes 268435456`, bounded for 16 GiB free disk on M1):**
+  - Encrypt `0.87 s` (`293.44 MiB/s`), resume+shard `1.49 s` (`171.47 MiB/s`, `ct_ratio=1.000015x`, `shard_ratio=1.669922x`), 2-shard repair `0.69 s` (`371.69 MiB/s`), reconstruct+decrypt `1.58 s` (`161.88 MiB/s`), **`sha256_match=true`**, **`peak_rss_mib=6.95 MiB`**.
 
 ### 2.5 Multi-Namespace Zero-Egress Encrypted App Transactions & P1 Volatile Lifecycle Audit (Linux CI)
 - **Commands (Ubuntu 24.04 CI):**

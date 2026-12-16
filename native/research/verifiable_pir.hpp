@@ -1,25 +1,22 @@
 #pragma once
 
-// Isolated Research Module (RES-PIR): Verifiable Single-Server LWE SimplePIR
+// Isolated Research Module (RES-PIR): Experimental Verifiable SimplePIR Harness
 //
 // HONESTY & ARCHITECTURAL BOUNDARY:
-//   - Implements a complete cryptographic SimplePIR LWE round-trip over Z_{2^32}
-//     (plaintext byte p=256, Delta=2^24, configurable LWE dimension n_lwe=128)
-//     augmented with a VeriSimplePIR-style random linear integrity check
-//     `C * ans == (C * D) * q (mod 2^32)` across `k_check = 16` independent check rows,
-//     where `V = C * D` and `H = D * A` are bound to an offline ML-DSA-65 signed
-//     directory epoch manifest.
-//   - Security honesty:
-//       * Detects malicious server corruption of ANY row of `ans` (target or non-target)
-//         and stale/substituted hints against the signed manifest.
-//       * This linear check over Z_{2^32} is a concrete research verification mechanism
-//         inspired by VeriSimplePIR (Ben-David et al., USENIX '24), NOT a full
-//         peer-reviewed SIS-based proof of VeriSimplePIR's tight soundness bound.
-//       * Offline client hint + check matrix scales as O(sqrt(N) * n_lwe), which
-//         DIRECTLY CONFLICTS with P1/P2 zero-local-persistence statelessness unless
-//         re-fetched per ephemeral session.
-//       * PIR hides the queried index from a single server ONLY — it does NOT provide
-//         network/timing anonymity. Local out-of-band QR/invite remains Sealed's default.
+//   - Toy functional/negative harness at n_lwe=128 (NOT 128-bit concrete LWE security;
+//     concrete SimplePIR requires n_lwe >= 1024 validated with lattice-estimator).
+//   - Linear integrity check `C * ans == (C * D) * q (mod 2^32)` across `k_check = 16`
+//     rows with odd multipliers C_{m,r} in Z_{2^32}^* (units mod 2^32) so ANY single-row
+//     non-zero error — including an MSB-only flip 0x80000000 — is ALWAYS non-zero mod 2^32.
+//   - Soundness honesty:
+//       * Over Z_{2^32}, correlated multi-row adversarial tampering using zero-divisors
+//         (multiples of 2^31) still has per-row cancellation probability <= 1/2, i.e.,
+//         at most 2^{-16} across 16 rows — NOT 128-bit VeriSimplePIR SIS soundness!
+//       * Do NOT treat 16 check rows over Z_{2^32} as a complete VeriSimplePIR proof.
+//       * Offline client hint scales as O(sqrt(N) * n_lwe), conflicting with P1/P2
+//         zero-persistence statelessness unless re-fetched ephemerally (compare PivotPIR
+//         ePrint 2026/3302 for double-stateless PIR vs ePrint 2026/2804 for active vPIR).
+//       * PIR hides the queried index ONLY — NOT network/timing anonymity.
 
 #include "sealed/crypto.hpp"
 
@@ -50,6 +47,7 @@ struct PirSecurityBoundary {
   bool detects_malicious_server_answer = true;
   bool provides_network_anonymity = false;
   bool compatible_with_zero_hint_stateless_p2 = false;
+  bool claims_128bit_soundness_at_n128_z2_32 = false;
 };
 
 struct Digest32 {
@@ -190,8 +188,10 @@ struct PirServerState {
     }
     const auto h_dig = sha256_bytes(H.data(), H.size() * sizeof(std::uint32_t));
     const auto c_seed = derive_check_seed(epoch, h_dig);
-    // Fiat-Shamir random linear check matrix C (kCheckRows x rows) over Z_{2^32}.
-    const auto C = expand_u32_matrix(c_seed, "C", kCheckRows * rows);
+    // Force odd multipliers (units in Z_{2^32}^*) so no single-row error (including 0x80000000)
+    // can annihilate C[m][r] modulo 2^32.
+    auto C = expand_u32_matrix(c_seed, "C", kCheckRows * rows);
+    for (auto& v : C) v |= 1U;
 
     // Precompute V = C * D (kCheckRows x cols) over Z_{2^32}.
     std::vector<std::uint32_t> V(kCheckRows * cols, 0);
@@ -272,6 +272,7 @@ struct VerifiedHintClient {
     auto A = expand_u32_matrix(b.manifest.seed_A, "A", b.manifest.cols * b.manifest.lwe_n);
     const auto c_seed = derive_check_seed(b.manifest.epoch, b.manifest.hint_digest);
     auto C = expand_u32_matrix(c_seed, "C", b.manifest.check_rows * b.manifest.rows);
+    for (auto& v : C) v |= 1U;
     return VerifiedHintClient{std::move(b), std::move(A), std::move(C)};
   }
 

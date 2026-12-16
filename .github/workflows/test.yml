@@ -426,28 +426,57 @@ jobs:
         mkdir -p ../android-openssl/lib ../android-openssl/include
         cp -RL include/openssl ../android-openssl/include/openssl
         cp libcrypto.a ../android-openssl/lib/
+    - name: Restore cached SHA-256 verified Gradle 9.9.4 distribution
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      id: gradle-dist-cache
+      with:
+        path: build/gradle-9.9.4
+        key: gradle-9.9.4-bin-b2e9488498a2495d12f499d55c9a16fc48b1961ef051d384e13276e333de9f9b
+    - name: Download and SHA-256 verify official Gradle 9.9.4 (security patch release)
+      if: steps.gradle-dist-cache.outputs.cache-hit != 'true'
+      run: |
+        set -euo pipefail
+        mkdir -p build/gradle-9.9.4
+        curl --fail --location --retry 2 -o build/gradle-9.9.4.zip \
+          https://services.gradle.org/distributions/gradle-9.9.4-bin.zip
+        echo "b2e9488498a2495d12f499d55c9a16fc48b1961ef051d384e13276e333de9f9b  build/gradle-9.9.4.zip" | sha256sum -c -
+        unzip -q build/gradle-9.9.4.zip -d build/gradle-9.9.4
+        rm -f build/gradle-9.9.4.zip
     - name: Restore cached Gradle dependency artifacts
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ~/.gradle/caches/modules-2
-        key: android-gradle-modules-v1-${{ hashFiles('native/mobile/android/**/*.gradle.kts') }}
-        restore-keys: |
-          android-gradle-modules-v1-
+        key: android-gradle-9.9.4-${{ runner.os }}-${{ runner.arch }}-jdk17-${{ hashFiles('native/mobile/android/**/*.gradle.kts') }}
     - name: Generate SQLCipher amalgamation and build real Android arm64-v8a APK
       run: |
+        set -euo pipefail
         curl --fail --location --retry 2 -o build/sqlcipher-4.21.0.tgz \
           https://api.github.com/repos/sqlcipher/sqlcipher/tarball/367f8d64f4252a7c1dd478a56ebe4b31c66b1867
         bash native/tools/sqlcipher_amalgamation.sh build/sqlcipher-4.21.0.tgz build/vault-dep
-        gradle --version
+        GRADLE_BIN="$PWD/build/gradle-9.9.4/gradle-9.9.4/bin/gradle"
+        "$GRADLE_BIN" --version
         run_gradle() {
-          gradle -p native/mobile/android --no-daemon --stacktrace :app:assembleDebug \
+          "$GRADLE_BIN" -p native/mobile/android --no-daemon --stacktrace :app:assembleDebug \
             -Dorg.gradle.internal.http.socketTimeout=60000 \
             -Dorg.gradle.internal.http.connectionTimeout=60000 \
             -PsealedAbi=arm64-v8a \
             -PsealedOpensslDir="$PWD/build/android-openssl" \
             -PsealedSqlcipherDir="$PWD/build/vault-dep"
         }
-        run_gradle || (echo "Transient Gradle repository resolution failure; retrying once in 10s..." && sleep 10 && run_gradle)
+        if ! run_gradle 2>&1 | tee build/gradle-attempt1.log; then
+          # Never retry checksum/signature/verification failures; retry ONLY transient network errors.
+          if grep -qiE "verification failed|checksum|signature|tamper" build/gradle-attempt1.log; then
+            echo "FAIL: Gradle integrity/verification error detected; refusing retry." >&2
+            exit 1
+          fi
+          if grep -qiE "Could not resolve|Connection reset|Read timed out|UnknownHost|HTTP 50[234]" build/gradle-attempt1.log; then
+            echo "Transient Gradle repository network failure; retrying once in 10s..."
+            sleep 10
+            run_gradle
+          else
+            exit 1
+          fi
+        fi
         apk="native/mobile/android/app/build/outputs/apk/debug/app-debug.apk"
         test -f "$apk"
         ls -lh "$apk"

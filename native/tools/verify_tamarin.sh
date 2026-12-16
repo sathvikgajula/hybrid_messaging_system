@@ -30,15 +30,19 @@ run_tamarin_model() {
   local queries=("$@")
   local log="$OUT/$model.log"
 
+  local spthy_path="$TAM_DIR/$model.spthy"
+  if [[ ! -f "$spthy_path" && -f "$SCRIPT_DIR/../research/$model.spthy" ]]; then
+    spthy_path="$SCRIPT_DIR/../research/$model.spthy"
+  fi
   if command -v timeout >/dev/null 2>&1; then
-    timeout 150s tamarin-prover "$TAM_DIR/$model.spthy" "$prove_arg" \
+    timeout 150s tamarin-prover "$spthy_path" "$prove_arg" \
       --stop-on-trace=SEQDFS --quit-on-warning +RTS -N2 -M1050m -RTS >"$log" 2>&1 || {
         tail -30 "$log" >&2
         echo "FAIL: tamarin-prover failed on $model" >&2
         exit 1
       }
   else
-    tamarin-prover "$TAM_DIR/$model.spthy" "$prove_arg" \
+    tamarin-prover "$spthy_path" "$prove_arg" \
       --stop-on-trace=SEQDFS --quit-on-warning +RTS -N2 -M1050m -RTS >"$log" 2>&1 || {
         tail -30 "$log" >&2
         echo "FAIL: tamarin-prover failed on $model" >&2
@@ -76,6 +80,7 @@ run_tamarin_model() {
 MAIN_Q=(executable_legal_recovery executable_veto_commit mutual_exclusion_veto_apply no_repeated_apply veto_ordered_before_apply_blocks recovery_requires_full_quorum)
 UI_Q=(preview_then_success preview_without_effect confirmed_and_verified_first at_most_one_effect_per_id no_sibling_commit retired_parent_cannot_commit)
 ACCT_Q=(executable_legal_recovery executable_veto_commit single_apply_per_account_parent mutual_exclusion_veto_apply veto_received_blocks_apply receipt_and_clock_before_apply recovery_requires_full_quorum)
+CHECKER_Q=(veto_reachable apply_reachable only_authorized_veto veto_excludes_apply one_veto withheld_veto_does_not_prevent_apply)
 
 run_tamarin_model "RecoveryObserved" "--prove" "none" "${MAIN_Q[@]}"
 run_tamarin_model "RecoveryRelaxed" "--prove" "none" "${MAIN_Q[@]}" two_reboots_before_success
@@ -83,5 +88,6 @@ run_tamarin_model "RecoveryAccountHead" "--prove" "none" "${ACCT_Q[@]}"
 run_tamarin_model "PreviewBoundary" "--prove" "none" "${UI_Q[@]}"
 run_tamarin_model "NegativePreviewBoundary" "--prove" "confirmed_and_verified_first" "${UI_Q[@]}"
 run_tamarin_model "NegativeStaleCopy" "--prove=mutual_exclusion_veto_apply" "mutual_exclusion_veto_apply" mutual_exclusion_veto_apply
+run_tamarin_model "CheckerVeto" "--prove" "none" "${CHECKER_Q[@]}"
 
-echo "ALL 6 TAMARIN FORMAL MODELS (33 LEMMAS INCLUDING 2 NEGATIVE CONTROLS) VERIFIED."
+echo "ALL 7 TAMARIN FORMAL MODELS (39 LEMMAS: 37 VERIFIED + 2 EXPECTED NEGATIVE CONTROLS) VERIFIED."

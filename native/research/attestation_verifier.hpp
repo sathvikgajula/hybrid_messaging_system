@@ -1,16 +1,19 @@
 #pragma once
 
 // Isolated Research Module (MOD-D2-RATS):
-// Independent Offline RATS (IETF RFC 9334) & EAT (IETF RFC 9711) Attestation Verifier
-// with 11-Node Photon-to-Eye (P2) Hardware/Display Evidence Graph.
+// Independent Offline RATS-Inspired Attestation Verifier (RFC 9334 architecture,
+// internal prototype binary claim envelope `SEAT1` — NOT RFC 9711 CBOR/COSE EAT)
+// for the 11-Node Core Photon-to-Eye (P2) Path + 2 Mandatory A/V Branches (13 nodes total).
 //
 // HONESTY & ARCHITECTURAL BOUNDARY:
 //   - Models 100% offline ML-DSA-65 signed reference-value manifests & revocation lists
-//     (zero cloud / vendor API calls; inspired by Confidential Containers Trustee).
-//   - Evaluates the exact 11-node P2 path (plus audio & camera capture nodes) in
-//     topological order, returning the exact `first_unqualified_node` on failure.
+//     with explicit `max_collateral_age_s` staleness rejection (zero cloud / vendor API calls).
+//   - Evaluates the 11 core display/compute nodes plus 2 mandatory A/V branches as a DAG,
+//     requiring non-empty evidence provenance and independent measurement comparison against
+//     signed reference values (never trusting self-asserted capability booleans).
 //   - Strictly rejects `UnavailableProvider` and `SimulatorOnly` evidence for P2 admission.
-//   - Software verifier ONLY — does NOT fabricate physical TPM, PUF, GPU, or HDCP silicon.
+//   - Software verifier prototype ONLY — does NOT fabricate physical TPM/PUF/GPU/HDCP silicon
+//     or claim standards conformance to RFC 9711 CBOR/COSE EAT encodings.
 
 #include "sealed/crypto.hpp"
 
@@ -50,7 +53,12 @@ enum class PathNode : std::uint8_t {
   camera_capture = 12,
 };
 
-inline constexpr std::array<PathNode, 13> kP2OrderedPath = {
+inline constexpr std::size_t kCoreDisplayPathNodes = 11;
+inline constexpr std::size_t kMandatoryAvBranchNodes = 2;
+inline constexpr std::size_t kTotalP2GraphNodes = kCoreDisplayPathNodes + kMandatoryAvBranchNodes;
+inline constexpr bool kUsesRfc9711CborCoseWire = false;  // Internal prototype binary `SEAT1` only
+
+inline constexpr std::array<PathNode, kTotalP2GraphNodes> kP2OrderedPath = {
     PathNode::boot_root,
     PathNode::firmware,
     PathNode::memory_controller_puf,
@@ -185,10 +193,11 @@ struct RevocationList {
   }
 };
 
-// RFC 9711 EAT-style signed node claim bundle.
+// Internal prototype binary `SEAT1` node evidence bundle (NOT RFC 9711 CBOR/COSE).
 struct EatNodeEvidence {
   PathNode node = PathNode::boot_root;
   EvidenceProviderKind provider = EvidenceProviderKind::unavailable_provider;
+  std::string evidence_provenance_id;  // Non-empty hardware/endorsement provenance identifier
   Nonce32 challenge_nonce{};
   std::uint64_t issued_at = 0;
   std::uint64_t expires_at = 0;
@@ -203,6 +212,10 @@ struct EatNodeEvidence {
              reinterpret_cast<const Byte*>(magic) + 5);
     b.push_back(static_cast<Byte>(node));
     b.push_back(static_cast<Byte>(provider));
+    append_u64(b, evidence_provenance_id.size());
+    b.insert(b.end(), reinterpret_cast<const Byte*>(evidence_provenance_id.data()),
+             reinterpret_cast<const Byte*>(evidence_provenance_id.data() +
+                                           evidence_provenance_id.size()));
     b.insert(b.end(), challenge_nonce.begin(), challenge_nonce.end());
     append_u64(b, issued_at);
     append_u64(b, expires_at);
@@ -240,22 +253,27 @@ struct AppraisalResult {
 
 class OfflineRatsVerifier {
 public:
-  OfflineRatsVerifier(crypto::VerificationKey endorser_vk, std::uint64_t min_revocation_epoch)
-      : endorser_vk_(std::move(endorser_vk)), min_revocation_epoch_(min_revocation_epoch) {}
+  OfflineRatsVerifier(crypto::VerificationKey endorser_vk, std::uint64_t min_revocation_epoch,
+                      std::uint64_t max_collateral_age_s = 86400)
+      : endorser_vk_(std::move(endorser_vk)),
+        min_revocation_epoch_(min_revocation_epoch),
+        max_collateral_age_s_(max_collateral_age_s) {}
 
   AppraisalResult evaluate_p2_path(const ReferenceValueManifest& manifest,
                                    const RevocationList& revocations,
                                    const std::map<PathNode, EatNodeEvidence>& evidence,
                                    const Nonce32& expected_nonce, std::uint64_t now) {
     AppraisalResult res{};
-    if (!manifest.verify(endorser_vk_, now)) {
+    if (!manifest.verify(endorser_vk_, now) ||
+        (now - manifest.issued_at) > max_collateral_age_s_) {
       res.first_unqualified_node = "offline_endorsement_manifest";
-      res.reason = "invalid or expired offline ML-DSA-65 reference-value manifest";
+      res.reason = "invalid, expired, or stale offline ML-DSA-65 reference-value manifest";
       return res;
     }
-    if (!revocations.verify(endorser_vk_, now, min_revocation_epoch_)) {
+    if (!revocations.verify(endorser_vk_, now, min_revocation_epoch_) ||
+        (now - revocations.issued_at) > max_collateral_age_s_) {
       res.first_unqualified_node = "offline_revocation_list";
-      res.reason = "invalid, expired, or rolled-back offline ML-DSA-65 revocation list";
+      res.reason = "invalid, expired, stale, or rolled-back offline ML-DSA-65 revocation list";
       return res;
     }
     // Advance monotonic revocation floor once authenticated.
@@ -287,6 +305,11 @@ public:
         res.reason = (ev.provider == EvidenceProviderKind::simulator_only)
                          ? "simulator-only evidence refused for strict P2 profile"
                          : "unavailable hardware provider refused fail-closed";
+        return res;
+      }
+      if (ev.evidence_provenance_id.empty()) {
+        res.first_unqualified_node = node_name(node);
+        res.reason = "missing hardware evidence provenance identifier";
         return res;
       }
       if (ev.challenge_nonce != expected_nonce) {
@@ -332,6 +355,7 @@ public:
 private:
   crypto::VerificationKey endorser_vk_;
   std::uint64_t min_revocation_epoch_ = 0;
+  std::uint64_t max_collateral_age_s_ = 86400;
 };
 
 }  // namespace sealed::research::rats
