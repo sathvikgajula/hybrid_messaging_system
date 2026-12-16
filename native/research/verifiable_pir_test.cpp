@@ -55,24 +55,30 @@ int main() {
            "boundary: offline hint conflicts with zero-hint P1/P2 statelessness");
     expect(!b.claims_128bit_lwe_security_at_n128, "boundary: n_lwe=128 is NOT 128-bit LWE security");
 
-    // 0. F_p (p = 2^61 - 1) arithmetic against a 128-bit reference, including edge values.
+    // 0. F_p (p = 2^61 - 1) arithmetic against an independent shift-and-add reference.
     {
+      auto fp_mul_ref = [](std::uint64_t x, std::uint64_t y) noexcept -> std::uint64_t {
+        std::uint64_t acc = 0;
+        while (y > 0) {
+          if (y & 1ULL) acc = fp_add(acc, x);
+          x = fp_add(x, x);
+          y >>= 1;
+        }
+        return acc;
+      };
       const std::uint64_t edge[] = {0, 1, 2, kP - 1, kP - 2, (std::uint64_t{1} << 60), 0xFFFFFFFFULL};
       bool ok = true;
       for (auto x : edge)
         for (auto y : edge) {
-          const auto ref = static_cast<std::uint64_t>((static_cast<unsigned __int128>(x) * y) % kP);
-          ok = ok && fp_mul(x, y) == ref && fp_add(x, y) == (x + y) % kP;
+          ok = ok && fp_mul(x, y) == fp_mul_ref(x, y) && fp_add(x, y) == (x + y) % kP;
         }
       std::array<Byte, 32> s{};
       s[0] = 7;
       auto rnd = expand_fp_matrix(s, 20000);
       for (std::size_t i = 0; i + 1 < rnd.size(); i += 2) {
-        ok = ok && rnd[i] < kP &&
-             fp_mul(rnd[i], rnd[i + 1]) ==
-                 static_cast<std::uint64_t>((static_cast<unsigned __int128>(rnd[i]) * rnd[i + 1]) % kP);
+        ok = ok && rnd[i] < kP && fp_mul(rnd[i], rnd[i + 1]) == fp_mul_ref(rnd[i], rnd[i + 1]);
       }
-      expect(ok, "F_p mul/add match 128-bit reference on edge + 10,000 random pairs");
+      expect(ok, "F_p mul/add match independent reference on edge + 10,000 random pairs");
     }
 
     auto auth_sk = sealed::crypto::SigningKey::generate();

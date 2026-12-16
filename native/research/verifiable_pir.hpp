@@ -112,21 +112,27 @@ inline void csprng(void* out, std::size_t len) {
   }
 }
 
-// F_p arithmetic, p = 2^61 - 1. fp_reduce128 requires x < 2^122 (any product of two values
-// < 2^61), so x >> 61 < 2^61 fits in 64 bits. Uses 2^61 == 1 (mod p).
-inline std::uint64_t fp_reduce128(unsigned __int128 x) noexcept {
-  const std::uint64_t lo = static_cast<std::uint64_t>(x & kP);
-  const std::uint64_t hi = static_cast<std::uint64_t>(x >> 61);
-  std::uint64_t s = lo + hi;  // < 2^62
-  s = (s & kP) + (s >> 61);
-  return s >= kP ? s - kP : s;
-}
+// Portable ISO C++23 F_p arithmetic, p = 2^61 - 1 (no __int128; works on MSVC/Clang/GCC).
+// Inputs must be < p. Uses 2^61 == 1 (mod p).
 inline std::uint64_t fp_add(std::uint64_t a, std::uint64_t b) noexcept {
-  std::uint64_t s = a + b;  // < 2^62
+  const std::uint64_t s = a + b;  // < 2^62
   return s >= kP ? s - kP : s;
 }
 inline std::uint64_t fp_mul(std::uint64_t a, std::uint64_t b) noexcept {
-  return fp_reduce128(static_cast<unsigned __int128>(a) * b);
+  const std::uint64_t a0 = a & 0xFFFFFFFFULL;
+  const std::uint64_t a1 = a >> 32;  // < 2^29
+  const std::uint64_t b0 = b & 0xFFFFFFFFULL;
+  const std::uint64_t b1 = b >> 32;  // < 2^29
+  const std::uint64_t p0 = a0 * b0;            // < 2^64
+  const std::uint64_t mid = a0 * b1 + a1 * b0; // < 2^62
+  const std::uint64_t p2 = a1 * b1;            // < 2^58
+  // a*b = p0 + mid*2^32 + p2*2^64; mod p (2^61 == 1):
+  //   mid*2^32 == ((mid & (2^29-1)) << 32) + (mid >> 29), and p2*2^64 == p2 << 3.
+  // Sum of terms is strictly < 3*2^61 + 2^33 < 2^63 (no u64 overflow).
+  std::uint64_t s = (p0 & kP) + (p0 >> 61) + ((mid & 0x1FFFFFFFULL) << 32) + (mid >> 29) + (p2 << 3);
+  s = (s & kP) + (s >> 61);
+  s = (s & kP) + (s >> 61);
+  return s >= kP ? s - kP : s;
 }
 
 // Deterministic SHA-256 counter-mode expansion of 32-bit words (public matrix A).
