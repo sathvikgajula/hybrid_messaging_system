@@ -36,6 +36,7 @@ int main() {
       EatNodeEvidence ev{};
       ev.node = n;
       ev.provider = EvidenceProviderKind::hardware_attested;
+      ev.evidence_provenance_id = std::string("synthetic-hw-endorsement:") + node_name(n);
       ev.challenge_nonce = nonce;
       ev.issued_at = 9500;
       ev.expires_at = 11000;
@@ -133,10 +134,33 @@ int main() {
              "rollback to older signed revocation list epoch 5 rejected fail-closed");
     }
 
-    // 9. Attester key compromise revocation.
+    // 9. Attester key compromise revocation, missing provenance & stale offline collateral.
     {
+      auto evs_noprovenance = full_evidence;
+      evs_noprovenance[PathNode::pcie_transfer].evidence_provenance_id.clear();
+      evs_noprovenance[PathNode::pcie_transfer].sign(attester_sk);
+      RevocationList crl_fresh{};
+      crl_fresh.revocation_epoch = 7;
+      crl_fresh.issued_at = 9500;
+      crl_fresh.expires_at = 15000;
+      crl_fresh.sign(endorser_sk);
+      auto r_np = verifier.evaluate_p2_path(manifest, crl_fresh, evs_noprovenance, nonce, now);
+      expect(!r_np.admitted_p2 && r_np.first_unqualified_node == "pcie_transfer",
+             "missing hardware provenance ID rejected fail-closed at pcie_transfer");
+
+      // Stale collateral check: manifest issued 9000, now=10000 (age=1000s), verifier max_age=500s
+      OfflineRatsVerifier strict_freshness_verifier(
+          sealed::crypto::VerificationKey::import_raw(endorser_sk.export_public()), 5, 500);
+      auto r_stale =
+          strict_freshness_verifier.evaluate_p2_path(manifest, crl1, full_evidence, nonce, now);
+      expect(!r_stale.admitted_p2 &&
+                 r_stale.first_unqualified_node == "offline_endorsement_manifest",
+             "stale offline endorsement manifest exceeding max_collateral_age_s rejected");
+      static_assert(!kUsesRfc9711CborCoseWire,
+                    "prototype SEAT1 binary must not claim RFC 9711 CBOR/COSE wire conformance");
+
       RevocationList crl3{};
-      crl3.revocation_epoch = 7;
+      crl3.revocation_epoch = 8;
       crl3.issued_at = 9500;
       crl3.expires_at = 15000;
       crl3.revoked_attester_key_digests.insert(sha256_view(attester_sk.export_public()));

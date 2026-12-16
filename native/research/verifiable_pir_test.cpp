@@ -26,6 +26,8 @@ int main() {
            "honesty boundary: PIR does NOT provide network/timing anonymity");
     expect(!b.compatible_with_zero_hint_stateless_p2,
            "honesty boundary: offline hint conflicts with zero-hint P1/P2 statelessness");
+    expect(!b.claims_128bit_soundness_at_n128_z2_32,
+           "honesty boundary: n_lwe=128 + Z_{2^32} check is NOT 128-bit concrete security/soundness");
 
     auto auth_sk = sealed::crypto::SigningKey::generate();
     auto auth_vk = sealed::crypto::VerificationKey::import_raw(auth_sk.export_public());
@@ -75,6 +77,36 @@ int main() {
                 << " verify_dec_us=" << (v_us / runs) << '\n';
     }
 
+    // 2b. Concrete LWE dimension n_lwe=1024 single-shot cost measurement on n=1,000 records
+    //     to quantify true P1/P2 stateless hint burden at realistic SimplePIR LWE dimension.
+    {
+      auto srv1024 = PirServerState::create(1000, 9, 1024);
+      auto b1024 = srv1024.preprocess_and_sign(auth_sk);
+      auto c1024 = VerifiedHintClient::init(b1024, auth_vk, 9);
+      const std::size_t tr = srv1024.rows / 2;
+      const std::size_t tc = srv1024.cols / 3;
+      auto t0 = Clock::now();
+      auto qs = c1024.make_query(tr, tc, 0x55AA55AAULL);
+      auto t1 = Clock::now();
+      auto ans = srv1024.answer(qs.query_q);
+      auto t2 = Clock::now();
+      std::uint8_t got = 0;
+      const bool ok = c1024.verify_and_decrypt(qs, ans, got);
+      auto t3 = Clock::now();
+      expect(ok && got == srv1024.D[tr * srv1024.cols + tc],
+             "concrete n_lwe=1024 SimplePIR round-trip verified exact byte recovery");
+      const std::size_t hint_b = b1024.H.size() * sizeof(std::uint32_t);
+      const std::size_t check_b = b1024.V.size() * sizeof(std::uint32_t);
+      std::cout << std::fixed << std::setprecision(2)
+                << "bench vpir_n1024 n=1000 db=64000B hint=" << hint_b << "B check=" << check_b
+                << "B hint_db_ratio="
+                << (static_cast<double>(hint_b + check_b) / 64000.0) << "x"
+                << " query_us=" << std::chrono::duration<double, std::micro>(t1 - t0).count()
+                << " server_us=" << std::chrono::duration<double, std::micro>(t2 - t1).count()
+                << " verify_dec_us=" << std::chrono::duration<double, std::micro>(t3 - t2).count()
+                << '\n';
+    }
+
     // 3. Adversarial negative controls on n=1000 database (ALL MUST FAIL CLOSED).
     auto srv = PirServerState::create(1000, 11);
     auto bundle = srv.preprocess_and_sign(auth_sk);
@@ -96,12 +128,16 @@ int main() {
              "1-bit tamper on target answer row detected and rejected");
     }
 
-    // 3b. 1-bit flip in NON-target row -> STILL DETECTED & REJECTED!
+    // 3b. 1-bit flip in NON-target row & MSB zero-divisor flip (0x80000000) -> REJECTED!
     {
       auto bad = honest_ans;
       bad[(tr + 7) % srv.rows] ^= 1U;
       expect(!cli.verify_and_decrypt(qs, bad, out_byte),
              "1-bit tamper on non-target answer row detected and rejected");
+      auto bad_msb = honest_ans;
+      bad_msb[(tr + 11) % srv.rows] ^= 0x80000000U;
+      expect(!cli.verify_and_decrypt(qs, bad_msb, out_byte),
+             "MSB-only (0x80000000) Z_{2^32} zero-divisor tamper rejected via odd-unit check matrix");
     }
 
     // 3c. Malicious server silently alters a DB cell after hint preprocessing -> REJECTED!

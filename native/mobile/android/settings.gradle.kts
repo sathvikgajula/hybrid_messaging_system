@@ -3,9 +3,15 @@ pluginManagement {
         google()
         mavenCentral()
         gradlePluginPortal()
-        // Official Google Cloud mirror of Maven Central (fallback when repo.maven.apache.org
-        // rate-limits or drops GitHub Actions AWS us-east-1 connections).
-        maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2") }
+        // Official Google Cloud mirror of Maven Central, strictly scoped away from
+        // com.android.* / androidx.* so Google Android artifacts resolve only from google().
+        maven {
+            url = uri("https://maven-central.storage-download.googleapis.com/maven2")
+            content {
+                excludeGroupByRegex("com\\.android.*")
+                excludeGroupByRegex("androidx.*")
+            }
+        }
     }
 }
 
@@ -14,7 +20,13 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
-        maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2") }
+        maven {
+            url = uri("https://maven-central.storage-download.googleapis.com/maven2")
+            content {
+                excludeGroupByRegex("com\\.android.*")
+                excludeGroupByRegex("androidx.*")
+            }
+        }
     }
 }
 
