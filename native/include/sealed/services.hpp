@@ -183,12 +183,14 @@ struct MailboxInfo {
 
 enum class Protocol { Http2, Http3 };
 
-// Persistent keep-alive typed pure-PQ RPC client (strictly 127.0.0.1 loopback + mandatory SPKI pin).
+// Persistent keep-alive typed pure-PQ RPC client (strictly 127.0.0.1 or RFC 1918 private LAN +
+// mandatory SPKI pin; fails closed on public IPs).
 class ServiceClient {
 public:
   ServiceClient(Protocol proto, std::uint16_t port, const std::filesystem::path& ca_cert_pem,
                 const transport::SpkiDigest& expected_spki,
-                std::chrono::milliseconds timeout = std::chrono::milliseconds(10000));
+                std::chrono::milliseconds timeout = std::chrono::milliseconds(10000),
+                std::string host = "127.0.0.1");
   ~ServiceClient();
   ServiceClient(ServiceClient&&) noexcept;
   ServiceClient& operator=(ServiceClient&&) noexcept;
@@ -252,6 +254,8 @@ struct LoopbackServiceConfig {
   std::uint16_t h2_port = 0;
   std::uint16_t h3_port = 0;
   std::size_t max_body = 512U * 1024U;
+  // Strictly 127.0.0.1 or explicit RFC 1918 private host IPv4 ONLY (fails closed on public IPs).
+  std::string bind_host = "127.0.0.1";
 };
 
 // Shared pure-PQ loopback HTTP/2 + HTTP/3 daemon server lifecycle (used by Authority,

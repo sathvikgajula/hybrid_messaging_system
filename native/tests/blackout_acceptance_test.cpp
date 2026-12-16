@@ -246,6 +246,15 @@ int run_blackout_suite(const fs::path& root, const fs::path& mailbox_bin) {
     ServiceClient bad_cli(Protocol::Http2, mb.h2_port, ca_cert, bad_spki);
     expect(!bad_cli.health(), "wrong SPKI pin rejected fail-closed");
   }
+  // Public IPv4 target MUST fail closed immediately without sending any network packet
+  {
+    ServiceClient pub_cli(Protocol::Http2, mb.h2_port, ca_cert, mb_spki,
+                          std::chrono::milliseconds(1000), "1.1.1.1");
+    expect(!pub_cli.health(), "public IPv4 (1.1.1.1) rejected fail-closed");
+    ServiceClient zero_cli(Protocol::Http2, mb.h2_port, ca_cert, mb_spki,
+                           std::chrono::milliseconds(1000), "0.0.0.0");
+    expect(!zero_cli.health(), "wildcard IPv4 (0.0.0.0) rejected fail-closed");
+  }
 
   // 2. Clean Alice & Bob account init + in-person identity pinning + safety number verification
   const auto alice_dir = root / "alice-vault";
@@ -648,10 +657,101 @@ int run_blackout_suite(const fs::path& root, const fs::path& mailbox_bin) {
   return 0;
 }
 
+int run_cross_ns_client(const std::string& host, std::uint16_t port, const fs::path& ca_cert,
+                        const fs::path& mb_cert, const fs::path& work_dir) {
+  OPENSSL_init_ssl(0, nullptr);
+  std::signal(SIGPIPE, SIG_IGN);
+
+  std::error_code ec;
+  fs::remove_all(work_dir, ec);
+  fs::create_directories(work_dir);
+
+  const auto mb_spki = spki_sha256_pem(mb_cert);
+  // Fail-closed refusal of public IPv4 before touching the private veth link
+  {
+    ServiceClient pub_cli(Protocol::Http2, port, ca_cert, mb_spki,
+                          std::chrono::milliseconds(1000), "1.1.1.1");
+    expect(!pub_cli.health(), "cross-ns client refuses public IP 1.1.1.1 fail-closed");
+  }
+
+  ServiceClient cli(Protocol::Http2, port, ca_cert, mb_spki, std::chrono::milliseconds(5000), host);
+  sealed::transport::Negotiated neg{};
+  expect(cli.ensure_connected(&neg), "cross-ns pure-PQ TLS 1.3 HTTP/2 handshake succeeded");
+  expect(sealed::transport::acceptable(neg, "h2"),
+         "cross-ns TLS negotiated pure-PQ MLKEM768 + mldsa65 + ALPN h2");
+  expect(cli.health(), "cross-ns remote mailbox health OK over private veth");
+
+  auto alice = sealed::client::Core::create_with_passphrase(work_dir / "alice",
+                                                            as_view("cross-ns-alice-2026"), "alice");
+  auto bob = sealed::client::Core::create_with_passphrase(work_dir / "bob",
+                                                          as_view("cross-ns-bob-2026"), "bob");
+  const auto a_dev = alice.account().device;
+  const auto b_dev = bob.account().device;
+  alice.pin_peer_identity(b_dev, bob.export_root_verify_key(), "@bob",
+                          sealed::client::Trust::locally_marked);
+  bob.pin_peer_identity(a_dev, alice.export_root_verify_key(), "@alice",
+                        sealed::client::Trust::locally_marked);
+  expect(alice.compute_peer_safety_number(b_dev) == bob.compute_peer_safety_number(a_dev),
+         "cross-ns Alice & Bob derive identical 60-digit safety number");
+
+  auto bob_bundle = bob.d2b_export_prekey_bundle();
+  mailbox_put_bytes(cli, prekey_oid(b_dev, 1), bob_bundle);
+  auto fetched_pk = mailbox_fetch(cli, prekey_oid(b_dev, 1));
+  expect(fetched_pk.status == FetchStatus::ok && fetched_pk.bytes == bob_bundle,
+         "cross-ns prekey bundle published & fetched across veth");
+
+  const std::string secret_msg = "CROSS_NS_VETH_PURE_PQ_D2B_MESSAGE_7319";
+  auto send1 = alice.d2b_send_message(b_dev, as_view(secret_msg),
+                                      sealed::crypto::View{fetched_pk.bytes});
+  const std::string wire_s(reinterpret_cast<const char*>(send1.wire.data()), send1.wire.size());
+  expect(wire_s.find("CROSS_NS_VETH_PURE_PQ") == std::string::npos,
+         "cross-ns D2b wire hides plaintext before crossing veth");
+
+  mailbox_put_bytes(cli, dm_oid(b_dev, a_dev, 0), send1.wire);
+  auto got1 = mailbox_fetch(cli, dm_oid(b_dev, a_dev, 0));
+  expect(got1.status == FetchStatus::ok && got1.bytes == send1.wire,
+         "cross-ns Bob fetched encrypted D2b wire from remote namespace mailbox");
+
+  auto recv1 = bob.d2b_receive_wire(got1.bytes);
+  expect(recv1.kind == sealed::client::DirectWireEvent::received_init &&
+             to_str(recv1.plaintext.view()) == secret_msg && !recv1.ack_wire.empty(),
+         "cross-ns Bob decrypted pure-PQ D2b message and minted SLD2A ACK");
+
+  mailbox_put_bytes(cli, dm_oid(a_dev, b_dev, 0), recv1.ack_wire);
+  auto got_ack = mailbox_fetch(cli, dm_oid(a_dev, b_dev, 0));
+  expect(got_ack.status == FetchStatus::ok, "cross-ns Alice fetched SLD2A ACK across veth");
+  auto ack_ev = alice.d2b_receive_wire(got_ack.bytes);
+  expect(ack_ev.kind == sealed::client::DirectWireEvent::received_ack,
+         "cross-ns Alice verified SLD2A ACK from Bob across veth");
+
+  const auto vis = cli.mailbox_visibility();
+  expect(vis.objects >= 3, "cross-ns remote mailbox visibility reports stored opaque objects");
+  fs::remove_all(work_dir, ec);
+  std::cout << "PASS: cross-namespace pure-PQ D2b message + SLD2A ACK exchange verified over "
+            << host << ':' << port << '\n';
+  return 0;
+}
+
 int main(int argc, char** argv) {
   try {
+    if (argc >= 3 && std::string_view(argv[1]) == "--gen-pki") {
+      OPENSSL_init_ssl(0, nullptr);
+      const fs::path pki_dir = argv[2];
+      fs::create_directories(pki_dir);
+      generate_ca_files(pki_dir / "ca.crt", pki_dir / "ca.key", "sealed-cross-ns-private-ca");
+      issue_node_cert_files(pki_dir / "ca.crt", pki_dir / "ca.key", pki_dir / "mailbox.crt",
+                            pki_dir / "mailbox.key", "sealed-cross-ns-mailbox", 201);
+      return 0;
+    }
+    if (argc >= 7 && std::string_view(argv[1]) == "--remote-cross-ns") {
+      return run_cross_ns_client(argv[2], static_cast<std::uint16_t>(std::stoul(argv[3])), argv[4],
+                                 argv[5], argv[6]);
+    }
     if (argc < 3) {
-      std::cerr << "usage: sealed-blackout-acceptance-test <work_dir> <mailbox_bin>\n";
+      std::cerr << "usage: sealed-blackout-acceptance-test <work_dir> <mailbox_bin>\n"
+                << "       sealed-blackout-acceptance-test --gen-pki <dir>\n"
+                << "       sealed-blackout-acceptance-test --remote-cross-ns <host> <port> "
+                   "<ca.crt> <mb.crt> <work_dir>\n";
       return 64;
     }
     return run_blackout_suite(argv[1], argv[2]);

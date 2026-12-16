@@ -63,6 +63,18 @@ The coordinator must remain trusted and available. The host must enforce a singl
 ```sh
 cmake --build build/volatile --target sealed-terminal-test sealed-direct-session-e2e-test sealed-recovery-test sealed-streaming-files-test
 ctest --test-dir build/volatile -R '^(volatile-terminal|direct-session-e2e|identity-recovery-freshness|streaming-files-engine)$' --output-on-failure
+bash deploy/controlled/p1_volatile_audit.sh build/volatile
 ```
 
-The Linux PTY test checks cancellation, fresh pairing and bidirectional text. Exit 77 means the startup protections were unavailable and pairing was skipped. Recovery tests use a controlled clock and two encrypted sessions. The storage tests cover authenticated reconstruction, a changed manifest, a wrong key and a damaged shard. No physical hardware or live seven-day service is exercised by these tests.
+The Linux PTY test checks cancellation, fresh pairing and bidirectional text. Exit 77 means the startup protections were unavailable and pairing was skipped. `p1_volatile_audit.sh` additionally asserts non-TTY refusal (exit 3), invalid-argument rejection (exit 2), and zero app-owned persistent files created across `HOME`, `TMPDIR`, and `CWD`. Recovery tests use a controlled clock and two encrypted sessions. The storage tests cover authenticated reconstruction, a changed manifest, a wrong key and a damaged shard. No physical hardware or live seven-day service is exercised by these tests.
+
+## ARM64 Linux VM (`Lima`) & `dm-verity` Read-Only Rootfs Recipe (Development Only)
+
+On Apple Silicon macOS hosts, developers can rehearse the `P1` volatile Linux profile inside an ephemeral ARM64 Linux VM (e.g., Lima over Apple Virtualization Framework) configured with:
+
+1. Swap disabled (`swapoff -a` and zero swap entries in `/etc/fstab`).
+2. `ulimit -l unlimited` (or `LimitMEMLOCK=infinity`) for the test user so `mlockall(MCL_CURRENT | MCL_FUTURE)` succeeds.
+3. Read-only root image verified via Linux `dm-verity` (`veritysetup format` + immutable root hash checked at boot) with `tmpfs` (RAM-only, `noswap`) overlays for `/tmp` and `/run`.
+4. Zero public WAN routes during testing (`deploy/controlled/netns_blackout_check.sh` + `deploy/controlled/p1_volatile_audit.sh`).
+
+**Explicit VM Trust Boundary:** An ARM64 VM on macOS validates Linux binary behavior, `mlockall`/`RLIMIT_CORE=0`, and zero-file app lifecycles ONLY. It does **NOT** isolate guest memory from the macOS host hypervisor, host swap, host crash logs, or host display compositor, and does **NOT** substitute for physical bare-metal Linux + `dm-verity` + measured-boot qualification.

@@ -44,13 +44,14 @@ int main(int argc, char** argv) {
     else if (a == "--node-id-hex" && i + 1 < argc) node_id_hex = argv[++i];
     else if (a == "--h2-port" && i + 1 < argc) cfg.h2_port = static_cast<std::uint16_t>(std::stoul(argv[++i]));
     else if (a == "--h3-port" && i + 1 < argc) cfg.h3_port = static_cast<std::uint16_t>(std::stoul(argv[++i]));
+    else if (a == "--bind" && i + 1 < argc) cfg.bind_host = argv[++i];
     else if (a == "--port-file" && i + 1 < argc) cfg.port_file = argv[++i];
     else if (a == "--clock" && i + 1 < argc) clock_s = std::stoull(argv[++i]);
     else if (a == "--max-shard-bytes" && i + 1 < argc) max_shard_bytes = std::stoull(argv[++i]);
     else {
       std::cerr << "usage: sealed-mailbox-node --data-dir <dir> --cert <pem> --key <pem> "
-                   "--node-id-hex <64hex> [--h2-port <p>] [--h3-port <p>] [--port-file <p>] "
-                   "[--clock <s>] [--max-shard-bytes <n>]\n";
+                   "--node-id-hex <64hex> [--bind <127.0.0.1|rfc1918>] [--h2-port <p>] "
+                   "[--h3-port <p>] [--port-file <p>] [--clock <s>] [--max-shard-bytes <n>]\n";
       return 64;
     }
   }

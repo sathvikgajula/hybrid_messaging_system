@@ -651,6 +651,45 @@ Server::~Server() = default;
 Server::Server(Server&&) noexcept = default;
 Server& Server::operator=(Server&&) noexcept = default;
 
+namespace {
+// Accepts ONLY 127.0.0.1 or RFC 1918 private host IPv4 (10/8, 172.16/12, 192.168/16,
+// excluding .0 network and .255 broadcast). Rejects 0.0.0.0, public IPs, and hostnames.
+bool parse_loopback_or_private_ipv4(std::string_view s, std::uint32_t& out_host_order) noexcept {
+  if (s.empty()) {
+    out_host_order = INADDR_LOOPBACK;
+    return true;
+  }
+  std::uint32_t ip = 0;
+  for (int i = 0; i < 4; ++i) {
+    const auto dot = s.find('.');
+    const auto part = s.substr(0, dot);
+    if (part.empty() || part.size() > 3 || (part.size() > 1 && part.front() == '0') ||
+        (dot == std::string_view::npos) != (i == 3)) {
+      return false;
+    }
+    unsigned v = 0;
+    for (char ch : part) {
+      if (ch < '0' || ch > '9') return false;
+      v = v * 10U + static_cast<unsigned>(ch - '0');
+    }
+    if (v > 255U) return false;
+    ip = (ip << 8) | v;
+    if (i != 3) s.remove_prefix(dot + 1);
+  }
+  if (ip == INADDR_LOOPBACK) {
+    out_host_order = ip;
+    return true;
+  }
+  const bool is_rfc1918 =
+      ((ip >> 24) == 10U) || ((ip >> 20) == 0xac1U) || ((ip >> 16) == 0xc0a8U);
+  if (!is_rfc1918 || (ip & 255U) == 0U || (ip & 255U) == 255U) {
+    return false;
+  }
+  out_host_order = ip;
+  return true;
+}
+}  // namespace
+
 Server Server::bind_loopback(SSL_CTX* server_ctx, std::uint16_t port, Handler handler,
                              ServerConfig config) {
   if (!server_ctx || !handler) {
@@ -658,6 +697,11 @@ Server Server::bind_loopback(SSL_CTX* server_ctx, std::uint16_t port, Handler ha
   }
   if (config.max_body == 0 || config.max_body > max_configurable_body_bytes) {
     throw std::runtime_error("http2::Server max_body out of bounds");
+  }
+  std::uint32_t bind_ip = INADDR_LOOPBACK;
+  if (!parse_loopback_or_private_ipv4(config.bind_host, bind_ip)) {
+    throw std::runtime_error("http2::Server refuses non-private/public bind_host: " +
+                             config.bind_host);
   }
   SocketFd lfd(::socket(AF_INET, SOCK_STREAM, 0));
   if (lfd.fd < 0) {
@@ -667,11 +711,11 @@ Server Server::bind_loopback(SSL_CTX* server_ctx, std::uint16_t port, Handler ha
   ::setsockopt(lfd.fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);  // 127.0.0.1 ONLY
+  addr.sin_addr.s_addr = htonl(bind_ip);  // Strictly 127.0.0.1 or RFC 1918 private host IPv4
   addr.sin_port = htons(port);
   if (::bind(lfd.fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
       ::listen(lfd.fd, 32) != 0) {
-    throw std::runtime_error("http2::Server bind/listen on 127.0.0.1 failed");
+    throw std::runtime_error("http2::Server bind/listen failed on " + config.bind_host);
   }
   socklen_t alen = sizeof(addr);
   if (::getsockname(lfd.fd, reinterpret_cast<sockaddr*>(&addr), &alen) != 0 ||
@@ -848,13 +892,17 @@ std::optional<Client> Client::connect_loopback(SSL_CTX* client_ctx, std::uint16_
       config.max_body > max_configurable_body_bytes || config.connect_timeout.count() <= 0) {
     return std::nullopt;
   }
+  std::uint32_t connect_ip = INADDR_LOOPBACK;
+  if (!parse_loopback_or_private_ipv4(config.connect_host, connect_ip)) {
+    return std::nullopt;  // Fail closed on public IPs / 0.0.0.0 / hostnames
+  }
   SocketFd cfd(::socket(AF_INET, SOCK_STREAM, 0));
   if (cfd.fd < 0 || !set_nonblocking(cfd.fd)) {
     return std::nullopt;
   }
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_addr.s_addr = htonl(connect_ip);
   addr.sin_port = htons(port);
   const int rc = ::connect(cfd.fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
   if (rc != 0 && errno != EINPROGRESS) {
