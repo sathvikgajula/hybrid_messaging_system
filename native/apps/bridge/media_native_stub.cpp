@@ -53,10 +53,19 @@ bool NativeCallHardware::start_audio(MicPcmCallback, std::string& error_out) {
   return false;
 }
 void NativeCallHardware::enqueue_playout_pcm(const std::array<std::int16_t, 960>&) {}
+std::uint64_t NativeCallHardware::playout_underruns() const noexcept { return 0; }
 bool NativeCallHardware::start_camera(const std::string&, CameraJpegCallback, std::string& error_out) {
   error_out = "Native OS call camera requires macOS AVFoundation host.";
   return false;
 }
+bool NativeCallHardware::start_camera_h264(const std::string&, int, CameraH264Callback,
+                                           LocalRgbaCallback, std::string& error_out) {
+  error_out = "Native OS H.264 call camera requires macOS AVFoundation/VideoToolbox host.";
+  return false;
+}
+void NativeCallHardware::set_video_bitrate(int) {}
+void NativeCallHardware::set_target_fps(int) {}
+void NativeCallHardware::request_video_keyframe() {}
 void NativeCallHardware::stop_camera() {}
 void NativeCallHardware::stop_all() {}
 

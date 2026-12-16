@@ -161,6 +161,19 @@ std::array<std::int16_t, OpusCodec::kFrameSamples> OpusCodec::decode_frame(View 
   return pcm;
 }
 
+std::array<std::int16_t, OpusCodec::kFrameSamples> OpusCodec::decode_fec(View next_opus_packet) {
+  std::array<std::int16_t, kFrameSamples> pcm{};
+#if defined(SEALED_HAVE_OPUS)
+  const int n = opus_decode(impl_->dec, next_opus_packet.data(),
+                            static_cast<opus_int32>(next_opus_packet.size()), pcm.data(),
+                            kFrameSamples, 1);
+  if (n != kFrameSamples) throw media::MediaError("opus_decode FEC failed");
+#else
+  (void)next_opus_packet;
+#endif
+  return pcm;
+}
+
 std::array<std::int16_t, OpusCodec::kFrameSamples> OpusCodec::decode_plc() {
   std::array<std::int16_t, kFrameSamples> pcm{};
 #if defined(SEALED_HAVE_OPUS)
@@ -199,7 +212,8 @@ CallParticipant::CallParticipant(CallId call_id, SessionId session_id, DeviceId 
       session_id_(session_id),
       local_device_(local_device),
       local_slot_(local_slot) {
-  sframe_.set_replay_window(256);
+  sframe_audio_.set_replay_window(256);
+  sframe_video_.set_replay_window(256);
 }
 
 CallParticipant::~CallParticipant() { end_call(); }
@@ -207,16 +221,18 @@ CallParticipant::~CallParticipant() { end_call(); }
 void CallParticipant::install_local_epoch(std::uint32_t epoch, View pq_epoch_secret) {
   if (ended_) throw media::MediaError("call already ended");
   if (sending_ && epoch <= local_epoch_) throw media::MediaError("monotonic call epoch regression refused");
-  media::Context next;
+  media::Context next_audio;
+  media::Context next_video;
   auto audio_key = derive_sframe_base_key(
       pq_epoch_secret, {call_id_, session_id_, local_device_, epoch, TrackKind::audio});
   auto video_key = derive_sframe_base_key(
       pq_epoch_secret, {call_id_, session_id_, local_device_, epoch, TrackKind::video});
-  next.add_send_key(compute_sframe_key_id(local_slot_, epoch, TrackKind::audio),
-                       audio_key.view());
-  next.add_send_key(compute_sframe_key_id(local_slot_, epoch, TrackKind::video),
-                       video_key.view());
-  sframe_ = std::move(next);
+  next_audio.add_send_key(compute_sframe_key_id(local_slot_, epoch, TrackKind::audio),
+                          audio_key.view());
+  next_video.add_send_key(compute_sframe_key_id(local_slot_, epoch, TrackKind::video),
+                          video_key.view());
+  sframe_audio_ = std::move(next_audio);
+  sframe_video_ = std::move(next_video);
   sending_ = true;
   local_epoch_ = epoch;
 }
@@ -235,34 +251,42 @@ void CallParticipant::install_peer_epoch(std::uint16_t peer_slot, const DeviceId
                                         epoch <= existing->second.epoch))) {
     throw media::MediaError("invalid peer or stale epoch");
   }
-  media::Context next;
-  next.set_replay_window(256);
+  media::Context next_audio;
+  media::Context next_video;
+  next_audio.set_replay_window(256);
+  next_video.set_replay_window(256);
   auto audio_key = derive_sframe_base_key(
       pq_epoch_secret, {call_id_, session_id_, peer_device, epoch, TrackKind::audio});
   auto video_key = derive_sframe_base_key(
       pq_epoch_secret, {call_id_, session_id_, peer_device, epoch, TrackKind::video});
-  next.add_recv_key(compute_sframe_key_id(peer_slot, epoch, TrackKind::audio), audio_key.view());
-  next.add_recv_key(compute_sframe_key_id(peer_slot, epoch, TrackKind::video), video_key.view());
+  next_audio.add_recv_key(compute_sframe_key_id(peer_slot, epoch, TrackKind::audio),
+                          audio_key.view());
+  next_video.add_recv_key(compute_sframe_key_id(peer_slot, epoch, TrackKind::video),
+                          video_key.view());
   // Publish both tracks together. Retire the old keys and replay state immediately.
-  receivers_.insert_or_assign(peer_slot, Receiver{peer_device, epoch, std::move(next)});
+  receivers_.insert_or_assign(
+      peer_slot, Receiver{peer_device, epoch, std::move(next_audio), std::move(next_video)});
 }
 
 void CallParticipant::retire_peer(std::uint16_t peer_slot) {
   auto peer = receivers_.find(peer_slot);
   if (peer == receivers_.end()) throw media::MediaError("unknown peer");
-  peer->second.keys = media::Context{};
+  peer->second.audio_keys = media::Context{};
+  peer->second.video_keys = media::Context{};
   peer->second.retired = true;
 }
 
 void CallParticipant::end_call() noexcept {
   ended_ = true;
   receivers_.clear();
-  // Resetting sframe_ drops and cleanses all Derived key/salt buffers and Secret base keys.
-  sframe_ = media::Context(media::cipher_suite_aes_256_gcm_sha512);
+  // Resetting contexts drops and cleanses all Derived key/salt buffers and Secret base keys.
+  sframe_audio_ = media::Context(media::cipher_suite_aes_256_gcm_sha512);
+  sframe_video_ = media::Context(media::cipher_suite_aes_256_gcm_sha512);
 }
 
 EncryptedMediaPacket CallParticipant::encrypt_audio_frame(View encoded_audio,
-                                                          std::uint32_t timestamp_ms) {
+                                                          std::uint32_t timestamp_ms,
+                                                          std::uint8_t flags) {
   if (ended_) throw media::MediaError("call ended");
   MediaPacketHeader h{};
   h.version = 1;
@@ -271,11 +295,11 @@ EncryptedMediaPacket CallParticipant::encrypt_audio_frame(View encoded_audio,
   h.epoch = local_epoch_;
   h.seq = audio_seq_++;
   h.timestamp_ms = timestamp_ms;
-  h.flags = 0;
+  h.flags = flags;
 
   Bytes hdr = encode_media_header(h);
   const auto kid = compute_sframe_key_id(local_slot_, local_epoch_, TrackKind::audio);
-  auto ct = sframe_.encrypt(kid, hdr, encoded_audio);
+  auto ct = sframe_audio_.encrypt(kid, hdr, encoded_audio);
 
   Bytes wire;
   wire.reserve(hdr.size() + ct.size());
@@ -286,7 +310,8 @@ EncryptedMediaPacket CallParticipant::encrypt_audio_frame(View encoded_audio,
 
 std::vector<EncryptedMediaPacket> CallParticipant::encrypt_video_frame(View encoded_video,
                                                                        std::uint32_t timestamp_ms,
-                                                                       bool is_keyframe) {
+                                                                       bool is_keyframe,
+                                                                       std::uint8_t codec_flags) {
   if (ended_) throw media::MediaError("call ended");
   if (encoded_video.empty() || encoded_video.size() > 256 * 1024) {
     throw media::MediaError("video frame exceeds bounded size");
@@ -295,6 +320,7 @@ std::vector<EncryptedMediaPacket> CallParticipant::encrypt_video_frame(View enco
   const auto kid = compute_sframe_key_id(local_slot_, local_epoch_, TrackKind::video);
   for (std::size_t off = 0; off < encoded_video.size(); off += kMaxVideoFragmentBytes) {
     const std::size_t n = std::min(kMaxVideoFragmentBytes, encoded_video.size() - off);
+    const bool is_first = (off == 0);
     const bool is_last = (off + n == encoded_video.size());
     MediaPacketHeader h{};
     h.version = 1;
@@ -303,10 +329,13 @@ std::vector<EncryptedMediaPacket> CallParticipant::encrypt_video_frame(View enco
     h.epoch = local_epoch_;
     h.seq = video_seq_++;
     h.timestamp_ms = timestamp_ms;
-    h.flags = (is_keyframe ? kVideoFlagKeyframe : 0U) | (is_last ? kVideoFlagEndOfFrame : 0U);
+    h.flags = (is_keyframe ? kVideoFlagKeyframe : 0U) |
+              (is_first ? kVideoFlagStartOfFrame : 0U) |
+              (is_last ? kVideoFlagEndOfFrame : 0U) |
+              (codec_flags & kVideoFlagCodecH264);
 
     Bytes hdr = encode_media_header(h);
-    auto ct = sframe_.encrypt(kid, hdr, encoded_video.subspan(off, n));
+    auto ct = sframe_video_.encrypt(kid, hdr, encoded_video.subspan(off, n));
     Bytes wire;
     wire.reserve(hdr.size() + ct.size());
     wire.insert(wire.end(), hdr.begin(), hdr.end());
@@ -335,9 +364,24 @@ std::optional<CallParticipant::DecryptedMedia> CallParticipant::decrypt_packet(V
   } catch (const media::MediaError&) {
     return std::nullopt;
   }
-  auto pt = peer->second.keys.decrypt(hdr, ct);
+  auto& ctx = (h.track == TrackKind::audio) ? peer->second.audio_keys : peer->second.video_keys;
+  auto pt = ctx.decrypt(hdr, ct);
   if (!pt.has_value()) return std::nullopt;
   return DecryptedMedia{h, std::move(*pt)};
+}
+
+std::optional<CallParticipant::DecryptedMedia> CallParticipant::decrypt_audio_packet(View wire) {
+  if (wire.size() <= kMediaHeaderBytes || wire[1] != static_cast<Byte>(TrackKind::audio)) {
+    return std::nullopt;
+  }
+  return decrypt_packet(wire);
+}
+
+std::optional<CallParticipant::DecryptedMedia> CallParticipant::decrypt_video_packet(View wire) {
+  if (wire.size() <= kMediaHeaderBytes || wire[1] != static_cast<Byte>(TrackKind::video)) {
+    return std::nullopt;
+  }
+  return decrypt_packet(wire);
 }
 
 }  // namespace sealed::media_call

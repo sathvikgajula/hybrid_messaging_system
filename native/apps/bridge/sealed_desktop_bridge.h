@@ -48,6 +48,18 @@ int sealed_bridge_invoke(SealedDesktopBridge* bridge,
 
 void sealed_bridge_free_string(char* str);
 
+// Non-blocking binary video frame poll (does NOT acquire main bridge->mu).
+// Returns packed SFRG header+pixel bytes (or empty if no new frame since last_*_seq).
+// Caller MUST release `*out_buf` with `sealed_bridge_free_bytes`.
+int sealed_bridge_poll_video_frame(SealedDesktopBridge* bridge,
+                                   const char* profile_token,
+                                   uint32_t last_remote_seq,
+                                   uint32_t last_local_seq,
+                                   uint8_t** out_buf,
+                                   size_t* out_len);
+
+void sealed_bridge_free_bytes(uint8_t* buf);
+
 #ifdef __cplusplus
 }
 #endif

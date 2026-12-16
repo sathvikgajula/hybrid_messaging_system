@@ -128,6 +128,15 @@ export interface CallMediaTelemetry {
   tx_bytes: number;
   rx_bytes: number;
   decrypt_failures: number;
+  audio_plc_frames?: number;
+  audio_fec_frames?: number;
+  video_incomplete_drops?: number;
+  reordered_fragments?: number;
+  target_bitrate_bps?: number;
+  target_fps?: number;
+  jitter_ms?: number;
+  loss_permille?: number;
+  video_codec?: string;
   local_mic_rms: number;
   local_video_jpeg_b64?: string;
   remote_video_jpeg_b64?: string;

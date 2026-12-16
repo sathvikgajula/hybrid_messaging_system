@@ -63,7 +63,13 @@ This ledger records **exact commands, git commit SHAs, build modes, host environ
   - `ML-DSA-65`: `mldsa-native` (`108.83 / 227.08 / 67.86 µs`) vs OpenSSL (`235.32 / 1,224.07 / 296.01 µs`) — **2.16–5.39× faster**.
 - **Scope Boundary:** CBMC + HOL-Light formal verification in upstream `mlkem-native`/`mldsa-native` is NOT FIPS 140-3 module validation; OpenSSL 3.5.10 remains Sealed's single operational provider.
 
-### 2.6 Multi-Party Relay-Only SFrame SFU Scale (`#80`) & Interrupted 256 MiB Shard-Loss Soak (`#77`)
+### 2.6 Real-Time Media & Transport Upgrade (`media-quality-acceptance`, ADR 0010, `#80`)
+- **Commands:** `./build/v3-work/sealed-media-quality-test` (Release, OpenSSL 3.5.10, Opus 1.6.1, Apple VideoToolbox) & `./build/v3-asan/sealed-media-quality-test` (Clang ASan+UBSan)
+- **Measured Before vs. After (Apple M1 arm64, 720p30 NV12 + 48 kHz Opus SFrame loopback):**
+  - Old 320px `CIContext` JPEG (`0.58`, every-3rd-frame skip): `10 fps` capture / `5.56 fps` UI poll, `26.47 ms/frame` encode, `13,562 B/frame` wire.
+  - Upgraded VideoToolbox 720p30 H.264 + split-track SFrame + paced UDP + `SFRG` binary RGBA IPC: **`29.42 fps`** end-to-end (`90/90` TX/RX, `82` binary RGBA updates in 3s), **`1.81 ms` p50 / `3.23 ms` p95** per-frame work (**14.6× faster**), **`6,370.83 B/frame`** (**2.13× smaller** at **16× pixel resolution**), `0` decrypt failures, Opus `decode_fec`/`decode_plc` + out-of-order `LossTolerantFrameAssembler` + `AimdRateController` + `30`-cycle teardown PASS.
+
+### 2.7 Multi-Party Relay-Only SFrame SFU Scale (`#80`) & Interrupted 256 MiB Shard-Loss Soak (`#77`)
 - **Relay-Only SFrame SFU (`./build/v3-work/sealed-media-relay-test`, independent SFU OS process holding ZERO keys, loopback UDP):**
   - `2 participants`: `50/50` deliveries, `p50=0.087 ms`, `p95=0.137 ms`, `0.00%` drop
   - `6 participants`: `250/250` deliveries, `p50=0.098 ms`, `p95=0.159 ms`, `0.00%` drop

@@ -79,6 +79,7 @@ fn main() {
         }
         println!("cargo:rustc-link-lib=c++");
         for fw in [
+            "Accelerate",
             "AVFoundation",
             "AppKit",
             "CoreAudio",
@@ -88,6 +89,7 @@ fn main() {
             "CoreVideo",
             "Foundation",
             "Security",
+            "VideoToolbox",
         ] {
             println!("cargo:rustc-link-lib=framework={fw}");
         }

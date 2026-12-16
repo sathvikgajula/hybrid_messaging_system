@@ -122,6 +122,9 @@ class NativeCallHardware {
  public:
   using MicPcmCallback = std::function<void(const std::array<std::int16_t, 960>&)>;
   using CameraJpegCallback = std::function<void(const std::uint8_t*, std::size_t)>;
+  using CameraH264Callback = std::function<void(const std::uint8_t*, std::size_t, bool is_keyframe,
+                                                std::uint32_t width, std::uint32_t height)>;
+  using LocalRgbaCallback = std::function<void(const std::uint8_t*, std::uint32_t width, std::uint32_t height)>;
 
   NativeCallHardware();
   ~NativeCallHardware();
@@ -131,8 +134,15 @@ class NativeCallHardware {
 
   bool start_audio(MicPcmCallback on_mic_frame, std::string& error_out);
   void enqueue_playout_pcm(const std::array<std::int16_t, 960>& pcm);
+  std::uint64_t playout_underruns() const noexcept;
   bool start_camera(const std::string& device_id, CameraJpegCallback on_jpeg,
                     std::string& error_out);
+  bool start_camera_h264(const std::string& device_id, int target_bitrate_bps,
+                         CameraH264Callback on_h264, LocalRgbaCallback on_local_rgba,
+                         std::string& error_out);
+  void set_video_bitrate(int bitrate_bps);
+  void set_target_fps(int fps);
+  void request_video_keyframe();
   void stop_camera();
   void stop_all();
 
