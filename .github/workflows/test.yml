@@ -426,16 +426,28 @@ jobs:
         mkdir -p ../android-openssl/lib ../android-openssl/include
         cp -RL include/openssl ../android-openssl/include/openssl
         cp libcrypto.a ../android-openssl/lib/
+    - name: Restore cached Gradle dependency artifacts
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ~/.gradle/caches/modules-2
+        key: android-gradle-modules-v1-${{ hashFiles('native/mobile/android/**/*.gradle.kts') }}
+        restore-keys: |
+          android-gradle-modules-v1-
     - name: Generate SQLCipher amalgamation and build real Android arm64-v8a APK
       run: |
         curl --fail --location --retry 2 -o build/sqlcipher-4.21.0.tgz \
           https://api.github.com/repos/sqlcipher/sqlcipher/tarball/367f8d64f4252a7c1dd478a56ebe4b31c66b1867
         bash native/tools/sqlcipher_amalgamation.sh build/sqlcipher-4.21.0.tgz build/vault-dep
         gradle --version
-        gradle -p native/mobile/android --no-daemon :app:assembleDebug \
-          -PsealedAbi=arm64-v8a \
-          -PsealedOpensslDir="$PWD/build/android-openssl" \
-          -PsealedSqlcipherDir="$PWD/build/vault-dep"
+        run_gradle() {
+          gradle -p native/mobile/android --no-daemon --stacktrace :app:assembleDebug \
+            -Dorg.gradle.internal.http.socketTimeout=60000 \
+            -Dorg.gradle.internal.http.connectionTimeout=60000 \
+            -PsealedAbi=arm64-v8a \
+            -PsealedOpensslDir="$PWD/build/android-openssl" \
+            -PsealedSqlcipherDir="$PWD/build/vault-dep"
+        }
+        run_gradle || (echo "Transient Gradle repository resolution failure; retrying once in 10s..." && sleep 10 && run_gradle)
         apk="native/mobile/android/app/build/outputs/apk/debug/app-debug.apk"
         test -f "$apk"
         ls -lh "$apk"
