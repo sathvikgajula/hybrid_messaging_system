@@ -71,7 +71,7 @@ bundle_dylibs_for() {
   local target="$1"
   local rel_fw="$2"
   local deps
-  deps="$(otool -L "$target" | awk 'NR>1 {print $1}' | grep -E '^/(opt/homebrew|tmp/sealed-ossl|Users)/' || true)"
+  deps="$(otool -L "$target" | awk 'NR>1 {print $1}' | grep -E '^/(opt/homebrew/|tmp/|Users/)' || true)"
   for dep in $deps; do
     local base
     base="$(basename "$dep")"
@@ -82,7 +82,7 @@ bundle_dylibs_for() {
       install_name_tool -id "@rpath/$base" "$dest"
       # Recursively rewrite any non-system deps of this dylib (e.g. libssl -> libcrypto)
       local subdeps
-      subdeps="$(otool -L "$dest" | awk 'NR>1 {print $1}' | grep -E '^/(opt/homebrew|tmp/sealed-ossl|Users)/' || true)"
+      subdeps="$(otool -L "$dest" | awk 'NR>1 {print $1}' | grep -E '^/(opt/homebrew/|tmp/|Users/)' || true)"
       for sub in $subdeps; do
         local subbase
         subbase="$(basename "$sub")"
@@ -155,7 +155,7 @@ plutil -lint "$APP_BUNDLE/Contents/Info.plist" >/dev/null
 for key in CFBundleIdentifier NSMicrophoneUsageDescription NSCameraUsageDescription NSCameraUseContinuityCameraDeviceType; do
   /usr/libexec/PlistBuddy -c "Print :$key" "$APP_BUNDLE/Contents/Info.plist" >/dev/null
 done
-if otool -L "$APP_BUNDLE/Contents/MacOS/Sealed" "$APP_BUNDLE/Contents/Helpers/sealed-cli" "$APP_BUNDLE/Contents/Frameworks/"*.dylib | grep -qE '/(opt/homebrew|tmp/sealed-ossl|Users)/'; then
+if otool -L "$APP_BUNDLE/Contents/MacOS/Sealed" "$APP_BUNDLE/Contents/Helpers/sealed-cli" "$APP_BUNDLE/Contents/Frameworks/"*.dylib | awk '/^[[:space:]]+/ {print $1}' | grep -qE '^/(opt/homebrew/|tmp/|Users/)'; then
   echo "FAIL: external non-system dylib reference leaked into Sealed.app bundle!" >&2
   otool -L "$APP_BUNDLE/Contents/MacOS/Sealed" "$APP_BUNDLE/Contents/Helpers/sealed-cli" "$APP_BUNDLE/Contents/Frameworks/"*.dylib
   exit 1
