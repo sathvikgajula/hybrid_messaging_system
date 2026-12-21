@@ -77,6 +77,27 @@ void clean_run() {
 }
 using Action = JitterBuffer::Action;
 
+void video_backlog() {
+  VideoDecodeQueue q;
+  auto frame = [](unsigned i, bool key) {
+    return VideoDecodeQueue::Frame{i, key, true, Bytes{42}};
+  };
+  require(!q.push(frame(0, false)), "no prediction chain on join");
+  for (unsigned i = 1; i <= VideoDecodeQueue::capacity; ++i)
+    require(q.push(frame(i, i == 1)), "bounded video admission");
+  require(!q.push(frame(7, false)) && q.empty() && q.dropped() == 8,
+          "overload must shed pending chain and request refresh");
+  require(!q.push(frame(8, false)) && q.push(frame(9, true)) && q.push(frame(10, false)),
+          "recovery requires keyframe");
+  require(q.take().timestamp_ms == 9 && q.take().timestamp_ms == 10 && q.empty(),
+          "decoder order");
+  require(q.push({11, false, false, Bytes{42}}) && !q.push(frame(12, false)),
+          "JPEG interrupts prediction chain");
+  for (unsigned i = 13; i < 18; ++i) require(q.push(frame(i, true)), "fill queue");
+  require(q.push(frame(18, true)) && q.take().timestamp_ms == 18 && q.empty(),
+          "fresh keyframe supersedes backlog");
+}
+
 void playout_edges() {
   JitterBuffer q(8);
   require(q.push(0, {1}) && !q.push(0, {42}), "duplicate rejection");
@@ -170,6 +191,7 @@ void matrix() {
 
 int main() try {
   clean_run();
+  video_backlog();
   playout_edges();
   if (OpusCodec::available()) matrix();
   else std::cout << "SKIP Opus matrix unavailable\n";

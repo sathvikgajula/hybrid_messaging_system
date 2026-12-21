@@ -1,6 +1,6 @@
 # Requirements Traceability Ledger (Canonical Photon-to-Eye + V3 + Historical V1)
 
-The [December 21 checkpoint](v3/HANDOVER_2026-12-21.md) records #72–82 and A–J against 5db8350 with the current local candidate, including negative results. Older counts below describe their respective checkpoints.
+The [December 21 checkpoint](v3/HANDOVER_2026-12-21.md) records #72–82 and A–J against 5db8350 with the current local candidate, including negative results. #80 tracks the [hosted playout failure and worker tests](MEDIA_QUALITY_ACCEPTANCE.md#first-pr-run-and-bounded-decode). Physical qualification remains outstanding. Older counts below describe their respective checkpoints.
 
 > Authoritative architectural specification: [`docs/PHOTON_TO_EYE_MASTER_SPEC.md`](PHOTON_TO_EYE_MASTER_SPEC.md)  
 > Active Milestone 18 issue parity ledger: [`docs/v3/ISSUE_PARITY_AUDIT.md`](v3/ISSUE_PARITY_AUDIT.md)

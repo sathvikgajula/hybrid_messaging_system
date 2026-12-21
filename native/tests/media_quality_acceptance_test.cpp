@@ -262,11 +262,15 @@ int main(int argc, char** argv) {
 #if defined(__APPLE__)
     {
       std::atomic<int> bob_playout_frames{0};
+      std::atomic<bool> refresh{false};
       NativeCallSession alice(dev_a, dev_b, cid, sid, 1, 2, secret.view(), true);
       NativeCallSession bob(dev_b, dev_a, cid, sid, 2, 1, secret.view(), true);
       alice.connect_peer(bob.local_port());
       bob.connect_peer(alice.local_port());
 
+      alice.set_rate_update_callback([&](int, int, bool need_keyframe) {
+        if (need_keyframe) refresh.store(true);
+      });
       bob.set_playout_callback([&](const std::array<std::int16_t, 960>&) {
         bob_playout_frames.fetch_add(1);
       });
@@ -290,6 +294,7 @@ int main(int argc, char** argv) {
         int previous_id = -1;
         auto run_t0 = Clock::now();
         auto audio = std::async(std::launch::async, [&] {
+          (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
           for (int i = 0; i < 150; ++i) {
             std::this_thread::sleep_until(run_t0 + std::chrono::milliseconds(20 * i));
             alice.send_audio_pcm(pcm);
@@ -301,6 +306,7 @@ int main(int argc, char** argv) {
           capture.push_back(frame_t0);
           CVPixelBufferRef nv12 = make_synthetic_nv12_720p(i);
           check(nv12 != nullptr, "created 720p NV12 frame");
+          if (refresh.exchange(false)) enc.request_keyframe();
           const bool submitted = enc.encode(nv12, 30);
           CVPixelBufferRelease(nv12);
           if (!submitted) throw std::runtime_error("encoder rejected frame");
@@ -354,6 +360,13 @@ int main(int argc, char** argv) {
                   << " tx_audio=" << a_tel.tx_audio_frames
                   << " rx_audio=" << b_tel.rx_audio_frames
                   << " bob_playout=" << bob_playout_frames.load()
+                  << " alice_rx_audio=" << a_tel.rx_audio_frames
+                  << " bob_resets=" << b_tel.audio_resets
+                  << " bob_overruns=" << b_tel.playout_overruns
+                  << " bob_plc=" << b_tel.audio_plc_frames
+                  << " bob_fec=" << b_tel.audio_fec_frames
+                  << " video_queue_drops=" << b_tel.video_queue_drops
+                  << " video_decode_errors=" << b_tel.video_decode_errors
                   << " unique_ipc_fps=" << binary_rgba_updates / run_s
                   << " capture_to_poll_p50_ms=" << poll_ms[(poll_ms.size() - 1) / 2]
                   << " capture_to_poll_p95_ms=" << poll_ms[(poll_ms.size() * 95 + 99) / 100 - 1]
@@ -393,6 +406,15 @@ int main(int argc, char** argv) {
       s1.send_audio_pcm(pcm);
       const std::array<Byte, 4> sample{0xff, 0xd8, 0xff, 0xd9};
       s1.send_video_jpeg(sample);
+      if (c == 0) {
+        const auto until = Clock::now() + std::chrono::seconds(1);
+        while (s2.poll_binary_frames(0, 0).empty() && Clock::now() < until)
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        auto remote = s2.poll_binary_frames(0, 0);
+        check(remote.size() == 20 && remote[4] == kBinaryFrameRemoteJpeg && remote[5] == 4 &&
+                  std::equal(sample.begin(), sample.end(), remote.begin() + 16),
+              "receiver publishes framed JPEG before teardown");
+      }
       auto preview = s1.poll_binary_frames(0, 0);
       if (preview.size() != 20 || preview[4] != kBinaryFrameLocalJpeg ||
           preview[5] != 4 || preview[6] || preview[7])

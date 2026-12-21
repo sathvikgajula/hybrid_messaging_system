@@ -304,6 +304,41 @@ class LossTolerantFrameAssembler {
   std::uint64_t reordered_frags_ = 0;
 };
 
+// Single-consumer queue downstream of authenticated reassembly. Callers
+// serialize queue access, never the actual decode. After overload there is
+// no usable H.264 prediction chain until the next advertised keyframe.
+class VideoDecodeQueue {
+ public:
+  using Frame = LossTolerantFrameAssembler::AssembledFrame;
+  static constexpr std::size_t capacity = 6;
+  bool empty() const noexcept { return pending_.empty(); }
+  std::uint64_t dropped() const noexcept { return dropped_; }
+  bool push(Frame frame) {
+    if (pending_.size() == capacity) {
+      dropped_ += pending_.size();
+      pending_.clear();
+      need_sync_ = true;
+    }
+    if (frame.is_h264 && need_sync_ && !frame.is_keyframe) {
+      ++dropped_;
+      return false;
+    }
+    need_sync_ = !frame.is_h264;
+    pending_.push_back(std::move(frame));
+    return true;
+  }
+  Frame take() {
+    Frame frame = std::move(pending_.front());
+    pending_.pop_front();
+    return frame;
+  }
+
+ private:
+  std::deque<Frame> pending_;
+  std::uint64_t dropped_ = 0;
+  bool need_sync_ = true;
+};
+
 // Bounded deterministic AIMD rate controller for encrypted A/V media (RFC 8836).
 class AimdRateController {
  public:

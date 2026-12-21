@@ -19,6 +19,8 @@
 #include "sealed/preview_lan.hpp"
 #if defined(__APPLE__)
 #include "vt_h264_mac.hpp"
+#include <pthread/qos.h>
+#include <condition_variable>
 #endif
 
 #include <openssl/crypto.h>
@@ -64,6 +66,10 @@ struct CallMediaTelemetry {
   std::uint64_t tx_bytes = 0;
   std::uint64_t rx_bytes = 0;
   std::uint64_t decrypt_failures = 0;
+  std::uint64_t audio_resets = 0;
+  std::uint64_t playout_overruns = 0;
+  std::uint64_t video_queue_drops = 0;
+  std::uint64_t video_decode_errors = 0;
   std::uint64_t audio_plc_frames = 0;
   std::uint64_t audio_fec_frames = 0;
   std::uint64_t video_incomplete_drops = 0;
@@ -177,6 +183,8 @@ class NativeCallSession {
       vt_dec_ = std::make_unique<sealed::bridge_media::VideoToolboxH264Decoder>();
       vt_dec_->set_callback([this](sealed::bridge_media::DecodedRgbaFrame&& rgba) {
         std::lock_guard<std::mutex> lk(frame_mu_);
+        video_codec_name_ = "h264-vt";
+        remote_video_b64_.clear();
         remote_rgba_ = std::move(rgba.rgba);
         remote_w_ = rgba.width;
         remote_h_ = rgba.height;
@@ -222,6 +230,9 @@ class NativeCallSession {
     peer_ready_.store(true);
     bool expected = false;
     if (running_.compare_exchange_strong(expected, true)) {
+#if defined(__APPLE__)
+      if (vt_dec_) decode_thread_ = std::thread([this] { decode_loop(); });
+#endif
       recv_thread_ = std::thread([this]() { recv_loop(); });
       playout_thread_ = std::thread([this]() { playout_loop(); });
     }
@@ -353,6 +364,12 @@ class NativeCallSession {
     }
 #endif
 #if defined(__APPLE__)
+    {
+      std::lock_guard<std::mutex> lk(decode_mu_);
+      decode_queue_ = {};
+    }
+    decode_ready_.notify_one();
+    if (decode_thread_.joinable()) decode_thread_.join();
     if (vt_dec_) vt_dec_->stop();
 #endif
     {
@@ -392,6 +409,10 @@ class NativeCallSession {
     t.tx_bytes = tx_bytes_.load();
     t.rx_bytes = rx_bytes_.load();
     t.decrypt_failures = decrypt_failures_.load();
+    t.audio_resets = audio_resets_.load();
+    t.playout_overruns = playout_overruns_.load();
+    t.video_queue_drops = video_queue_drops_.load();
+    t.video_decode_errors = video_decode_errors_.load();
     t.audio_plc_frames = audio_plc_frames_.load();
     t.audio_fec_frames = audio_fec_frames_.load();
     t.video_incomplete_drops = video_incomplete_drops_.load();
@@ -486,6 +507,9 @@ class NativeCallSession {
   }
 
   void playout_loop() {
+#if defined(__APPLE__)
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
     auto next_tick = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
     std::uint64_t window_expected = 0;
     std::uint64_t window_lost = 0;
@@ -497,8 +521,10 @@ class NativeCallSession {
       if (stopped_.load()) break;
 
       // Avoid burst playout after a suspended or starved thread.
-      if (next_tick <= std::chrono::steady_clock::now())
+      if (next_tick <= std::chrono::steady_clock::now()) {
+        ++playout_overruns_;
         next_tick = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
+      }
       using Action = sealed::media_call::JitterBuffer::Action;
       sealed::media_call::JitterBuffer::Tick tick;
       {
@@ -549,7 +575,44 @@ class NativeCallSession {
     }
   }
 
+  using VideoFrame = sealed::media_call::LossTolerantFrameAssembler::AssembledFrame;
+
+  void publish_jpeg(VideoFrame frame) {
+    auto b64 = base64_encode(frame.payload);
+    std::lock_guard<std::mutex> lk(frame_mu_);
+    video_codec_name_ = "jpeg";
+    remote_rgba_ = std::move(frame.payload);
+    remote_w_ = remote_h_ = 0;
+    remote_is_jpeg_ = true;
+    ++remote_frame_seq_;
+    remote_video_b64_ = std::move(b64);
+  }
+
+#if defined(__APPLE__)
+  void decode_loop() {
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+    for (;;) {
+      VideoFrame frame;
+      {
+        std::unique_lock<std::mutex> lk(decode_mu_);
+        decode_ready_.wait(lk, [this] { return stopped_.load() || !decode_queue_.empty(); });
+        if (stopped_.load()) return;
+        frame = decode_queue_.take();
+      }
+      if (!frame.is_h264) {
+        publish_jpeg(std::move(frame));
+      } else if (!vt_dec_->decode_annexb(frame.payload.data(), frame.payload.size())) {
+        ++video_decode_errors_;
+        need_keyframe_.store(true);
+      }
+    }
+  }
+#endif
+
   void recv_loop() {
+#if defined(__APPLE__)
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
 #if !defined(_WIN32)
     std::array<sealed::crypto::Byte, 1600> buf{};
     while (running_.load() && !stopped_.load()) {
@@ -633,7 +696,9 @@ class NativeCallSession {
           audio_jitter_ = sealed::media_call::JitterBuffer(kAudioWindow, dec->header.seq);
           jitter_init_ = true;
         }
+        const auto before = audio_jitter_.expected_seq();
         (void)audio_jitter_.push(dec->header.seq, std::move(dec->payload));
+        if (audio_jitter_.expected_seq() != before) ++audio_resets_;
       } else if (dec->header.track == sealed::media_call::TrackKind::video && video_enabled_.load()) {
         const auto prev_drops = video_reasm_.dropped_incomplete();
         auto assembled = video_reasm_.push(*dec);
@@ -644,26 +709,18 @@ class NativeCallSession {
         reordered_fragments_.store(video_reasm_.reordered_fragments());
         if (assembled) {
           rx_video_frames_.fetch_add(1);
-          if (assembled->is_h264) {
-            {
-              std::lock_guard<std::mutex> lk(frame_mu_);
-              video_codec_name_ = "h264-vt";
-            }
 #if defined(__APPLE__)
-            if (vt_dec_) {
-              (void)vt_dec_->decode_annexb(assembled->payload.data(), assembled->payload.size());
-            }
-#endif
-          } else {
-            std::lock_guard<std::mutex> lk(frame_mu_);
-            video_codec_name_ = "jpeg";
-            remote_rgba_ = assembled->payload;
-            remote_w_ = 0;
-            remote_h_ = 0;
-            remote_is_jpeg_ = true;
-            ++remote_frame_seq_;
-            remote_video_b64_ = base64_encode(assembled->payload);
+          // Keep both codecs ordered. Never wait for VideoToolbox, a frame
+          // poll or JPEG conversion on the shared voice receive thread.
+          {
+            std::lock_guard<std::mutex> lk(decode_mu_);
+            if (!decode_queue_.push(std::move(*assembled))) need_keyframe_.store(true);
+            video_queue_drops_.store(decode_queue_.dropped());
           }
+          decode_ready_.notify_one();
+#else
+          if (!assembled->is_h264) publish_jpeg(std::move(*assembled));
+#endif
         }
       }
     }
@@ -706,6 +763,10 @@ class NativeCallSession {
   sealed::media_call::LossTolerantFrameAssembler video_reasm_;
   sealed::media_call::AimdRateController aimd_;
 #if defined(__APPLE__)
+  std::mutex decode_mu_;
+  std::condition_variable decode_ready_;
+  sealed::media_call::VideoDecodeQueue decode_queue_;
+  std::thread decode_thread_;
   std::unique_ptr<sealed::bridge_media::VideoToolboxH264Decoder> vt_dec_;
 #endif
 
@@ -742,6 +803,8 @@ class NativeCallSession {
   std::atomic<std::uint64_t> tx_bytes_{0};
   std::atomic<std::uint64_t> rx_bytes_{0};
   std::atomic<std::uint64_t> decrypt_failures_{0};
+  std::atomic<std::uint64_t> audio_resets_{0}, playout_overruns_{0};
+  std::atomic<std::uint64_t> video_queue_drops_{0}, video_decode_errors_{0};
   std::atomic<std::uint64_t> audio_plc_frames_{0};
   std::atomic<std::uint64_t> audio_fec_frames_{0};
   std::atomic<std::uint64_t> video_incomplete_drops_{0};
