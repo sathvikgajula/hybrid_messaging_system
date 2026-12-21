@@ -307,6 +307,7 @@ jobs:
       run: |
         set -euo pipefail
         mkdir -p build/ci-artifacts/linux-x64
+        sudo bash deploy/controlled/media_relay_netns.sh "$PWD/build/native/sealed-isolated-relay-test" 2>&1 | tee build/ci-artifacts/linux-x64/media-netns.log
         sudo bash deploy/controlled/netns_blackout_check.sh "$PWD/build/native" /tmp/sealed-ci-netns | tee build/ci-artifacts/linux-x64/netns_blackout.log
         bash deploy/controlled/p1_volatile_audit.sh "$PWD/build/native" | tee build/ci-artifacts/linux-x64/p1_volatile_audit.log
     - name: Setup Node.js 22 for React 19 static UI build (macOS 15)

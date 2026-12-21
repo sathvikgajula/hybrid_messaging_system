@@ -742,6 +742,11 @@ if(BUILD_TESTING)
       add_test(NAME research-media-sfu-relay COMMAND sealed-media-relay-test
                --csv "${CMAKE_BINARY_DIR}/media-relay.csv")
       set_tests_properties(research-media-sfu-relay PROPERTIES TIMEOUT 60)
+      if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        # Executed only inside the disposable three-namespace CI fixture.
+        add_executable(sealed-isolated-relay-test research/media_relay/isolated_test.cpp)
+        target_link_libraries(sealed-isolated-relay-test PRIVATE sealed-media)
+      endif()
     endif()
     set(SEALED_CISCO_SFRAME_DIR "" CACHE PATH "Optional pinned cisco/sframe source dir for bidirectional interop test")
     if(SEALED_CISCO_SFRAME_DIR)
