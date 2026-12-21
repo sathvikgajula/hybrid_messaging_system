@@ -598,7 +598,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
   const int fps = self.targetFps ? self.targetFps->load(std::memory_order_relaxed) : 30;
   if (fps <= 15 && (self.frameCounter % 2) != 1) return;
-  if (fps <= 20 && (self.frameCounter % 3) == 0) return;
+  if (fps > 15 && fps <= 20 && (self.frameCounter % 3) == 0) return;
 
   if (self.vtEnc) {
     // Native hardware VideoToolbox H.264 path: zero RGB conversion on capture, un-mirrored remote stream.

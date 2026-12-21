@@ -67,6 +67,36 @@ function phaseLabel(phase: string): string {
   }
 }
 
+// Validate the whole IPC response before painting either frame. The WebView
+// receives at most one remote and one local image from a single poll.
+export function parseVideoFrames(buf: ArrayBuffer) {
+  const view = new DataView(buf);
+  const frames = [];
+  const seen = new Set<boolean>();
+  for (let off = 0; off < buf.byteLength;) {
+    if (buf.byteLength - off < 16 || view.getUint32(off) !== 0x53465247) return [];
+    const kind = view.getUint8(off + 4);
+    const remote = kind === 1 || kind === 3;
+    if (kind < 1 || kind > 4 || seen.has(remote)) return [];
+    seen.add(remote);
+    const jpeg = kind >= 3;
+    const size = view.getUint16(off + 5, true) + view.getUint8(off + 7) * 65536;
+    const seq = view.getUint32(off + 8, true);
+    const w = view.getUint16(off + 12, true);
+    const h = view.getUint16(off + 14, true);
+    off += 16;
+    if (!seq || (jpeg ? (w || h || size < 4 || size > 256 * 1024)
+                      : (size || !w || !h || w > 1920 || h > 1080))) return [];
+    const length = jpeg ? size : w * h * 4;
+    if (length > buf.byteLength - off) return [];
+    if (jpeg && (view.getUint16(off) !== 0xffd8 || view.getUint16(off + length - 2) !== 0xffd9))
+      return [];
+    frames.push({ remote, jpeg, seq, w, h, off, length });
+    off += length;
+  }
+  return frames;
+}
+
 export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
   state,
   onStartCall,
@@ -96,6 +126,10 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
       setSelectedPeer(state.contacts[0].peer_hex);
     }
   }, [state.contacts, selectedPeer]);
+
+  useEffect(() => {
+    if (state.active_call.camera_off) setHasBinaryLocal(false);
+  }, [state.active_call.camera_off]);
 
   // Connected-only duration timer (never fake-ticks while ringing)
   useEffect(() => {
@@ -155,21 +189,6 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
     let fpsFrames = 0;
     let fpsWindowStart = performance.now();
 
-    const drawRgba = (
-      canvas: HTMLCanvasElement | null,
-      rgba: Uint8Array,
-      w: number,
-      h: number
-    ) => {
-      if (!canvas || w <= 0 || h <= 0) return;
-      if (canvas.width !== w) canvas.width = w;
-      if (canvas.height !== h) canvas.height = h;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) return;
-      const img = new ImageData(new Uint8ClampedArray(rgba), w, h);
-      ctx.putImageData(img, 0, 0);
-    };
-
     const tick = async () => {
       if (cancelled) return;
       if (!inFlight) {
@@ -177,40 +196,36 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
         try {
           const buf = await onPollVideoFrames(lastRemoteSeq, lastLocalSeq);
           if (!cancelled && buf && buf.byteLength >= 16) {
-            const view = new DataView(buf);
-            const bytes = new Uint8Array(buf);
-            let off = 0;
-            while (off + 16 <= bytes.length) {
-              if (
-                bytes[off] !== 0x53 || // 'S'
-                bytes[off + 1] !== 0x46 || // 'F'
-                bytes[off + 2] !== 0x52 || // 'R'
-                bytes[off + 3] !== 0x47 // 'G'
-              ) {
-                break;
-              }
-              const kind = bytes[off + 4];
-              const seq = view.getUint32(off + 8, true);
-              const w = view.getUint16(off + 12, true);
-              const h = view.getUint16(off + 14, true);
-              off += 16;
-              if ((kind === 1 || kind === 2) && w > 0 && h > 0) {
-                const plen = w * h * 4;
-                if (off + plen > bytes.length) break;
-                const slice = bytes.subarray(off, off + plen);
-                off += plen;
-                if (kind === 1) {
-                  lastRemoteSeq = seq;
-                  setHasBinaryRemote(true);
-                  drawRgba(remoteCanvasRef.current, slice, w, h);
-                  fpsFrames += 1;
-                } else {
-                  lastLocalSeq = seq;
-                  setHasBinaryLocal(true);
-                  drawRgba(localCanvasRef.current, slice, w, h);
+            for (const f of parseVideoFrames(buf)) {
+              if (f.seq <= (f.remote ? lastRemoteSeq : lastLocalSeq)) continue;
+              const canvas = f.remote ? remoteCanvasRef.current : localCanvasRef.current;
+              const ctx = canvas?.getContext("2d");
+              if (!canvas || !ctx || cancelled) continue;
+              if (f.jpeg) {
+                const bytes = new Uint8Array(buf, f.off, f.length);
+                const image = await createImageBitmap(new Blob([bytes], { type: "image/jpeg" }));
+                try {
+                  if (cancelled || !canvas.isConnected || image.width > 1920 || image.height > 1080)
+                    continue;
+                  if (canvas.width !== image.width) canvas.width = image.width;
+                  if (canvas.height !== image.height) canvas.height = image.height;
+                  ctx.drawImage(image, 0, 0);
+                } finally {
+                  image.close();
                 }
               } else {
-                break;
+                if (canvas.width !== f.w) canvas.width = f.w;
+                if (canvas.height !== f.h) canvas.height = f.h;
+                const rgba = new Uint8ClampedArray(buf, f.off, f.length);
+                ctx.putImageData(new ImageData(rgba, f.w, f.h), 0, 0);
+              }
+              if (f.remote) {
+                lastRemoteSeq = f.seq;
+                setHasBinaryRemote(true);
+                ++fpsFrames;
+              } else {
+                lastLocalSeq = f.seq;
+                setHasBinaryLocal(true);
               }
             }
           }
@@ -220,6 +235,7 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
           inFlight = false;
         }
       }
+      if (cancelled) return;
       const now = performance.now();
       if (now - fpsWindowStart >= 1000) {
         setRenderFps(Math.round((fpsFrames * 1000) / (now - fpsWindowStart)));
@@ -228,6 +244,7 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
       }
     };
 
+    void tick();
     const id = window.setInterval(tick, 33);
     return () => {
       cancelled = true;
@@ -481,13 +498,14 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
 
               {/* Dedicated Encrypted Video / Audio Stage */}
               <div className="relative flex aspect-video w-full items-center justify-center bg-[#0d1016] text-white">
-                {activeCall.video && hasBinaryRemote ? (
+                {activeCall.video && (
                   <canvas
                     ref={remoteCanvasRef}
                     aria-label={`Live encrypted video from ${activeCall.peer_label}`}
-                    className="h-full w-full object-contain"
+                    className={hasBinaryRemote ? "h-full w-full object-contain" : "hidden"}
                   />
-                ) : activeCall.video && media?.remote_video_jpeg_b64 ? (
+                )}
+                {activeCall.video && hasBinaryRemote ? null : activeCall.video && media?.remote_video_jpeg_b64 ? (
                   <img
                     src={`data:image/jpeg;base64,${media.remote_video_jpeg_b64}`}
                     alt={`Live encrypted video from ${activeCall.peer_label}`}
@@ -515,8 +533,8 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
                 )}
 
                 {/* Picture-in-Picture Local Camera Preview (locally mirrored only) */}
-                {activeCall.video && !activeCall.camera_off && hasBinaryLocal && (
-                  <div className="absolute right-4 bottom-4 overflow-hidden rounded-xl border border-white/20 bg-black/80 shadow-lg">
+                {activeCall.video && !activeCall.camera_off && (
+                  <div className={hasBinaryLocal ? "absolute right-4 bottom-4 overflow-hidden rounded-xl border border-white/20 bg-black/80 shadow-lg" : "hidden"}>
                     <canvas
                       ref={localCanvasRef}
                       aria-label="Local camera self-preview"
@@ -546,12 +564,12 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
               >
                 <span className="truncate">{activeCall.transport_note}</span>
                 {media && (
-                  <span className="font-mono-code shrink-0">
+                  <span className="font-mono-code min-w-0 break-words">
                     Audio TX/RX: {media.tx_audio_frames}/{media.rx_audio_frames}
                     {activeCall.video
-                      ? ` · ${media.video_codec ?? "video"} ${renderFps > 0 ? `${renderFps}fps` : `${media.target_fps ?? 30}fps`} (${Math.round((media.target_bitrate_bps ?? 900000) / 1000)}kbps) TX/RX: ${media.tx_video_frames}/${media.rx_video_frames}`
+                      ? ` · ${media.video_codec ?? "video"} ${renderFps} fps drawn · Send target ${media.target_fps ?? "–"} fps / ${media.target_bitrate_bps ? Math.round(media.target_bitrate_bps / 1000) : "–"} kbps · TX/RX: ${media.tx_video_frames}/${media.rx_video_frames}`
                       : ""}
-                    {` · Jitter ${media.jitter_ms ?? 0}ms · FEC/PLC ${media.audio_fec_frames ?? 0}/${media.audio_plc_frames ?? 0} · Err ${media.decrypt_failures}`}
+                    {` · Jitter ${media.jitter_ms ?? 0}ms · FEC attempts/PLC ${media.audio_fec_frames ?? 0}/${media.audio_plc_frames ?? 0} · Err ${media.decrypt_failures}`}
                   </span>
                 )}
               </div>

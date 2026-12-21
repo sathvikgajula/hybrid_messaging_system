@@ -15,11 +15,9 @@ ZIP_PATH="$OUT_DIR/Sealed-macOS-arm64-Preview.zip"
 
 mkdir -p "$OUT_DIR"
 
-# 1. Build React 19 static production bundle if dist/ missing or SEALED_REBUILD_UI=1
-if [[ ! -f "$REACT_DIR/dist/index.html" || "${SEALED_REBUILD_UI:-0}" == "1" ]]; then
-  echo "Building React 19 static frontend..."
-  (cd "$REACT_DIR" && npm run build)
-fi
+# 1. Ship the frontend and its matching binary IPC reader together.
+echo "Building React 19 static frontend..."
+(cd "$REACT_DIR" && npm run build)
 
 # 2. Ensure C++23 static core & sealed-cli exist
 cmake --build "$BIN_DIR" --target sealed-desktop-bridge sealed-cli -j 2
@@ -29,7 +27,7 @@ echo "Building Tauri 2 native host..."
 (
   cd "$TAURI_DIR"
   export SEALED_NATIVE_LIB_DIR="$BIN_DIR"
-  cargo build --release --offline -j 2
+  cargo build --release --locked --offline -j 2
 )
 
 TAURI_BIN="$TAURI_DIR/target/release/sealed-desktop-tauri"
@@ -61,7 +59,12 @@ if [[ -f "$ICON_PNG" ]] && command -v sips >/dev/null 2>&1 && command -v iconuti
       sips -z "$sz2" "$sz2" "$ICON_PNG" --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
     fi
   done
-  iconutil -c icns "$ICONSET" -o "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+  APP_ICON="$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+  if ! iconutil -c icns "$ICONSET" -o "$APP_ICON"; then
+    echo "iconutil failed. Using sips to package the source PNG as ICNS." >&2
+    sips -s format icns "$ICON_PNG" --out "$APP_ICON" >/dev/null
+  fi
+  sips -g format "$APP_ICON" | grep -q 'format: icns'
   rm -rf "$OUT_DIR/.tmp-iconset"
 fi
 
@@ -103,6 +106,11 @@ bundle_dylibs_for "$APP_BUNDLE/Contents/Helpers/sealed-cli" "@executable_path/..
 
 # 6. Write authoritative Info.plist (preserves dev.sealed.preview & AVFoundation TCC keys)
 GIT_REV="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+if changes="$(git -C "$ROOT" status --porcelain --untracked-files=normal 2>/dev/null)"; then
+  if [[ -n "$changes" ]]; then GIT_REV="$GIT_REV-dirty"; fi
+else
+  GIT_REV=unknown
+fi
 cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -127,7 +135,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
   <key>CFBundleShortVersionString</key>
   <string>3.0.0-alpha.1</string>
   <key>CFBundleVersion</key>
-  <string>${GIT_REV:0:12}</string>
+  <string>3.0.0</string>
+  <key>SealedSourceRevision</key>
+  <string>${GIT_REV}</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>

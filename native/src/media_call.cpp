@@ -187,11 +187,16 @@ JitterBuffer::JitterBuffer(std::size_t max_buffered, std::uint32_t initial_seq)
     : max_buffered_(max_buffered), expected_seq_(initial_seq) {}
 
 bool JitterBuffer::push(std::uint32_t seq, Bytes payload) {
-  if (seq < expected_seq_) return false;  // late / duplicate
-  if (buf_.size() >= max_buffered_ && !buf_.contains(seq)) {
-    return false;  // bounded memory protection
+  const auto ahead = static_cast<std::int32_t>(seq - expected_seq_);
+  if (ahead < 0 || !max_buffered_ || buf_.contains(seq)) return false;
+  if (static_cast<std::size_t>(ahead) >= max_buffered_) {
+    // An outage or a suspended playout thread must not create seconds of
+    // synthetic silence. Re-prime on fresh authenticated media.
+    buf_.clear();
+    expected_seq_ = seq;
+    primed_ = false;
   }
-  buf_[seq] = std::move(payload);
+  buf_.emplace(seq, std::move(payload));
   return true;
 }
 
@@ -205,6 +210,17 @@ std::optional<Bytes> JitterBuffer::pop_next() {
 }
 
 void JitterBuffer::skip_lost() { ++expected_seq_; }
+
+JitterBuffer::Tick JitterBuffer::tick() {
+  if (buf_.empty() || (!primed_ && buf_.size() < std::min<std::size_t>(max_buffered_, 2)))
+    return {Action::wait, {}};
+  primed_ = true;
+  if (auto packet = pop_next()) return {Action::play, std::move(*packet)};
+  skip_lost();
+  const auto following = buf_.find(expected_seq_);
+  if (following != buf_.end()) return {Action::try_fec, following->second};
+  return {Action::conceal, {}};
+}
 
 CallParticipant::CallParticipant(CallId call_id, SessionId session_id, DeviceId local_device,
                                  std::uint16_t local_slot)
@@ -293,13 +309,16 @@ EncryptedMediaPacket CallParticipant::encrypt_audio_frame(View encoded_audio,
   h.track = TrackKind::audio;
   h.sender_slot = local_slot_;
   h.epoch = local_epoch_;
-  h.seq = audio_seq_++;
+  // Control reports do not represent 20 ms of sound. The SFrame context
+  // independently consumes a fresh counter for every encryption, including reports.
+  h.seq = audio_seq_;
   h.timestamp_ms = timestamp_ms;
   h.flags = flags;
 
   Bytes hdr = encode_media_header(h);
   const auto kid = compute_sframe_key_id(local_slot_, local_epoch_, TrackKind::audio);
   auto ct = sframe_audio_.encrypt(kid, hdr, encoded_audio);
+  if (!(flags & kAudioFlagFeedback)) ++audio_seq_;
 
   Bytes wire;
   wire.reserve(hdr.size() + ct.size());

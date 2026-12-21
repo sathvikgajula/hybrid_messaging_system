@@ -1,9 +1,27 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { App } from "./App";
+import { parseVideoFrames } from "./components/CallsWorkspace";
+import type { BootstrapState } from "./types/bridge";
 import { SyntheticFixtureBridge } from "./bridge/client";
 
 describe("Sealed V3 React Product UI", () => {
+  it("validates both SFRG slots before drawing a mixed JPEG/RGBA response", () => {
+    const packets = new Uint8Array([
+      83, 70, 82, 71, 3, 4, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 255, 216, 255, 217,
+      83, 70, 82, 71, 2, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 0, 5, 6, 7, 255,
+    ]);
+    expect(parseVideoFrames(packets.buffer).map(f => [f.remote, f.jpeg, f.seq]))
+      .toEqual([[true, true, 9], [false, false, 1]]);
+    for (const index of [0, 5, 17, 20, 24, 25, 28, 32, 35]) {
+      const invalid = packets.slice();
+      invalid[index] ^= index === 24 ? 3 : 255;
+      if (index === 28) invalid[index] = 0;
+      if (index === 32) invalid[index] = 0;
+      expect(parseVideoFrames(invalid.buffer)).toEqual([]);
+    }
+    expect(parseVideoFrames(packets.buffer.slice(0, -1))).toEqual([]);
+  });
   it("renders onboarding cleanly when locked and unlocks via passphrase", async () => {
     const fixture = new SyntheticFixtureBridge({ unlocked: false });
     render(<App bridgeOverride={fixture} />);
@@ -139,6 +157,44 @@ describe("Sealed V3 React Product UI", () => {
     expect(await screen.findByRole("dialog", { name: /Incoming encrypted call/i })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /^Video$/i }));
     expect(await screen.findByText(/Connected · SFrame AES-256-GCM/i)).toBeInTheDocument();
+  });
+
+  it("draws the first frame before acknowledging it and ignores duplicate sequences", async () => {
+    const base = new SyntheticFixtureBridge({ unlocked: true });
+    const frame = new ArrayBuffer(20);
+    new Uint8Array(frame).set([83, 70, 82, 71, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 0, 5, 6, 7, 255]);
+    const putImageData = vi.fn();
+    const getContext = vi.spyOn(HTMLCanvasElement.prototype, "getContext")
+      .mockReturnValue({ putImageData } as unknown as CanvasRenderingContext2D);
+    vi.stubGlobal("ImageData", class {
+      constructor(public data: Uint8ClampedArray) {}
+    });
+    const pollVideoFrames = vi.fn(async (_token: string, _remote: number, _local: number) => frame);
+    const active = {
+      async call<T>(cmd: string, tok: string, args?: Record<string, unknown>): Promise<T> {
+        const out = await base.call<T>(cmd, tok, args);
+        if (cmd === "bootstrap_state") {
+          Object.assign((out as BootstrapState).active_call, {
+            active: true, video: true, phase: "connected", peer_label: "Bob", call_id: "first",
+          });
+        }
+        return out;
+      },
+      pollVideoFrames,
+    };
+    const view = render(<App bridgeOverride={active} />);
+    try {
+      fireEvent.click(await screen.findByRole("button", { name: /^Calls \(/i }));
+      await waitFor(() => expect(pollVideoFrames.mock.calls.length).toBeGreaterThanOrEqual(3));
+      expect(putImageData).toHaveBeenCalledTimes(1);
+      expect(Array.from(putImageData.mock.calls[0][0].data)).toEqual([5, 6, 7, 255]);
+      expect(pollVideoFrames.mock.calls[1][1]).toBe(1);
+      expect(await screen.findByText(/0 fps drawn/i)).toBeInTheDocument();
+    } finally {
+      view.unmount();
+      getContext.mockRestore();
+      vi.unstubAllGlobals();
+    }
   });
 
   it("toggles global appearance via keyboard shortcut Cmd/Ctrl+Shift+L", async () => {

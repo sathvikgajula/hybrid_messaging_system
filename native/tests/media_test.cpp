@@ -40,6 +40,35 @@ int main() {
   using sealed::media::KeyId;
   using sealed::media::SyntheticSfu;
 
+  // RFC 9605, published 0x0005 vector. Exercise the actual wire header
+  // and provider with the published derived key, nonce and associated data.
+  // The RFC example's 16-byte base key is outside our 32-byte call profile.
+  {
+    const auto wire = from_hex(
+        "990123456794f509d36e9beacb0e261d99c7d1e972f1fed787d4049f17ca21353c1cc24d56ceabced279");
+    const auto key = from_hex(
+        "d3e27b0d4a5ae9e55df01a70e6d4d28d969b246e2936f4b7a5d9b494da6b9633");
+    const auto nonce = from_hex("84991c167b8cd23c9370cba0");
+    const auto aad = from_hex("99012345674945544620534672616d65205747");
+    const auto plain = from_hex("64726166742d696574662d736672616d652d656e63");
+    const auto parsed = sealed::media::parse_ciphertext(wire);
+    auto out = sealed::media::encode_header(0x123, 0x4567);
+    expect(parsed.kid == 0x123 && parsed.ctr == 0x4567 && parsed.header == out,
+           "RFC 9605 published 0x0005 header");
+    const auto sealed_frame = sealed::crypto::seal(key, nonce, aad, plain);
+    out.insert(out.end(), sealed_frame.ciphertext.begin(), sealed_frame.ciphertext.end());
+    out.insert(out.end(), sealed_frame.tag.begin(), sealed_frame.tag.end());
+    expect(out == wire, "RFC 9605 published 0x0005 provider ciphertext and tag");
+    bool short_key_refused = false;
+    try {
+      Context c;
+      c.add_send_key(0x123, from_hex("000102030405060708090a0b0c0d0e0f"), 0x4567);
+    } catch (const sealed::media::MediaError&) {
+      short_key_refused = true;
+    }
+    expect(short_key_refused, "preserve the 32-byte media base key requirement");
+  }
+
   // 1. Independent cross-check vector for RFC 9605 Section 4.4.2 AES_256_GCM_SHA512_128 (0x0005),
   //    independently computed with Python hmac/hashlib/cryptography (kid=0x123, ctr=0x4567).
   {

@@ -1,5 +1,7 @@
 # Migration status
 
+**2026-12-21 · P0 candidate on 5db8350.** The [December 21 checkpoint](v3/HANDOVER_2026-12-21.md) records a reproducible control/voice sequencing regression, the updated frame reader, capacity replay, fresh MLS and file measurements and blocked tests. Production D, G, Media, permissionless, SOVS2 and P2 remain closed. All eleven Milestone 18 issues remain open. Use native CMake/CTest and platform commands for active work.
+
 **2026-12-15 · Final Consolidation & Milestone 17 Retirement.** Owner-authorized retirement of legacy Python Milestone 17 (`Corrective PQ migration (COR)`) completed: all 16 legacy V1 issues (`#37`–`#40`, `#42`–`#53`) closed as superseded (`not planned`), every surviving security/reliability/migration/benchmark obligation transferred to active Milestone 18 issues (`#72`–`#82`) and documented in [LEGACY_RETIREMENT.md](LEGACY_RETIREMENT.md), Milestone 17 closed, and merged remote branch `v3/epoch-private-enrollment` deleted. Hardened `PendingWireOutbox` (`native/include/sealed/outbox_codec.hpp`: `SPWO1` checksum / `SPWO2` keyed HMAC-SHA-384, OS exclusive lock, symlink-safe reads, global/per-peer/byte quotas without FIFO eviction, conflict/overflow refusal), reconciled exact 11/11 codec fuzz parity across Release and Clang ASan/UBSan, and added the Linux `ip netns` + `tc netem` air-gapped blackout script (`deploy/controlled/netns_blackout_check.sh`). Production Gates D & G, `permissionless`, and `SOVS2` operational ZK acceptance remain **CLOSED**.
 
 **2026-12-15 · Post-PR #151 blackout independence & codec fuzzing hardening.** PR #151 merged to `main` (`e74fd70`). Added crash-safe write-ahead `PendingWireOutbox` (`SPWO1`), hardened desktop emergency termination, `blackout-independence-acceptance` (45/45 checks against real pure-PQ `sealed-mailbox-node` across `SIGKILL` crashes, offline queuing, ACK recovery, tamper/replay/rollback rejection, and SFrame A/V rekey), `codec-fuzz-regression` (10 codecs, 15,000+ mutations under Release & ASan/UBSan), offline Winterfell 0.13.1 STARK measurement, and the Adopt/Reject/Defer research matrix. Production Gates D & G, `permissionless`, and `SOVS2` operational ZK acceptance remain **CLOSED**.
@@ -24,9 +26,9 @@
 **Remote:** `https://github.com/sathvikgajula/hybrid_messaging_system.git`  
 **Corrective milestone:** [Corrective PQ migration (COR)](https://github.com/sathvikgajula/hybrid_messaging_system/milestone/17) (#33–#53)  
 
-## Combined verification
+## Archived V1 combined verification
 
-Run `.venv-pqc/bin/python -m pytest tests/ -q --tb=line -ra` using isolated relay and client data. The [consolidation inventory](CONSOLIDATION_INVENTORY.md) records functional verification. The local Python cryptography backend and the interpreter's TLS stack are distinct; a passing ML-KEM test does not establish a hybrid TLS connection.
+Historical V1 only. The archived command was `.venv-pqc/bin/python -m pytest tests/ -q --tb=line -ra` using isolated relay and client data. The [consolidation inventory](CONSOLIDATION_INVENTORY.md) records functional verification. The local Python cryptography backend and the interpreter's TLS stack are distinct; a passing ML-KEM test does not establish a hybrid TLS connection.
 
 ## Completion taxonomy (mandatory)
 

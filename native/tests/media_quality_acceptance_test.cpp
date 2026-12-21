@@ -1,13 +1,13 @@
-// Sealed V3 — End-to-End Media Quality, Impairment, Loss-Recovery & Lifecycle Acceptance Test
+// Sealed V3 — Synthetic codec, UDP, IPC and lifecycle acceptance
 //
 // Verifies:
-//   1. Opus 48 kHz in-band LBRR FEC (`decode_fec`) & PLC (`decode_plc`) recovery.
+//   1. Opus 48 kHz FEC requests and PLC output lengths.
 //   2. LossTolerantFrameAssembler out-of-order fragment assembly + incomplete-frame cleanup.
 //   3. AimdRateController bounded adaptation under >3% loss / >55 ms jitter and recovery.
-//   4. Full bidirectional NativeCallSession (macOS VideoToolbox 720p30 H.264 + Opus 48 kHz +
-//      SFrame AES-256-GCM + paced UDP + SFRG binary RGBA IPC poll), measuring actual FPS,
-//      p50/p95 capture-to-present latency, and wire bytes/frame.
-//   5. 30-cycle lifecycle teardown (no leaked threads, zero post-stop binary frame exposure).
+//   4. NativeCallSession (macOS VideoToolbox 720p30 H.264 + Opus 48 kHz +
+//      SFrame AES-256-GCM + paced UDP + SFRG binary RGBA IPC poll), measuring receiver FPS,
+//      sender workload, distinct IPC updates and combined datagram bytes.
+//   5. 100-cycle lifecycle teardown (post-stop binary frame checks).
 
 #include "call_session.hpp"
 #include "sealed/crypto.hpp"
@@ -19,8 +19,11 @@
 #include <cmath>
 #include <cstdint>
 #include <iomanip>
+#include <future>
 #include <iostream>
 #include <stdexcept>
+#include <string_view>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -68,15 +71,104 @@ CVPixelBufferRef make_synthetic_nv12_720p(int idx) {
       row[x * 2 + 1] = static_cast<std::uint8_t>(130 + ((y + idx) & 0x3F));
     }
   }
+  // A high-contrast source ID survives lossy H.264. Sampling the decoded
+  // blocks avoids inferring a capture index from a receiver-side counter.
+  for (int y = 0; y < 32; ++y) {
+    for (int x = 0; x < 256; ++x)
+      y_plane[y * y_stride + x] = (idx & (1 << (x / 32))) ? 230 : 20;
+  }
+  for (int y = 0; y < 16; ++y) std::memset(uv_plane + y * uv_stride, 128, 256);
   CVPixelBufferUnlockBaseAddress(pb, 0);
   return pb;
+}
+
+unsigned source_id(const std::uint8_t* rgba) {
+  unsigned id = 0;
+  for (unsigned bit = 0; bit < 8; ++bit)
+    if (rgba[4 * (16 * 1280 + 16 + 32 * bit) + 1] > 128) id |= 1U << bit;
+  return id;
+}
+
+// Single-host in-memory codec benchmark. No worker sockets, IPC, UI or devices.
+int codec_only() {
+  using namespace sealed::bridge_media;
+  VideoClock pts;
+  for (int fps : {30, 15, 20, 30}) {
+    auto start = pts.advance(fps);
+    if (CMTimeCompare(pts.next, start) <= 0) throw std::runtime_error("non-monotonic PTS");
+  }
+  DeviceId a{1}, b{2};
+  CallParticipant tx({1}, {2}, a, 1), rx({1}, {2}, b, 2);
+  auto secret = sealed::crypto::random_secret(32);
+  tx.install_local_epoch(1, secret.view());
+  rx.install_peer_epoch(1, a, 1, secret.view());
+  LossTolerantFrameAssembler assembler;
+  std::array<Clock::time_point, 90> capture{};
+  std::vector<double> elapsed;
+  bool failed = false;
+  VideoToolboxH264Decoder decoder;
+  decoder.set_callback([&](DecodedRgbaFrame&& frame) {
+    if (frame.width != 1280 || frame.height != 720 ||
+        source_id(frame.rgba.data()) != elapsed.size() || elapsed.size() >= capture.size()) {
+      failed = true;
+      return;
+    }
+    elapsed.push_back(std::chrono::duration<double, std::milli>(
+        Clock::now() - capture[elapsed.size()]).count());
+  });
+  std::vector<EncodedH264Frame> ready;
+  std::mutex mu;
+  VideoToolboxH264Encoder encoder;
+  if (!encoder.start(1280, 720, 30, 900000, [&](EncodedH264Frame&& f) {
+        std::lock_guard lock(mu);
+        ready.push_back(std::move(f));
+      })) {
+    std::cout << "SKIP VideoToolbox encoder unavailable\n";
+    return 77;
+  }
+  auto start = Clock::now();
+  std::cout << "source_id,capture_to_rgba_ms,encrypted_video_bytes\n";
+  for (unsigned i = 0; i < capture.size(); ++i) {
+    std::this_thread::sleep_until(start + std::chrono::microseconds(i * 1000000 / 30));
+    capture[i] = Clock::now();
+    auto pb = make_synthetic_nv12_720p(i);
+    if (!pb) throw std::runtime_error("NV12 unavailable");
+    bool ok = encoder.encode(pb, 30);
+    CVPixelBufferRelease(pb);
+    if (!ok) throw std::runtime_error("encode failed");
+    encoder.flush();
+    std::lock_guard lock(mu);
+    if (ready.size() != 1) throw std::runtime_error("unexpected encoder output count");
+    auto& encoded = ready.front();
+    std::uint64_t bytes = 0;
+    for (auto& pkt : tx.encrypt_video_frame(encoded.annexb, i * 1000 / 30, encoded.is_keyframe,
+                                           kVideoFlagCodecH264)) {
+      bytes += pkt.wire.size();
+      auto frag = rx.decrypt_video_packet(pkt.wire);
+      if (!frag) throw std::runtime_error("video authentication failed");
+      if (auto frame = assembler.push(*frag)) {
+        if (!decoder.decode_annexb(frame->payload.data(), frame->payload.size()))
+          throw std::runtime_error("decode failed");
+      }
+    }
+    if (failed || elapsed.size() != i + 1) throw std::runtime_error("decoded source ID mismatch");
+    std::cout << i << ',' << elapsed.back() << ',' << bytes << '\n';
+    ready.clear();
+  }
+  encoder.stop();
+  decoder.stop();
+  return 0;
 }
 #endif
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   try {
+#if defined(__APPLE__)
+    if (argc == 2 && std::string_view(argv[1]) == "--codec-only") return codec_only();
+#endif
+    if (argc != 1) return 64;
     // 1. Opus FEC + PLC verification
     if (OpusCodec::available()) {
       OpusCodec enc(28000);
@@ -94,7 +186,7 @@ int main() {
       (void)dec.decode_frame(pkts[1]);
       // Simulate packet 2 lost: recover via packet 3 in-band LBRR FEC, then decode packet 3
       const auto fec_pcm = dec.decode_fec(pkts[3]);
-      check(fec_pcm.size() == 960, "Opus decode_fec recovers 960-sample lost frame");
+      check(fec_pcm.size() == 960, "Opus decode_fec outputs one frame (may be concealment)");
       const auto p3 = dec.decode_frame(pkts[3]);
       check(p3.size() == 960, "Opus decodes subsequent frame cleanly after FEC");
       const auto plc_pcm = dec.decode_plc();
@@ -156,24 +248,33 @@ int main() {
     DeviceId dev_b{}; dev_b[0] = 0xB2;
     auto secret = sealed::crypto::random_secret(32);
 
+    if (!OpusCodec::available()) {
+      try {
+        NativeCallSession unavailable(dev_a, dev_b, cid, sid, 1, 2, secret.view(), true);
+      } catch (const std::runtime_error& e) {
+        check(std::string_view(e.what()).starts_with("MEDIA_UNAVAILABLE:"),
+              "Opus required before opening a call socket");
+        return 0;
+      }
+      throw std::runtime_error("call unexpectedly accepted without Opus");
+    }
+
 #if defined(__APPLE__)
     {
+      std::atomic<int> bob_playout_frames{0};
       NativeCallSession alice(dev_a, dev_b, cid, sid, 1, 2, secret.view(), true);
       NativeCallSession bob(dev_b, dev_a, cid, sid, 2, 1, secret.view(), true);
       alice.connect_peer(bob.local_port());
       bob.connect_peer(alice.local_port());
 
-      std::atomic<int> bob_playout_frames{0};
       bob.set_playout_callback([&](const std::array<std::int16_t, 960>&) {
         bob_playout_frames.fetch_add(1);
       });
 
       sealed::bridge_media::VideoToolboxH264Encoder enc;
-      std::atomic<int> h264_cb_count{0};
       const bool vt_ok = enc.start(
           1280, 720, 30, 900000,
           [&](sealed::bridge_media::EncodedH264Frame&& f) {
-            h264_cb_count.fetch_add(1);
             alice.send_video_h264(f.annexb, f.is_keyframe);
           });
       if (vt_ok) {
@@ -184,19 +285,29 @@ int main() {
         const int total_frames = 90;  // 3.0 seconds @ 30 fps
         std::uint32_t last_remote_seq = 0;
         int binary_rgba_updates = 0;
-        std::vector<double> poll_lat_ms;
+        std::vector<double> submit_ms, poll_ms;
+        std::vector<Clock::time_point> capture;
+        int previous_id = -1;
         auto run_t0 = Clock::now();
+        auto audio = std::async(std::launch::async, [&] {
+          for (int i = 0; i < 150; ++i) {
+            std::this_thread::sleep_until(run_t0 + std::chrono::milliseconds(20 * i));
+            alice.send_audio_pcm(pcm);
+            bob.send_audio_pcm(pcm);
+          }
+        });
         for (int i = 0; i < total_frames; ++i) {
           auto frame_t0 = Clock::now();
+          capture.push_back(frame_t0);
           CVPixelBufferRef nv12 = make_synthetic_nv12_720p(i);
           check(nv12 != nullptr, "created 720p NV12 frame");
-          if (i % 2 == 0) alice.send_audio_pcm(pcm);
-          (void)enc.encode(nv12, 30);
+          const bool submitted = enc.encode(nv12, 30);
           CVPixelBufferRelease(nv12);
+          if (!submitted) throw std::runtime_error("encoder rejected frame");
 
           const auto elapsed = Clock::now() - frame_t0;
-          poll_lat_ms.push_back(std::chrono::duration<double, std::milli>(elapsed).count());
-          const auto target_next = run_t0 + std::chrono::milliseconds((i + 1) * 33);
+          submit_ms.push_back(std::chrono::duration<double, std::milli>(elapsed).count());
+          const auto target_next = run_t0 + std::chrono::microseconds((i + 1) * 1000000 / 30);
           if (Clock::now() < target_next) std::this_thread::sleep_until(target_next);
 
           // Poll binary SFRG RGBA on receiver at the 33 ms cadence (after frame budget)
@@ -210,21 +321,28 @@ int main() {
             std::memcpy(&h, bin.data() + 14, 2);
             if (seq > last_remote_seq && w == 1280 && h == 720 &&
                 bin.size() >= 16 + static_cast<std::size_t>(w) * h * 4) {
+              const int id = static_cast<int>(source_id(bin.data() + 16));
+              if (id > previous_id && id <= i) {
+                previous_id = id;
+                poll_ms.push_back(std::chrono::duration<double, std::milli>(
+                    Clock::now() - capture[id]).count());
+                ++binary_rgba_updates;
+              }
               last_remote_seq = seq;
-              ++binary_rgba_updates;
             }
           }
         }
+        audio.get();
         enc.flush();
         std::this_thread::sleep_for(std::chrono::milliseconds(80));
-        auto final_bin = bob.poll_binary_frames(last_remote_seq, 0);
-        if (final_bin.size() >= 16) ++binary_rgba_updates;
+        std::sort(poll_ms.begin(), poll_ms.end());
+        check(!poll_ms.empty(), "decoded source IDs observed at IPC");
         const auto run_s = std::chrono::duration<double>(Clock::now() - run_t0).count();
         const auto a_tel = alice.telemetry(false);
         const auto b_tel = bob.telemetry(false);
-        std::sort(poll_lat_ms.begin(), poll_lat_ms.end());
-        const double p50 = poll_lat_ms[poll_lat_ms.size() / 2];
-        const double p95 = poll_lat_ms[(poll_lat_ms.size() * 95) / 100];
+        std::sort(submit_ms.begin(), submit_ms.end());
+        const double p50 = submit_ms[(submit_ms.size() - 1) / 2];
+        const double p95 = submit_ms[(submit_ms.size() * 95 + 99) / 100 - 1];
         const double rx_fps = static_cast<double>(b_tel.rx_video_frames) / run_s;
 
         std::cout << std::fixed << std::setprecision(2)
@@ -236,15 +354,20 @@ int main() {
                   << " tx_audio=" << a_tel.tx_audio_frames
                   << " rx_audio=" << b_tel.rx_audio_frames
                   << " bob_playout=" << bob_playout_frames.load()
-                  << " work_p50_ms=" << p50
-                  << " work_p95_ms=" << p95
-                  << " avg_wire_bytes_per_video_frame="
+                  << " unique_ipc_fps=" << binary_rgba_updates / run_s
+                  << " capture_to_poll_p50_ms=" << poll_ms[(poll_ms.size() - 1) / 2]
+                  << " capture_to_poll_p95_ms=" << poll_ms[(poll_ms.size() * 95 + 99) / 100 - 1]
+                  << " capture_to_poll_p99_ms=" << poll_ms[(poll_ms.size() * 99 + 99) / 100 - 1]
+                  << " submit_p50_ms=" << p50
+                  << " submit_p95_ms=" << p95
+                  << " combined_rx_bytes_per_video_frame="
                   << (b_tel.rx_video_frames ? double(b_tel.rx_bytes) / b_tel.rx_video_frames : 0.0)
                   << " decrypt_failures=" << b_tel.decrypt_failures << '\n';
 
         check(b_tel.rx_video_frames >= 75 && rx_fps >= 24.0,
-              "720p30 VideoToolbox H.264 + SFrame achieves >= 24 rendered fps");
-        check(b_tel.decrypt_failures == 0 && b_tel.rx_audio_frames >= 40 && bob_playout_frames.load() >= 35,
+              "720p30 VideoToolbox H.264 + SFrame achieves >= 24 reassembled fps");
+        check(a_tel.decrypt_failures == 0 && a_tel.rx_audio_frames >= 135 &&
+                  b_tel.decrypt_failures == 0 && b_tel.rx_audio_frames >= 135 && bob_playout_frames.load() >= 125,
               "48 kHz Opus SFrame jitter-buffer playout active with zero decrypt failures");
         check(binary_rgba_updates >= 20, "binary SFRG RGBA channel delivers >= 20 latest 720p frames");
         enc.stop();
@@ -258,19 +381,31 @@ int main() {
     }
 #endif
 
-    // 5. 30-cycle rapid lifecycle teardown test (no leaked threads / no stale state)
-    for (int c = 0; c < 30; ++c) {
+    // 5. 100-cycle rapid lifecycle teardown test (post-stop frame access)
+    for (int c = 0; c < 100; ++c) {
       CallId lc{}; lc[0] = static_cast<Byte>(c + 1);
-      NativeCallSession s1(dev_a, dev_b, lc, sid, 1, 2, secret.view(), true);
-      NativeCallSession s2(dev_b, dev_a, lc, sid, 2, 1, secret.view(), true);
+      auto cycle_secret = sealed::crypto::random_secret(32);
+      NativeCallSession s1(dev_a, dev_b, lc, sid, 1, 2, cycle_secret.view(), true);
+      NativeCallSession s2(dev_b, dev_a, lc, sid, 2, 1, cycle_secret.view(), true);
       s1.connect_peer(s2.local_port());
       s2.connect_peer(s1.local_port());
       std::array<std::int16_t, 960> pcm{};
       s1.send_audio_pcm(pcm);
+      const std::array<Byte, 4> sample{0xff, 0xd8, 0xff, 0xd9};
+      s1.send_video_jpeg(sample);
+      auto preview = s1.poll_binary_frames(0, 0);
+      if (preview.size() != 20 || preview[4] != kBinaryFrameLocalJpeg ||
+          preview[5] != 4 || preview[6] || preview[7])
+        throw std::runtime_error("SFRG JPEG framing");
+      s1.set_camera_off(true);
+      if (!s1.poll_binary_frames(0, 0).empty())
+        throw std::runtime_error("camera-off preview still available");
       s1.stop();
       s2.stop();
+      if (!s1.poll_binary_frames(0, 0).empty() || !s2.poll_binary_frames(0, 0).empty())
+        throw std::runtime_error("stale video after teardown");
     }
-    check(true, "30-cycle rapid NativeCallSession lifecycle teardown clean");
+    check(true, "100-cycle rapid NativeCallSession lifecycle teardown clean");
 
     std::cout << "PASS: media-quality-acceptance\n";
     return 0;

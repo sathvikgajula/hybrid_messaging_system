@@ -1,5 +1,7 @@
 # Requirements Traceability Ledger (Canonical Photon-to-Eye + V3 + Historical V1)
 
+The [December 21 checkpoint](v3/HANDOVER_2026-12-21.md) records #72–82 and A–J against 5db8350 with the current local candidate, including negative results. Older counts below describe their respective checkpoints.
+
 > Authoritative architectural specification: [`docs/PHOTON_TO_EYE_MASTER_SPEC.md`](PHOTON_TO_EYE_MASTER_SPEC.md)  
 > Active Milestone 18 issue parity ledger: [`docs/v3/ISSUE_PARITY_AUDIT.md`](v3/ISSUE_PARITY_AUDIT.md)
 
@@ -13,6 +15,7 @@
 | **P2E-AX4** | Sybil-proof IRL trust graph, coercion resistance (`B5` covert anamorphic duress) & 7-day veto | `#72`, `#81` | `guarded_recovery.hpp`, `access_structure.hpp`, `cts_malicious.hpp`, `anamorphic_duress.hpp`, `SafetyNumberModal.tsx` | `identity-recovery-freshness`, `research-general-access-lsss`, `research-malicious-cts`, `research-anamorphic-duress` | **Tested (Recovery/LSSS/B5 Threat Model) · Research & Hardware Pending:** IRL is a social assumption; `B5` operational PQ anamorphic construction & `SOVS2` ZK remain gated/research. |
 | **P2E-AX5** | Hard physical boundary (Photon-to-Eye & Speaker-to-Ear gaps; full-chain hardware attestation) | `#78`, `#80` | `endpoint_hal.hpp` (`DeploymentProfile`, `admit_strict_session`, `AttestationEnvelope`, `ProtectedOutputController`) | `research-modules-def` | **Designed + Fail-Closed HAL Tested · Hardware Pending:** Commodity desktop WebView exposes displayed plaintext; NVIDIA CC + PPCIE + protected scanout + HDCP 2.3 panel bench pending. |
 | **P2E-PROF-P0** | Practical cross-platform messenger & private preview (`Sealed.app`, CLI, Qt, iOS, Android) | `#78`, `#79`, `#80`, `#82` | `sealed_desktop_bridge.cpp`, `message_classifier.hpp`, `call_session.hpp`, `native/apps/react-ui/`, `native/apps/desktop-tauri/` | `desktop-bridge-security` (135+ assertions, Release & ASan/UBSan), Vitest (7/7), Playwright+Axe (0 violations), `package_macos_react.sh` | **Integrated + Tested (Preview) · Production Gates D & G CLOSED:** Windows installer, Linux Tauri, networked mobile preview & external audit pending. |
+| **P2E-MEDIA-CLOCK** | One playout duration per tick and distinct canvas writes | #80 | `media_call.cpp`, `call_session.hpp`, `CallsWorkspace.tsx` | `media-playout-clock`, `media-capacity-replay`, Vitest, conditional `media-codec-only` | [Local simulation](MEDIA_QUALITY_ACCEPTANCE.md). UDP and camera qualification, relay-only production and review remain outstanding. |
 | **P2E-PROF-P1** | Linux volatile text terminal (`mlockall`, `RLIMIT_CORE=0`, zero DB) | `#78` | `native/apps/volatile_terminal.cpp`, `docs/VOLATILE_TERMINAL.md` | `volatile-terminal` (Linux CI) | **Implemented + Tested (Linux):** Text-only; assumes trusted OS/terminal/display; NOT full `P2`. |
 | **P2E-PROF-P2** | Strict Photon-to-Eye hardware-attested session admission (zero silent downgrade) | `#78`, `#82` | `endpoint_hal.hpp::admit_strict_session` | `research-modules-def` | **Fail-Closed Gate Verified · Hardware Pending:** Refuses admission and refuses downgrade to `P0`/`P1` whenever any chain link lacks fresh attestation. |
 

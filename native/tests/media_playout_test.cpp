@@ -1,0 +1,180 @@
+// Deterministic sender/receiver test. Virtual time, actual SFrame and (when built)
+// Opus. No sockets, camera, microphone, hardware playout or signaling.
+#include "sealed/media_call.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <iostream>
+#include <stdexcept>
+#include <map>
+#include <vector>
+
+using namespace sealed::media_call;
+
+namespace {
+void require(bool ok, const char* why) {
+  if (!ok) throw std::runtime_error(why);
+}
+
+struct Pair {
+  DeviceId a{1}, b{2};
+  CallParticipant tx{{1}, {2}, a, 1}, rx{{1}, {2}, b, 2};
+  Pair() {
+    const auto secret = sealed::crypto::random_secret(32);
+    tx.install_local_epoch(1, secret.view());
+    rx.install_peer_epoch(1, a, 1, secret.view());
+  }
+};
+
+constexpr std::array<Byte, 6> feedback{0, 0, 0, 4, 0, 1};
+
+// 50 voice frames/s, 2 feedback reports/s. Drop every other report.
+// A lost report must never require inventing or recovering a voice frame.
+void clean_run() {
+  Pair pair;
+  JitterBuffer queue;
+  AimdRateController rate;
+  constexpr unsigned frames = 30000;
+  unsigned gaps = 0, reports = 0, lost = 0, expected = 0;
+  std::uint64_t ctr = 0;
+  auto check_ctr = [&](const EncryptedMediaPacket& p) {
+    const auto h = sealed::media::parse_ciphertext(View(p.wire).subspan(kMediaHeaderBytes));
+    require(h.ctr == ctr++, "SFrame counter did not advance once per packet");
+  };
+  for (unsigned i = 0; i < frames; ++i) {
+    if (i && i % 25 == 0) {
+      auto control = pair.tx.encrypt_audio_frame(feedback, i * 20, kAudioFlagFeedback);
+      check_ctr(control);
+      if (++reports % 2) {
+        auto f = pair.rx.decrypt_audio_packet(control.wire);
+        require(f && f->header.flags == kAudioFlagFeedback, "feedback roundtrip");
+        require(!pair.rx.decrypt_audio_packet(control.wire), "feedback replay");
+      }
+    }
+    auto wire = pair.tx.encrypt_audio_frame(Bytes{42}, i * 20);
+    check_ctr(wire);
+    auto voice = pair.rx.decrypt_audio_packet(wire.wire);
+    require(voice && queue.push(voice->header.seq, std::move(voice->payload)), "voice roundtrip");
+    if (!queue.pop_next()) {
+      ++gaps;
+      ++lost;
+      ++expected;
+      queue.skip_lost();
+      require(queue.pop_next().has_value(), "unexpected larger gap");
+    }
+    ++expected;
+    if (i % 25 == 24) {
+      rate.on_feedback(static_cast<std::uint16_t>(lost * 1000 / expected), 4);
+      lost = expected = 0;
+    }
+  }
+  std::cout << "voice_frames,control_sent,control_delivered,authenticated_sequence_gaps,final_aimd_bps\n"
+            << frames << ',' << reports << ',' << (reports + 1) / 2 << ',' << gaps
+            << ',' << rate.target_bitrate_bps() << std::endl;
+  require(!gaps && rate.target_bitrate_bps() == AimdRateController::kMaxBitrateBps,
+          "feedback consumed audio playout slots");
+}
+using Action = JitterBuffer::Action;
+
+void playout_edges() {
+  JitterBuffer q(8);
+  require(q.push(0, {1}) && !q.push(0, {42}), "duplicate rejection");
+  require(q.tick().action == Action::wait, "initial prebuffer");
+  require(q.push(2, {3}) && q.tick().packet == Bytes{1}, "first frame");
+  const auto gap = q.tick();
+  require(gap.action == Action::try_fec && gap.packet == Bytes{3} && q.buffered() == 1,
+          "FEC must not consume next frame");
+  require(!q.push(1, {2}) && q.tick().action == Action::play, "late frame after FEC");
+  require(q.push(5, {6}) && q.tick().action == Action::conceal &&
+              q.tick().action == Action::try_fec && q.tick().action == Action::play,
+          "burst loss: one duration per tick");
+  require(q.push(7, {8}) && q.push(6, {7}) && q.tick().packet == Bytes{7}, "reorder");
+  require(q.push(5000, {9}) && q.tick().action == Action::wait && !q.push(7, {8}),
+          "re-prime after outage and reject pre-outage stragglers");
+  require(q.push(5001, {10}) && q.tick().packet == Bytes{9}, "resume after outage");
+  JitterBuffer wrap(8, UINT32_MAX);
+  require(wrap.push(0, {2}) && wrap.push(UINT32_MAX, {1}) &&
+              wrap.tick().packet == Bytes{1} && wrap.tick().packet == Bytes{2},
+          "sequence rollover");
+}
+
+// A fixed 8-second source. Each 100-packet block drops exactly the configured
+// number of packets. The delay is one-way RTT/2 plus bounded nonnegative jitter.
+void matrix() {
+  constexpr unsigned frames = 400;
+  OpusCodec enc(28000);
+  std::vector<Bytes> audio;
+  for (unsigned i = 0; i < frames; ++i) {
+    std::array<std::int16_t, 960> pcm{};
+    for (unsigned j = 0; j < pcm.size(); ++j)
+      pcm[j] = static_cast<std::int16_t>(6000 * std::sin((960 * i + j) * 0.0576));
+    audio.push_back(enc.encode_frame(pcm));
+  }
+  std::cout << "rtt_ms,jitter_max_ms,drop_pct,sent,dropped,late,played,fec_attempts,plc,"
+               "post_start_idle_ticks,max_queue,p50_ms,p95_ms,p99_ms\n";
+  for (unsigned rtt : {20, 50, 100, 200})
+    for (unsigned jitter : {0, 10, 30, 60})
+      for (unsigned loss : {0, 1, 3, 5}) {
+        Pair pair;
+        OpusCodec dec;
+        JitterBuffer queue(8);
+        std::multimap<unsigned, Bytes> arrivals;
+        unsigned dropped = 0, late = 0, fec = 0, plc = 0, idle = 0;
+        std::size_t peak = 0;
+        std::vector<unsigned> delays;
+        std::uint32_t seed = 12345;
+        for (unsigned i = 0; i < frames; ++i) {
+          auto pkt = pair.tx.encrypt_audio_frame(audio[i], 20 * i);
+          seed = seed * 1664525U + 1013904223U;
+          if ((37 * i + 19) % 100 < loss) { ++dropped; continue; }
+          auto delay = rtt / 2 + (i ? (seed >> 8) % (jitter + 1) : 0);
+          arrivals.emplace(20 * i + delay, std::move(pkt.wire));
+        }
+        for (unsigned now = 0; now < frames * 20 + 500; now += 20) {
+          while (!arrivals.empty() && arrivals.begin()->first <= now) {
+            auto p = pair.rx.decrypt_audio_packet(arrivals.begin()->second);
+            require(p.has_value(), "authenticated virtual link");
+            if (!queue.push(p->header.seq, std::move(p->payload))) ++late;
+            peak = std::max(peak, queue.buffered());
+            arrivals.erase(arrivals.begin());
+          }
+          auto slot = queue.expected_seq();
+          auto t = queue.tick();
+          if (t.action == Action::wait) {
+            if (!delays.empty() && !arrivals.empty()) ++idle;
+          } else if (t.action == Action::play) {
+            (void)dec.decode_frame(t.packet);
+            delays.push_back(now - slot * 20);
+          } else if (t.action == Action::try_fec) {
+            (void)dec.decode_fec(t.packet);
+            ++fec;
+          } else {
+            (void)dec.decode_plc();
+            ++plc;
+          }
+        }
+        require(peak <= 8 && arrivals.empty() && queue.buffered() == 0, "bounded drain");
+        require(delays.size() + late + dropped == frames, "unaccounted packet");
+        require(delays.size() + fec + plc == frames, "playout slot accounting");
+        if (!loss && !jitter) require(!idle && !late && !fec && !plc, "clean audio gap");
+        std::sort(delays.begin(), delays.end());
+        auto pct = [&](unsigned q) { return delays.at((delays.size() * q + 99) / 100 - 1); };
+        std::cout << rtt << ',' << jitter << ',' << loss << ',' << frames << ',' << dropped
+                  << ',' << late << ',' << delays.size() << ',' << fec << ',' << plc << ','
+                  << idle << ',' << peak << ',' << pct(50) << ',' << pct(95) << ',' << pct(99)
+                  << '\n';
+      }
+}
+}  // namespace
+
+int main() try {
+  clean_run();
+  playout_edges();
+  if (OpusCodec::available()) matrix();
+  else std::cout << "SKIP Opus matrix unavailable\n";
+  return 0;
+} catch (const std::exception& e) {
+  std::cerr << e.what() << '\n';
+  return 1;
+}

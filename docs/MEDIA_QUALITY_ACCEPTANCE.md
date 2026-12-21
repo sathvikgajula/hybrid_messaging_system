@@ -1,28 +1,47 @@
-# Sealed V3 — Media Quality & Latency Acceptance Report
+# What the private call preview actually measures
 
-**Baseline Commit:** `61bf391673e3d02621ae5e885b52904e874616a1` · **Host:** Apple M1 (8 GiB RAM, macOS arm64, OpenSSL 3.5.10, Opus 1.6.1, Apple VideoToolbox) · **Scope:** Synthetic moving 720p NV12/BGRA + 48 kHz Opus on loopback & unit-tested loss/reorder/AIMD controls.
+**2026-12-21 · #80 · P0 candidate based on 5db8350.** The device and production gates remain open requirements. See [measurements](../native/bench/2026-12-21/), [network policy](TRANSPORT_QOS.md) and [reproduction](v3/HANDOVER_2026-12-21.md).
 
-## 1. Measured Before vs. After (Same M1 Host, Release)
+## Voice regression and acceptance
 
-| Metric | Old Baseline (`320px CIContext JPEG + Base64 + 180 ms poll`) | Upgraded Pipeline (`VideoToolbox 720p30 H.264 + SFRG Binary IPC + Split Locks`) | Improvement |
-|---|---|---|---|
-| **Resolution** | `320×180` (0.058 MP) | `1280×720` (0.922 MP) | **16× pixels** |
-| **Captured / Received FPS** | `10 fps` capture (`% 3` skip) / `5.56 fps` UI poll | **`29.42 fps`** end-to-end (`90/90` TX/RX, `82` binary RGBA updates in 3s) | **2.9×–5.3× FPS** |
-| **Per-Frame Encode + Send Work** | `26.47 ms` JPEG encode + `0.43 ms` Base64/SFrame | **`1.81 ms` p50 / `3.23 ms` p95** (end-to-end frame loop) | **14.6× faster p50** |
-| **On-Wire Video Bytes / Frame** | `13,562 B` (`320px` JPEG) | **`6,370.83 B`** (`720p` H.264 + SFrame) | **2.13× smaller wire** |
-| **Audio Path** | Mutex `deque`, nearest-neighbor resample, arrival-order decode | Lock-free `SpscAudioRing<16384>`, continuous-phase linear resample, `20 ms` `JitterBuffer` + `decode_fec` + `decode_plc` | **Zero RT audio locks** |
-| **IPC & Lock Contention** | `180 ms` JSON+Base64 under global `bridge->mu` & `AppState::bridge` | `33 ms` single-flight `tauri::ipc::Response` `SFRG` binary RGBA (zero `bridge->mu` lock) | **Zero Base64/JSON/lock stall** |
-| **Decrypt Failures** | `0` | `0` (`90` video + `45` audio) | Preserved |
+The bridge rejects call setup and acceptance before signaling or requesting device access when the media module or Opus is missing. Previously the native sender could send encrypted PCM while the receiving playout thread required Opus. The isolated codec research fixture remains separate. The no-Opus build checks the explicit refusal even for a synthetic call.
 
-## 2. Exact Commands & Verification Status
+The [published RFC 9605 vector](https://www.rfc-editor.org/rfc/rfc9605.html) for suite 0x0005 uses a 16-byte base key. The new test checks the header and provider ciphertext and tag from the published derived key, nonce and associated data. It also requires the operationally relevant 32-byte base-key profile to refuse that shorter input. The existing separate 32-byte test exercises derivation and round trip. This is partial interoperability evidence.
 
-- **Baseline Benchmark (`scratch/media_baseline/baseline_bench.mm`):**
-  - `BASELINE_OLD_JPEG_320PX`: `cam_ticks=60 encoded=20 rx_frames=20 avg_jpeg_bytes=13562.35 avg_enc_ms=26.47`
-  - `BASELINE_VIDEOTOOLBOX_720P30_NV12`: `frames=60 avg_h264_bytes=7141.27 total_ms=171.08 avg_frame_ms=2.85 max_fps=350.72`
-- **Acceptance Suite (`./build/v3-work/sealed-media-quality-test`, CTest `media-quality-acceptance`):**
-  - `bench vt_h264_720p30_sframe_loopback`: `tx_video=90 rx_video=90 binary_rgba_updates=82 rx_fps=29.42 tx_audio=45 rx_audio=45 bob_playout=45 work_p50_ms=1.81 work_p95_ms=3.23 avg_wire_bytes_per_video_frame=6370.83 decrypt_failures=0` — **PASS**
-  - Opus `decode_fec` & `decode_plc` recovery — **PASS**
-  - `LossTolerantFrameAssembler` out-of-order H.264 reassembly + incomplete-frame cleanup — **PASS**
-  - `AimdRateController` (`5%` loss back-off to `15 fps` floor, clean recovery to `30 fps`) — **PASS**
-  - `30`-cycle rapid `NativeCallSession` start/stop teardown + post-stop `poll_binary_frames` empty — **PASS**
-- **Note on Physical Multi-Host & Consented Camera Calls:** Two-host physical LAN and live macOS camera/mic calls depend on separate physical hosts and interactive OS TCC consent; loopback/synthetic results are reported strictly as such.
+On both versions, interleave 30,000 authenticated voice payloads with one control report every 25 frames after the first. Deliver alternating reports, reject their replay, require one fresh SFrame counter per encryption, zero missing voice slots and no loss-induced backoff on the clean source. This is ten minutes of **virtual time** with one-byte payloads. It measures sequencing. It does not play ten minutes of audio.
+
+| Implementation | Reports sent / delivered | Missing voice slots | Final modeled bitrate target |
+|---|---:|---:|---:|
+| Original | 1,199 / 600 | 1,199 | 200,000 bit/s |
+| Candidate | 1,199 / 600 | 0 | 2,000,000 bit/s |
+
+The sender advanced its voice sequence for control traffic. The receiver removed the control packet before playout. With 4 ms modeled jitter, the spurious loss was enough to repeatedly reduce the target. Feedback now consumes an independent SFrame counter as before and leaves the next voice slot alone. The authenticated header layout and cipher suite are unchanged. An old sender can still produce gaps. Test matched builds in the preview. No cross-version or live throughput claim follows.
+
+On a missing slot the old loop could emit reconstructed audio and its successor on one tick. The new 20 ms clock tries FEC once and retains the successor for its own tick. A future gap of eight slots or more re-primes the queue, discarding stale buffered sound. This trades continuity for freshness. Empty queues wait, so idle periods and re-primes are distinct from counted loss. Feedback still uses observed voice samples. Silence and missing video can be invisible to the controller.
+
+## Real Opus, synthetic arrivals
+
+`media-playout-clock` also exercises duplicates, reordered packets, burst loss, rollover and outage recovery. The [64 rows](../native/bench/2026-12-21/audio-matrix.csv) cross 20/50/100/200 ms RTT with 0/10/30/60 ms maximum added delay and 0/1/3/5 percent deterministic loss. Each row uses 400 mono 48 kHz Opus frames, 960 samples per frame, encrypted separately. The first packet gets exactly half the RTT. Remaining arrivals add seeded, nonnegative jitter. The clock ticks every 20 ms and starts after two queued packets.
+
+- 25,600 sent, 576 deliberately dropped, 26 late, 24,998 played directly, 598 FEC requests and 4 explicit PLC decisions. Opus may conceal a missing frame when FEC data is absent. The FEC count cannot measure recovered speech.
+- 21 post-start idle ticks across all rows. Maximum observed occupancy was five packets within the eight-slot window. The maximum sequence span does not bound wall-clock latency during suspension.
+- Row p95 ranged from 40 to 180 ms. Percentiles are nearest ranks for direct packets from virtual source time to playout decision. They exclude drops, repair, encoding time, audio device buffers and acoustic delay. The fixed loss pattern avoids a terminal loss and does not represent a distribution of radio conditions.
+- All clean rows require zero gaps, concealments, late packets and idle ticks. The harness checks both arrival accounting and exactly 400 output slots per row. An unavailable Opus provider omits this matrix and prints a skip.
+
+## Video and frontend
+
+The [historical report](https://github.com/sathvikgajula/hybrid_messaging_system/pull/164) recorded 90 sent and 90 reassembled videos, 82 RGBA updates, 45 sent and received audio frames and zero observed decryption failures. Its 29.42 fps counted **reassembly**. The 1.81/3.23 ms p50/p95 measured sender work through asynchronous submission. The 6,370.83 bytes per video denominator included other received traffic. The old separate 320-pixel JPEG microbenchmark reported 26.47 ms and 13,562 bytes. Ratios between those different workloads cannot establish a speedup or compression gain. The previous 180 ms timer capped polling at 5.56 Hz.
+
+The current checks observe three different boundaries.
+
+1. On Apple, `media-codec-only` embeds an eight-bit source ID in 720p synthetic NV12. It flushes each encode, encrypts, decrypts, reassembles and checks decoded RGBA against the exact source sequence. Its CSV measures in-memory work and encrypted video bytes. Exit 77 explicitly means the encoder was unavailable. The current local run skipped.
+2. `media-quality-acceptance` has a three-second Apple UDP case with 90 video submissions one way, 150 audio submissions each way and a decoded-ID check at the native frame poll. It reports submit cost, p50/p95/p99 through poll, unique poll fps, reassembly and combined byte counts separately. Retained smoke thresholds include 24 reassembled fps and 20 distinct updates **total**. An unavailable encoder skips the video subsection. The separate 100-cycle test checks local JPEG framing, camera-off and post-stop slots. The local UDP bind failed before those cases. A passing smoke check alone cannot satisfy the product targets below.
+3. The React tests use mock IPC and a canvas spy. They check first-frame drawing, duplicate suppression and invalid framing. Binary `SFRG` bytes 5–7 now hold a little-endian JPEG length or zero for RGBA. Update host and UI together. At most one frame per direction is accepted, RGBA dimensions are bounded at 1920 × 1080 and JPEG input at 256 KiB. The JPEG dimension check occurs **after** platform decoding. Decoder isolation and pre-decode memory qualification remain open. The UI counts completed canvas writes over elapsed time. A write says nothing about scanout.
+
+## Qualification still required
+
+Use two separately administered, consented devices on owner wiring or a private access point with WAN physically disconnected. Use disposable test identities, local pins and generated visual counters and tones. Verify the link has no default route or external name service and capture interface counters for the entire run. Exercise fresh provisioning, restart, revocation, mailbox outage and signed update verification. Preserve timing and counts only. No personal recordings.
+
+- Measure both screens against one calibrated external high-speed camera and audio against a common-clock stimulus and output sensor. Record frame interval, exposure and calibration uncertainty. If using separate clocks, bound offset and drift before and after each run. An unbounded clock error invalidates one-way results.
+- For ten continuous minutes at 720p30 check at least 24 distinct presented fps, median video at most 150 ms and p95 at most 250 ms. Target two-host p95 audio at most 200 ms with 150 ms preferred. Log A/V skew, freeze durations, missing audio, queue depth, CPU, RSS and power. Exercise 100 repeat calls, device switches, refusal and revocation, camera off, mute, background, outage and teardown. Reject retained frames and automatic insecure reconnection.
+- Repeat with real bandwidth changes and burst losses, competing messaging and 256 MiB then interrupted 4 GiB files. Record receipt latency, reconstructed hashes and fairness. Qualify the relay separately at 2/6/25/50 with disclosed subscriptions and membership churn. Verify removal and no media keys at the relay. See [field requirements](PHYSICAL_VALIDATION.md).

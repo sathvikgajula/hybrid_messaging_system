@@ -104,7 +104,10 @@ fn sealed_invoke(
     let c_cid = CString::new(correlation_id).map_err(|_| "Invalid correlation ID".to_string())?;
     let c_args = CString::new(args_json).map_err(|_| "Invalid JSON arguments".to_string())?;
 
-    let guard = state.bridge.lock().map_err(|_| "Bridge lock poisoned".to_string())?;
+    let guard = state
+        .bridge
+        .lock()
+        .map_err(|_| "Bridge lock poisoned".to_string())?;
     let mut out_ptr: *mut c_char = std::ptr::null_mut();
     let rc = unsafe {
         sealed_bridge_invoke(
@@ -164,7 +167,9 @@ fn parse_cli_args() -> (Option<String>, Option<String>, Option<String>, bool) {
 fn main() {
     let (vault_root, passphrase_file, preview_home, smoke) = parse_cli_args();
     let c_root = vault_root.as_deref().and_then(|s| CString::new(s).ok());
-    let c_pass = passphrase_file.as_deref().and_then(|s| CString::new(s).ok());
+    let c_pass = passphrase_file
+        .as_deref()
+        .and_then(|s| CString::new(s).ok());
     let c_prev = preview_home.as_deref().and_then(|s| CString::new(s).ok());
 
     let bridge_ptr = unsafe {
@@ -218,7 +223,10 @@ fn main() {
 
     tauri::Builder::default()
         .manage(state)
-        .invoke_handler(tauri::generate_handler![sealed_invoke, sealed_poll_video_frame])
+        .invoke_handler(tauri::generate_handler![
+            sealed_invoke,
+            sealed_poll_video_frame
+        ])
         .on_window_event(|window, event| {
             if let WindowEvent::Focused(true) = event {
                 let _ = window.emit("sealed://window-focused", ());

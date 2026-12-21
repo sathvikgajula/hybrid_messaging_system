@@ -4,6 +4,8 @@ Sealed is a self-hosted messaging preview for one-to-one text, audio and video. 
 
 **Development preview.** Use disposable accounts on a trusted network. The protocol and implementation still need independent review. Live production messaging, group messaging and production media remain gated. The macOS LAN build and physical two-device calls need verification.
 
+**[December 21 verification](docs/v3/HANDOVER_2026-12-21.md)** covers the candidate, parent CI, [call measurements](docs/MEDIA_QUALITY_ACCEPTANCE.md), [benchmarks](native/bench/2026-12-21/) and [open research](docs/v3/RESEARCH_2026-12-21.md). Physical call performance and independent security review remain outstanding.
+
 **Linux volatile text preview.** [Build and pair two terminals](docs/VOLATILE_TERMINAL.md) with fresh identities and no application history. The same guide covers in-memory attachment recovery and the opt-in guardian and anchor policy. These library APIs are separate from the desktop client. Hardware isolation and quantum services remain open.
 
 **v1.0-alpha · off-grid research.** Start with the [physical validation bench guide](docs/PHYSICAL_VALIDATION.md) for the two-radio setup, Linux build, TPM checks and display requirements. The [architecture checklist](docs/ARCHITECTURE.md#implementation-checklist) covers all six modules. The [Meshtastic veto drill](deploy/preview/PRIVATE_LAN.md#meshtastic-veto-drill) uses disposable identities over USB serial or BlueZ BLE. The committee and guardian tests run in a simulator, and the TPM tests use libtpms. Physical validation is pending. Keep real accounts and keys out of these research targets.
@@ -30,7 +32,7 @@ bash deploy/preview/build_private_macos.sh
 
 - **Identity and messages.** ML-DSA-65 credentials and ML-KEM-768 establish direct sessions. The [D2b protocol](docs/v3/D2B_PROTOCOL_SPEC.md) protects messages and authenticates delivery acknowledgments. A local handle is a label. Verify the paired identity separately.
 - **Delivery.** The desktop uses a pinned HTTP/2 mailbox on loopback. The second Mac reaches it through an SSH tunnel. The mailbox can observe traffic timing, size and routing. Long outages and recovery after mailbox expiry still need testing.
-- **Calls.** Direct messages carry call setup. SFrame protects Opus audio and fragmented JPEG video over UDP. Media stays on loopback unless private LAN routes are configured. Each peer learns the other's network address. There is no public NAT traversal. See [media key retirement](docs/v3/MEDIA_RETIREMENT.md).
+- **Calls.** Direct messages carry call setup. SFrame protects Opus audio and fragmented video over UDP. The macOS Tauri preview targets 720p30 H.264 through VideoToolbox and retains a JPEG path. The Qt preview still uses JPEG. Media stays on loopback unless private LAN routes are configured. Each peer learns the other's network address. There is no public NAT traversal. See [media key retirement](docs/v3/MEDIA_RETIREMENT.md).
 - **Storage.** SQLCipher protects local history. New call records omit the media secret before the first database write. This does not scrub old history or protect an unlocked, compromised endpoint.
 - **Other platforms.** The repository includes iOS and Android clients and a shared native API. Desktop LAN instructions apply to macOS only.
 

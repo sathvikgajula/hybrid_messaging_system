@@ -58,7 +58,7 @@ struct MediaPacketHeader {
   TrackKind track = TrackKind::audio;
   std::uint16_t sender_slot = 0;
   std::uint32_t epoch = 0;
-  std::uint32_t seq = 0;
+  std::uint32_t seq = 0;  // Audio playout slot or video fragment. Independent of SFrame CTR.
   std::uint32_t timestamp_ms = 0;
   std::uint8_t flags = 0;  // bit 0: video keyframe; bit 1: end-of-frame
 };
@@ -111,12 +111,19 @@ class OpusCodec {
 // Bounded ordered playout jitter buffer handling packet loss and reordering.
 class JitterBuffer {
  public:
+  enum class Action { wait, play, try_fec, conceal };
+  struct Tick {
+    Action action;
+    Bytes packet;
+  };
   explicit JitterBuffer(std::size_t max_buffered = 64, std::uint32_t initial_seq = 0);
   bool push(std::uint32_t seq, Bytes payload);
   // Pops next in-order packet; returns std::nullopt if missing (caller runs PLC or waits).
   std::optional<Bytes> pop_next();
   // Advances sequence cursor past a declared lost packet.
   void skip_lost();
+  // One 20 ms decision. FEC reads the following packet without consuming it.
+  Tick tick();
   std::uint32_t expected_seq() const noexcept { return expected_seq_; }
   std::size_t buffered() const noexcept { return buf_.size(); }
 
@@ -124,6 +131,7 @@ class JitterBuffer {
   std::size_t max_buffered_;
   std::uint32_t expected_seq_;
   std::map<std::uint32_t, Bytes> buf_;
+  bool primed_ = false;
 };
 
 // End-to-end PQ-keyed SFrame call participant session (supports audio + video + epoch rekey + erasure).

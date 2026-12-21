@@ -39,6 +39,8 @@ fn main() {
         "sealed-sqlcipher",
     ] {
         let candidate = lib_dir.join(format!("lib{lib}.a"));
+        // Re-link when CMake changes the bridge or codecs without a Rust edit.
+        println!("cargo:rerun-if-changed={}", candidate.display());
         if candidate.exists() {
             println!("cargo:rustc-link-lib=static={lib}");
         }

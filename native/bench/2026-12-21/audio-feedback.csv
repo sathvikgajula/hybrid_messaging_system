@@ -1,0 +1,3 @@
+source,voice_frames,control_sent,control_delivered,authenticated_sequence_gaps,final_aimd_bps
+5db8350,30000,1199,600,1199,200000
+candidate,30000,1199,600,0,2000000
