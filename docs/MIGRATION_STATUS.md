@@ -1,5 +1,7 @@
 # Migration status
 
+**21 December 2026 · #80.** [PR #166](https://github.com/sathvikgajula/hybrid_messaging_system/pull/166) is integrated at `4cd520a`. See the [short and sustained measurements](PROJECT_MEMORY.md) for the P0 native poll. The [relay follow-up](v2/MEDIA_GATE.md#receiver-verification) changes the isolated research benchmark to require authenticated contents at every receiver. No operational media, deployment or physical gate changes.
+
 #80 · [15.89 fps diagnosis and new measurements](v3/VIDEO_EVIDENCE_2026-12-21.md#why-1589-frames-per-second) covers bounded cold-start decoding, explicit losses and the optional ten-minute native test. Physical presentation, audio and production gates remain outstanding.
 
 [Video evidence and reproduction](v3/VIDEO_EVIDENCE_2026-12-21.md) · PR #165 is integrated at 12f8a89. The follow-up is a private P0 candidate. It changes Mac video scheduling and reports observed source IDs. No production or physical approval.

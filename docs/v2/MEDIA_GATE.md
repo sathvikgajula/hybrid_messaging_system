@@ -19,11 +19,31 @@ Target: [RFC 9605](https://www.rfc-editor.org/rfc/rfc9605.html) SFrame with ciph
 2. **Hardened `sealed::media` research harness (`research-media-sframe` CTest)**:
    - Cross-checked against independent Python RFC 9605 Section 4.4.2 derivation/framing.
    - Verified overflow-safe O(1)-jump replay window (near `UINT64_MAX`), per-key frame limits, sender ratchet, key cleansing, and bounded opaque SFU accounting.
-3. **Multi-process loopback encrypted SFU relay & fan-out benchmark (`native/research/media_relay/media_relay_test.cpp`, CTest `research-media-sfu-relay`)**:
-   - Spawns an independent SFU OS process on `127.0.0.1` UDP holding **zero media keys** and an independent Receiver OS process running an ordered playout `JitterBuffer`.
-   - Exercises call lifecycle (`JOIN -> ACTIVE -> REKEY_EPOCH (KeyId 1 -> 2) -> LEAVE`), simulated packet loss and out-of-order delivery, SFU per-participant queue/frame caps, tampered & replayed UDP datagram rejection across real OS sockets (`in=42, out=38, sfu_drops=4, rx_ok=36, auth_rej=2, ep1=18, ep2=18, jb_played=35, jb_lost=4`), and passes under Debug ASan/UBSan.
+3. **Loopback fixture** in [media_relay_test.cpp](../../native/research/media_relay/media_relay_test.cpp). The acceptance contract below supersedes the previous receipt counter.
 
-### Loopback multi-party fan-out measurements (`native/bench/v2-12-media-relay-macos-arm64.csv`)
+### Receiver verification
+
+The Unix fixture binds only IPv4 loopback. A separate relay process starts before generation of the test keys. Its input is a bound UDP socket. It forwards opaque datagrams only to joined source ports, with a maximum of 49 subscribers. Commands and statistics are local test controls. Port checks catch misrouting in the fixture. They do not authenticate a remote peer. No production code, user keys, new cryptographic construction, public address or signaling service participates.
+
+- **Fault trial.** An independent receiver process gets its ephemeral fixture key through an anonymous pipe after the relay starts. The old key file and recursive cleanup of the caller's work directory are gone. The receiver checks two key IDs across 40 synthetic frames. The relay reverses pairs after dropping every tenth input. Two extra inputs test replay and altered data. The altered copy arrives before the original with the same counter. Expected totals are 42 in, 38 forwarded, 18 valid in each epoch, 2 distinct rejections and 4 missing source IDs (7, 17, 27, 37). Playout starts at known ID zero. The previous buffer initialized at the first arrival, ID one, and played only 35 frames. The new assertion requires all 36 in order.
+- **Replication trial.** One sender and 1, 5, 24 or 49 separate receiver sockets share the driver process. Each receiver has its own SFrame context and replay state. Membership acknowledgements bracket the measured interval. The sender uses two fresh test keys for 25 frames each. Every receiver must verify the relay address and port, envelope, SFrame authentication, key ID, counter, payload equality and exact count. A missing datagram at the one-second receive timeout, extra delivery ahead of the leave acknowledgement, send error, wrong totals or child failure fails the run. Expected verified totals are 50, 250, 1,200 and 2,450. A failed run cannot count as a zero-loss sample.
+- **Measurements.** Each of 50 unpaced batches starts before encryption and ends after the final receiver verifies the frame. The first socket rotates each batch. Report nearest-rank p50, p95 and maximum in milliseconds. Wall time includes generating the payloads. Byte totals include the one-byte fixture envelope and SFrame overhead, excluding IP, UDP headers and control messages. Each platform's Release job prints and archives five trials as `media-relay-1.csv` through `media-relay-5.csv`. Use only successful jobs for the matching revision. The Linux sanitizer run checks behavior separately.
+
+Reproduce in a configured Unix build with `SEALED_RESEARCH_MEDIA=ON` and testing enabled.
+
+```sh
+cmake --build build/native --target sealed-media-relay-test
+ctest --test-dir build/native -R '^research-media-(relay-verifier|sfu-relay)$' --no-tests=error -V
+cat build/native/media-relay.csv
+```
+
+`research-media-relay-verifier` exercises the receiver checks without sockets. The full UDP test is separate and mandatory on supported CI hosts. CI also passes a populated directory via the old `--work-dir` option and checks that its sentinel survives. Only the explicit `--csv` file is written by the benchmark.
+
+[RFC 9605 §§7.2–7.4](https://www.rfc-editor.org/rfc/rfc9605.html#section-7.2) distinguishes media integrity, sender authentication, key management and replay. A shared key cannot establish individual sender identity. This fixture measures replication. [RFC 7667 §3.7](https://www.rfc-editor.org/rfc/rfc7667.html#section-3.7) describes selective forwarding. [RFC 8868 §3](https://www.rfc-editor.org/rfc/rfc8868.html#section-3) separates rate, goodput, loss and delay. These batch times include sequential processing and do not measure network RTT, capacity, physical presentation or a sustained multi-sender call. A key switch in preconfigured contexts provides no evidence of member exclusion. Independent endpoints, enforced network isolation, reviewed session keying, sender limits, adverse links and physical A/V remain open under #80.
+
+### Historical receipt counts (`native/bench/v2-12-media-relay-macos-arm64.csv`)
+
+Only the first receiver decrypted and checked length in this historical run. Other counts reflect receipt of media-tagged datagrams. The old test could succeed despite missing deliveries. Preserve these timing samples for provenance only. The new batch times include every receiver's verification.
 
 Measured on Apple M1 (macOS 15.5 arm64, Release, OpenSSL 3.6.2), 50 synthetic 1,200-byte encrypted SFrame payloads per run over real `127.0.0.1` UDP sockets through the key-less SFU process (synthetic ephemeral keys; **not** WAN/cellular or real audio/video codecs):
 
@@ -40,12 +60,12 @@ Measured on Apple M1 (macOS 15.5 arm64, Release, OpenSSL 3.6.2), 50 synthetic 1,
 |---|---|
 | SFrame `0x0005` primitive encrypt/decrypt + RFC 9605 vectors | Verified (`research-media-sframe`) |
 | Bidirectional byte-for-byte interop with maintained `cisco/sframe` (`6a37f061`) + `MLSContext` | Verified locally (Release + ASan/UBSan, optional `-DSEALED_CISCO_SFRAME_DIR`) |
-| Multi-process loopback relay-only SFU (zero keys), `JitterBuffer`, rekey, loss/reorder/tamper/replay, 2/6/25/50 fan-out | Verified (`research-media-sfu-relay`, loopback synthetic frames only) |
-| Real audio/video codecs (Opus/AV1/VP9), libwebrtc / RTP-over-QUIC / ICE/TURN transport | **Not integrated** |
+| Loopback fault injection and authenticated replication | Research fixture only. See the two CTests above and their revision-specific results. |
+| Real audio/video and network transport | P0 has a separate [Mac media path](../v3/VIDEO_EVIDENCE_2026-12-21.md). This fixture uses synthetic bytes. |
 | PQ session- or MLS-derived `base_key` (non-synthetic call keying) | **Blocked on Gates D and G** |
 | WAN/lossy-network multi-party calls and mobile battery/thermal impact | **Unmeasured / open** |
 | Individual sender authentication beyond shared media secrets | RFC 9605 limit acknowledged; unresolved for release |
 
 SFrame alone does not establish individual sender authentication against other holders of media secrets. No classical DTLS-SRTP-only path is advertised as PQ.
 
-Keep [V2-12](https://github.com/sathvikgajula/hybrid_messaging_system/issues/80) and [COR-47](https://github.com/sathvikgajula/hybrid_messaging_system/issues/47) open until applicable acceptance is met.
+Keep [V2-12](https://github.com/sathvikgajula/hybrid_messaging_system/issues/80) open. It inherits the [retired COR-47 obligations](../LEGACY_RETIREMENT.md).

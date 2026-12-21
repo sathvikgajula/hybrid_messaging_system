@@ -72,6 +72,9 @@ This ledger records **exact commands, git commit SHAs, build modes, host environ
   - Historical #164 observed 29.42 reassembled fps and 82 native updates. [Corrected definitions and repeat tests](MEDIA_QUALITY_ACCEPTANCE.md) separate submission, reassembly, decoded polling, drawing and presentation. [Capacity replay](TRANSPORT_QOS.md) also records bulk starvation.
 
 ### 2.7 Multi-Party Relay-Only SFrame SFU Scale (`#80`) & Interrupted 256 MiB Shard-Loss Soak (`#77`)
+
+Historical relay results below count receipts. Only the first receiver decrypted. See the [updated receiver checks and scope](v2/MEDIA_GATE.md#receiver-verification).
+
 - **Relay-Only SFrame SFU (`./build/v3-work/sealed-media-relay-test`, independent SFU OS process holding ZERO keys, loopback UDP):**
   - `2 participants`: `50/50` deliveries, `p50=0.087 ms`, `p95=0.137 ms`, `0.00%` drop
   - `6 participants`: `250/250` deliveries, `p50=0.098 ms`, `p95=0.159 ms`, `0.00%` drop
