@@ -262,11 +262,14 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
 
     // Two sampling opportunities per 30 Hz source period on a 60 Hz panel.
     // Never replay missed ticks or poll at the full rate of a fast panel.
-    let next = performance.now();
+    // Schedule entirely on display timestamps. The first callback can precede
+    // the duration clock used for stale-image and FPS accounting.
+    let next: number | undefined;
     let id: number;
     const refresh = (now: number) => {
       if (cancelled) return;
       id = window.requestAnimationFrame(refresh);
+      next ??= now;
       if (now + 1 < next) return;
       const period = 1000 / 60;
       next = (now >= next + period ? now : next) + period;

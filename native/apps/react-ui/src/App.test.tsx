@@ -1,9 +1,25 @@
 import { describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { App } from "./App";
 import { parseVideoFrames } from "./components/CallsWorkspace";
 import type { BootstrapState } from "./types/bridge";
-import { SyntheticFixtureBridge } from "./bridge/client";
+import { SyntheticFixtureBridge, type BridgeTransport } from "./bridge/client";
+
+function connectedVideo(pollVideoFrames: NonNullable<BridgeTransport["pollVideoFrames"]>): BridgeTransport {
+  const base = new SyntheticFixtureBridge({ unlocked: true });
+  return {
+    async call<T>(cmd: string, tok: string, args?: Record<string, unknown>): Promise<T> {
+      const out = await base.call<T>(cmd, tok, args);
+      if (cmd === "bootstrap_state") {
+        Object.assign((out as BootstrapState).active_call, {
+          active: true, video: true, phase: "connected", peer_label: "Bob", call_id: "first",
+        });
+      }
+      return out;
+    },
+    pollVideoFrames,
+  };
+}
 
 describe("Sealed V3 React Product UI", () => {
   it("validates both SFRG slots before drawing a mixed JPEG/RGBA response", () => {
@@ -159,8 +175,44 @@ describe("Sealed V3 React Product UI", () => {
     expect(await screen.findByText(/Connected · SFrame AES-256-GCM/i)).toBeInTheDocument();
   });
 
+  it("starts on the first display tick even when the duration clock is far ahead", async () => {
+    let id = 0;
+    const pending = new Map<number, FrameRequestCallback>();
+    const request = vi.spyOn(window, "requestAnimationFrame").mockImplementation(cb => {
+      pending.set(++id, cb);
+      return id;
+    });
+    const cancel = vi.spyOn(window, "cancelAnimationFrame").mockImplementation(key => {
+      pending.delete(key);
+    });
+    const clock = vi.spyOn(performance, "now").mockReturnValue(5000);
+    const poll = vi.fn(async () => null);
+    const display = (timestamp: number) => act(async () => {
+      const callbacks = [...pending.values()];
+      pending.clear();
+      for (const cb of callbacks) cb(timestamp);
+    });
+    const view = render(<App bridgeOverride={connectedVideo(poll)} />);
+    try {
+      fireEvent.click(await screen.findByRole("button", { name: /^Calls \(/i }));
+      await display(0);
+      expect(poll).toHaveBeenCalledTimes(1);
+      await display(8);
+      expect(poll).toHaveBeenCalledTimes(1);
+      await display(17);
+      await display(34);
+      expect(poll).toHaveBeenCalledTimes(3);
+      await display(2000);
+      expect(poll).toHaveBeenCalledTimes(4);
+    } finally {
+      view.unmount();
+      clock.mockRestore();
+      request.mockRestore();
+      cancel.mockRestore();
+    }
+  });
+
   it("draws before acknowledging, clears a stalled frame and resumes only on a new sequence", async () => {
-    const base = new SyntheticFixtureBridge({ unlocked: true });
     const frame = new ArrayBuffer(20);
     new Uint8Array(frame).set([83, 70, 82, 71, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 0, 5, 6, 7, 255]);
     const putImageData = vi.fn();
@@ -170,19 +222,7 @@ describe("Sealed V3 React Product UI", () => {
       constructor(public data: Uint8ClampedArray) {}
     });
     const pollVideoFrames = vi.fn(async (_token: string, _remote: number, _local: number) => frame);
-    const active = {
-      async call<T>(cmd: string, tok: string, args?: Record<string, unknown>): Promise<T> {
-        const out = await base.call<T>(cmd, tok, args);
-        if (cmd === "bootstrap_state") {
-          Object.assign((out as BootstrapState).active_call, {
-            active: true, video: true, phase: "connected", peer_label: "Bob", call_id: "first",
-          });
-        }
-        return out;
-      },
-      pollVideoFrames,
-    };
-    const view = render(<App bridgeOverride={active} />);
+    const view = render(<App bridgeOverride={connectedVideo(pollVideoFrames)} />);
     try {
       fireEvent.click(await screen.findByRole("button", { name: /^Calls \(/i }));
       await waitFor(() => expect(pollVideoFrames.mock.calls.length).toBeGreaterThanOrEqual(3));

@@ -9,7 +9,7 @@ for tool in ip setpriv timeout sysctl; do command -v "$tool" >/dev/null; done
 a="sm-a-$$"
 b="sm-b-$$"
 r="sm-r-$$"
-log=$(mktemp)
+log=$(mktemp -d)
 pid=
 created=()
 cleanup() {
@@ -18,7 +18,8 @@ cleanup() {
     wait "$pid" 2>/dev/null || true
   fi
   for ns in "${created[@]}"; do ip netns del "$ns"; done
-  rm -f "$log"
+  rm -f "$log/relay" "$log/receiver" "$log/sender"
+  rmdir "$log"
 }
 trap cleanup EXIT
 
@@ -65,17 +66,45 @@ run_in() {
   ip netns exec "$ns" setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" \
     --clear-groups --no-new-privs timeout 20 "$@"
 }
-run_in "$r" "$binary" relay >"$log" &
+run_in "$r" "$binary" relay >"$log/relay" &
 pid=$!
 for ((i=0; i<100; ++i)); do
-  if grep -qx relay-ready "$log"; then break; fi
+  if grep -qx relay-ready "$log/relay"; then break; fi
   sleep 0.02
 done
-grep -qx relay-ready "$log"
+grep -qx relay-ready "$log/relay"
 # FD 3 carries fresh test material between endpoints only. Neither stdout log
 # nor the independently launched relay gets the write end of this pipe.
-run_in "$a" bash -c 'exec "$1" send 3>&1 1>&2' _ "$binary" |
-  run_in "$b" bash -c 'exec "$1" receive 3<&0 </dev/null' _ "$binary"
+if ! run_in "$a" bash -c 'exec "$1" send 3>&1 1>&2' _ "$binary" 2>"$log/sender" |
+    run_in "$b" bash -c 'exec "$1" receive 3<&0 </dev/null' _ "$binary" >"$log/receiver"; then
+  cat "$log/sender" >&2
+  exit 1
+fi
 wait "$pid"
 pid=
+cat "$log/sender" "$log/relay" "$log/receiver"
+awk '
+  /^namespace / {
+    for (i=3; i<=NF; ++i) {
+      split($i, field, "=")
+      if (i==3) n=field[2]
+      value[n,$2,field[1]]=field[2]
+    }
+    if (++seen[n,$2]!=1) exit 1
+    ++rows
+  }
+  END {
+    split("2 6 25 50", tiers, " ")
+    if (rows!=12) exit 1
+    for (i in tiers) {
+      n=tiers[i]
+      sent=value[n,"sender","udp_bytes"]+0
+      if (sent<=60000 || value[n,"relay","udp_in_bytes"]!=sent ||
+          value[n,"relay","udp_out_bytes"]!=sent*(n-1) ||
+          value[n,"receiver","udp_bytes"]!=sent*(n-1) ||
+          value[n,"relay","copies"]!=50*(n-1) ||
+          value[n,"receiver","verified"]!=50*(n-1) ||
+          value[n,"receiver","first_key_only_rejected"]!=25) exit 1
+    }
+  }' "$log/sender" "$log/relay" "$log/receiver"
 echo "isolated-relay-ok"

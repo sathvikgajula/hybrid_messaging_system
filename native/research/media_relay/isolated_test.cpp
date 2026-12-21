@@ -22,6 +22,7 @@ constexpr Port source_port = 30000, relay_port = 31000, sink_port = 32000;
 constexpr char source[] = "10.213.40.2", upstream[] = "10.213.40.1";
 constexpr char sink[] = "10.213.41.2", downstream[] = "10.213.41.1";
 constexpr int key_pipe = 3;
+constexpr std::array<Byte, 1> end_marker{0xff};
 
 sockaddr_in address(const char* ip, Port port) {
   sockaddr_in addr{};
@@ -72,6 +73,7 @@ void relay() {
   Datagram incoming(upstream, relay_port), outgoing(downstream, relay_port);
   std::cout << "relay-ready" << std::endl;
   for (auto n : sizes) {
+    std::size_t ingress = 0, egress = 0, copies = 0;
     auto barrier = [&](Byte wanted) {
       const auto reply = outgoing.receive(sink, sink_port);
       need(reply == Bytes{wanted}, "receiver barrier");
@@ -81,10 +83,19 @@ void relay() {
     for (std::size_t f = 0; f < frames; ++f) {
       const auto pkt = incoming.receive(source, source_port);
       need(pkt.size() > 1 && pkt.front() == media, "invalid media envelope");
-      for (std::size_t r = 0; r < n - 1; ++r)
+      ingress += pkt.size();
+      for (std::size_t r = 0; r < n - 1; ++r) {
         outgoing.send(sink, static_cast<Port>(sink_port + r), pkt);
+        egress += pkt.size();
+        ++copies;
+      }
       barrier(static_cast<Byte>(f + 1));
     }
+    need(copies == frames * (n - 1) && egress == ingress * (n - 1), "relay totals");
+    for (std::size_t r = 0; r < max_receivers; ++r)
+      outgoing.send(sink, static_cast<Port>(sink_port + r), end_marker);
+    std::cout << "namespace relay slots=" << n << " udp_in_bytes=" << ingress
+              << " udp_out_bytes=" << egress << " copies=" << copies << std::endl;
   }
 }
 
@@ -151,6 +162,10 @@ void endpoint(bool sending) {
         }
         driver.send(downstream, relay_port, Bytes{static_cast<Byte>(f + 1)});
       }
+      // A stray datagram (including one sent to an inactive subscription)
+      // ahead of the test barrier must not be carried into the next tier.
+      for (const auto& socket : sockets)
+        need(socket.receive(downstream, relay_port) == Bytes{end_marker.front()}, "extra delivery");
       std::size_t accepted = 0, bytes = 0;
       for (const auto& item : receivers) {
         item.complete();
