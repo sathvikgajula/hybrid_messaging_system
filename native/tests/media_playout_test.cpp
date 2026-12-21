@@ -122,6 +122,29 @@ void delayed_wakeups() {
   require(played == 150 && !paced.skipped && !q.buffered(), "late wakeup discarded voice");
 }
 
+void capture_cadence() {
+  using sealed::bridge_media::CaptureCadence;
+  // Ten minutes of synthetic timestamps. No wall-clock or device benchmark.
+  for (int input : {15, 20, 24, 30, 60, 120}) {
+    for (int target : {10, 15, 20, 30}) {
+      CaptureCadence cadence;
+      int accepted = 0;
+      for (int i = 0; i < 600 * input; ++i) {
+        const double pts = 15920.0 + double(i) / input + (i % 2 ? 0.0002 : 0);
+        accepted += cadence.admit(pts, target);
+        require(!cadence.admit(pts, target), "duplicate camera timestamp");
+      }
+      require(accepted == 600 * std::min(input, target), "capture rate mismatch");
+    }
+  }
+  CaptureCadence cadence;
+  require(!cadence.admit(NAN, 30) && !cadence.admit(0, 0) && !cadence.admit(0, 31),
+          "invalid camera timestamp or rate");
+  require(cadence.admit(0, 30) && !cadence.admit(0.033, 15) && cadence.admit(0.067, 15) &&
+          cadence.admit(0.100, 30) && cadence.admit(5, 30) && !cadence.admit(5.001, 30) &&
+          cadence.admit(0, 20), "rate change, suspend or timestamp reset");
+}
+
 void video_boundaries() {
   using namespace sealed::bridge_media;
   using namespace std::chrono_literals;
@@ -272,6 +295,7 @@ void matrix() {
 int main() try {
   clean_run();
   delayed_wakeups();
+  capture_cadence();
   video_boundaries();
   video_backlog();
   playout_edges();

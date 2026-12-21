@@ -4,10 +4,39 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <span>
 
 namespace sealed::bridge_media {
+
+// One instance per serial capture delegate. Select raw samples by source
+// time, independent of the device's native rate and callback scheduling.
+class CaptureCadence {
+ public:
+  bool admit(double seconds, int fps) noexcept {
+    if (!std::isfinite(seconds) || fps < 1 || fps > 30) return false;
+    const double period = 1.0 / fps;
+    // Start a new schedule on a stream discontinuity. Never save up slots.
+    if (!fps_ || seconds < last_sample_) {
+      next_ = seconds;
+    } else {
+      if (seconds == last_sample_) return false;
+      if (fps != fps_) next_ = last_accepted_ + period;
+    }
+    fps_ = fps;
+    last_sample_ = seconds;
+    if (seconds + 0.001 < next_) return false;  // tolerate 1 ms timestamp jitter
+    last_accepted_ = seconds;
+    if (seconds >= next_ + period) next_ = seconds;
+    next_ += period;
+    return true;
+  }
+
+ private:
+  int fps_ = 0;
+  double last_sample_ = 0, last_accepted_ = 0, next_ = 0;
+};
 
 // Accept only the four-byte length prefix used by this encoder. A failed
 // conversion leaves the original sample untouched. Parameter sets are

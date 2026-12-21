@@ -293,7 +293,7 @@ int main(int argc, char** argv) {
         const int total_frames = 90;  // 3.0 seconds @ 30 fps
         std::uint32_t last_remote_seq = 0;
         int binary_rgba_updates = 0;
-        std::vector<double> submit_ms, poll_ms;
+        std::vector<double> submit_ms, poll_ms, poll_call_ms, poll_late_ms;
         struct Stage {
           Clock::time_point capture{}, input{}, encoded{}, poll{};
           VideoSendTrace tx;
@@ -338,8 +338,12 @@ int main(int argc, char** argv) {
 
           // Poll binary SFRG RGBA on receiver at the 33 ms cadence (after frame budget)
           VideoReceiveTrace timings;
-          auto bin = bob.poll_binary_frames(last_remote_seq, 0, &timings);
+          const auto poll_start = Clock::now();
+          auto packet = bob.poll_binary_frames(last_remote_seq, 0, &timings);
           const auto polled = Clock::now();
+          const auto bin = packet.view();
+          poll_call_ms.push_back(ms(polled - poll_start));
+          poll_late_ms.push_back(std::max(0.0, ms(poll_start - target_next)));
           if (bin.size() >= 16 && bin[0] == 'S' && bin[1] == 'F' && bin[2] == 'R' &&
               bin[3] == 'G' && bin[4] == kBinaryFrameRemoteRgba) {
             std::uint32_t seq = 0;
@@ -384,6 +388,8 @@ int main(int argc, char** argv) {
         };
         const auto a_tel = alice.telemetry(false);
         const auto b_tel = bob.telemetry(false);
+        check(a_tel.tx_video_codec == "h264-vt" && b_tel.video_codec == "h264-vt" &&
+                  b_tel.tx_video_codec == "pending", "one-way codec accounting");
         std::sort(submit_ms.begin(), submit_ms.end());
         const double p50 = submit_ms[(submit_ms.size() - 1) / 2];
         const double p95 = submit_ms[(submit_ms.size() * 95 + 99) / 100 - 1];
@@ -421,6 +427,8 @@ int main(int argc, char** argv) {
                   << " observed_queue_p95_ms=" << p95_ms(queue_ms)
                   << " observed_decode_p95_ms=" << p95_ms(decode_ms)
                   << " observed_publish_to_poll_p95_ms=" << p95_ms(wait_ms)
+                  << " poll_call_p95_ms=" << p95_ms(poll_call_ms)
+                  << " poll_schedule_lag_p95_ms=" << p95_ms(poll_late_ms)
                   << " combined_rx_bytes_per_video_frame="
                   << (b_tel.rx_video_frames ? double(b_tel.rx_bytes) / b_tel.rx_video_frames : 0.0)
                   << " decrypt_failures=" << b_tel.decrypt_failures << '\n';
@@ -477,16 +485,27 @@ int main(int argc, char** argv) {
         const auto until = Clock::now() + std::chrono::seconds(1);
         while (s2.poll_binary_frames(0, 0).empty() && Clock::now() < until)
           std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        auto remote = s2.poll_binary_frames(0, 0);
+        auto received = s2.poll_binary_frames(0, 0);
+        auto remote = received.view();
         check(remote.size() == 20 && remote[4] == kBinaryFrameRemoteJpeg && remote[5] == 4 &&
                   std::equal(sample.begin(), sample.end(), remote.begin() + 16),
               "receiver publishes framed JPEG before teardown");
+        const auto tx = s1.telemetry(true);
+        const auto rx = s2.telemetry(true);
+        check(tx.tx_video_codec == "jpeg" && rx.video_codec == "jpeg" &&
+                  !tx.local_video_jpeg_b64.empty() &&
+                  tx.local_video_jpeg_b64 == rx.remote_video_jpeg_b64 &&
+                  s1.telemetry(false).local_video_jpeg_b64.empty() &&
+                  s2.telemetry(false).remote_video_jpeg_b64.empty(), "opt-in JPEG snapshots");
       }
-      auto preview = s1.poll_binary_frames(0, 0);
+      auto local_packet = s1.poll_binary_frames(0, 0);
+      auto preview = local_packet.view();
       if (preview.size() != 20 || preview[4] != kBinaryFrameLocalJpeg ||
           preview[5] != 4 || preview[6] || preview[7])
         throw std::runtime_error("SFRG JPEG framing");
       s1.set_camera_off(true);
+      if (!s1.telemetry(true).local_video_jpeg_b64.empty())
+        throw std::runtime_error("stale JPEG after camera off");
       if (!s1.poll_binary_frames(0, 0).empty())
         throw std::runtime_error("camera-off preview still available");
       s1.stop();

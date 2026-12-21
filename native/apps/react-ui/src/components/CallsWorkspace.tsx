@@ -588,7 +588,7 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
                   <span className="font-mono-code min-w-0 break-words">
                     Audio TX/RX: {media.tx_audio_frames}/{media.rx_audio_frames}
                     {activeCall.video
-                      ? ` · ${media.video_codec ?? "video"} ${renderFps} fps drawn · Send target ${media.target_fps ?? "–"} fps / ${media.target_bitrate_bps ? Math.round(media.target_bitrate_bps / 1000) : "–"} kbps · TX/RX: ${media.tx_video_frames}/${media.rx_video_frames}`
+                      ? ` · Received ${media.video_codec ?? "–"} · ${renderFps} fps drawn · Last sent ${media.tx_video_codec ?? "–"} · TX/RX ${media.tx_video_frames}/${media.rx_video_frames}`
                       : ""}
                     {` · Jitter ${media.jitter_ms ?? 0}ms · FEC attempts/PLC ${media.audio_fec_frames ?? 0}/${media.audio_plc_frames ?? 0} · Err ${media.decrypt_failures}`}
                   </span>
@@ -598,7 +598,10 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
               {activeCall.video && media && (
                 <details className="px-5 py-2 text-xs" style={{ color: "var(--ink-secondary)" }}>
                   <summary className="cursor-pointer">Call diagnostics</summary>
-                  <p className="mt-2">Camera drops {media.capture_drops ?? "–"} · Missing encoder output {media.encode_failures ?? "–"}</p>
+                  <p className="mt-2">Camera drops {media.capture_drops ?? "–"} · Rate limit skips {media.rate_skips ?? "–"} · Missing encoder output {media.encode_failures ?? "–"}</p>
+                  {media.tx_video_codec === "h264-vt" && (
+                    <p>H.264 target {media.target_fps ?? "–"} fps · {media.target_bitrate_bps ? Math.round(media.target_bitrate_bps / 1000) : "–"} kbps</p>
+                  )}
                   <p>Incomplete pictures {media.video_incomplete_drops ?? "–"} · Queue drops {media.video_queue_drops ?? "–"} · Decode errors {media.video_decode_errors ?? "–"}</p>
                   <p>Late audio wakeups {media.playout_overruns ?? "–"} · Skipped slots {media.playout_skipped ?? "–"} · Buffer resets {media.audio_resets ?? "–"}</p>
                 </details>

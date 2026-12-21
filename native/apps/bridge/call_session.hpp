@@ -7,7 +7,7 @@
 //     (audio TX, video TX, audio RX, video RX — separate codec locks)
 //   - Real `libopus 1.6+` 48 kHz mono 20 ms VoIP audio with JitterBuffer + in-band LBRR FEC + PLC
 //     on a dedicated 20 ms playout clock
-//   - Hardware-accelerated Apple VideoToolbox H.264 Annex-B (720p30 NV12, RealTime=true,
+//   - Apple VideoToolbox H.264 Annex-B (requests 720p30 NV12, RealTime=true,
 //     AllowFrameReordering=false) on macOS + LossTolerantFrameAssembler + JPEG fallback
 //   - Bounded micro-paced video fragment sender + AIMD rate controller driven by authenticated
 //     receiver loss/jitter feedback (`kAudioFlagFeedback`)
@@ -33,11 +33,14 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -92,7 +95,8 @@ struct CallMediaTelemetry {
   std::uint32_t target_fps = 30;
   std::uint32_t jitter_ms = 0;
   std::uint32_t loss_permille = 0;
-  std::string video_codec = "jpeg";
+  std::string video_codec = "pending";
+  std::string tx_video_codec = "pending";
   double local_mic_rms = 0.0;
   std::string local_video_jpeg_b64;
   std::string remote_video_jpeg_b64;
@@ -109,6 +113,16 @@ inline constexpr std::uint8_t kBinaryFrameRemoteRgba = 1;
 inline constexpr std::uint8_t kBinaryFrameLocalRgba = 2;
 inline constexpr std::uint8_t kBinaryFrameRemoteJpeg = 3;
 inline constexpr std::uint8_t kBinaryFrameLocalJpeg = 4;
+
+// Match sealed_bridge_free_bytes. The bridge can transfer this allocation
+// to its C caller without building and duplicating an intermediate vector.
+struct BinaryFrames {
+  std::unique_ptr<std::uint8_t[], decltype(&std::free)> bytes{nullptr, &std::free};
+  std::size_t length = 0;
+  bool empty() const noexcept { return !bytes; }
+  std::span<const std::uint8_t> view() const & { return {bytes.get(), length}; }
+  std::span<const std::uint8_t> view() const && = delete;
+};
 
 inline std::string base64_encode(sealed::crypto::View data) {
   static constexpr char kTab[] =
@@ -193,14 +207,12 @@ class NativeCallSession {
 #endif
 #if defined(__APPLE__)
     if (video_enabled_.load()) {
-      video_codec_name_ = "h264-vt";
       vt_dec_ = std::make_unique<sealed::bridge_media::VideoToolboxH264Decoder>();
       vt_dec_->set_callback([this](sealed::bridge_media::DecodedRgbaFrame&& rgba) {
         std::lock_guard<std::mutex> lk(frame_mu_);
         remote_trace_ = decoding_trace_;
         remote_trace_.published = std::chrono::steady_clock::now();
         video_codec_name_ = "h264-vt";
-        remote_video_b64_.clear();
         remote_rgba_ = std::move(rgba.rgba);
         remote_w_ = rgba.width;
         remote_h_ = rgba.height;
@@ -226,7 +238,6 @@ class NativeCallSession {
     camera_off_.store(off);
     if (off) {
       local_rgba_.clear();
-      local_video_b64_.clear();
     }
   }
 
@@ -276,7 +287,7 @@ class NativeCallSession {
     }
   }
 
-  // Feed hardware-encoded H.264 Annex-B frame (<= 256 KiB).
+  // Feed a VideoToolbox H.264 Annex-B frame (<= 256 KiB).
   void send_video_h264(sealed::crypto::View annexb, bool is_keyframe,
                        VideoSendTrace* trace = nullptr) {
     if (stopped_.load() || !video_enabled_.load() || camera_off_.load() || !peer_ready_.load()) {
@@ -315,26 +326,32 @@ class NativeCallSession {
       local_h_ = 0;
       local_is_jpeg_ = true;
       ++local_frame_seq_;
-      local_video_b64_ = base64_encode(jpeg_bytes);
     }
     if (!peer_ready_.load()) return;
     send_video_payload_paced(jpeg_bytes, true, 0);
   }
 
-  // Non-blocking binary frame fetch for Tauri ipc::Response (zero Base64, zero JSON!).
+  // Take one consistent snapshot under the frame lock.
   // Returns packed binary blob: [remote_header + pixels][local_header + pixels] (either or both
   // when seq > last_seen).
-  std::vector<std::uint8_t> poll_binary_frames(std::uint32_t last_remote_seq,
-                                               std::uint32_t last_local_seq,
-                                               VideoReceiveTrace* trace = nullptr) const {
-    std::vector<std::uint8_t> out;
+  BinaryFrames poll_binary_frames(std::uint32_t last_remote_seq,
+                                 std::uint32_t last_local_seq,
+                                 VideoReceiveTrace* trace = nullptr) const {
+    BinaryFrames packet;
     std::lock_guard<std::mutex> lk(frame_mu_);
-    if (stopped_.load()) return out;
+    if (stopped_.load()) return packet;
+    const bool remote = remote_frame_seq_ > last_remote_seq && !remote_rgba_.empty();
+    const bool local = !camera_off_.load() && local_frame_seq_ > last_local_seq && !local_rgba_.empty();
+    // Both slots are bounded by 1920x1080x4 for RGBA or 256 KiB for JPEG.
+    packet.length = (remote ? 16 + remote_rgba_.size() : 0) +
+                    (local ? 16 + local_rgba_.size() : 0);
+    if (!packet.length) return packet;
+    packet.bytes.reset(static_cast<std::uint8_t*>(std::malloc(packet.length)));
+    if (!packet.bytes) throw std::bad_alloc();
+    auto* out = packet.bytes.get();
+    std::size_t off = 0;
     auto append_chunk = [&](std::uint8_t kind, std::uint32_t seq, std::uint16_t w,
                             std::uint16_t h, const std::vector<std::uint8_t>& data) {
-      if (data.empty()) return;
-      const std::size_t off = out.size();
-      out.resize(off + 16 + data.size());
       out[off + 0] = 'S';
       out[off + 1] = 'F';
       out[off + 2] = 'R';
@@ -350,20 +367,21 @@ class NativeCallSession {
       write_le(8, seq, 4);
       write_le(12, w, 2);
       write_le(14, h, 2);
-      std::memcpy(out.data() + off + 16, data.data(), data.size());
+      std::memcpy(out + off + 16, data.data(), data.size());
+      off += 16 + data.size();
     };
-    if (remote_frame_seq_ > last_remote_seq && !remote_rgba_.empty()) {
+    if (remote) {
       if (trace) *trace = remote_trace_;
       append_chunk(remote_is_jpeg_ ? kBinaryFrameRemoteJpeg : kBinaryFrameRemoteRgba,
                    remote_frame_seq_, static_cast<std::uint16_t>(remote_w_),
                    static_cast<std::uint16_t>(remote_h_), remote_rgba_);
     }
-    if (!camera_off_.load() && local_frame_seq_ > last_local_seq && !local_rgba_.empty()) {
+    if (local) {
       append_chunk(local_is_jpeg_ ? kBinaryFrameLocalJpeg : kBinaryFrameLocalRgba,
                    local_frame_seq_, static_cast<std::uint16_t>(local_w_),
                    static_cast<std::uint16_t>(local_h_), local_rgba_);
     }
-    return out;
+    return packet;
   }
 
   void stop() noexcept {
@@ -409,8 +427,6 @@ class NativeCallSession {
     }
     {
       std::lock_guard<std::mutex> lk(frame_mu_);
-      local_video_b64_.clear();
-      remote_video_b64_.clear();
       local_rgba_.clear();
       remote_rgba_.clear();
     }
@@ -445,9 +461,14 @@ class NativeCallSession {
     t.local_mic_rms = local_mic_rms_.load();
     std::lock_guard<std::mutex> lk(frame_mu_);
     t.video_codec = video_codec_name_;
+    if (t.tx_video_frames) t.tx_video_codec = sent_h264_.load() ? "h264-vt" : "jpeg";
+    // Legacy readers can still request JPEG snapshots. The binary call
+    // path keeps just one copy and never pays for speculative Base64.
     if (include_legacy_b64) {
-      t.local_video_jpeg_b64 = local_video_b64_;
-      t.remote_video_jpeg_b64 = remote_video_b64_;
+      if (local_is_jpeg_ && !local_rgba_.empty())
+        t.local_video_jpeg_b64 = base64_encode(local_rgba_);
+      if (remote_is_jpeg_ && !remote_rgba_.empty())
+        t.remote_video_jpeg_b64 = base64_encode(remote_rgba_);
     }
     t.last_error = last_error_;
     return t;
@@ -493,6 +514,7 @@ class NativeCallSession {
       trace->fragments = sent_count;
     }
     if (sent_count == n) {
+      sent_h264_.store((codec_flags & sealed::media_call::kVideoFlagCodecH264) != 0);
       tx_video_frames_.fetch_add(1);
     }
   }
@@ -608,7 +630,6 @@ class NativeCallSession {
   using VideoFrame = sealed::media_call::LossTolerantFrameAssembler::AssembledFrame;
 
   void publish_jpeg(VideoFrame frame) {
-    auto b64 = base64_encode(frame.payload);
     std::lock_guard<std::mutex> lk(frame_mu_);
     remote_trace_ = {};
     video_codec_name_ = "jpeg";
@@ -616,7 +637,6 @@ class NativeCallSession {
     remote_w_ = remote_h_ = 0;
     remote_is_jpeg_ = true;
     ++remote_frame_seq_;
-    remote_video_b64_ = std::move(b64);
   }
 
 #if defined(__APPLE__)
@@ -833,9 +853,8 @@ class NativeCallSession {
   bool remote_is_jpeg_ = true;
   std::uint32_t remote_frame_seq_ = 0;
 
-  std::string local_video_b64_;
-  std::string remote_video_b64_;
-  std::string video_codec_name_ = "jpeg";
+  std::atomic<bool> sent_h264_{false};
+  std::string video_codec_name_ = "pending";
   std::string last_error_;
 
   std::atomic<std::uint64_t> tx_audio_frames_{0};

@@ -524,12 +524,30 @@ int main(int argc, char** argv) {
               !extract_json_str(b_media, "remote_video_jpeg_b64").empty(),
           "Bob exchanged real bidirectional SFrame+Opus audio & JPEG video with zero decrypt failures");
 
+    // Exercise the same allocation, framing and release as the Tauri caller.
+    std::uint8_t* frames = nullptr;
+    std::size_t length = 0;
+    auto poll = [&](const char* token, std::uint32_t remote, std::uint32_t local) {
+      return sealed_bridge_poll_video_frame(alice, token, remote, local, &frames, &length);
+    };
+    check(poll("invalid", 0, 0) == 0 && !frames && !length, "wrong profile sees no frames");
+    check(poll(a_tok2.c_str(), 0, 0) == 0 && frames && length == 80 &&
+              std::memcmp(frames, "SFRG", 4) == 0 && frames[4] == 3 && frames[5] == 24 &&
+              std::memcmp(frames + 40, "SFRG", 4) == 0 && frames[44] == 4 && frames[45] == 24 &&
+              std::memcmp(frames + 16, frames + 56, 24) == 0, "both synthetic JPEG slots");
+    sealed_bridge_free_bytes(frames);
+    check(poll(a_tok2.c_str(), UINT32_MAX, UINT32_MAX) == 0 && !frames && !length,
+          "no newer video resets C outputs");
+
     // Mute & camera toggle + remote hangup propagation
     check(invoke(alice, "call_toggle_mute", a_tok2).find("\"muted\":true") != std::string::npos,
           "Alice mute toggle updates live call state");
     check(invoke(alice, "call_toggle_camera", a_tok2).find("\"camera_off\":true") != std::string::npos,
           "Alice camera toggle updates live call state");
+    check(poll(a_tok2.c_str(), UINT32_MAX, 0) == 0 && !frames && !length,
+          "no local binary frame after camera off");
     const auto a_end = invoke(alice, "call_hangup", a_tok2);
+    check(poll(a_tok2.c_str(), 0, 0) == 0 && !frames && !length, "no binary frames after hangup");
     check(a_end.find("\"phase\":\"idle\"") != std::string::npos, "Alice hangup returned to idle");
     const auto b_poll3 = invoke(bob, "mailbox_poll", b_tok2);
     check(extract_json_int(b_poll3, "new_call_events") == 1, "Bob received Alice's SCALL1 end");

@@ -131,6 +131,7 @@ export interface CallMediaTelemetry {
   audio_plc_frames?: number;
   audio_fec_frames?: number;
   capture_drops?: number;
+  rate_skips?: number;
   encode_failures?: number;
   video_queue_drops?: number;
   video_decode_errors?: number;
@@ -144,6 +145,7 @@ export interface CallMediaTelemetry {
   jitter_ms?: number;
   loss_permille?: number;
   video_codec?: string;
+  tx_video_codec?: string;
   local_mic_rms: number;
   local_video_jpeg_b64?: string;
   remote_video_jpeg_b64?: string;

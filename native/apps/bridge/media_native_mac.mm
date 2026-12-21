@@ -578,11 +578,15 @@ StudioSnapshot NativeMediaStudio::snapshot() const {
 }  // namespace sealed::bridge_media
 
 @interface SealedCallCameraDelegate : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
+{
+  sealed::bridge_media::CaptureCadence cadence_;
+}
 @property(nonatomic, assign) std::mutex* mu;
 @property(nonatomic, assign) sealed::bridge_media::NativeCallHardware::CameraJpegCallback* cb;
 @property(nonatomic, assign) sealed::bridge_media::VideoToolboxH264Encoder* vtEnc;
 @property(nonatomic, assign) sealed::bridge_media::NativeCallHardware::CameraH264Callback* h264Cb;
 @property(nonatomic, assign) std::atomic<std::uint64_t>* captureDrops;
+@property(nonatomic, assign) std::atomic<std::uint64_t>* rateSkips;
 @property(nonatomic, assign) std::atomic<std::uint64_t>* encodeFailures;
 @property(nonatomic, assign) sealed::bridge_media::NativeCallHardware::LocalRgbaCallback* localRgbaCb;
 @property(nonatomic, assign) std::atomic<int>* targetFps;
@@ -605,13 +609,20 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
        fromConnection:(AVCaptureConnection*)connection {
   (void)output;
   (void)connection;
-  self.frameCounter += 1;
   CVImageBufferRef imgBuf = CMSampleBufferGetImageBuffer(sampleBuffer);
   if (!imgBuf || !self.mu) return;
 
-  const int fps = self.targetFps ? self.targetFps->load(std::memory_order_relaxed) : 30;
-  if (fps <= 15 && (self.frameCounter % 2) != 1) return;
-  if (fps > 15 && fps <= 20 && (self.frameCounter % 3) == 0) return;
+  const int fps = self.targetFps ? self.targetFps->load(std::memory_order_relaxed) : 10;
+  const auto seconds = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer));
+  if (!std::isfinite(seconds)) {
+    if (self.captureDrops) ++(*self.captureDrops);
+    return;
+  }
+  if (!cadence_.admit(seconds, fps)) {
+    if (self.rateSkips) ++(*self.rateSkips);
+    return;
+  }
+  self.frameCounter += 1;
 
   if (self.vtEnc) {
     // The capture queue admits the freshest raw image. No network work
@@ -642,7 +653,6 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
   }
 
   if (!self.cb) return;
-  if ((self.frameCounter % 3) != 1) return;  // Legacy JPEG fallback bounded rate
   @autoreleasepool {
     CIImage* ci = [CIImage imageWithCVPixelBuffer:imgBuf];
     const CGRect extent = ci.extent;
@@ -691,7 +701,7 @@ struct NativeCallHardware::Impl {
   LocalRgbaCallback local_rgba_cb;
   std::unique_ptr<VideoToolboxH264Encoder> vt_enc;
   std::atomic<int> target_fps{30};
-  std::atomic<std::uint64_t> capture_drops{0}, encode_failures{0};
+  std::atomic<std::uint64_t> capture_drops{0}, rate_skips{0}, encode_failures{0};
   std::array<std::int16_t, 4096> mic_ring{};
   std::size_t mic_ring_len = 0;
   double mic_phase = 0.0;
@@ -894,6 +904,11 @@ bool NativeCallHardware::start_camera(const std::string& device_id, CameraJpegCa
     SealedCallCameraDelegate* del = [[SealedCallCameraDelegate alloc] init];
     del.mu = &impl_->mu;
     del.cb = &impl_->cam_cb;
+    impl_->capture_drops.store(0);
+    impl_->rate_skips.store(0);
+    impl_->encode_failures.store(0);
+    del.captureDrops = &impl_->capture_drops;
+    del.rateSkips = &impl_->rate_skips;
     dispatch_queue_t q = dispatch_queue_create("dev.sealed.camera.call", DISPATCH_QUEUE_SERIAL);
     [out setSampleBufferDelegate:del queue:q];
     if (![sess canAddOutput:out]) {
@@ -958,6 +973,7 @@ bool NativeCallHardware::start_camera_h264(const std::string& device_id,
       impl_->target_fps.store(30);
     }
     impl_->capture_drops.store(0);
+    impl_->rate_skips.store(0);
     impl_->encode_failures.store(0);
     if (!vt->start(1280, 720, 30, target_bitrate_bps > 0 ? target_bitrate_bps : 900000)) {
       error_out = "VideoToolbox H.264 encoder unavailable.";
@@ -974,6 +990,7 @@ bool NativeCallHardware::start_camera_h264(const std::string& device_id,
     del.vtEnc = vt.get();
     del.h264Cb = &impl_->h264_cb;
     del.captureDrops = &impl_->capture_drops;
+    del.rateSkips = &impl_->rate_skips;
     del.encodeFailures = &impl_->encode_failures;
     del.localRgbaCb = &impl_->local_rgba_cb;
     del.targetFps = &impl_->target_fps;
@@ -1012,6 +1029,10 @@ void NativeCallHardware::request_video_keyframe() {
 
 std::uint64_t NativeCallHardware::capture_drops() const noexcept {
   return impl_->capture_drops.load();
+}
+
+std::uint64_t NativeCallHardware::rate_skips() const noexcept {
+  return impl_->rate_skips.load();
 }
 
 std::uint64_t NativeCallHardware::encode_failures() const noexcept {
