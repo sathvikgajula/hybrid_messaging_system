@@ -172,7 +172,7 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
     };
   }, [state.active_call.active, state.active_call.phase, state.active_call.call_id, onPollCallMedia]);
 
-  // High-rate single-flight binary RGBA frame pump (30 fps target, zero Base64, zero bridge->mu lock)
+  // Sample the latest image on visible refreshes, at most one IPC in flight.
   useEffect(() => {
     const active = state.active_call.active;
     const phase = state.active_call.phase;
@@ -260,11 +260,22 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
       }
     };
 
-    void tick();
-    const id = window.setInterval(tick, 33);
+    // Two sampling opportunities per 30 Hz source period on a 60 Hz panel.
+    // Never replay missed ticks or poll at the full rate of a fast panel.
+    let next = performance.now();
+    let id: number;
+    const refresh = (now: number) => {
+      if (cancelled) return;
+      id = window.requestAnimationFrame(refresh);
+      if (now + 1 < next) return;
+      const period = 1000 / 60;
+      next = (now >= next + period ? now : next) + period;
+      void tick();
+    };
+    id = window.requestAnimationFrame(refresh);
     return () => {
       cancelled = true;
-      window.clearInterval(id);
+      window.cancelAnimationFrame(id);
     };
   }, [
     state.active_call.active,
@@ -602,7 +613,8 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
                   {media.tx_video_codec === "h264-vt" && (
                     <p>H.264 target {media.target_fps ?? "–"} fps · {media.target_bitrate_bps ? Math.round(media.target_bitrate_bps / 1000) : "–"} kbps</p>
                   )}
-                  <p>Incomplete pictures {media.video_incomplete_drops ?? "–"} · Queue drops {media.video_queue_drops ?? "–"} · Decode errors {media.video_decode_errors ?? "–"}</p>
+                  <p>Incomplete pictures {media.video_incomplete_drops ?? "–"} · Queue drops {media.video_queue_drops ?? "–"} ({media.video_sync_rejected ?? "–"} awaiting keyframe) · Decode errors {media.video_decode_errors ?? "–"}</p>
+                  <p>Reference only {media.video_reference_only ?? "–"} · Published {media.video_published ?? "–"}</p>
                   <p>Late audio wakeups {media.playout_overruns ?? "–"} · Skipped slots {media.playout_skipped ?? "–"} · Buffer resets {media.audio_resets ?? "–"}</p>
                 </details>
               )}

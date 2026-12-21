@@ -199,6 +199,47 @@ void video_backlog() {
   for (unsigned i = 13; i < 18; ++i) require(q.push(frame(i, true)), "fill queue");
   require(q.push(frame(18, true)) && q.take().timestamp_ms == 18 && q.empty(),
           "fresh keyframe supersedes backlog");
+
+  using namespace std::chrono_literals;
+  using Q = VideoDecodeQueue;
+  auto startup = [&](unsigned count, std::size_t bytes) {
+    Q cold;
+    require(cold.push(frame(0, true)), "admit initial IDR");
+    (void)cold.take();
+    for (unsigned i = 1; i <= count; ++i) {
+      auto f = frame(i, false);
+      f.payload.resize(bytes);
+      f.assembled_at += i * 33ms;
+      require(cold.push(std::move(f)), "retain startup chain");
+    }
+    return cold;
+  };
+  auto cold = startup(17, 4096);
+  for (unsigned i = 1; i <= 17; ++i) {
+    auto f = cold.take();
+    require(f.timestamp_ms == i && cold.reference_only(f, f.assembled_at + 500ms) == (i < 17) &&
+                !cold.reference_only(f, f.assembled_at + 33ms), "catch-up order and last image");
+  }
+  require(cold.dropped() == 0 && cold.peak() == 17 && cold.peak_bytes() == 17 * 4096,
+          "cold start accounting");
+  for (unsigned i = 18; i < 24; ++i) require(cold.push(frame(i, false)), "steady backlog");
+  require(!cold.push(frame(24, false)) && cold.rejected() == 1 && cold.dropped() == 7,
+          "no second startup allowance");
+  auto full = startup(Q::startup_capacity, 16);
+  require(!full.push(frame(25, false)) && full.dropped() == 25 && full.rejected() == 1 &&
+              full.push(frame(26, true)), "startup count limit and resync");
+  auto large = startup(6, LossTolerantFrameAssembler::kMaxFrameBytes);
+  require(!large.push(frame(7, false)) && large.peak_bytes() == Q::payload_limit,
+          "startup compressed payload ceiling");
+  auto old = startup(7, 16);
+  auto expired = frame(8, false);
+  expired.assembled_at += 801ms;
+  require(!old.push(std::move(expired)) && old.empty() && old.dropped() == 8,
+          "startup time window expired");
+  auto failed = startup(4, 16);
+  failed.discard();
+  require(!failed.push(frame(5, false)) && failed.push(frame(6, true)) &&
+              failed.dropped() == 5 && failed.rejected() == 1, "decode error resets prediction");
 }
 
 void playout_edges() {

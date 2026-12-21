@@ -13,6 +13,7 @@
 #include "sealed/crypto.hpp"
 #include "sealed/media.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -314,32 +315,69 @@ class VideoDecodeQueue {
  public:
   using Frame = LossTolerantFrameAssembler::AssembledFrame;
   static constexpr std::size_t capacity = 6;
+  // First decoder creation can span many frame periods. Preserve the short
+  // prediction chain only during that startup, with the same payload budget.
+  static constexpr std::size_t startup_capacity = 24;
+  static constexpr std::size_t payload_limit = capacity * LossTolerantFrameAssembler::kMaxFrameBytes;
+  static constexpr auto startup_span = std::chrono::milliseconds(800);
   bool empty() const noexcept { return pending_.empty(); }
-  std::uint64_t dropped() const noexcept { return dropped_; }
+  std::size_t size() const noexcept { return pending_.size(); }
+  std::size_t peak() const noexcept { return peak_; }
+  std::size_t peak_bytes() const noexcept { return peak_bytes_; }
+  std::uint64_t dropped() const noexcept { return evicted_ + rejected_; }
+  std::uint64_t rejected() const noexcept { return rejected_; }
   bool push(Frame frame) {
-    if (pending_.size() == capacity) {
-      dropped_ += pending_.size();
-      pending_.clear();
-      need_sync_ = true;
+    const bool startup = warming_ && frame.is_h264 &&
+        frame.assembled_at >= first_ && frame.assembled_at - first_ <= startup_span;
+    if (!startup) warming_ = false;
+    if (pending_.size() >= (startup ? startup_capacity : capacity) ||
+        frame.payload.size() > payload_limit - bytes_) {
+      discard();
     }
-    if (frame.is_h264 && need_sync_ && !frame.is_keyframe) {
-      ++dropped_;
+    if (frame.payload.size() > LossTolerantFrameAssembler::kMaxFrameBytes ||
+        (frame.is_h264 && need_sync_ && !frame.is_keyframe)) {
+      ++rejected_;
+      need_sync_ = true;
       return false;
     }
     need_sync_ = !frame.is_h264;
+    bytes_ += frame.payload.size();
     pending_.push_back(std::move(frame));
+    peak_ = std::max(peak_, pending_.size());
+    peak_bytes_ = std::max(peak_bytes_, bytes_);
     return true;
   }
   Frame take() {
     Frame frame = std::move(pending_.front());
     pending_.pop_front();
+    bytes_ -= frame.payload.size();
+    if (frame.is_h264 && !started_) {
+      started_ = warming_ = true;
+      first_ = frame.assembled_at;
+    } else if (pending_.size() < capacity) {
+      warming_ = false;
+    }
     return frame;
+  }
+  // The newest queued image must still be delivered if input stops.
+  bool reference_only(const Frame& frame, std::chrono::steady_clock::time_point now) const {
+    return frame.is_h264 && !frame.is_keyframe && !empty() && pending_.front().is_h264 &&
+           now - frame.assembled_at > std::chrono::microseconds(33333);
+  }
+  void discard() {
+    evicted_ += pending_.size();
+    pending_.clear();
+    bytes_ = 0;
+    need_sync_ = true;
+    warming_ = false;
   }
 
  private:
   std::deque<Frame> pending_;
-  std::uint64_t dropped_ = 0;
-  bool need_sync_ = true;
+  std::chrono::steady_clock::time_point first_{};
+  std::size_t bytes_ = 0, peak_ = 0, peak_bytes_ = 0;
+  std::uint64_t evicted_ = 0, rejected_ = 0;
+  bool need_sync_ = true, started_ = false, warming_ = false;
 };
 
 // Bounded deterministic AIMD rate controller for encrypted A/V media (RFC 8836).

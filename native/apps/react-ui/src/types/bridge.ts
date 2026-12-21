@@ -134,6 +134,9 @@ export interface CallMediaTelemetry {
   rate_skips?: number;
   encode_failures?: number;
   video_queue_drops?: number;
+  video_sync_rejected?: number;
+  video_reference_only?: number;
+  video_published?: number;
   video_decode_errors?: number;
   audio_resets?: number;
   playout_overruns?: number;

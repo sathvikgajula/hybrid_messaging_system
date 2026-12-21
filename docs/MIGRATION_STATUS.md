@@ -1,5 +1,7 @@
 # Migration status
 
+#80 · [15.89 fps diagnosis and new measurements](v3/VIDEO_EVIDENCE_2026-12-21.md#why-1589-frames-per-second) covers bounded cold-start decoding, explicit losses and the optional ten-minute native test. Physical presentation, audio and production gates remain outstanding.
+
 [Video evidence and reproduction](v3/VIDEO_EVIDENCE_2026-12-21.md) · PR #165 is integrated at 12f8a89. The follow-up is a private P0 candidate. It changes Mac video scheduling and reports observed source IDs. No production or physical approval.
 
 **2026-12-21 · P0 candidate on 5db8350.** The [December 21 checkpoint](v3/HANDOVER_2026-12-21.md) records a reproducible control/voice sequencing regression, the updated frame reader, capacity replay, fresh MLS and file measurements and blocked tests. Production D, G, Media, permissionless, SOVS2 and P2 remain closed. All eleven Milestone 18 issues remain open. The first two #165 macOS runs failed the playout minimum. The [bounded decoder and clock changes](MEDIA_QUALITY_ACCEPTANCE.md#first-pr-run-and-bounded-decode) preserve the thresholds and add a ring admission check. Use native CMake/CTest and platform commands for active work.

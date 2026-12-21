@@ -1001,6 +1001,9 @@ struct SealedDesktopBridge {
         << ",\"rate_skips\":" << call_hw.rate_skips()
         << ",\"encode_failures\":" << call_hw.encode_failures()
         << ",\"video_queue_drops\":" << t.video_queue_drops
+        << ",\"video_sync_rejected\":" << t.video_sync_rejected
+        << ",\"video_reference_only\":" << t.video_reference_only
+        << ",\"video_published\":" << t.video_published
         << ",\"video_decode_errors\":" << t.video_decode_errors
         << ",\"playout_underruns\":" << call_hw.playout_underruns()
         << ",\"playout_overflows\":" << call_hw.playout_overflows()

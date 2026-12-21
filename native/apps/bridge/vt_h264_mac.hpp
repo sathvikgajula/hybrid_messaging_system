@@ -323,7 +323,14 @@ class VideoToolboxH264Decoder {
     cb_ = std::move(cb);
   }
 
-  bool decode_annexb(const std::uint8_t* data, std::size_t len) {
+  struct Observation {
+    std::int64_t create_us = 0;
+    int hardware = -1;
+    OSStatus realtime_status = 0;
+  };
+
+  bool decode_annexb(const std::uint8_t* data, std::size_t len,
+                     bool reference_only = false, Observation* observation = nullptr) {
     if (!data || len < 5) return false;
     // Split Annex-B start codes (00 00 00 01 or 00 00 01) into NALUs.
     std::vector<std::pair<const std::uint8_t*, std::size_t>> nalus;
@@ -386,7 +393,14 @@ class VideoToolboxH264Decoder {
           (new_sps != sps_ || new_pps != pps_ || !fmt_ || !session_)) {
         sps_ = std::move(new_sps);
         pps_ = std::move(new_pps);
+        const auto start = std::chrono::steady_clock::now();
         if (!rebuild_session_locked()) return false;
+        if (observation) {
+          observation->create_us = std::chrono::duration_cast<std::chrono::microseconds>(
+              std::chrono::steady_clock::now() - start).count();
+          observation->hardware = hardware_;
+          observation->realtime_status = realtime_status_;
+        }
       }
       if (!session_ || !fmt_ || avcc.empty()) return false;
     }
@@ -421,11 +435,13 @@ class VideoToolboxH264Decoder {
       return false;
     }
     VTDecodeInfoFlags info_flags = 0;
-    st = VTDecompressionSessionDecodeFrame(sess, sbuf, 0, nullptr, &info_flags);
-    // Zero decode flags require synchronous callback completion.
+    // No asynchronous or temporal processing. The callback completes
+    // before return, so the per-submission result can stay on the stack.
+    DecodeResult result{reference_only};
+    st = VTDecompressionSessionDecodeFrame(sess, sbuf, 0, &result, &info_flags);
     CFRelease(sbuf);
     CFRelease(sess);
-    return st == noErr;
+    return st == noErr && !(info_flags & kVTDecodeInfo_FrameDropped) && result.delivered;
   }
 
   void stop() {
@@ -442,6 +458,12 @@ class VideoToolboxH264Decoder {
     if (CMVideoFormatDescriptionCreateFromH264ParameterSets(
             kCFAllocatorDefault, 2, ps_ptrs, ps_sizes, 4, &fmt_) != noErr || !fmt_) {
       fmt_ = nullptr;
+      return false;
+    }
+    const auto dimensions = CMVideoFormatDescriptionGetDimensions(fmt_);
+    if (dimensions.width <= 0 || dimensions.height <= 0 ||
+        dimensions.width > 1920 || dimensions.height > 1080) {
+      stop_locked();
       return false;
     }
     const SInt32 bgra_fmt = kCVPixelFormatType_32BGRA;
@@ -463,6 +485,13 @@ class VideoToolboxH264Decoder {
       session_ = nullptr;
       return false;
     }
+    realtime_status_ = VTSessionSetProperty(session_, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
+    hardware_ = -1;
+    CFTypeRef value = nullptr;
+    if (VTSessionCopyProperty(session_, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+                              nullptr, &value) == noErr && value && CFGetTypeID(value) == CFBooleanGetTypeID())
+      hardware_ = CFBooleanGetValue(static_cast<CFBooleanRef>(value)) ? 1 : 0;
+    if (value) CFRelease(value);
     return true;
   }
 
@@ -478,16 +507,27 @@ class VideoToolboxH264Decoder {
     }
   }
 
-  static void on_decoded_frame(void* refcon, void*, OSStatus status, VTDecodeInfoFlags,
+  struct DecodeResult {
+    bool reference_only;
+    bool delivered = false;
+  };
+
+  static void on_decoded_frame(void* refcon, void* source, OSStatus status, VTDecodeInfoFlags flags,
                                CVImageBufferRef img_buf, CMTime, CMTime) {
-    if (status != noErr || !img_buf) return;
+    if (status != noErr || !img_buf || !source || (flags & kVTDecodeInfo_FrameDropped)) return;
+    auto& result = *static_cast<DecodeResult*>(source);
+    // Decode reference pictures even when they have missed their presentation slot.
+    if (result.reference_only) {
+      result.delivered = true;
+      return;
+    }
     auto* self = static_cast<VideoToolboxH264Decoder*>(refcon);
-    CVPixelBufferLockBaseAddress(img_buf, kCVPixelBufferLock_ReadOnly);
+    if (CVPixelBufferLockBaseAddress(img_buf, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return;
     const std::size_t w = CVPixelBufferGetWidth(img_buf);
     const std::size_t h = CVPixelBufferGetHeight(img_buf);
     const std::size_t stride = CVPixelBufferGetBytesPerRow(img_buf);
     const auto* src = static_cast<const std::uint8_t*>(CVPixelBufferGetBaseAddress(img_buf));
-    if (!src || w == 0 || h == 0 || w > 1920 || h > 1080) {
+    if (!src || w == 0 || h == 0 || w > 1920 || h > 1080 || stride < w * 4) {
       CVPixelBufferUnlockBaseAddress(img_buf, kCVPixelBufferLock_ReadOnly);
       return;
     }
@@ -499,18 +539,24 @@ class VideoToolboxH264Decoder {
     vImage_Buffer v_src{const_cast<std::uint8_t*>(src), h, w, stride};
     vImage_Buffer v_dst{out.rgba.data(), h, w, w * 4};
     const uint8_t map[4] = {2, 1, 0, 3};  // BGRA -> RGBA
-    vImagePermuteChannels_ARGB8888(&v_src, &v_dst, map, kvImageNoFlags);
+    const auto converted = vImagePermuteChannels_ARGB8888(&v_src, &v_dst, map, kvImageNoFlags);
     CVPixelBufferUnlockBaseAddress(img_buf, kCVPixelBufferLock_ReadOnly);
+    if (converted != kvImageNoError) return;
 
     RgbaCallback cb_copy;
     {
       std::lock_guard<std::mutex> lk(self->mu_);
       cb_copy = self->cb_;
     }
-    if (cb_copy) cb_copy(std::move(out));
+    if (cb_copy) {
+      cb_copy(std::move(out));
+      result.delivered = true;
+    }
   }
 
   std::mutex mu_;
+  int hardware_ = -1;
+  OSStatus realtime_status_ = 0;
   CMFormatDescriptionRef fmt_ = nullptr;
   VTDecompressionSessionRef session_ = nullptr;
   std::vector<std::uint8_t> sps_;

@@ -909,7 +909,8 @@ bool NativeCallHardware::start_camera(const std::string& device_id, CameraJpegCa
     impl_->encode_failures.store(0);
     del.captureDrops = &impl_->capture_drops;
     del.rateSkips = &impl_->rate_skips;
-    dispatch_queue_t q = dispatch_queue_create("dev.sealed.camera.call", DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_t q = dispatch_queue_create("dev.sealed.camera.call",
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
     [out setSampleBufferDelegate:del queue:q];
     if (![sess canAddOutput:out]) {
       error_out = "Camera video output rejected.";
@@ -994,7 +995,8 @@ bool NativeCallHardware::start_camera_h264(const std::string& device_id,
     del.encodeFailures = &impl_->encode_failures;
     del.localRgbaCb = &impl_->local_rgba_cb;
     del.targetFps = &impl_->target_fps;
-    dispatch_queue_t q = dispatch_queue_create("dev.sealed.camera.call", DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_t q = dispatch_queue_create("dev.sealed.camera.call",
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
     [out setSampleBufferDelegate:del queue:q];
     if (![sess canAddOutput:out]) {
       vt->stop();
