@@ -53,6 +53,9 @@ bool NativeCallHardware::start_audio(MicPcmCallback, std::string& error_out) {
   return false;
 }
 void NativeCallHardware::enqueue_playout_pcm(const std::array<std::int16_t, 960>&) {}
+std::uint64_t NativeCallHardware::capture_drops() const noexcept { return 0; }
+std::uint64_t NativeCallHardware::rate_skips() const noexcept { return 0; }
+std::uint64_t NativeCallHardware::encode_failures() const noexcept { return 0; }
 std::uint64_t NativeCallHardware::playout_overflows() const noexcept { return 0; }
 std::uint64_t NativeCallHardware::playout_underruns() const noexcept { return 0; }
 bool NativeCallHardware::start_camera(const std::string&, CameraJpegCallback, std::string& error_out) {

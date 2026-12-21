@@ -117,6 +117,7 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
   const [hasBinaryRemote, setHasBinaryRemote] = useState(false);
   const [hasBinaryLocal, setHasBinaryLocal] = useState(false);
+  const [stalled, setStalled] = useState(false);
   const [renderFps, setRenderFps] = useState(0);
   const remoteCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const localCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -171,11 +172,12 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
     };
   }, [state.active_call.active, state.active_call.phase, state.active_call.call_id, onPollCallMedia]);
 
-  // High-rate single-flight binary RGBA frame pump (30 fps target, zero Base64, zero bridge->mu lock)
+  // Sample the latest image on visible refreshes, at most one IPC in flight.
   useEffect(() => {
     const active = state.active_call.active;
     const phase = state.active_call.phase;
     const video = state.active_call.video;
+    setStalled(false);
     if (!active || !video || !onPollVideoFrames || (phase !== "connected" && phase !== "outgoing_ringing")) {
       setHasBinaryRemote(false);
       setHasBinaryLocal(false);
@@ -186,11 +188,23 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
     let inFlight = false;
     let lastRemoteSeq = 0;
     let lastLocalSeq = 0;
+    let lastDraw: number | undefined;
     let fpsFrames = 0;
     let fpsWindowStart = performance.now();
 
     const tick = async () => {
       if (cancelled) return;
+      // Check freshness even when an IPC request or JPEG decode is pending.
+      if (lastDraw !== undefined && performance.now() - lastDraw >= 1000) {
+        lastDraw = undefined;
+        const remote = remoteCanvasRef.current;
+        if (remote) remote.width = 0;
+        setHasBinaryRemote(false);
+        setStalled(true);
+        setRenderFps(0);
+        fpsFrames = 0;
+        fpsWindowStart = performance.now();
+      }
       if (!inFlight) {
         inFlight = true;
         try {
@@ -221,6 +235,8 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
               }
               if (f.remote) {
                 lastRemoteSeq = f.seq;
+                lastDraw = performance.now();
+                setStalled(false);
                 setHasBinaryRemote(true);
                 ++fpsFrames;
               } else {
@@ -244,11 +260,22 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
       }
     };
 
-    void tick();
-    const id = window.setInterval(tick, 33);
+    // Two sampling opportunities per 30 Hz source period on a 60 Hz panel.
+    // Never replay missed ticks or poll at the full rate of a fast panel.
+    let next = performance.now();
+    let id: number;
+    const refresh = (now: number) => {
+      if (cancelled) return;
+      id = window.requestAnimationFrame(refresh);
+      if (now + 1 < next) return;
+      const period = 1000 / 60;
+      next = (now >= next + period ? now : next) + period;
+      void tick();
+    };
+    id = window.requestAnimationFrame(refresh);
     return () => {
       cancelled = true;
-      window.clearInterval(id);
+      window.cancelAnimationFrame(id);
     };
   }, [
     state.active_call.active,
@@ -505,7 +532,12 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
                     className={hasBinaryRemote ? "h-full w-full object-contain" : "hidden"}
                   />
                 )}
-                {activeCall.video && hasBinaryRemote ? null : activeCall.video && media?.remote_video_jpeg_b64 ? (
+                {activeCall.video && stalled ? (
+                  <div role="status" className="max-w-sm px-6 text-center">
+                    <div className="font-semibold">Video paused</div>
+                    <div className="mt-1 text-sm text-white/80">Waiting for a new frame from {activeCall.peer_label}.</div>
+                  </div>
+                ) : activeCall.video && hasBinaryRemote ? null : activeCall.video && media?.remote_video_jpeg_b64 ? (
                   <img
                     src={`data:image/jpeg;base64,${media.remote_video_jpeg_b64}`}
                     alt={`Live encrypted video from ${activeCall.peer_label}`}
@@ -567,12 +599,25 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
                   <span className="font-mono-code min-w-0 break-words">
                     Audio TX/RX: {media.tx_audio_frames}/{media.rx_audio_frames}
                     {activeCall.video
-                      ? ` · ${media.video_codec ?? "video"} ${renderFps} fps drawn · Send target ${media.target_fps ?? "–"} fps / ${media.target_bitrate_bps ? Math.round(media.target_bitrate_bps / 1000) : "–"} kbps · TX/RX: ${media.tx_video_frames}/${media.rx_video_frames}`
+                      ? ` · Received ${media.video_codec ?? "–"} · ${renderFps} fps drawn · Last sent ${media.tx_video_codec ?? "–"} · TX/RX ${media.tx_video_frames}/${media.rx_video_frames}`
                       : ""}
                     {` · Jitter ${media.jitter_ms ?? 0}ms · FEC attempts/PLC ${media.audio_fec_frames ?? 0}/${media.audio_plc_frames ?? 0} · Err ${media.decrypt_failures}`}
                   </span>
                 )}
               </div>
+
+              {activeCall.video && media && (
+                <details className="px-5 py-2 text-xs" style={{ color: "var(--ink-secondary)" }}>
+                  <summary className="cursor-pointer">Call diagnostics</summary>
+                  <p className="mt-2">Camera drops {media.capture_drops ?? "–"} · Rate limit skips {media.rate_skips ?? "–"} · Missing encoder output {media.encode_failures ?? "–"}</p>
+                  {media.tx_video_codec === "h264-vt" && (
+                    <p>H.264 target {media.target_fps ?? "–"} fps · {media.target_bitrate_bps ? Math.round(media.target_bitrate_bps / 1000) : "–"} kbps</p>
+                  )}
+                  <p>Incomplete pictures {media.video_incomplete_drops ?? "–"} · Queue drops {media.video_queue_drops ?? "–"} ({media.video_sync_rejected ?? "–"} awaiting keyframe) · Decode errors {media.video_decode_errors ?? "–"}</p>
+                  <p>Reference only {media.video_reference_only ?? "–"} · Published {media.video_published ?? "–"}</p>
+                  <p>Late audio wakeups {media.playout_overruns ?? "–"} · Skipped slots {media.playout_skipped ?? "–"} · Timer failures {media.playout_timer_failures ?? "–"} · Buffer resets {media.audio_resets ?? "–"}</p>
+                </details>
+              )}
 
               {/* Call Controls */}
               <div className="flex flex-wrap items-center justify-between gap-2.5 px-5 py-4">

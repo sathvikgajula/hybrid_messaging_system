@@ -996,8 +996,15 @@ struct SealedDesktopBridge {
         << ",\"decrypt_failures\":" << t.decrypt_failures
         << ",\"audio_resets\":" << t.audio_resets
         << ",\"playout_overruns\":" << t.playout_overruns
+        << ",\"playout_timer_failures\":" << t.playout_timer_failures
         << ",\"playout_skipped\":" << t.playout_skipped
+        << ",\"capture_drops\":" << call_hw.capture_drops()
+        << ",\"rate_skips\":" << call_hw.rate_skips()
+        << ",\"encode_failures\":" << call_hw.encode_failures()
         << ",\"video_queue_drops\":" << t.video_queue_drops
+        << ",\"video_sync_rejected\":" << t.video_sync_rejected
+        << ",\"video_reference_only\":" << t.video_reference_only
+        << ",\"video_published\":" << t.video_published
         << ",\"video_decode_errors\":" << t.video_decode_errors
         << ",\"playout_underruns\":" << call_hw.playout_underruns()
         << ",\"playout_overflows\":" << call_hw.playout_overflows()
@@ -1010,6 +1017,7 @@ struct SealedDesktopBridge {
         << ",\"jitter_ms\":" << t.jitter_ms
         << ",\"loss_permille\":" << t.loss_permille
         << ",\"video_codec\":" << json_escape(t.video_codec)
+        << ",\"tx_video_codec\":" << json_escape(t.tx_video_codec)
         << ",\"local_mic_rms\":" << std::fixed << std::setprecision(4) << t.local_mic_rms;
     if (include_frames) {
       oss << ",\"local_video_jpeg_b64\":" << json_escape(t.local_video_jpeg_b64)
@@ -2394,14 +2402,14 @@ int sealed_bridge_poll_video_frame(SealedDesktopBridge* bridge,
     sess = bridge->media_slot_session.lock();
   }
   if (!sess) return 0;
-  const auto bytes = sess->poll_binary_frames(last_remote_seq, last_local_seq);
-  if (bytes.empty()) return 0;
-  auto* dup = static_cast<uint8_t*>(std::malloc(bytes.size()));
-  if (!dup) return -2;
-  std::memcpy(dup, bytes.data(), bytes.size());
-  *out_buf = dup;
-  *out_len = bytes.size();
-  return 0;
+  try {
+    auto frames = sess->poll_binary_frames(last_remote_seq, last_local_seq);
+    *out_len = frames.length;
+    *out_buf = frames.bytes.release();
+    return 0;
+  } catch (...) {
+    return -2;
+  }
 #else
   (void)last_remote_seq;
   (void)last_local_seq;

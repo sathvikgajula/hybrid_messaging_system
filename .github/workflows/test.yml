@@ -234,9 +234,29 @@ jobs:
         cmake --build build/native --config Release --parallel 3
         ctest --test-dir build/native -C Release --output-on-failure --no-tests=error
         if [[ "$RUNNER_OS" == macOS ]]; then
+          build/native/sealed-media-quality-test --clock-pixels
           # Report the measured stage (or the explicit encoder skip) even on green runs.
-          grep -E '^(bench vt_h264_|skip VideoToolbox|SKIP VideoToolbox)' build/native/Testing/Temporary/LastTest.log
+          grep -E '^(bench vt_h264_|frame_trace,|skip VideoToolbox|SKIP VideoToolbox)' build/native/Testing/Temporary/LastTest.log
         fi
+    - name: Ten-minute synthetic 720p30 and duplex audio measurement
+      if: runner.os == 'macOS' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.body, '[video-soak]')))
+      shell: bash
+      run: |
+        set -euo pipefail
+        build/native/sealed-media-quality-test --soak > build/soak.log || {
+          grep -v '^frame_trace,' build/soak.log | tail -12
+          exit 1
+        }
+        out=build/ci-artifacts/macos-arm64
+        mkdir -p "$out"
+        grep '^bench vt_h264_' build/soak.log | tee "$out/soak-summary.txt"
+        awk '/^frame_trace,/{sub(/^frame_trace,/, ""); print}' build/soak.log > "$out/soak-stages.csv"
+        awk -F, 'NR==1 {if ($1!="id" || NF!=11) exit 1; next}
+          NF!=11 || $1!=NR-2 {exit 1}
+          $11!="" {seen++; minute=int($2/60000000); updates[minute]++}
+          END {if (NR!=18001 || seen<4000) exit 1
+               for (i=0; i<10; ++i) print "soak_minute", i+1, updates[i]+0}' "$out/soak-stages.csv"
+        shasum -a 256 "$out/soak-stages.csv"
     - name: Verify full native build with ASan/UBSan and 4x50k libFuzzer (Linux)
       if: runner.os == 'Linux'
       run: |
@@ -294,6 +314,19 @@ jobs:
         elif [[ "$RUNNER_OS" == macOS ]]; then
           out="build/ci-artifacts/macos-arm64"
           mkdir -p "$out"
+          # Only synthetic source IDs and monotonic offsets. No pixel data.
+          awk '/^frame_trace,/{sub(/^frame_trace,/, ""); print}' \
+            build/native/Testing/Temporary/LastTest.log > "$out/video-stages.csv"
+          if grep -q '^bench vt_h264_720p30_sframe_loopback:' build/native/Testing/Temporary/LastTest.log; then
+            awk -F, 'NR==1 {if ($1!="id" || NF!=11) exit 1; next}
+              NF!=11 || $1!=NR-2 {exit 1}
+              $11!="" {seen++}
+              END {if (NR!=91 || seen<20) exit 1}' "$out/video-stages.csv"
+          else
+            grep -q '^skip VideoToolbox' build/native/Testing/Temporary/LastTest.log
+            echo "VideoToolbox unavailable" > "$out/video-stages-skip.txt"
+            rm "$out/video-stages.csv"
+          fi
           tar -czf "$out/ui-fixtures.tar.gz" -C artifacts/local-demo/react .
           rm -f "$out/SHA256SUMS.txt"
           for b in sealed-cli sealed-desktop sealed-ui-shots sealed-authority-node \

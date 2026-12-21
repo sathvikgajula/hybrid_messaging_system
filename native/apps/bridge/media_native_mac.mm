@@ -578,9 +578,16 @@ StudioSnapshot NativeMediaStudio::snapshot() const {
 }  // namespace sealed::bridge_media
 
 @interface SealedCallCameraDelegate : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
+{
+  sealed::bridge_media::CaptureCadence cadence_;
+}
 @property(nonatomic, assign) std::mutex* mu;
 @property(nonatomic, assign) sealed::bridge_media::NativeCallHardware::CameraJpegCallback* cb;
 @property(nonatomic, assign) sealed::bridge_media::VideoToolboxH264Encoder* vtEnc;
+@property(nonatomic, assign) sealed::bridge_media::NativeCallHardware::CameraH264Callback* h264Cb;
+@property(nonatomic, assign) std::atomic<std::uint64_t>* captureDrops;
+@property(nonatomic, assign) std::atomic<std::uint64_t>* rateSkips;
+@property(nonatomic, assign) std::atomic<std::uint64_t>* encodeFailures;
 @property(nonatomic, assign) sealed::bridge_media::NativeCallHardware::LocalRgbaCallback* localRgbaCb;
 @property(nonatomic, assign) std::atomic<int>* targetFps;
 @property(nonatomic, strong) CIContext* ciCtx;
@@ -589,22 +596,48 @@ StudioSnapshot NativeMediaStudio::snapshot() const {
 
 @implementation SealedCallCameraDelegate
 - (void)captureOutput:(AVCaptureOutput*)output
+  didDropSampleBuffer:(CMSampleBufferRef)buffer
+       fromConnection:(AVCaptureConnection*)connection {
+  (void)output;
+  (void)buffer;
+  (void)connection;
+  if (self.captureDrops) ++(*self.captureDrops);
+}
+
+- (void)captureOutput:(AVCaptureOutput*)output
 didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
        fromConnection:(AVCaptureConnection*)connection {
   (void)output;
   (void)connection;
-  self.frameCounter += 1;
   CVImageBufferRef imgBuf = CMSampleBufferGetImageBuffer(sampleBuffer);
   if (!imgBuf || !self.mu) return;
 
-  const int fps = self.targetFps ? self.targetFps->load(std::memory_order_relaxed) : 30;
-  if (fps <= 15 && (self.frameCounter % 2) != 1) return;
-  if (fps > 15 && fps <= 20 && (self.frameCounter % 3) == 0) return;
+  const int fps = self.targetFps ? self.targetFps->load(std::memory_order_relaxed) : 10;
+  const auto seconds = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer));
+  if (!std::isfinite(seconds)) {
+    if (self.captureDrops) ++(*self.captureDrops);
+    return;
+  }
+  if (!cadence_.admit(seconds, fps)) {
+    if (self.rateSkips) ++(*self.rateSkips);
+    return;
+  }
+  self.frameCounter += 1;
 
   if (self.vtEnc) {
-    // Native hardware VideoToolbox H.264 path: zero RGB conversion on capture, un-mirrored remote stream.
-    (void)self.vtEnc->encode(imgBuf, fps > 0 ? fps : 30);
-    // Emit lightweight 240px local PiP RGBA preview on alternate frames (15 fps self-preview, ~0.2 ms).
+    // The capture queue admits the freshest raw image. No network work
+    // happens on a VideoToolbox callback or while holding the encoder lock.
+    if (auto frame = self.vtEnc->encode(imgBuf, fps)) {
+      sealed::bridge_media::NativeCallHardware::CameraH264Callback send;
+      {
+        std::lock_guard<std::mutex> lk(*self.mu);
+        send = *self.h264Cb;
+      }
+      if (send) send(frame->annexb.data(), frame->annexb.size(), frame->is_keyframe,
+                     frame->width, frame->height);
+    } else if (self.encodeFailures) {
+      ++(*self.encodeFailures);
+    }
     if (self.localRgbaCb && (self.frameCounter % 2 == 1)) {
       auto pip = sealed::bridge_media::cvpixelbuffer_to_rgba(imgBuf, 240);
       if (!pip.rgba.empty()) {
@@ -620,7 +653,6 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
   }
 
   if (!self.cb) return;
-  if ((self.frameCounter % 3) != 1) return;  // Legacy JPEG fallback bounded rate
   @autoreleasepool {
     CIImage* ci = [CIImage imageWithCVPixelBuffer:imgBuf];
     const CGRect extent = ci.extent;
@@ -669,6 +701,7 @@ struct NativeCallHardware::Impl {
   LocalRgbaCallback local_rgba_cb;
   std::unique_ptr<VideoToolboxH264Encoder> vt_enc;
   std::atomic<int> target_fps{30};
+  std::atomic<std::uint64_t> capture_drops{0}, rate_skips{0}, encode_failures{0};
   std::array<std::int16_t, 4096> mic_ring{};
   std::size_t mic_ring_len = 0;
   double mic_phase = 0.0;
@@ -871,7 +904,13 @@ bool NativeCallHardware::start_camera(const std::string& device_id, CameraJpegCa
     SealedCallCameraDelegate* del = [[SealedCallCameraDelegate alloc] init];
     del.mu = &impl_->mu;
     del.cb = &impl_->cam_cb;
-    dispatch_queue_t q = dispatch_queue_create("dev.sealed.camera.call", DISPATCH_QUEUE_SERIAL);
+    impl_->capture_drops.store(0);
+    impl_->rate_skips.store(0);
+    impl_->encode_failures.store(0);
+    del.captureDrops = &impl_->capture_drops;
+    del.rateSkips = &impl_->rate_skips;
+    dispatch_queue_t q = dispatch_queue_create("dev.sealed.camera.call",
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
     [out setSampleBufferDelegate:del queue:q];
     if (![sess canAddOutput:out]) {
       error_out = "Camera video output rejected.";
@@ -934,20 +973,11 @@ bool NativeCallHardware::start_camera_h264(const std::string& device_id,
       impl_->local_rgba_cb = std::move(on_local_rgba);
       impl_->target_fps.store(30);
     }
-    auto* impl = impl_;
-    if (!vt->start(1280, 720, 30, target_bitrate_bps > 0 ? target_bitrate_bps : 900000,
-                   [impl](EncodedH264Frame&& frame) {
-                     CameraH264Callback cb_copy;
-                     {
-                       std::lock_guard<std::mutex> lk(impl->mu);
-                       cb_copy = impl->h264_cb;
-                     }
-                     if (cb_copy && !frame.annexb.empty()) {
-                       cb_copy(frame.annexb.data(), frame.annexb.size(), frame.is_keyframe,
-                               frame.width, frame.height);
-                     }
-                   })) {
-      error_out = "Hardware VideoToolbox H.264 encoder unavailable.";
+    impl_->capture_drops.store(0);
+    impl_->rate_skips.store(0);
+    impl_->encode_failures.store(0);
+    if (!vt->start(1280, 720, 30, target_bitrate_bps > 0 ? target_bitrate_bps : 900000)) {
+      error_out = "VideoToolbox H.264 encoder unavailable.";
       return false;
     }
 
@@ -959,9 +989,14 @@ bool NativeCallHardware::start_camera_h264(const std::string& device_id,
     SealedCallCameraDelegate* del = [[SealedCallCameraDelegate alloc] init];
     del.mu = &impl_->mu;
     del.vtEnc = vt.get();
+    del.h264Cb = &impl_->h264_cb;
+    del.captureDrops = &impl_->capture_drops;
+    del.rateSkips = &impl_->rate_skips;
+    del.encodeFailures = &impl_->encode_failures;
     del.localRgbaCb = &impl_->local_rgba_cb;
     del.targetFps = &impl_->target_fps;
-    dispatch_queue_t q = dispatch_queue_create("dev.sealed.camera.call", DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_t q = dispatch_queue_create("dev.sealed.camera.call",
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
     [out setSampleBufferDelegate:del queue:q];
     if (![sess canAddOutput:out]) {
       vt->stop();
@@ -994,14 +1029,28 @@ void NativeCallHardware::request_video_keyframe() {
   if (impl_->vt_enc) impl_->vt_enc->request_keyframe();
 }
 
+std::uint64_t NativeCallHardware::capture_drops() const noexcept {
+  return impl_->capture_drops.load();
+}
+
+std::uint64_t NativeCallHardware::rate_skips() const noexcept {
+  return impl_->rate_skips.load();
+}
+
+std::uint64_t NativeCallHardware::encode_failures() const noexcept {
+  return impl_->encode_failures.load();
+}
+
 void NativeCallHardware::stop_camera() {
   @autoreleasepool {
     AVCaptureSession* sess = nil;
     std::unique_ptr<VideoToolboxH264Encoder> vt;
+    dispatch_queue_t camera_queue = nullptr;
     {
       std::lock_guard<std::mutex> lk(impl_->mu);
       sess = impl_->cam_session;
       vt = std::move(impl_->vt_enc);
+      camera_queue = impl_->cam_queue;
       impl_->cam_session = nil;
       impl_->cam_delegate = nil;
       impl_->cam_queue = nullptr;
@@ -1009,7 +1058,14 @@ void NativeCallHardware::stop_camera() {
       impl_->h264_cb = nullptr;
       impl_->local_rgba_cb = nullptr;
     }
+    // Control thread only. Detach, then drain delegates that may already
+    // hold raw pointers to the encoder. Never wait under impl_->mu.
+    for (AVCaptureOutput* output in sess.outputs) {
+      if ([output isKindOfClass:[AVCaptureVideoDataOutput class]])
+        [(AVCaptureVideoDataOutput*)output setSampleBufferDelegate:nil queue:nullptr];
+    }
     if (sess) [sess stopRunning];
+    if (camera_queue) dispatch_sync(camera_queue, ^{});
     if (vt) vt->stop();
   }
 }

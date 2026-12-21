@@ -159,7 +159,7 @@ describe("Sealed V3 React Product UI", () => {
     expect(await screen.findByText(/Connected · SFrame AES-256-GCM/i)).toBeInTheDocument();
   });
 
-  it("draws the first frame before acknowledging it and ignores duplicate sequences", async () => {
+  it("draws before acknowledging, clears a stalled frame and resumes only on a new sequence", async () => {
     const base = new SyntheticFixtureBridge({ unlocked: true });
     const frame = new ArrayBuffer(20);
     new Uint8Array(frame).set([83, 70, 82, 71, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 0, 5, 6, 7, 255]);
@@ -190,6 +190,14 @@ describe("Sealed V3 React Product UI", () => {
       expect(Array.from(putImageData.mock.calls[0][0].data)).toEqual([5, 6, 7, 255]);
       expect(pollVideoFrames.mock.calls[1][1]).toBe(1);
       expect(await screen.findByText(/0 fps drawn/i)).toBeInTheDocument();
+      expect(await screen.findByText("Video paused", {}, { timeout: 3000 })).toBeInTheDocument();
+      const canvas = screen.getByLabelText("Live encrypted video from Bob") as HTMLCanvasElement;
+      expect(canvas.width).toBe(0);
+      expect(putImageData).toHaveBeenCalledTimes(1);
+      new DataView(frame).setUint32(8, 2, true);
+      await waitFor(() => expect(putImageData).toHaveBeenCalledTimes(2));
+      expect(screen.queryByText("Video paused")).not.toBeInTheDocument();
+      expect(canvas.width).toBe(1);
     } finally {
       view.unmount();
       getContext.mockRestore();

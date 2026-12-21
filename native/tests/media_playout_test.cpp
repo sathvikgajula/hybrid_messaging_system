@@ -2,6 +2,7 @@
 // Opus. No sockets, camera, microphone, hardware playout or signaling.
 #include "sealed/media_call.hpp"
 #include "sealed/playout_clock.hpp"
+#include "sealed/video_frame.hpp"
 
 #include <algorithm>
 #include <array>
@@ -121,6 +122,64 @@ void delayed_wakeups() {
   require(played == 150 && !paced.skipped && !q.buffered(), "late wakeup discarded voice");
 }
 
+void capture_cadence() {
+  using sealed::bridge_media::CaptureCadence;
+  // Ten minutes of synthetic timestamps. No wall-clock or device benchmark.
+  for (int input : {15, 20, 24, 30, 60, 120}) {
+    for (int target : {10, 15, 20, 30}) {
+      CaptureCadence cadence;
+      int accepted = 0;
+      for (int i = 0; i < 600 * input; ++i) {
+        const double pts = 15920.0 + double(i) / input + (i % 2 ? 0.0002 : 0);
+        accepted += cadence.admit(pts, target);
+        require(!cadence.admit(pts, target), "duplicate camera timestamp");
+      }
+      require(accepted == 600 * std::min(input, target), "capture rate mismatch");
+    }
+  }
+  CaptureCadence cadence;
+  require(!cadence.admit(NAN, 30) && !cadence.admit(0, 0) && !cadence.admit(0, 31),
+          "invalid camera timestamp or rate");
+  require(cadence.admit(0, 30) && !cadence.admit(0.033, 15) && cadence.admit(0.067, 15) &&
+          cadence.admit(0.100, 30) && cadence.admit(5, 30) && !cadence.admit(5.001, 30) &&
+          cadence.admit(0, 20), "rate change, suspend or timestamp reset");
+}
+
+void video_boundaries() {
+  using namespace sealed::bridge_media;
+  using namespace std::chrono_literals;
+  Bytes good{0, 0, 0, 2, 6, 42, 0, 0, 0, 3, 0x65, 4, 5};
+  for (std::size_t n = 0; n < good.size(); ++n) {
+    auto bad = good;
+    bad.resize(n);
+    const auto copy = bad;
+    require(!avcc_to_annexb(bad, true) && bad == copy, "partial IDR accepted or modified");
+  }
+  auto predictive = good;
+  predictive[10] = 0x41;
+  require(!avcc_to_annexb(predictive, true) && avcc_to_annexb(predictive, false),
+          "refresh must contain IDR");
+  for (Byte x : {0, 255}) {
+    auto bad = good;
+    std::fill_n(bad.begin() + 6, 4, x);
+    const auto copy = bad;
+    require(!avcc_to_annexb(bad, false) && bad == copy, "malformed second unit");
+  }
+  require(avcc_to_annexb(good, true) &&
+          good == Bytes{0, 0, 0, 1, 6, 42, 0, 0, 0, 1, 0x65, 4, 5}, "multi-unit IDR");
+  require(fragment_offset(3, 4) == 0us && fragment_offset(4, 5) == 3200us,
+          "small-frame pacing");
+  for (unsigned n = 5; n < 256; ++n) {
+    auto now = 0us;
+    for (unsigned i = 0; i < n; ++i) {
+      const auto target = fragment_offset(i, n);
+      require(target < 12ms && (!i || target > fragment_offset(i - 1, n)), "pace bounds");
+      if (target > now) now = target + 2ms;  // injected timer slippage
+    }
+    require(now <= 14ms, "timer slippage compounded");
+  }
+}
+
 void video_backlog() {
   VideoDecodeQueue q;
   auto frame = [](unsigned i, bool key) {
@@ -140,6 +199,47 @@ void video_backlog() {
   for (unsigned i = 13; i < 18; ++i) require(q.push(frame(i, true)), "fill queue");
   require(q.push(frame(18, true)) && q.take().timestamp_ms == 18 && q.empty(),
           "fresh keyframe supersedes backlog");
+
+  using namespace std::chrono_literals;
+  using Q = VideoDecodeQueue;
+  auto startup = [&](unsigned count, std::size_t bytes) {
+    Q cold;
+    require(cold.push(frame(0, true)), "admit initial IDR");
+    (void)cold.take();
+    for (unsigned i = 1; i <= count; ++i) {
+      auto f = frame(i, false);
+      f.payload.resize(bytes);
+      f.assembled_at += i * 33ms;
+      require(cold.push(std::move(f)), "retain startup chain");
+    }
+    return cold;
+  };
+  auto cold = startup(17, 4096);
+  for (unsigned i = 1; i <= 17; ++i) {
+    auto f = cold.take();
+    require(f.timestamp_ms == i && cold.reference_only(f, f.assembled_at + 500ms) == (i < 17) &&
+                !cold.reference_only(f, f.assembled_at + 33ms), "catch-up order and last image");
+  }
+  require(cold.dropped() == 0 && cold.peak() == 17 && cold.peak_bytes() == 17 * 4096,
+          "cold start accounting");
+  for (unsigned i = 18; i < 24; ++i) require(cold.push(frame(i, false)), "steady backlog");
+  require(!cold.push(frame(24, false)) && cold.rejected() == 1 && cold.dropped() == 7,
+          "no second startup allowance");
+  auto full = startup(Q::startup_capacity, 16);
+  require(!full.push(frame(25, false)) && full.dropped() == 25 && full.rejected() == 1 &&
+              full.push(frame(26, true)), "startup count limit and resync");
+  auto large = startup(6, LossTolerantFrameAssembler::kMaxFrameBytes);
+  require(!large.push(frame(7, false)) && large.peak_bytes() == Q::payload_limit,
+          "startup compressed payload ceiling");
+  auto old = startup(7, 16);
+  auto expired = frame(8, false);
+  expired.assembled_at += 801ms;
+  require(!old.push(std::move(expired)) && old.empty() && old.dropped() == 8,
+          "startup time window expired");
+  auto failed = startup(4, 16);
+  failed.discard();
+  require(!failed.push(frame(5, false)) && failed.push(frame(6, true)) &&
+              failed.dropped() == 5 && failed.rejected() == 1, "decode error resets prediction");
 }
 
 void playout_edges() {
@@ -236,6 +336,8 @@ void matrix() {
 int main() try {
   clean_run();
   delayed_wakeups();
+  capture_cadence();
+  video_boundaries();
   video_backlog();
   playout_edges();
   if (OpusCodec::available()) matrix();
