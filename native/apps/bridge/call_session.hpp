@@ -16,6 +16,7 @@
 #include "sealed/call_signal.hpp"
 #include "sealed/crypto.hpp"
 #include "sealed/media_call.hpp"
+#include "sealed/video_frame.hpp"
 #include "sealed/playout_clock.hpp"
 #include "sealed/preview_lan.hpp"
 #if defined(__APPLE__)
@@ -54,6 +55,17 @@
 #endif
 
 namespace sealed::bridge_call {
+
+// Optional same-host benchmark observations. Never placed in media, IPC
+// or persistent call history. Receiver stamps belong to the polled slot.
+struct VideoSendTrace {
+  std::chrono::steady_clock::time_point encrypted{}, sent{};
+  std::size_t fragments = 0;
+};
+
+struct VideoReceiveTrace {
+  std::chrono::steady_clock::time_point assembled{}, dequeued{}, published{};
+};
 
 struct CallMediaTelemetry {
   bool running = false;
@@ -185,6 +197,8 @@ class NativeCallSession {
       vt_dec_ = std::make_unique<sealed::bridge_media::VideoToolboxH264Decoder>();
       vt_dec_->set_callback([this](sealed::bridge_media::DecodedRgbaFrame&& rgba) {
         std::lock_guard<std::mutex> lk(frame_mu_);
+        remote_trace_ = decoding_trace_;
+        remote_trace_.published = std::chrono::steady_clock::now();
         video_codec_name_ = "h264-vt";
         remote_video_b64_.clear();
         remote_rgba_ = std::move(rgba.rgba);
@@ -263,14 +277,15 @@ class NativeCallSession {
   }
 
   // Feed hardware-encoded H.264 Annex-B frame (<= 256 KiB).
-  void send_video_h264(sealed::crypto::View annexb, bool is_keyframe) {
+  void send_video_h264(sealed::crypto::View annexb, bool is_keyframe,
+                       VideoSendTrace* trace = nullptr) {
     if (stopped_.load() || !video_enabled_.load() || camera_off_.load() || !peer_ready_.load()) {
       return;
     }
     if (annexb.size() < 5 || annexb.size() > sealed::preview_call::kMaxVideoFrameBytes) {
       return;
     }
-    send_video_payload_paced(annexb, is_keyframe, sealed::media_call::kVideoFlagCodecH264);
+    send_video_payload_paced(annexb, is_keyframe, sealed::media_call::kVideoFlagCodecH264, trace);
   }
 
   // Store local PiP RGBA preview (zero-Base64 binary slot).
@@ -310,7 +325,8 @@ class NativeCallSession {
   // Returns packed binary blob: [remote_header + pixels][local_header + pixels] (either or both
   // when seq > last_seen).
   std::vector<std::uint8_t> poll_binary_frames(std::uint32_t last_remote_seq,
-                                               std::uint32_t last_local_seq) const {
+                                               std::uint32_t last_local_seq,
+                                               VideoReceiveTrace* trace = nullptr) const {
     std::vector<std::uint8_t> out;
     std::lock_guard<std::mutex> lk(frame_mu_);
     if (stopped_.load()) return out;
@@ -337,6 +353,7 @@ class NativeCallSession {
       std::memcpy(out.data() + off + 16, data.data(), data.size());
     };
     if (remote_frame_seq_ > last_remote_seq && !remote_rgba_.empty()) {
+      if (trace) *trace = remote_trace_;
       append_chunk(remote_is_jpeg_ ? kBinaryFrameRemoteJpeg : kBinaryFrameRemoteRgba,
                    remote_frame_seq_, static_cast<std::uint16_t>(remote_w_),
                    static_cast<std::uint16_t>(remote_h_), remote_rgba_);
@@ -445,7 +462,7 @@ class NativeCallSession {
   }
 
   void send_video_payload_paced(sealed::crypto::View payload, bool is_keyframe,
-                                std::uint8_t codec_flags) {
+                                std::uint8_t codec_flags, VideoSendTrace* trace = nullptr) {
     std::vector<sealed::media_call::EncryptedMediaPacket> pkts;
     {
       std::lock_guard<std::mutex> lk(video_tx_mu_);
@@ -457,8 +474,8 @@ class NativeCallSession {
 
     // Bound pacing per fragment. Queueing downstream remains outside this lock.
     const std::size_t n = pkts.size();
-    const auto pace_us = (n > 4) ? std::chrono::microseconds(std::min<std::size_t>(12000 / n, 800))
-                                 : std::chrono::microseconds(0);
+    const auto origin = std::chrono::steady_clock::now();
+    if (trace) trace->encrypted = origin;
     std::size_t sent_count = 0;
     for (std::size_t i = 0; i < n; ++i) {
       if (stopped_.load() || camera_off_.load()) return;
@@ -466,9 +483,14 @@ class NativeCallSession {
         tx_bytes_.fetch_add(pkts[i].wire.size());
         ++sent_count;
       }
-      if (pace_us.count() > 0 && i + 1 < n) {
-        std::this_thread::sleep_for(pace_us);
+      if (i + 1 < n && n > 4) {
+        const auto due = origin + sealed::bridge_media::fragment_offset(i + 1, n);
+        if (std::chrono::steady_clock::now() < due) std::this_thread::sleep_until(due);
       }
+    }
+    if (trace) {
+      trace->sent = std::chrono::steady_clock::now();
+      trace->fragments = sent_count;
     }
     if (sent_count == n) {
       tx_video_frames_.fetch_add(1);
@@ -588,6 +610,7 @@ class NativeCallSession {
   void publish_jpeg(VideoFrame frame) {
     auto b64 = base64_encode(frame.payload);
     std::lock_guard<std::mutex> lk(frame_mu_);
+    remote_trace_ = {};
     video_codec_name_ = "jpeg";
     remote_rgba_ = std::move(frame.payload);
     remote_w_ = remote_h_ = 0;
@@ -609,7 +632,14 @@ class NativeCallSession {
       }
       if (!frame.is_h264) {
         publish_jpeg(std::move(frame));
-      } else if (!vt_dec_->decode_annexb(frame.payload.data(), frame.payload.size())) {
+        continue;
+      }
+      const auto dequeued = std::chrono::steady_clock::now();
+      {
+        std::lock_guard lk(frame_mu_);
+        decoding_trace_ = {frame.assembled_at, dequeued, {}};
+      }
+      if (!vt_dec_->decode_annexb(frame.payload.data(), frame.payload.size())) {
         ++video_decode_errors_;
         need_keyframe_.store(true);
       }
@@ -719,6 +749,7 @@ class NativeCallSession {
         if (assembled) {
           rx_video_frames_.fetch_add(1);
 #if defined(__APPLE__)
+          assembled->assembled_at = std::chrono::steady_clock::now();
           // Keep both codecs ordered. Never wait for VideoToolbox, a frame
           // poll or JPEG conversion on the shared voice receive thread.
           {
@@ -795,6 +826,7 @@ class NativeCallSession {
   bool local_is_jpeg_ = true;
   std::uint32_t local_frame_seq_ = 0;
 
+  VideoReceiveTrace decoding_trace_{}, remote_trace_{};
   std::vector<std::uint8_t> remote_rgba_;
   std::uint32_t remote_w_ = 0;
   std::uint32_t remote_h_ = 0;

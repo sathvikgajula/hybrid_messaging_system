@@ -14,6 +14,7 @@
 #include "sealed/media.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <map>
@@ -206,6 +207,8 @@ class LossTolerantFrameAssembler {
     bool is_keyframe = false;
     bool is_h264 = false;
     Bytes payload;
+    // Local scheduling metadata only. Never serialized.
+    std::chrono::steady_clock::time_point assembled_at{};
   };
 
   void clear() {

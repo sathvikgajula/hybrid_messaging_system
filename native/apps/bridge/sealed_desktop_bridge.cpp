@@ -997,6 +997,8 @@ struct SealedDesktopBridge {
         << ",\"audio_resets\":" << t.audio_resets
         << ",\"playout_overruns\":" << t.playout_overruns
         << ",\"playout_skipped\":" << t.playout_skipped
+        << ",\"capture_drops\":" << call_hw.capture_drops()
+        << ",\"encode_failures\":" << call_hw.encode_failures()
         << ",\"video_queue_drops\":" << t.video_queue_drops
         << ",\"video_decode_errors\":" << t.video_decode_errors
         << ",\"playout_underruns\":" << call_hw.playout_underruns()

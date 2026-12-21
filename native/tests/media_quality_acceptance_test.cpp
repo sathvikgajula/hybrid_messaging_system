@@ -116,13 +116,8 @@ int codec_only() {
     elapsed.push_back(std::chrono::duration<double, std::milli>(
         Clock::now() - capture[elapsed.size()]).count());
   });
-  std::vector<EncodedH264Frame> ready;
-  std::mutex mu;
   VideoToolboxH264Encoder encoder;
-  if (!encoder.start(1280, 720, 30, 900000, [&](EncodedH264Frame&& f) {
-        std::lock_guard lock(mu);
-        ready.push_back(std::move(f));
-      })) {
+  if (!encoder.start(1280, 720, 30, 900000)) {
     std::cout << "SKIP VideoToolbox encoder unavailable\n";
     return 77;
   }
@@ -133,13 +128,10 @@ int codec_only() {
     capture[i] = Clock::now();
     auto pb = make_synthetic_nv12_720p(i);
     if (!pb) throw std::runtime_error("NV12 unavailable");
-    bool ok = encoder.encode(pb, 30);
+    auto encoded_frame = encoder.encode(pb, 30);
     CVPixelBufferRelease(pb);
-    if (!ok) throw std::runtime_error("encode failed");
-    encoder.flush();
-    std::lock_guard lock(mu);
-    if (ready.size() != 1) throw std::runtime_error("unexpected encoder output count");
-    auto& encoded = ready.front();
+    if (!encoded_frame) throw std::runtime_error("encode failed");
+    auto& encoded = *encoded_frame;
     std::uint64_t bytes = 0;
     for (auto& pkt : tx.encrypt_video_frame(encoded.annexb, i * 1000 / 30, encoded.is_keyframe,
                                            kVideoFlagCodecH264)) {
@@ -153,7 +145,7 @@ int codec_only() {
     }
     if (failed || elapsed.size() != i + 1) throw std::runtime_error("decoded source ID mismatch");
     std::cout << i << ',' << elapsed.back() << ',' << bytes << '\n';
-    ready.clear();
+
   }
   encoder.stop();
   decoder.stop();
@@ -286,12 +278,14 @@ int main(int argc, char** argv) {
       });
 
       sealed::bridge_media::VideoToolboxH264Encoder enc;
-      const bool vt_ok = enc.start(
-          1280, 720, 30, 900000,
-          [&](sealed::bridge_media::EncodedH264Frame&& f) {
-            alice.send_video_h264(f.annexb, f.is_keyframe);
-          });
+      const bool vt_ok = enc.start(1280, 720, 30, 900000);
       if (vt_ok) {
+        const auto config = enc.configuration();
+        std::cout << "bench vt_h264_configuration: hardware=" << config.hardware
+                  << " realtime_status=" << config.realtime_status
+                  << " reorder_status=" << config.reorder_status
+                  << " profile_status=" << config.profile_status
+                  << " delay_status=" << config.delay_status << '\n';
         std::array<std::int16_t, 960> pcm{};
         for (std::size_t i = 0; i < 960; ++i) {
           pcm[i] = static_cast<std::int16_t>(6000.0 * std::sin(2.0 * 3.14159265 * 440.0 * i / 48000.0));
@@ -300,7 +294,16 @@ int main(int argc, char** argv) {
         std::uint32_t last_remote_seq = 0;
         int binary_rgba_updates = 0;
         std::vector<double> submit_ms, poll_ms;
-        std::vector<Clock::time_point> capture;
+        struct Stage {
+          Clock::time_point capture{}, input{}, encoded{}, poll{};
+          VideoSendTrace tx;
+          VideoReceiveTrace rx;
+        };
+        std::array<Stage, total_frames> stages{};
+        std::vector<double> encode_ms, service_ms, decode_ms, wait_ms, queue_ms;
+        auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
+        Clock::time_point last_update{};
+        double max_gap = 0;
         int previous_id = -1;
         auto run_t0 = Clock::now();
         auto audio = std::async(std::launch::async, [&] {
@@ -313,21 +316,30 @@ int main(int argc, char** argv) {
         });
         for (int i = 0; i < total_frames; ++i) {
           auto frame_t0 = Clock::now();
-          capture.push_back(frame_t0);
+          auto& stage = stages[i];
+          stage.capture = frame_t0;
           CVPixelBufferRef nv12 = make_synthetic_nv12_720p(i);
-          check(nv12 != nullptr, "created 720p NV12 frame");
+          if (!nv12) throw std::runtime_error("failed to allocate 720p NV12 frame");
           if (refresh.exchange(false)) enc.request_keyframe();
-          const bool submitted = enc.encode(nv12, 30);
+          stage.input = Clock::now();
+          auto frame = enc.encode(nv12, 30);
+          stage.encoded = Clock::now();
           CVPixelBufferRelease(nv12);
-          if (!submitted) throw std::runtime_error("encoder rejected frame");
-
-          const auto elapsed = Clock::now() - frame_t0;
-          submit_ms.push_back(std::chrono::duration<double, std::milli>(elapsed).count());
+          if (!frame) throw std::runtime_error("encoder produced no complete frame");
+          if (i == 0 && !frame->is_keyframe) throw std::runtime_error("no startup keyframe");
+          alice.send_video_h264(frame->annexb, frame->is_keyframe, &stage.tx);
+          if (stage.tx.encrypted < stage.encoded || stage.tx.sent < stage.tx.encrypted)
+            throw std::runtime_error("missing send observation");
+          encode_ms.push_back(ms(stage.encoded - stage.input));
+          service_ms.push_back(ms(stage.tx.sent - stage.tx.encrypted));
+          submit_ms.push_back(ms(stage.tx.sent - frame_t0));
           const auto target_next = run_t0 + std::chrono::microseconds((i + 1) * 1000000 / 30);
           if (Clock::now() < target_next) std::this_thread::sleep_until(target_next);
 
           // Poll binary SFRG RGBA on receiver at the 33 ms cadence (after frame budget)
-          auto bin = bob.poll_binary_frames(last_remote_seq, 0);
+          VideoReceiveTrace timings;
+          auto bin = bob.poll_binary_frames(last_remote_seq, 0, &timings);
+          const auto polled = Clock::now();
           if (bin.size() >= 16 && bin[0] == 'S' && bin[1] == 'F' && bin[2] == 'R' &&
               bin[3] == 'G' && bin[4] == kBinaryFrameRemoteRgba) {
             std::uint32_t seq = 0;
@@ -339,9 +351,20 @@ int main(int argc, char** argv) {
                 bin.size() >= 16 + static_cast<std::size_t>(w) * h * 4) {
               const int id = static_cast<int>(source_id(bin.data() + 16));
               if (id > previous_id && id <= i) {
+                auto& observed = stages[id];
+                if (timings.assembled < observed.tx.encrypted ||
+                    timings.dequeued < timings.assembled || timings.published < timings.dequeued ||
+                    polled < timings.published)
+                  throw std::runtime_error("invalid same-host timing or source ID");
+                observed.rx = timings;
+                observed.poll = polled;
+                if (previous_id >= 0) max_gap = std::max(max_gap, ms(polled - last_update));
                 previous_id = id;
-                poll_ms.push_back(std::chrono::duration<double, std::milli>(
-                    Clock::now() - capture[id]).count());
+                last_update = polled;
+                poll_ms.push_back(ms(polled - observed.capture));
+                queue_ms.push_back(ms(timings.dequeued - timings.assembled));
+                decode_ms.push_back(ms(timings.published - timings.dequeued));
+                wait_ms.push_back(ms(polled - timings.published));
                 ++binary_rgba_updates;
               }
               last_remote_seq = seq;
@@ -349,11 +372,16 @@ int main(int argc, char** argv) {
           }
         }
         audio.get();
-        enc.flush();
         std::this_thread::sleep_for(std::chrono::milliseconds(80));
         std::sort(poll_ms.begin(), poll_ms.end());
         check(!poll_ms.empty(), "decoded source IDs observed at IPC");
-        const auto run_s = std::chrono::duration<double>(Clock::now() - run_t0).count();
+        const auto finish = Clock::now();
+        const auto run_s = std::chrono::duration<double>(finish - run_t0).count();
+        const auto tail = ms(finish - last_update);
+        auto p95_ms = [](std::vector<double> samples) {
+          std::sort(samples.begin(), samples.end());
+          return samples.at((samples.size() * 95 + 99) / 100 - 1);
+        };
         const auto a_tel = alice.telemetry(false);
         const auto b_tel = bob.telemetry(false);
         std::sort(submit_ms.begin(), submit_ms.end());
@@ -383,12 +411,38 @@ int main(int argc, char** argv) {
                   << " capture_to_poll_p50_ms=" << poll_ms[(poll_ms.size() - 1) / 2]
                   << " capture_to_poll_p95_ms=" << poll_ms[(poll_ms.size() * 95 + 99) / 100 - 1]
                   << " capture_to_poll_p99_ms=" << poll_ms[(poll_ms.size() * 99 + 99) / 100 - 1]
-                  << " submit_p50_ms=" << p50
-                  << " submit_p95_ms=" << p95
+                  << " missing_poll_ids=" << total_frames - binary_rgba_updates
+                  << " max_update_gap_ms=" << max_gap
+                  << " last_update_to_end_ms=" << tail
+                  << " encode_p95_ms=" << p95_ms(encode_ms)
+                  << " send_service_p95_ms=" << p95_ms(service_ms)
+                  << " capture_to_send_p50_ms=" << p50
+                  << " capture_to_send_p95_ms=" << p95
+                  << " observed_queue_p95_ms=" << p95_ms(queue_ms)
+                  << " observed_decode_p95_ms=" << p95_ms(decode_ms)
+                  << " observed_publish_to_poll_p95_ms=" << p95_ms(wait_ms)
                   << " combined_rx_bytes_per_video_frame="
                   << (b_tel.rx_video_frames ? double(b_tel.rx_bytes) / b_tel.rx_video_frames : 0.0)
                   << " decrypt_failures=" << b_tel.decrypt_failures << '\n';
 
+        // Redacted, synthetic only. Missing poll observations stay blank.
+        std::cout << "frame_trace,id,capture_us,input_us,encoded_us,encrypted_us,sent_us,"
+                     "fragments,assembled_us,dequeued_us,published_us,polled_us\n";
+        auto us = [run_t0](Clock::time_point t) {
+          return std::chrono::duration_cast<std::chrono::microseconds>(t - run_t0).count();
+        };
+        for (int i = 0; i < total_frames; ++i) {
+          const auto& v = stages[i];
+          std::cout << "frame_trace," << i << ',' << us(v.capture) << ',' << us(v.input) << ','
+                    << us(v.encoded) << ',' << us(v.tx.encrypted) << ',' << us(v.tx.sent) << ','
+                    << v.tx.fragments << ',';
+          if (v.poll != Clock::time_point{})
+            std::cout << us(v.rx.assembled) << ',' << us(v.rx.dequeued) << ','
+                      << us(v.rx.published) << ',' << us(v.poll);
+          else
+            std::cout << ",,,";
+          std::cout << '\n';
+        }
         check(b_tel.rx_video_frames >= 75 && rx_fps >= 24.0,
               "720p30 VideoToolbox H.264 + SFrame achieves >= 24 reassembled fps");
         check(a_tel.decrypt_failures == 0 && a_tel.rx_audio_frames >= 135 &&
@@ -398,7 +452,7 @@ int main(int argc, char** argv) {
         check(binary_rgba_updates >= 20, "binary SFRG RGBA channel delivers >= 20 latest 720p frames");
         enc.stop();
       } else {
-        std::cout << "skip VideoToolbox hardware session unavailable in sandboxed runner\n";
+        std::cout << "skip VideoToolbox encoder session unavailable\n";
       }
       alice.stop();
       bob.stop();

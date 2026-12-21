@@ -1,7 +1,7 @@
 #pragma once
 
-// Apple Silicon / macOS Hardware-Accelerated VideoToolbox H.264 Annex-B Codec
-// - Low-latency real-time mode (kVTCompressionPropertyKey_RealTime = true,
+// macOS VideoToolbox H.264 Annex-B codec. Hardware use is queried at runtime.
+// - Requested settings (kVTCompressionPropertyKey_RealTime = true,
 //   AllowFrameReordering = false, MaxFrameDelayCount = 0).
 // - Outputs self-contained Annex-B NALUs (SPS+PPS prepended to every IDR keyframe)
 //   so any SFrame receiver/SFU subscriber can decode immediately on join or rekey.
@@ -10,7 +10,9 @@
 
 #if defined(__APPLE__)
 
+#include "sealed/video_frame.hpp"
 #include <Accelerate/Accelerate.h>
+#include <optional>
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
@@ -52,7 +54,18 @@ struct VideoClock {
 
 class VideoToolboxH264Encoder {
  public:
-  using FrameCallback = std::function<void(EncodedH264Frame&&)>;
+  struct Configuration {
+    int hardware = -1;  // -1 if the provider does not report this property
+    OSStatus delay_status = 0;
+    OSStatus realtime_status = 0;
+    OSStatus reorder_status = 0;
+    OSStatus profile_status = 0;
+  };
+
+  Configuration configuration() {
+    std::lock_guard lk(mu_);
+    return config_;
+  }
 
   VideoToolboxH264Encoder() = default;
   ~VideoToolboxH264Encoder() { stop(); }
@@ -60,14 +73,19 @@ class VideoToolboxH264Encoder {
   VideoToolboxH264Encoder(const VideoToolboxH264Encoder&) = delete;
   VideoToolboxH264Encoder& operator=(const VideoToolboxH264Encoder&) = delete;
 
-  bool start(int width, int height, int fps, int bitrate_bps, FrameCallback cb) {
-    std::lock_guard<std::mutex> lk(mu_);
+  bool start(int width, int height, int fps, int bitrate_bps) {
+    std::lock_guard lk(mu_);
+    return configure_locked(width, height, fps, bitrate_bps);
+  }
+
+ private:
+  bool configure_locked(int width, int height, int fps, int bitrate_bps) {
     stop_locked();
     width_ = width;
     height_ = height;
     fps_ = fps;
     bitrate_bps_ = bitrate_bps;
-    cb_ = std::move(cb);
+    config_ = {};
 
     const void* enc_k[] = {kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder};
     const void* enc_v[] = {kCFBooleanTrue};
@@ -98,15 +116,15 @@ class VideoToolboxH264Encoder {
       session_ = nullptr;
       return false;
     }
-    VTSessionSetProperty(session_, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
-    VTSessionSetProperty(session_, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
-    VTSessionSetProperty(session_, kVTCompressionPropertyKey_ProfileLevel,
+    config_.realtime_status = VTSessionSetProperty(session_, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+    config_.reorder_status = VTSessionSetProperty(session_, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+    config_.profile_status = VTSessionSetProperty(session_, kVTCompressionPropertyKey_ProfileLevel,
                          kVTProfileLevel_H264_Baseline_AutoLevel);
     VTSessionSetProperty(session_, kVTCompressionPropertyKey_H264EntropyMode,
                          kVTH264EntropyMode_CAVLC);
     int zero = 0;
     CFNumberRef cf_zero = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &zero);
-    VTSessionSetProperty(session_, kVTCompressionPropertyKey_MaxFrameDelayCount, cf_zero);
+    config_.delay_status = VTSessionSetProperty(session_, kVTCompressionPropertyKey_MaxFrameDelayCount, cf_zero);
     CFRelease(cf_zero);
 
     int key_interval = fps * 2;
@@ -124,11 +142,22 @@ class VideoToolboxH264Encoder {
     CFRelease(cf_fps);
 
     apply_bitrate_locked(bitrate_bps_);
-    VTCompressionSessionPrepareToEncodeFrames(session_);
+    if (VTCompressionSessionPrepareToEncodeFrames(session_) != noErr) {
+      stop_locked();
+      return false;
+    }
+    CFTypeRef hw = nullptr;
+    if (VTSessionCopyProperty(session_, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+                              kCFAllocatorDefault, &hw) == noErr && hw &&
+        CFGetTypeID(hw) == CFBooleanGetTypeID())
+      config_.hardware = CFBooleanGetValue(static_cast<CFBooleanRef>(hw)) ? 1 : 0;
+    if (hw) CFRelease(hw);
+    force_keyframe_.store(true);
     clock_ = {};
     return true;
   }
 
+ public:
   void set_bitrate(int bitrate_bps) {
     std::lock_guard<std::mutex> lk(mu_);
     if (!session_ || bitrate_bps == bitrate_bps_) return;
@@ -138,28 +167,20 @@ class VideoToolboxH264Encoder {
 
   void request_keyframe() { force_keyframe_.store(true); }
 
-  bool encode(CVPixelBufferRef pixel_buf, int target_fps = 30) {
-    if (!pixel_buf) return false;
-    VTCompressionSessionRef sess = nullptr;
-    CMTime pts{};
-    {
-      std::lock_guard<std::mutex> lk(mu_);
-      if (!session_) return false;
-      const int src_w = static_cast<int>(CVPixelBufferGetWidth(pixel_buf));
-      const int src_h = static_cast<int>(CVPixelBufferGetHeight(pixel_buf));
-      if (src_w > 0 && src_h > 0 && (src_w != width_ || src_h != height_)) {
-        auto cb_copy = cb_;
-        const int br = bitrate_bps_;
-        stop_locked();
-        if (!start_reconfigure_locked(src_w, src_h, target_fps, br, std::move(cb_copy))) {
-          return false;
-        }
-      }
-      sess = session_;
-      CFRetain(sess);
-      pts = clock_.advance(target_fps);
-    }
-    const CMTime dur = CMTimeMake(1, target_fps > 0 ? target_fps : 30);
+  // Called on the serial camera queue, which discards late raw captures.
+  // Only one source is pending. The codec callback never sends, sleeps or
+  // takes the session lock. Drain this source before handing bytes to UDP.
+  std::optional<EncodedH264Frame> encode(CVPixelBufferRef pixel_buf, int target_fps = 30) {
+    if (!pixel_buf || target_fps <= 0) return {};
+    std::lock_guard lk(mu_);
+    if (!session_) return {};
+    const int w = static_cast<int>(CVPixelBufferGetWidth(pixel_buf));
+    const int h = static_cast<int>(CVPixelBufferGetHeight(pixel_buf));
+    if (w < 1 || h < 1 || w > 1920 || h > 1080) return {};
+    if ((w != width_ || h != height_) && !configure_locked(w, h, target_fps, bitrate_bps_))
+      return {};
+    const auto pts = clock_.advance(target_fps);
+    const auto dur = CMTimeMake(1, target_fps);
     CFDictionaryRef frame_props = nullptr;
     if (force_keyframe_.exchange(false)) {
       const void* keys[] = {kVTEncodeFrameOptionKey_ForceKeyFrame};
@@ -168,61 +189,32 @@ class VideoToolboxH264Encoder {
                                        &kCFTypeDictionaryKeyCallBacks,
                                        &kCFTypeDictionaryValueCallBacks);
     }
-    OSStatus st = VTCompressionSessionEncodeFrame(sess, pixel_buf, pts, dur, frame_props, nullptr, nullptr);
+    VTEncodeInfoFlags flags = 0;
+    const OSStatus status = VTCompressionSessionEncodeFrame(
+        session_, pixel_buf, pts, dur, frame_props, nullptr, &flags);
     if (frame_props) CFRelease(frame_props);
-    CFRelease(sess);
-    return st == noErr;
-  }
-
-  void flush() {
-    VTCompressionSessionRef sess = nullptr;
-    {
-      std::lock_guard<std::mutex> lk(mu_);
-      if (!session_) return;
-      sess = session_;
-      CFRetain(sess);
+    if (status != noErr || VTCompressionSessionCompleteFrames(session_, pts) != noErr) {
+      // Invalidate before the next submission so no late output can be
+      // attributed to it. A camera restart is required on provider failure.
+      stop_locked();
+      return {};
     }
-    VTCompressionSessionCompleteFrames(sess, kCMTimeInvalid);
-    CFRelease(sess);
+    std::lock_guard output_lock(output_mu_);
+    auto frame = std::move(output_);
+    output_.reset();
+    if ((flags & kVTEncodeInfo_FrameDropped) || !frame) {
+      request_keyframe();
+      return {};
+    }
+    return frame;
   }
 
   void stop() {
-    std::lock_guard<std::mutex> lk(mu_);
+    std::lock_guard lk(mu_);
     stop_locked();
-    cb_ = nullptr;
   }
 
  private:
-  bool start_reconfigure_locked(int w, int h, int fps, int br, FrameCallback cb) {
-    width_ = w;
-    height_ = h;
-    fps_ = fps;
-    bitrate_bps_ = br;
-    cb_ = std::move(cb);
-    const void* enc_k[] = {kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder};
-    const void* enc_v[] = {kCFBooleanTrue};
-    CFDictionaryRef encoder_spec = CFDictionaryCreate(
-        kCFAllocatorDefault, enc_k, enc_v, 1, &kCFTypeDictionaryKeyCallBacks,
-        &kCFTypeDictionaryValueCallBacks);
-    OSStatus st = VTCompressionSessionCreate(
-        kCFAllocatorDefault, w, h, kCMVideoCodecType_H264,
-        encoder_spec, nullptr, nullptr,
-        &VideoToolboxH264Encoder::on_encoded_frame, this, &session_);
-    if (encoder_spec) CFRelease(encoder_spec);
-    if (st != noErr || !session_) {
-      session_ = nullptr;
-      return false;
-    }
-    VTSessionSetProperty(session_, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
-    VTSessionSetProperty(session_, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
-    VTSessionSetProperty(session_, kVTCompressionPropertyKey_ProfileLevel,
-                         kVTProfileLevel_H264_Baseline_AutoLevel);
-    apply_bitrate_locked(bitrate_bps_);
-    VTCompressionSessionPrepareToEncodeFrames(session_);
-    clock_ = {};
-    return true;
-  }
-
   void apply_bitrate_locked(int bitrate_bps) {
     if (!session_) return;
     CFNumberRef br = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &bitrate_bps);
@@ -246,80 +238,66 @@ class VideoToolboxH264Encoder {
       CFRelease(session_);
       session_ = nullptr;
     }
+    std::lock_guard lk(output_mu_);
+    output_.reset();
   }
 
-  static void on_encoded_frame(void* refcon, void*, OSStatus status, VTEncodeInfoFlags,
-                               CMSampleBufferRef sbuf) {
-    if (status != noErr || !sbuf || !CMSampleBufferDataIsReady(sbuf)) return;
+  static void on_encoded_frame(void* refcon, void*, OSStatus status, VTEncodeInfoFlags flags,
+                               CMSampleBufferRef sbuf) noexcept try {
+    if (status != noErr || (flags & kVTEncodeInfo_FrameDropped) || !sbuf ||
+        !CMSampleBufferDataIsReady(sbuf)) return;
     auto* self = static_cast<VideoToolboxH264Encoder*>(refcon);
-
-    bool is_key = false;
-    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sbuf, false);
-    if (attachments && CFArrayGetCount(attachments) > 0) {
+    bool sync = true;  // CoreMedia defaults NotSync to false.
+    auto attachments = CMSampleBufferGetSampleAttachmentsArray(sbuf, false);
+    if (attachments && CFArrayGetCount(attachments)) {
       auto dict = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(attachments, 0));
-      CFBooleanRef not_sync = nullptr;
-      if (dict && !CFDictionaryGetValueIfPresent(dict, kCMSampleAttachmentKey_NotSync,
-                                                 reinterpret_cast<const void**>(&not_sync))) {
-        is_key = true;
-      } else if (not_sync == kCFBooleanFalse) {
-        is_key = true;
-      }
+      if (dict) sync = CFDictionaryGetValue(dict, kCMSampleAttachmentKey_NotSync) != kCFBooleanTrue;
     }
-
+    auto fmt = CMSampleBufferGetFormatDescription(sbuf);
+    auto bb = CMSampleBufferGetDataBuffer(sbuf);
+    if (!fmt || !bb) return;
+    const auto dims = CMVideoFormatDescriptionGetDimensions(fmt);
     EncodedH264Frame out;
-    out.is_keyframe = is_key;
-    static constexpr std::uint8_t kStartCode[4] = {0x00, 0x00, 0x00, 0x01};
-
-    CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sbuf);
-    if (fmt) {
-      const CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(fmt);
-      out.width = static_cast<std::uint32_t>(dims.width);
-      out.height = static_cast<std::uint32_t>(dims.height);
-      if (is_key) {
-        size_t param_count = 0;
-        CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, 0, nullptr, nullptr, &param_count, nullptr);
-        for (size_t i = 0; i < param_count; ++i) {
-          const uint8_t* ps = nullptr;
-          size_t ps_size = 0;
-          if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, i, &ps, &ps_size, nullptr, nullptr) == noErr &&
-              ps && ps_size > 0) {
-            out.annexb.insert(out.annexb.end(), kStartCode, kStartCode + 4);
-            out.annexb.insert(out.annexb.end(), ps, ps + ps_size);
-          }
-        }
+    out.width = dims.width;
+    out.height = dims.height;
+    out.is_keyframe = sync;
+    constexpr auto limit = sealed::preview_call::kMaxVideoFrameBytes;
+    const auto length = CMBlockBufferGetDataLength(bb);
+    if (!length || length > limit) return;
+    size_t count = 0;
+    int prefix = 0;
+    if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+            fmt, 0, nullptr, nullptr, &count, &prefix) != noErr || prefix != 4) return;
+    if (sync) {
+      bool sps = false, pps = false;
+      for (size_t i = 0; i < count; ++i) {
+        const uint8_t* ps = nullptr;
+        size_t n = 0;
+        if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                fmt, i, &ps, &n, nullptr, nullptr) != noErr || !ps || !n ||
+            limit - out.annexb.size() < 4 || n > limit - out.annexb.size() - 4) return;
+        sps |= (ps[0] & 31) == 7;
+        pps |= (ps[0] & 31) == 8;
+        out.annexb.insert(out.annexb.end(), {0, 0, 0, 1});
+        out.annexb.insert(out.annexb.end(), ps, ps + n);
       }
+      if (!sps || !pps) return;
     }
-
-    CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sbuf);
-    if (!bb) return;
-    size_t total_len = 0;
-    char* data_ptr = nullptr;
-    if (CMBlockBufferGetDataPointer(bb, 0, nullptr, &total_len, &data_ptr) != noErr || !data_ptr) {
-      return;
-    }
-    size_t offset = 0;
-    while (offset + 4 <= total_len) {
-      std::uint32_t nalu_len = 0;
-      std::memcpy(&nalu_len, data_ptr + offset, 4);
-      nalu_len = CFSwapInt32BigToHost(nalu_len);
-      offset += 4;
-      if (nalu_len == 0 || offset + nalu_len > total_len) break;
-      out.annexb.insert(out.annexb.end(), kStartCode, kStartCode + 4);
-      const auto* bytes = reinterpret_cast<const std::uint8_t*>(data_ptr + offset);
-      out.annexb.insert(out.annexb.end(), bytes, bytes + nalu_len);
-      offset += nalu_len;
-    }
-
-    if (out.annexb.empty()) return;
-    FrameCallback cb_copy;
-    {
-      std::lock_guard<std::mutex> lk(self->mu_);
-      cb_copy = self->cb_;
-    }
-    if (cb_copy) cb_copy(std::move(out));
+    const auto offset = out.annexb.size();
+    if (length > limit - offset) return;
+    out.annexb.resize(offset + length);
+    auto bytes = std::span(out.annexb).subspan(offset);
+    if (CMBlockBufferCopyDataBytes(bb, 0, length, bytes.data()) != noErr ||
+        !avcc_to_annexb(bytes, sync)) return;
+    std::lock_guard lk(self->output_mu_);
+    self->output_ = std::move(out);
+  } catch (...) {
+    // Never unwind across the C callback. The caller detects absent output.
   }
 
-  std::mutex mu_;
+  std::mutex mu_, output_mu_;
+  Configuration config_;
+  std::optional<EncodedH264Frame> output_;
   VTCompressionSessionRef session_ = nullptr;
   int width_ = 1280;
   int height_ = 720;
@@ -327,7 +305,7 @@ class VideoToolboxH264Encoder {
   int bitrate_bps_ = 900000;
   VideoClock clock_;
   std::atomic<bool> force_keyframe_{false};
-  FrameCallback cb_;
+
 };
 
 class VideoToolboxH264Decoder {
@@ -444,9 +422,7 @@ class VideoToolboxH264Decoder {
     }
     VTDecodeInfoFlags info_flags = 0;
     st = VTDecompressionSessionDecodeFrame(sess, sbuf, 0, nullptr, &info_flags);
-    if (st == noErr) {
-      VTDecompressionSessionWaitForAsynchronousFrames(sess);
-    }
+    // Zero decode flags require synchronous callback completion.
     CFRelease(sbuf);
     CFRelease(sess);
     return st == noErr;

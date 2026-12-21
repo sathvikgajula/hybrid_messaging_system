@@ -1,5 +1,7 @@
 # Sealed V3 — Persistent Project Memory
 
+[Video evidence and reproduction](v3/VIDEO_EVIDENCE_2026-12-21.md) · PR #165 merged at 12f8a89. The follow-up measures the Mac path through native polling and adds a stale-video indication. Keep all deployment gates closed.
+
 **2026-12-21** · [December 21 checkpoint](v3/HANDOVER_2026-12-21.md) and [ADR 0011](adr/0011-preview-boundaries.md) supersede conflicting historical counts. The P0 candidate fixes feedback accounting, bounds playout and counts distinct canvas writes. Read [the actual measurements](MEDIA_QUALITY_ACCEPTANCE.md). All eleven issues and release gates remain open requirements.
 
 **Repository:** `https://github.com/sathvikgajula/hybrid_messaging_system`  

@@ -2,6 +2,7 @@
 // Opus. No sockets, camera, microphone, hardware playout or signaling.
 #include "sealed/media_call.hpp"
 #include "sealed/playout_clock.hpp"
+#include "sealed/video_frame.hpp"
 
 #include <algorithm>
 #include <array>
@@ -121,6 +122,41 @@ void delayed_wakeups() {
   require(played == 150 && !paced.skipped && !q.buffered(), "late wakeup discarded voice");
 }
 
+void video_boundaries() {
+  using namespace sealed::bridge_media;
+  using namespace std::chrono_literals;
+  Bytes good{0, 0, 0, 2, 6, 42, 0, 0, 0, 3, 0x65, 4, 5};
+  for (std::size_t n = 0; n < good.size(); ++n) {
+    auto bad = good;
+    bad.resize(n);
+    const auto copy = bad;
+    require(!avcc_to_annexb(bad, true) && bad == copy, "partial IDR accepted or modified");
+  }
+  auto predictive = good;
+  predictive[10] = 0x41;
+  require(!avcc_to_annexb(predictive, true) && avcc_to_annexb(predictive, false),
+          "refresh must contain IDR");
+  for (Byte x : {0, 255}) {
+    auto bad = good;
+    std::fill_n(bad.begin() + 6, 4, x);
+    const auto copy = bad;
+    require(!avcc_to_annexb(bad, false) && bad == copy, "malformed second unit");
+  }
+  require(avcc_to_annexb(good, true) &&
+          good == Bytes{0, 0, 0, 1, 6, 42, 0, 0, 0, 1, 0x65, 4, 5}, "multi-unit IDR");
+  require(fragment_offset(3, 4) == 0us && fragment_offset(4, 5) == 3200us,
+          "small-frame pacing");
+  for (unsigned n = 5; n < 256; ++n) {
+    auto now = 0us;
+    for (unsigned i = 0; i < n; ++i) {
+      const auto target = fragment_offset(i, n);
+      require(target < 12ms && (!i || target > fragment_offset(i - 1, n)), "pace bounds");
+      if (target > now) now = target + 2ms;  // injected timer slippage
+    }
+    require(now <= 14ms, "timer slippage compounded");
+  }
+}
+
 void video_backlog() {
   VideoDecodeQueue q;
   auto frame = [](unsigned i, bool key) {
@@ -236,6 +272,7 @@ void matrix() {
 int main() try {
   clean_run();
   delayed_wakeups();
+  video_boundaries();
   video_backlog();
   playout_edges();
   if (OpusCodec::available()) matrix();

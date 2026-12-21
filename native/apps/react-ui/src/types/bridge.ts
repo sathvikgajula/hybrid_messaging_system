@@ -130,6 +130,13 @@ export interface CallMediaTelemetry {
   decrypt_failures: number;
   audio_plc_frames?: number;
   audio_fec_frames?: number;
+  capture_drops?: number;
+  encode_failures?: number;
+  video_queue_drops?: number;
+  video_decode_errors?: number;
+  audio_resets?: number;
+  playout_overruns?: number;
+  playout_skipped?: number;
   video_incomplete_drops?: number;
   reordered_fragments?: number;
   target_bitrate_bps?: number;

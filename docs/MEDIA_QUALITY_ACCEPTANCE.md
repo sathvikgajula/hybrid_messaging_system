@@ -1,5 +1,7 @@
 # What the private call preview actually measures
 
+[Video evidence and reproduction](v3/VIDEO_EVIDENCE_2026-12-21.md) · Follow-up to 12f8a89 • The new fixture measures completed encoding and final send separately. Previous asynchronous submission figures below are historical.
+
 **2026-12-21 · #80 · P0 candidate based on 5db8350.** The device and production gates remain open requirements. See [measurements](../native/bench/2026-12-21/), [network policy](TRANSPORT_QOS.md) and [reproduction](v3/HANDOVER_2026-12-21.md).
 
 ## Voice regression and acceptance
