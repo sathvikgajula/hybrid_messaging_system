@@ -46,6 +46,16 @@ Code inspection showed that receiving voice could wait on synchronous VideoToolb
 
 `media-playout-clock` checks overflow, keyframe recovery, ordering and format changes without hardware. The UDP test checks received JPEG publication before teardown and prints audio sequence resets, clock overruns, FEC requests, PLC, queue discards and failed decode submissions. The 125-callback minimum still counts concealment. The latest PR and merged workflow logs, when available, govern the follow-up result. The initial local package and recorded CSV files in the evidence directory predate this change.
 
+## Late wakeups and the output buffer
+
+[Run 50885671527](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/50885671527/job/157068526349) at `9af1ca1` again failed. The worker version received 150 voice packets in both directions. Bob logged 58 callbacks, 38 playout overruns and 11 queue resets. It reported 90 reassemblies, 12 video queue drops, zero reported decode submission errors, 46 distinct polls (14.51 fps) and 103.38 ms p95. Host differences and simultaneous changes prevent attribution to any single change.
+
+The old timer replaced the entire elapsed interval with a single decision after a late wakeup. A 60 ms wake period therefore serviced only one of three due slots. The follow-up preserves the absolute 20 ms phase. A late wakeup may refill up to six elapsed slots, counting older skipped deadlines separately. Each slot allows just one play, repair, conceal or wait. Packet arrival can wake the worker to recheck the deadline. No audio device callback waits for this worker. A long pause can still interrupt sound.
+
+The previous CoreAudio producer could move the consumer cursor on overflow. The shared ring now rejects an entire incoming frame if accepting it would exceed 5,760 samples (120 ms) and counts that event. The render callback is the sole reader during playback. The native bridge reports overflow, render blocks with underruns, worker overruns, skipped slots, jitter resets, compressed video queue drops and decode submission errors. Counters are diagnostic and have different units.
+
+Deterministic tests cover early, late, repeated and suspended wakeups, 150 ordered slots with 60 ms wakeups, overflow, wrap and clearing. The Apple UDP test additionally requires at least 125 accepted PCM frames in the actual ring with a simulated 48 kHz consumer. It retains the 125-callback minimum. A callback is a refill, not a rendered sound. Physical output, drift, speech quality, echo and A/V synchronization remain unqualified.
+
 ## Qualification still required
 
 Use two separately administered, consented devices on owner wiring or a private access point with WAN physically disconnected. Use disposable test identities, local pins and generated visual counters and tones. Verify the link has no default route or external name service and capture interface counters for the entire run. Exercise fresh provisioning, restart, revocation, mailbox outage and signed update verification. Preserve timing and counts only. No personal recordings.

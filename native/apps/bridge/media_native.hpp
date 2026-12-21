@@ -134,6 +134,7 @@ class NativeCallHardware {
 
   bool start_audio(MicPcmCallback on_mic_frame, std::string& error_out);
   void enqueue_playout_pcm(const std::array<std::int16_t, 960>& pcm);
+  std::uint64_t playout_overflows() const noexcept;
   std::uint64_t playout_underruns() const noexcept;
   bool start_camera(const std::string& device_id, CameraJpegCallback on_jpeg,
                     std::string& error_out);

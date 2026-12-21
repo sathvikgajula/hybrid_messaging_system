@@ -1,6 +1,7 @@
 // Deterministic sender/receiver test. Virtual time, actual SFrame and (when built)
 // Opus. No sockets, camera, microphone, hardware playout or signaling.
 #include "sealed/media_call.hpp"
+#include "sealed/playout_clock.hpp"
 
 #include <algorithm>
 #include <array>
@@ -76,6 +77,49 @@ void clean_run() {
           "feedback consumed audio playout slots");
 }
 using Action = JitterBuffer::Action;
+
+void delayed_wakeups() {
+  using namespace std::chrono_literals;
+  const PlayoutClock::Time start{};
+  PlayoutClock clock(start);
+  require(!clock.due(start + 19ms) && clock.due(start + 20ms) == 1, "first deadline");
+  require(clock.due(start + 107ms) == 4 && !clock.due(start + 107ms) &&
+          clock.next == start + 120ms, "no lost or duplicated logical ticks");
+  require(clock.due(start + 1100ms) == 6 && clock.skipped == 44 &&
+          clock.next == start + 1120ms, "bounded suspend recovery");
+
+  PlayoutRing ring;
+  PlayoutRing::Pcm pcm{};
+  std::int16_t sample = 0;
+  for (int cycle = 0; cycle < 20; ++cycle) {
+    for (int block = 0; block < 6; ++block) {
+      pcm.fill(static_cast<std::int16_t>(block + 1));
+      require(ring.push(pcm), "refill rejected within budget");
+    }
+    require(!ring.push(pcm) && ring.overflows() == 1, "reject whole overflowing frame");
+    for (int i = 0; i < 5760; ++i)
+      require(ring.pop_sample(sample) && sample == 1 + i / 960, "unread sample overwritten");
+    require(!ring.pop_sample(sample), "ring empty after drain");
+    require(ring.push(pcm), "ring restart");
+    ring.clear();
+    require(!ring.pop_sample(sample) && !ring.overflows(), "stale audio after clear");
+  }
+
+  // Simulate the same 3 s source, waking the feeder just once every 60 ms.
+  PlayoutClock paced(start);
+  JitterBuffer q(8);
+  unsigned played = 0;
+  for (unsigned i = 0; i < 150; i += 3) {
+    for (unsigned j = i; j < i + 3; ++j)
+      require(q.push(j, Bytes{static_cast<Byte>(j)}), "feed");
+    auto due = paced.due(start + (i + 3) * 20ms);
+    for (unsigned j = 0; j < due; ++j) {
+      auto tick = q.tick();
+      require(tick.action == Action::play && tick.packet.at(0) == played++, "clock drift");
+    }
+  }
+  require(played == 150 && !paced.skipped && !q.buffered(), "late wakeup discarded voice");
+}
 
 void video_backlog() {
   VideoDecodeQueue q;
@@ -191,6 +235,7 @@ void matrix() {
 
 int main() try {
   clean_run();
+  delayed_wakeups();
   video_backlog();
   playout_edges();
   if (OpusCodec::available()) matrix();

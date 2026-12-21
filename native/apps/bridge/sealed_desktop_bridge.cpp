@@ -994,6 +994,13 @@ struct SealedDesktopBridge {
         << ",\"tx_bytes\":" << t.tx_bytes
         << ",\"rx_bytes\":" << t.rx_bytes
         << ",\"decrypt_failures\":" << t.decrypt_failures
+        << ",\"audio_resets\":" << t.audio_resets
+        << ",\"playout_overruns\":" << t.playout_overruns
+        << ",\"playout_skipped\":" << t.playout_skipped
+        << ",\"video_queue_drops\":" << t.video_queue_drops
+        << ",\"video_decode_errors\":" << t.video_decode_errors
+        << ",\"playout_underruns\":" << call_hw.playout_underruns()
+        << ",\"playout_overflows\":" << call_hw.playout_overflows()
         << ",\"audio_plc_frames\":" << t.audio_plc_frames
         << ",\"audio_fec_frames\":" << t.audio_fec_frames
         << ",\"video_incomplete_drops\":" << t.video_incomplete_drops

@@ -262,6 +262,9 @@ int main(int argc, char** argv) {
 #if defined(__APPLE__)
     {
       std::atomic<int> bob_playout_frames{0};
+      std::atomic<int> bob_admitted{0};
+      PlayoutRing sink;
+      auto drain_at = Clock::now();
       std::atomic<bool> refresh{false};
       NativeCallSession alice(dev_a, dev_b, cid, sid, 1, 2, secret.view(), true);
       NativeCallSession bob(dev_b, dev_a, cid, sid, 2, 1, secret.view(), true);
@@ -271,7 +274,14 @@ int main(int argc, char** argv) {
       alice.set_rate_update_callback([&](int, int, bool need_keyframe) {
         if (need_keyframe) refresh.store(true);
       });
-      bob.set_playout_callback([&](const std::array<std::int16_t, 960>&) {
+      bob.set_playout_callback([&](const PlayoutRing::Pcm& frame) {
+        // Model a 48 kHz consumer between refills. No hardware or acoustic claim.
+        const auto now = Clock::now();
+        const auto samples = std::chrono::duration<double>(now - drain_at).count() * 48000;
+        drain_at = now;
+        std::int16_t sample;
+        for (int j = 0; j < static_cast<int>(samples) && sink.pop_sample(sample); ++j) {}
+        if (sink.push(frame)) ++bob_admitted;
         bob_playout_frames.fetch_add(1);
       });
 
@@ -363,6 +373,8 @@ int main(int argc, char** argv) {
                   << " alice_rx_audio=" << a_tel.rx_audio_frames
                   << " bob_resets=" << b_tel.audio_resets
                   << " bob_overruns=" << b_tel.playout_overruns
+                  << " bob_skipped=" << b_tel.playout_skipped
+                  << " bob_ring_admitted=" << bob_admitted.load()
                   << " bob_plc=" << b_tel.audio_plc_frames
                   << " bob_fec=" << b_tel.audio_fec_frames
                   << " video_queue_drops=" << b_tel.video_queue_drops
@@ -380,7 +392,8 @@ int main(int argc, char** argv) {
         check(b_tel.rx_video_frames >= 75 && rx_fps >= 24.0,
               "720p30 VideoToolbox H.264 + SFrame achieves >= 24 reassembled fps");
         check(a_tel.decrypt_failures == 0 && a_tel.rx_audio_frames >= 135 &&
-                  b_tel.decrypt_failures == 0 && b_tel.rx_audio_frames >= 135 && bob_playout_frames.load() >= 125,
+                  b_tel.decrypt_failures == 0 && b_tel.rx_audio_frames >= 135 && bob_playout_frames.load() >= 125 &&
+                  bob_admitted.load() >= 125,
               "48 kHz Opus SFrame jitter-buffer playout active with zero decrypt failures");
         check(binary_rgba_updates >= 20, "binary SFRG RGBA channel delivers >= 20 latest 720p frames");
         enc.stop();

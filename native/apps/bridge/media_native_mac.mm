@@ -3,6 +3,7 @@
 // local 440 Hz tone, AVCaptureSession camera preview, and safe single-file NSOpenPanel/NSSavePanel.
 
 #include "media_native.hpp"
+#include "sealed/playout_clock.hpp"
 #include "vt_h264_mac.hpp"
 
 #import <AVFoundation/AVFoundation.h>
@@ -656,49 +657,6 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
 namespace sealed::bridge_media {
 
-// Lock-free SPSC ring buffer for CoreAudio RT playout (zero mutexes, zero heap allocation).
-template <std::size_t Capacity>
-struct SpscAudioRing {
-  static_assert((Capacity & (Capacity - 1)) == 0, "Capacity must be power of two");
-  std::array<std::int16_t, Capacity> buf{};
-  std::atomic<std::size_t> write_idx{0};
-  std::atomic<std::size_t> read_idx{0};
-
-  void clear() noexcept {
-    read_idx.store(write_idx.load(std::memory_order_acquire), std::memory_order_release);
-  }
-
-  std::size_t available_read() const noexcept {
-    const std::size_t w = write_idx.load(std::memory_order_acquire);
-    const std::size_t r = read_idx.load(std::memory_order_relaxed);
-    return w - r;
-  }
-
-  void push_samples(const std::int16_t* samples, std::size_t count) noexcept {
-    std::size_t w = write_idx.load(std::memory_order_relaxed);
-    const std::size_t r = read_idx.load(std::memory_order_acquire);
-    // Keep bounded <= 120 ms (5760 samples @ 48 kHz) by advancing read cursor only if overflowing.
-    const std::size_t avail = w - r;
-    if (avail + count >= Capacity) {
-      const std::size_t drop = (avail + count) - (Capacity - 1);
-      read_idx.store(r + drop, std::memory_order_release);
-    }
-    for (std::size_t i = 0; i < count; ++i) {
-      buf[(w + i) & (Capacity - 1)] = samples[i];
-    }
-    write_idx.store(w + count, std::memory_order_release);
-  }
-
-  bool pop_sample(std::int16_t& out) noexcept {
-    const std::size_t r = read_idx.load(std::memory_order_relaxed);
-    const std::size_t w = write_idx.load(std::memory_order_acquire);
-    if (r == w) return false;
-    out = buf[r & (Capacity - 1)];
-    read_idx.store(r + 1, std::memory_order_release);
-    return true;
-  }
-};
-
 struct NativeCallHardware::Impl {
   std::mutex mu;
   AVAudioEngine* audio_engine = nil;
@@ -715,7 +673,7 @@ struct NativeCallHardware::Impl {
   std::size_t mic_ring_len = 0;
   double mic_phase = 0.0;
   std::int16_t mic_prev_sample = 0;
-  SpscAudioRing<16384> playout_ring;
+  sealed::media_call::PlayoutRing playout_ring;
   std::atomic<std::uint64_t> underruns{0};
   std::atomic<bool> active{false};
 };
@@ -856,7 +814,11 @@ bool NativeCallHardware::start_audio(MicPcmCallback on_mic_frame, std::string& e
 }
 
 void NativeCallHardware::enqueue_playout_pcm(const std::array<std::int16_t, 960>& pcm) {
-  impl_->playout_ring.push_samples(pcm.data(), pcm.size());
+  if (impl_->active.load()) (void)impl_->playout_ring.push(pcm);
+}
+
+std::uint64_t NativeCallHardware::playout_overflows() const noexcept {
+  return impl_->playout_ring.overflows();
 }
 
 std::uint64_t NativeCallHardware::playout_underruns() const noexcept {

@@ -16,12 +16,13 @@
 #include "sealed/call_signal.hpp"
 #include "sealed/crypto.hpp"
 #include "sealed/media_call.hpp"
+#include "sealed/playout_clock.hpp"
 #include "sealed/preview_lan.hpp"
 #if defined(__APPLE__)
 #include "vt_h264_mac.hpp"
 #include <pthread/qos.h>
-#include <condition_variable>
 #endif
+#include <condition_variable>
 
 #include <openssl/crypto.h>
 
@@ -67,6 +68,7 @@ struct CallMediaTelemetry {
   std::uint64_t rx_bytes = 0;
   std::uint64_t decrypt_failures = 0;
   std::uint64_t audio_resets = 0;
+  std::uint64_t playout_skipped = 0;
   std::uint64_t playout_overruns = 0;
   std::uint64_t video_queue_drops = 0;
   std::uint64_t video_decode_errors = 0;
@@ -351,6 +353,7 @@ class NativeCallSession {
     if (stopped_.exchange(true)) return;
     peer_ready_.store(false);
     running_.store(false);
+    audio_ready_.notify_one();
 #if !defined(_WIN32)
     if (sock_fd_ >= 0) ::shutdown(sock_fd_, SHUT_RDWR);
 #endif
@@ -410,6 +413,7 @@ class NativeCallSession {
     t.rx_bytes = rx_bytes_.load();
     t.decrypt_failures = decrypt_failures_.load();
     t.audio_resets = audio_resets_.load();
+    t.playout_skipped = playout_skipped_.load();
     t.playout_overruns = playout_overruns_.load();
     t.video_queue_drops = video_queue_drops_.load();
     t.video_decode_errors = video_decode_errors_.load();
@@ -510,51 +514,55 @@ class NativeCallSession {
 #if defined(__APPLE__)
     (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
-    auto next_tick = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
+    using Clock = std::chrono::steady_clock;
+    sealed::media_call::PlayoutClock clock(Clock::now());
     std::uint64_t window_expected = 0;
     std::uint64_t window_lost = 0;
     auto last_fb = std::chrono::steady_clock::now();
 
     while (running_.load() && !stopped_.load()) {
-      std::this_thread::sleep_until(next_tick);
-      next_tick += std::chrono::milliseconds(20);
-      if (stopped_.load()) break;
-
-      // Avoid burst playout after a suspended or starved thread.
-      if (next_tick <= std::chrono::steady_clock::now()) {
-        ++playout_overruns_;
-        next_tick = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
-      }
-      using Action = sealed::media_call::JitterBuffer::Action;
-      sealed::media_call::JitterBuffer::Tick tick;
       {
-        std::lock_guard<std::mutex> lk(jitter_mu_);
-        tick = audio_jitter_.tick();
+        std::unique_lock<std::mutex> lk(jitter_mu_);
+        audio_ready_.wait_until(lk, clock.next, [&] {
+          return stopped_.load() || Clock::now() >= clock.next;
+        });
       }
-      if (!opus_dec_) continue;
-      if (tick.action != Action::wait) ++window_expected;
-      if (tick.action == Action::try_fec || tick.action == Action::conceal) ++window_lost;
-      auto emit_pcm = [&](const std::array<std::int16_t, 960>& pcm) {
-        PlayoutCallback cb;
+      if (stopped_.load()) break;
+      const auto due = clock.due(Clock::now());
+      if (due > 1) ++playout_overruns_;
+      playout_skipped_.store(clock.skipped);
+      using Action = sealed::media_call::JitterBuffer::Action;
+      for (unsigned i = 0; i < due && !stopped_.load(); ++i) {
+        sealed::media_call::JitterBuffer::Tick tick;
         {
-          std::lock_guard<std::mutex> lk(playout_mu_);
-          cb = playout_cb_;
+          std::lock_guard<std::mutex> lk(jitter_mu_);
+          tick = audio_jitter_.tick();
         }
-        if (cb) cb(pcm);
-      };
+        if (!opus_dec_) continue;
+        if (tick.action != Action::wait) ++window_expected;
+        if (tick.action == Action::try_fec || tick.action == Action::conceal) ++window_lost;
+        auto emit_pcm = [&](const std::array<std::int16_t, 960>& pcm) {
+          PlayoutCallback cb;
+          {
+            std::lock_guard<std::mutex> lk(playout_mu_);
+            cb = playout_cb_;
+          }
+          if (cb) cb(pcm);
+        };
 
-      try {
-        if (tick.action == Action::play) {
-          emit_pcm(opus_dec_->decode_frame(tick.packet));
-        } else if (tick.action == Action::try_fec) {
-          // The decoder can substitute PLC if the packet has no LBRR data.
-          emit_pcm(opus_dec_->decode_fec(tick.packet));
-          audio_fec_frames_.fetch_add(1);
-        } else if (tick.action == Action::conceal) {
-          emit_pcm(opus_dec_->decode_plc());
-          audio_plc_frames_.fetch_add(1);
+        try {
+          if (tick.action == Action::play) {
+            emit_pcm(opus_dec_->decode_frame(tick.packet));
+          } else if (tick.action == Action::try_fec) {
+            // The decoder can substitute PLC if the packet has no LBRR data.
+            emit_pcm(opus_dec_->decode_fec(tick.packet));
+            audio_fec_frames_.fetch_add(1);
+          } else if (tick.action == Action::conceal) {
+            emit_pcm(opus_dec_->decode_plc());
+            audio_plc_frames_.fetch_add(1);
+          }
+        } catch (...) {
         }
-      } catch (...) {
       }
 
       const auto now = std::chrono::steady_clock::now();
@@ -699,6 +707,7 @@ class NativeCallSession {
         const auto before = audio_jitter_.expected_seq();
         (void)audio_jitter_.push(dec->header.seq, std::move(dec->payload));
         if (audio_jitter_.expected_seq() != before) ++audio_resets_;
+        audio_ready_.notify_one();
       } else if (dec->header.track == sealed::media_call::TrackKind::video && video_enabled_.load()) {
         const auto prev_drops = video_reasm_.dropped_incomplete();
         auto assembled = video_reasm_.push(*dec);
@@ -752,6 +761,7 @@ class NativeCallSession {
   std::unique_ptr<sealed::media_call::OpusCodec> opus_enc_;
   std::unique_ptr<sealed::media_call::OpusCodec> opus_dec_;
 
+  std::condition_variable audio_ready_;
   std::mutex jitter_mu_;
   bool jitter_init_ = false;
   static constexpr std::size_t kAudioWindow = 8;  // 160 ms maximum sequence span
@@ -803,7 +813,7 @@ class NativeCallSession {
   std::atomic<std::uint64_t> tx_bytes_{0};
   std::atomic<std::uint64_t> rx_bytes_{0};
   std::atomic<std::uint64_t> decrypt_failures_{0};
-  std::atomic<std::uint64_t> audio_resets_{0}, playout_overruns_{0};
+  std::atomic<std::uint64_t> audio_resets_{0}, playout_overruns_{0}, playout_skipped_{0};
   std::atomic<std::uint64_t> video_queue_drops_{0}, video_decode_errors_{0};
   std::atomic<std::uint64_t> audio_plc_frames_{0};
   std::atomic<std::uint64_t> audio_fec_frames_{0};
