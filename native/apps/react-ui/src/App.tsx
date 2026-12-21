@@ -639,6 +639,7 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
 
           {section === "calls" && (
             <CallsWorkspace
+              key={state.active_call.call_id}
               state={state}
               onStartCall={async (peerHex, video) => {
                 const next = await bridge.call<BootstrapState>("call_start", token, {

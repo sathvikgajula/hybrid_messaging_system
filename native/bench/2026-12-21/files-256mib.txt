@@ -1,0 +1,7 @@
+soak_target_bytes=268435456 (256.00 MiB)
+soak_backend=openssl-tink-wire
+stage_generate_sec=2.98 mib_per_s=85.97 sha256=7d6aab2b86305e06ea771ec1f4f437ee707708af962b88364f5742c9811a0722 rss_mib=4.47
+stage_encrypt_sec=2.31 mib_per_s=110.80 rss_mib=6.19
+stage_resume_shard_sec=1.47 mib_per_s=174.23 ct_bytes=268439608 shard_total_bytes=448266240 ct_ratio=1.000015 shard_ratio=1.669922 rss_mib=6.94
+stage_repair_2shards_sec=0.72 mib_per_s=355.36 rss_mib=6.94
+stage_reconstruct_decrypt_sec=1.49 mib_per_s=171.53 recovered_bytes=268435456 sha256_match=true peak_rss_mib=9.23

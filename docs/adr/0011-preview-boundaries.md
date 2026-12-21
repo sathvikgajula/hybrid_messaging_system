@@ -1,0 +1,29 @@
+# ADR 0011 · Keep one security core and measure each media boundary
+
+**Decided 2026-12-21 for the private P0 candidate.** This narrows the scope and performance interpretation of [ADR 0010](0010-real-time-media-transport.md). All admission decisions, cryptographic profiles and release gates stand. The two regressions below were reproducible without changing a cipher, session or storage schema.
+
+## Context and decision
+
+Voice packets and control reports shared a playout sequence even though a report has no audio duration. The old UI could advance a frame cursor without an available canvas and count a repeated image. The [replay and frontend evidence](../MEDIA_QUALITY_ACCEPTANCE.md) justify fixing these boundaries. Replacing the entire core would not by itself address either error.
+
+| Alternative | Security and operating costs | Decision and evidence needed |
+|---|---|---|
+| A · keep C++23, enforce narrower boundaries | Preserves provider calls, durable transactions, device integrations and regression oracles. Native memory handling, decoder exposure, shared process and callback lifetimes remain trusted. | Use now. Fix the sender sequence, playout, timestamps, binary framing and package linkage together. Isolate the highest-risk decoder path next. |
+| B · Rust control plane and isolated native adapters | A checked parser can reduce memory-unsafe code. The bridge, buffer ownership, callbacks, media framework and native provider still require review. A helper process adds copies, scheduling and failure states. | Prototype a bounded parser/decoded-surface channel in isolation before replacing any authority. Require the same test corpus, authenticated context, restart semantics and resource measurements. |
+| C · fresh reference implementation | Could improve specification correspondence. A second authoritative core would duplicate migration, ratchet, credential and mobile behavior. | Reserve for a demonstrable specification gap. Require read-only differential vectors, reversible history migration and independent review before switching. |
+
+Only A ran here. No speed, energy, portability or safety ranking was measured for B or C. Version inputs are [hashed](../../native/bench/2026-12-21/build-inputs.sha256). Compare candidates on the same hardware and provider, initial and ordinary 1 KiB D2b, the 64-row voice trace, shared bottleneck, 720p30 presentation, interrupted shard transfer, identical rejects, cold start, CPU, p95 delay, peak memory, energy and build size. Reject any candidate that restores an active ratchet on import, weakens suite or endpoint requirements, or cannot bound failure and recovery.
+
+## Authority and exposure
+
+- CLI and desktop dispatch through native client, messaging, vault and service code. Rust registers `sealed_invoke` and `sealed_poll_video_frame`. The latter crosses an unsafe pointer boundary, copies output and frees it. The C++ slot checks the profile token under `media_slot_mu`. The general command still multiplexes operations. Two exported commands do not imply two capabilities. Audit command authorization, C-string ownership, profile change and teardown before release.
+- The Tauri main capability grants core window and event defaults. CSP restricts network connections, retains inline style and allows data images. Static UI and native code share a trust boundary. Treat even authenticated remote data as hostile. Never execute message instructions, preview remote links automatically, send plaintext to an external AI service, or approve linking or recovery from media content.
+- The UI receives transient images. The host and UI must ship together. `SFRG` has an explicit little-endian length in its three reserved bytes for JPEG. Reject invalid lengths, duplicate directions, unsupported types, stale sequence and trailing junk. The 720p RGBA copy alone is 3,686,400 bytes. At 30 Hz this is 110,592,000 bytes/s per full-frame copy, an arithmetic budget before additional copies. Compare a native surface before expanding frame size.
+- Native H.264 decoding and browser JPEG decode still reach platform decoders. A future restricted process must have no vault, keys, network, general file access or signing commands. Accept only bounded data for the current session, cap memory and time, revoke the surface on stop or profile switch, fail visibly on worker loss and test restart and hot-unplug. No claim of decoder containment yet.
+- Android JNI and iOS Swift route through the mobile ABI. Existing builds cannot establish device security. P1 is a separate Linux terminal. P2 requires evidence beyond the process, kernel, GPU, compositor, audio and display. The first missing component terminates assurance.
+
+## Dependencies and rollback
+
+The local CycloneDX 1.5 generator identified six product entries (OpenSSL 3.5.10, SQLCipher 4.21.0, nghttp2 1.69.0, nghttp3 1.15.0, optional Qt and Tink-CC 2.4.0). This list mixes optional dependencies and misses parts of the delivered desktop. The package contained libcrypto, libssl, libopus, libnghttp2 and libnghttp3. The desktop Cargo lockfile contains 378 package stanzas and the UI lockfile 303 non-root entries. Those counts include development, conditional and transitive dependencies. They do not count reachable modules. Require artifact-level SBOMs, license/patent and vulnerability checks, provenance and a verified offline update path.
+
+The package now rebuilds the UI, tracks native library changes in Cargo, uses locked offline Cargo and marks the source revision dirty when applicable. The fallback icon conversion verifies an ICNS result. Ad hoc codesigning checks package integrity locally. It provides no publisher guarantee. Roll back host and frontend as a pair on disposable profiles. End the old call, start a fresh session and retain replay and update floors. No key migration, private export, downgraded credential acceptance or old session restoration is part of rollback.

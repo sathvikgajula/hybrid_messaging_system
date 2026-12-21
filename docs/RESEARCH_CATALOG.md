@@ -1,5 +1,7 @@
 # Sealed V3 — Permanent Research Catalog & Literature Evaluation Matrix
 
+**2026-12-21 supplement** · [Current register, versions and unresolved retrieval gaps](v3/RESEARCH_2026-12-21.md). The table below preserves earlier assessments.
+
 **Authority:** Governed by the five canonical Photon-to-Eye architectural axioms in [`docs/PHOTON_TO_EYE_MASTER_SPEC.md`](PHOTON_TO_EYE_MASTER_SPEC.md).  
 **Catalog Cutoff:** 2026-12-16 · **Scope:** Every foundational standard, archived research track, rejected technique, and current 2025–2026 cryptographic / hardware / physical-layer paper tracked by Sealed.
 

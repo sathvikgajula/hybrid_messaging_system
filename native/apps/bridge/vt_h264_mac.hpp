@@ -39,6 +39,17 @@ struct DecodedRgbaFrame {
   std::vector<std::uint8_t> rgba;  // tight width * height * 4
 };
 
+// Keep an accumulated presentation clock when AIMD changes the frame rate.
+// Dividing the total frame count by a new rate can move timestamps backwards.
+struct VideoClock {
+  CMTime next = kCMTimeZero;
+  CMTime advance(int fps) {
+    const CMTime current = next;
+    next = CMTimeAdd(current, CMTimeMake(1, fps > 0 ? fps : 30));
+    return current;
+  }
+};
+
 class VideoToolboxH264Encoder {
  public:
   using FrameCallback = std::function<void(EncodedH264Frame&&)>;
@@ -114,7 +125,7 @@ class VideoToolboxH264Encoder {
 
     apply_bitrate_locked(bitrate_bps_);
     VTCompressionSessionPrepareToEncodeFrames(session_);
-    frame_index_ = 0;
+    clock_ = {};
     return true;
   }
 
@@ -130,9 +141,7 @@ class VideoToolboxH264Encoder {
   bool encode(CVPixelBufferRef pixel_buf, int target_fps = 30) {
     if (!pixel_buf) return false;
     VTCompressionSessionRef sess = nullptr;
-    int width = 0;
-    int height = 0;
-    std::uint64_t idx = 0;
+    CMTime pts{};
     {
       std::lock_guard<std::mutex> lk(mu_);
       if (!session_) return false;
@@ -148,14 +157,8 @@ class VideoToolboxH264Encoder {
       }
       sess = session_;
       CFRetain(sess);
-      width = width_;
-      height = height_;
-      idx = frame_index_++;
+      pts = clock_.advance(target_fps);
     }
-    (void)width;
-    (void)height;
-
-    const CMTime pts = CMTimeMake(static_cast<int64_t>(idx), target_fps > 0 ? target_fps : 30);
     const CMTime dur = CMTimeMake(1, target_fps > 0 ? target_fps : 30);
     CFDictionaryRef frame_props = nullptr;
     if (force_keyframe_.exchange(false)) {
@@ -216,7 +219,7 @@ class VideoToolboxH264Encoder {
                          kVTProfileLevel_H264_Baseline_AutoLevel);
     apply_bitrate_locked(bitrate_bps_);
     VTCompressionSessionPrepareToEncodeFrames(session_);
-    frame_index_ = 0;
+    clock_ = {};
     return true;
   }
 
@@ -322,7 +325,7 @@ class VideoToolboxH264Encoder {
   int height_ = 720;
   int fps_ = 30;
   int bitrate_bps_ = 900000;
-  std::uint64_t frame_index_ = 0;
+  VideoClock clock_;
   std::atomic<bool> force_keyframe_{false};
   FrameCallback cb_;
 };

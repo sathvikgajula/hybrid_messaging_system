@@ -216,6 +216,14 @@ int main(int argc, char** argv) {
     check(boot.find("\"unlocked\":true") != std::string::npos, "startup passphrase file unlocked vault");
     const std::string tok = extract_json_str(boot, "profile_token");
 
+#if !defined(SEALED_HAVE_MEDIA_CALL) || !defined(SEALED_HAVE_OPUS)
+    for (const auto* cmd : {"call_start", "call_accept"}) {
+      const auto denied = invoke(b, cmd, tok, R"({"synthetic_media":true})");
+      check(denied.find(R"("error_code":"MEDIA_UNAVAILABLE")") != std::string::npos,
+            "missing SFrame or Opus rejected before signaling and device access");
+    }
+#endif
+
     // Full 60-digit safety number check (rejects partial 10-digit shortcut!)
     const auto sn_json = invoke(b, "contact_safety_number", tok, "{\"peer_hex\":\"" + bob_hex + "\"}");
     const std::string full_sn = extract_json_str(sn_json, "safety_number");
@@ -450,6 +458,7 @@ int main(int argc, char** argv) {
               b_msgs1.find("నమస్కారం Bob! 🔐") != std::string::npos,
           "Bob renders literal 'SCALL1' and Telugu/emoji verbatim as typed text");
 
+#if defined(SEALED_HAVE_OPUS)
     // 4b. Real End-to-End Video Call: Offer -> Incoming Ringing -> Accept -> Connected -> SFrame Media!
     const auto a_call = invoke(
         alice, "call_start", a_tok2,
@@ -547,6 +556,7 @@ int main(int argc, char** argv) {
               a_locked.find("\"phase\":\"idle\"") != std::string::npos,
           "vault_lock during active call immediately stops call session and locks vault");
 
+#endif
     // 4e. Restart & SQLCipher call history hydration (zero corrupted chat rows)
     sealed_bridge_destroy(alice);
     sealed_bridge_destroy(bob);
@@ -574,6 +584,7 @@ int main(int argc, char** argv) {
     const auto b_reopen = invoke(bob, "vault_unlock", "", "{\"passphrase\":\"bob-live-1\"}");
     const std::string a_tok3 = extract_json_str(a_reopen, "profile_token");
     const std::string b_tok3 = extract_json_str(b_reopen, "profile_token");
+#if defined(SEALED_HAVE_OPUS)
     check(a_reopen.find("\"call_history\":[{\"call_id\":") != std::string::npos,
           "reopened vault hydrated call_history cleanly from persisted SCALL1 records");
     const auto a_msgs_after = invoke(alice, "messages_list", a_tok3, "{\"peer_hex\":\"" + b_hex + "\"}");
@@ -581,6 +592,7 @@ int main(int argc, char** argv) {
               a_msgs_after.find("\"body\":\"SCALL1\"") != std::string::npos &&
               a_msgs_after.find("\"kind\":\"call_event\"") != std::string::npos,
           "reopened conversation cleanly separates literal 'SCALL1' text from typed call_events");
+#endif
 
     // Verify Alice's unlock crash-recovered the exact SQLCipher-committed wire and delivered it to Bob!
     const auto b_poll_crash = invoke(bob, "mailbox_poll", b_tok3);

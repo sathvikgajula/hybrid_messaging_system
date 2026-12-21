@@ -1,6 +1,6 @@
 # ADR 0010 — Real-Time Media, Transport QoS & Congestion Control Architecture
 
-- **Status:** Accepted (P0/P1 Operational Media Architecture · Production `Gate Media` stays CLOSED pending external review)
+- **Status:** P0 private preview. [ADR 0011](0011-preview-boundaries.md) qualifies the measurements and deployment scope. P1 remains a separate Linux text terminal. Production Media is closed.
 - **Date:** 2026-12-16
 - **Commit Baseline:** `61bf391673e3d02621ae5e885b52904e874616a1`
 
@@ -17,14 +17,14 @@ Independent source audit and M1 baseline profiling (`media_native_mac.mm`, `call
 
 | Option | Auth / PQ Posture | Dependency & Complexity | Datagram / Congestion | Decision |
 |---|---|---|---|---|
-| **A. Native POSIX UDP + RFC 9605 SFrame `0x0005` + AIMD/Pacing** | Pure-PQ D2b / MLS session secret via HKDF-SHA-384; zero external STUN/TURN | Zero new external media dependencies; small C++23 core | Bounded MTU `1150 B` (RFC 8899), micro-paced fragments, encrypted `kAudioFlagFeedback` AIMD (`200–2000 kbps`) | **Selected for P0/P1 calls + Relay-Only SFU parity** |
+| **A. Native POSIX UDP + RFC 9605 SFrame `0x0005` + AIMD/Pacing** | Private D2b preview signaling and SFrame keys. No MLS activation. | Zero new external media dependencies; small C++23 core | Bounded clear fragment `1150 B` before headers, micro-paced fragments, encrypted `kAudioFlagFeedback` AIMD (`200–2000 kbps`) | **Selected for P0 direct LAN preview only** |
 | **B. `libwebrtc` / `libdatachannel`** | DTLS-SRTP / ICE defaults to classical ECDHE/ECDSA unless deeply patched | Hundreds of MBs / large C++ build surface | Built-in GCC / TWCC / NetEq | **Deferred** (retain NetEq/GCC semantics as comparative design reference) |
 | **C. OpenSSL 3.5.10 QUIC DATAGRAM (RFC 9221)** | Pure-PQ TLS 1.3 (`MLKEM768` + `mldsa65`) | Verified in `/tmp/sealed-ossl-3510/include/openssl/ssl.h`: OpenSSL 3.5.10 exposes QUIC streams (`quic.hpp`), **not** RFC 9221 `SSL_write_dgram` | Requires `ngtcp2` or future OpenSSL | **Deferred** (use OpenSSL QUIC / HTTP/2 & HTTP/3 for reliable signaling, files, receipts, and vetoes) |
 
 ## 3. Architectural Decisions
 
 1. **Hardware VideoToolbox H.264 (macOS) + Native NV12 Capture:** `VideoToolboxH264Encoder` & `VideoToolboxH264Decoder` (`vt_h264_mac.hpp`) encode native `1280×720` NV12 frames (`RealTime=true`, `AllowFrameReordering=false`, `MaxFrameDelayCount=0`, Annex-B `[SPS][PPS][IDR/Slice]`), retaining JPEG (`0x00`) as an explicit cross-platform fallback. Remote video is never selfie-mirrored; local PiP mirrors locally in CSS (`-scale-x-100`).
-2. **Non-Blocking Binary IPC (`SFRG` via `tauri::ipc::Response`):** `sealed_bridge_poll_video_frame` reads the latest `std::weak_ptr<NativeCallSession>` slot under `media_slot_mu` without acquiring `bridge->mu` or `AppState::bridge`, delivering raw RGBA pixels to React `<canvas>` at 30 fps (`33 ms` single-flight loop) with zero Base64/JSON overhead.
+2. **Non-Blocking Binary IPC (`SFRG` via `tauri::ipc::Response`):** `sealed_bridge_poll_video_frame` reads the latest `std::weak_ptr<NativeCallSession>` slot under `media_slot_mu` without acquiring `bridge->mu` or `AppState::bridge`, delivering raw RGBA pixels to React `<canvas>` on a 33 ms single-flight polling target. The loop cannot guarantee presentation cadence.
 3. **Lock-Free Audio Ring & Playout Clock:** `SpscAudioRing<16384>` removes mutexes from CoreAudio's RT render block; continuous-phase linear interpolation replaces nearest-neighbor resampling; `NativeCallSession` splits SFrame into independent `sframe_audio_` and `sframe_video_` contexts (`audio_tx_mu_`, `video_tx_mu_`, `audio_rx_mu_`, `video_rx_mu_`) and runs a dedicated `20 ms` playout thread integrating `JitterBuffer`, `OpusCodec::decode_fec`, and `OpusCodec::decode_plc`.
 4. **Loss-Tolerant Reassembly, Micro-Pacing & Instant Local Teardown:** `LossTolerantFrameAssembler` handles reordered fragments using `kVideoFlagStartOfFrame` (`0x08`) + `kVideoFlagEndOfFrame` (`0x02`), `AimdRateController` adapts bitrate/FPS from encrypted receiver feedback, and `call_hangup`/`call_decline` tear down local capture, hardware, and keys **before** attempting network signaling.
 

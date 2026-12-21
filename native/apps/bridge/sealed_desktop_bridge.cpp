@@ -434,6 +434,13 @@ struct SealedDesktopBridge {
     }
   }
 
+  void require_preview_call_allowed() const {
+    require_preview_messaging_allowed();
+#if !defined(SEALED_HAVE_MEDIA_CALL) || !defined(SEALED_HAVE_OPUS)
+    throw std::runtime_error("MEDIA_UNAVAILABLE: Calls require a build with SFrame and Opus");
+#endif
+  }
+
   std::optional<sealed::client::NetworkEndpoint> mailbox_endpoint() const {
     if (!is_unlocked()) return std::nullopt;
     for (const auto& ep : core->network_endpoints()) {
@@ -987,6 +994,13 @@ struct SealedDesktopBridge {
         << ",\"tx_bytes\":" << t.tx_bytes
         << ",\"rx_bytes\":" << t.rx_bytes
         << ",\"decrypt_failures\":" << t.decrypt_failures
+        << ",\"audio_resets\":" << t.audio_resets
+        << ",\"playout_overruns\":" << t.playout_overruns
+        << ",\"playout_skipped\":" << t.playout_skipped
+        << ",\"video_queue_drops\":" << t.video_queue_drops
+        << ",\"video_decode_errors\":" << t.video_decode_errors
+        << ",\"playout_underruns\":" << call_hw.playout_underruns()
+        << ",\"playout_overflows\":" << call_hw.playout_overflows()
         << ",\"audio_plc_frames\":" << t.audio_plc_frames
         << ",\"audio_fec_frames\":" << t.audio_fec_frames
         << ",\"video_incomplete_drops\":" << t.video_incomplete_drops
@@ -1952,7 +1966,7 @@ struct SealedDesktopBridge {
     }
 
     if (cmd == "call_start") {
-      require_preview_messaging_allowed();
+      require_preview_call_allowed();
       const auto peer = parse_hex_fixed<32>(args.str("peer_hex"));
       const bool video = args.boolean("video", false);
       const bool synthetic_media = args.boolean("synthetic_media", false);
@@ -2047,7 +2061,7 @@ struct SealedDesktopBridge {
     }
 
     if (cmd == "call_accept") {
-      require_preview_messaging_allowed();
+      require_preview_call_allowed();
       if (!pending_incoming_offer.has_value() || !active_call.active ||
           active_call.phase != "incoming_ringing") {
         throw std::runtime_error("No incoming ringing call to accept");
@@ -2340,6 +2354,7 @@ int sealed_bridge_invoke(SealedDesktopBridge* bridge,
     if (msg.rfind("VAULT_LOCKED:", 0) == 0) code = "VAULT_LOCKED";
     else if (msg.rfind("INVALID_PROFILE_TOKEN:", 0) == 0) code = "INVALID_PROFILE_TOKEN";
     else if (msg.rfind("GATE_D_CLOSED:", 0) == 0) code = "GATE_D_CLOSED";
+    else if (msg.rfind("MEDIA_UNAVAILABLE:", 0) == 0) code = "MEDIA_UNAVAILABLE";
     else if (msg.rfind("UNKNOWN_COMMAND:", 0) == 0) code = "UNKNOWN_COMMAND";
     std::ostringstream oss;
     oss << "{\"ok\":false,\"state_version\":" << bridge->state_version

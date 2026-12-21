@@ -1,5 +1,7 @@
 # Sealed V3 — Persistent Project Memory
 
+**2026-12-21** · [December 21 checkpoint](v3/HANDOVER_2026-12-21.md) and [ADR 0011](adr/0011-preview-boundaries.md) supersede conflicting historical counts. The P0 candidate fixes feedback accounting, bounds playout and counts distinct canvas writes. Read [the actual measurements](MEDIA_QUALITY_ACCEPTANCE.md). All eleven issues and release gates remain open requirements.
+
 **Repository:** `https://github.com/sathvikgajula/hybrid_messaging_system`  
 **Target release:** `v1.0-alpha` — Software & LoRa Off-Grid Ready  
 **Active architecture:** Zero-Python native C++23 (`native/`), OpenSSL 3.5+, SQLCipher 4.21.0 (Schema v7), libnghttp2/libnghttp3, RFC 9605 SFrame + libopus, Qt 6 desktop, iOS SwiftPM/SwiftUI, Android NDK/JNI/Compose.
@@ -136,5 +138,5 @@
     - Replaced 320px `CIContext` JPEG + `2/3` frame-skip with native 720p30 NV12 **Apple VideoToolbox H.264 Annex-B** (`RealTime=true`, `AllowFrameReordering=false`) + un-mirrored remote frames + JPEG fallback.
     - Split `CallParticipant` into independent `sframe_audio_` & `sframe_video_` contexts with isolated `audio_tx_mu_`, `video_tx_mu_`, `audio_rx_mu_`, `video_rx_mu_`; replaced `AVAudioSourceNode` mutex `deque` with lock-free `SpscAudioRing<16384>` + continuous-phase linear resampling; integrated `JitterBuffer` + Opus `decode_fec` / `decode_plc` on a `20 ms` playout thread.
     - Added `LossTolerantFrameAssembler` (`kVideoFlagStartOfFrame` + `kVideoFlagEndOfFrame`), micro-paced video fragment send, `AimdRateController` (`200–2000 kbps`, `15–30 fps`), instant local teardown in `call_hangup`/`call_decline`, and non-blocking `sealed_poll_video_frame` `tauri::ipc::Response` `SFRG` binary RGBA channel to React `<canvas>` at 30 fps.
-  - **Measured Result (`media-quality-acceptance`):** `29.42 fps` @ `1280×720` (`90/90` TX/RX, `82` binary RGBA updates), `1.81 ms` p50 / `3.23 ms` p95 per-frame work (**14.6× faster** than 320px JPEG), `6,370.83 B/frame` (**2.13× smaller**), `0` decrypt failures, `30`-cycle teardown PASS.
-- **Next dependency-ready task:** Physical two-host Linux bench qualification (`native/research/BENCH_RUNBOOK.md` — discrete TPM 2.0 + two Heltec LoRa 32 V3 radios with Wi-Fi/Ethernet disabled), independent external cryptographic & systems security auditor engagement (`docs/v3/INDEPENDENT_REVIEW_PACKAGE.md`, required before opening Gates D/G), and physical iOS/Android hardware testing.
+  - **Historical #164.** 29.42 reassembled fps and 82 native updates. The reported sender submission times and combined RX byte counts cannot support speed or compression ratios. See [corrected interpretation](MEDIA_QUALITY_ACCEPTANCE.md).
+- **Field qualification still required:** Physical two-host Linux bench qualification (`native/research/BENCH_RUNBOOK.md` — discrete TPM 2.0 + two Heltec LoRa 32 V3 radios with Wi-Fi/Ethernet disabled), independent external cryptographic & systems security auditor engagement (`docs/v3/INDEPENDENT_REVIEW_PACKAGE.md`, required before opening Gates D/G), and physical iOS/Android hardware testing.

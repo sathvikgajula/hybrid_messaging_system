@@ -1,5 +1,7 @@
 # Sealed V3 — Photon-to-Eye Reproducible Experiment Ledger
 
+**2026-12-21** · [December 21 checkpoint](v3/HANDOVER_2026-12-21.md) and [recorded samples](../native/bench/2026-12-21/) add the current candidate. Previous results are historical.
+
 This ledger records **exact commands, git commit SHAs, build modes, host environments, measured metrics, negative controls, and scope boundaries** for every executed benchmark and verification harness. External paper claims are NEVER mixed into local measurements.
 
 ---
@@ -67,7 +69,7 @@ This ledger records **exact commands, git commit SHAs, build modes, host environ
 - **Commands:** `./build/v3-work/sealed-media-quality-test` (Release, OpenSSL 3.5.10, Opus 1.6.1, Apple VideoToolbox) & `./build/v3-asan/sealed-media-quality-test` (Clang ASan+UBSan)
 - **Measured Before vs. After (Apple M1 arm64, 720p30 NV12 + 48 kHz Opus SFrame loopback):**
   - Old 320px `CIContext` JPEG (`0.58`, every-3rd-frame skip): `10 fps` capture / `5.56 fps` UI poll, `26.47 ms/frame` encode, `13,562 B/frame` wire.
-  - Upgraded VideoToolbox 720p30 H.264 + split-track SFrame + paced UDP + `SFRG` binary RGBA IPC: **`29.42 fps`** end-to-end (`90/90` TX/RX, `82` binary RGBA updates in 3s), **`1.81 ms` p50 / `3.23 ms` p95** per-frame work (**14.6× faster**), **`6,370.83 B/frame`** (**2.13× smaller** at **16× pixel resolution**), `0` decrypt failures, Opus `decode_fec`/`decode_plc` + out-of-order `LossTolerantFrameAssembler` + `AimdRateController` + `30`-cycle teardown PASS.
+  - Historical #164 observed 29.42 reassembled fps and 82 native updates. [Corrected definitions and repeat tests](MEDIA_QUALITY_ACCEPTANCE.md) separate submission, reassembly, decoded polling, drawing and presentation. [Capacity replay](TRANSPORT_QOS.md) also records bulk starvation.
 
 ### 2.7 Multi-Party Relay-Only SFrame SFU Scale (`#80`) & Interrupted 256 MiB Shard-Loss Soak (`#77`)
 - **Relay-Only SFrame SFU (`./build/v3-work/sealed-media-relay-test`, independent SFU OS process holding ZERO keys, loopback UDP):**

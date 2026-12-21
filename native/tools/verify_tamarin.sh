@@ -36,14 +36,14 @@ run_tamarin_model() {
   fi
   if command -v timeout >/dev/null 2>&1; then
     timeout 150s tamarin-prover "$spthy_path" "$prove_arg" \
-      --stop-on-trace=SEQDFS --quit-on-warning +RTS -N2 -M1050m -RTS >"$log" 2>&1 || {
+      --derivcheck-timeout=60 --stop-on-trace=SEQDFS --quit-on-warning +RTS -N2 -M1050m -RTS >"$log" 2>&1 || {
         tail -30 "$log" >&2
         echo "FAIL: tamarin-prover failed on $model" >&2
         exit 1
       }
   else
     tamarin-prover "$spthy_path" "$prove_arg" \
-      --stop-on-trace=SEQDFS --quit-on-warning +RTS -N2 -M1050m -RTS >"$log" 2>&1 || {
+      --derivcheck-timeout=60 --stop-on-trace=SEQDFS --quit-on-warning +RTS -N2 -M1050m -RTS >"$log" 2>&1 || {
         tail -30 "$log" >&2
         echo "FAIL: tamarin-prover failed on $model" >&2
         exit 1
