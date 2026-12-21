@@ -615,7 +615,7 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
                   )}
                   <p>Incomplete pictures {media.video_incomplete_drops ?? "–"} · Queue drops {media.video_queue_drops ?? "–"} ({media.video_sync_rejected ?? "–"} awaiting keyframe) · Decode errors {media.video_decode_errors ?? "–"}</p>
                   <p>Reference only {media.video_reference_only ?? "–"} · Published {media.video_published ?? "–"}</p>
-                  <p>Late audio wakeups {media.playout_overruns ?? "–"} · Skipped slots {media.playout_skipped ?? "–"} · Buffer resets {media.audio_resets ?? "–"}</p>
+                  <p>Late audio wakeups {media.playout_overruns ?? "–"} · Skipped slots {media.playout_skipped ?? "–"} · Timer failures {media.playout_timer_failures ?? "–"} · Buffer resets {media.audio_resets ?? "–"}</p>
                 </details>
               )}
 

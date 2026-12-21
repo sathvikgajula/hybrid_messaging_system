@@ -308,6 +308,55 @@ class VideoToolboxH264Encoder {
 
 };
 
+// Decode 420v directly into the RGBA snapshot, without requiring a
+// VideoToolbox BGRA conversion surface. Caller holds the read lock.
+inline bool video_range_rgba(CVPixelBufferRef pb, DecodedRgbaFrame& out) {
+  if (!pb || CVPixelBufferGetPixelFormatType(pb) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+      CVPixelBufferGetPlaneCount(pb) != 2) return false;
+  const auto w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb);
+  if (w == 0 || h == 0 || w > 1920 || h > 1080 || w % 2 || h % 2) return false;
+  auto plane = [&](std::size_t i) -> vImage_Buffer {
+    return {CVPixelBufferGetBaseAddressOfPlane(pb, i), CVPixelBufferGetHeightOfPlane(pb, i),
+            CVPixelBufferGetWidthOfPlane(pb, i), CVPixelBufferGetBytesPerRowOfPlane(pb, i)};
+  };
+  const auto y = plane(0), uv = plane(1);
+  if (!y.data || !uv.data || y.width != w || y.height != h || y.rowBytes < w ||
+      uv.width != w / 2 || uv.height != h / 2 || uv.rowBytes < w) return false;
+
+  // The preview sends SDR. Untagged HD uses BT.709, SD uses BT.601.
+  CFTypeRef tag;
+#if __MAC_OS_X_VERSION_MIN_REQUIRED < 120000
+  if (__builtin_available(macOS 12.0, iOS 15.0, *))
+    tag = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, nullptr);
+  else {
+    tag = CVBufferGetAttachment(pb, kCVImageBufferYCbCrMatrixKey, nullptr);
+    if (tag) CFRetain(tag);
+  }
+#else
+  tag = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, nullptr);
+#endif
+  bool hd = h >= 720;
+  if (tag) {
+    hd = CFEqual(tag, kCVImageBufferYCbCrMatrix_ITU_R_709_2);
+    const bool supported = hd || CFEqual(tag, kCVImageBufferYCbCrMatrix_ITU_R_601_4);
+    CFRelease(tag);
+    if (!supported) return false;
+  }
+  const auto* matrix = hd ? kvImage_YpCbCrToARGBMatrix_ITU_R_709_2
+                          : kvImage_YpCbCrToARGBMatrix_ITU_R_601_4;
+  const vImage_YpCbCrPixelRange range{16, 128, 235, 240, 255, 0, 255, 0};
+  vImage_YpCbCrToARGB conversion{};
+  if (vImageConvert_YpCbCrToARGB_GenerateConversion(matrix, &range, &conversion,
+          kvImage420Yp8_CbCr8, kvImageARGB8888, kvImageNoFlags) != kvImageNoError) return false;
+  out.width = static_cast<std::uint32_t>(w);
+  out.height = static_cast<std::uint32_t>(h);
+  out.rgba.resize(w * h * 4);
+  vImage_Buffer pixels{out.rgba.data(), h, w, w * 4};
+  const std::uint8_t rgba[4] = {1, 2, 3, 0};
+  return vImageConvert_420Yp8_CbCr8ToARGB8888(&y, &uv, &pixels, &conversion, rgba,
+                                                255, kvImageNoFlags) == kvImageNoError;
+}
+
 class VideoToolboxH264Decoder {
  public:
   using RgbaCallback = std::function<void(DecodedRgbaFrame&&)>;
@@ -466,10 +515,10 @@ class VideoToolboxH264Decoder {
       stop_locked();
       return false;
     }
-    const SInt32 bgra_fmt = kCVPixelFormatType_32BGRA;
-    CFNumberRef cf_bgra = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bgra_fmt);
+    const SInt32 nv12_fmt = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    CFNumberRef cf_nv12 = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &nv12_fmt);
     const void* dst_k[] = {kCVPixelBufferPixelFormatTypeKey};
-    const void* dst_v[] = {cf_bgra};
+    const void* dst_v[] = {cf_nv12};
     CFDictionaryRef dst_attrs = CFDictionaryCreate(
         kCFAllocatorDefault, dst_k, dst_v, 1, &kCFTypeDictionaryKeyCallBacks,
         &kCFTypeDictionaryValueCallBacks);
@@ -478,7 +527,7 @@ class VideoToolboxH264Decoder {
     const OSStatus dst_st = VTDecompressionSessionCreate(
         kCFAllocatorDefault, fmt_, nullptr, dst_attrs, &cb_rec, &session_);
     if (dst_attrs) CFRelease(dst_attrs);
-    if (cf_bgra) CFRelease(cf_bgra);
+    if (cf_nv12) CFRelease(cf_nv12);
     if (dst_st != noErr || !session_) {
       CFRelease(fmt_);
       fmt_ = nullptr;
@@ -523,25 +572,10 @@ class VideoToolboxH264Decoder {
     }
     auto* self = static_cast<VideoToolboxH264Decoder*>(refcon);
     if (CVPixelBufferLockBaseAddress(img_buf, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return;
-    const std::size_t w = CVPixelBufferGetWidth(img_buf);
-    const std::size_t h = CVPixelBufferGetHeight(img_buf);
-    const std::size_t stride = CVPixelBufferGetBytesPerRow(img_buf);
-    const auto* src = static_cast<const std::uint8_t*>(CVPixelBufferGetBaseAddress(img_buf));
-    if (!src || w == 0 || h == 0 || w > 1920 || h > 1080 || stride < w * 4) {
-      CVPixelBufferUnlockBaseAddress(img_buf, kCVPixelBufferLock_ReadOnly);
-      return;
-    }
     DecodedRgbaFrame out;
-    out.width = static_cast<std::uint32_t>(w);
-    out.height = static_cast<std::uint32_t>(h);
-    out.rgba.resize(w * h * 4);
-    // Fast vImage BGRA -> RGBA swizzle (hardware SIMD on Apple Silicon).
-    vImage_Buffer v_src{const_cast<std::uint8_t*>(src), h, w, stride};
-    vImage_Buffer v_dst{out.rgba.data(), h, w, w * 4};
-    const uint8_t map[4] = {2, 1, 0, 3};  // BGRA -> RGBA
-    const auto converted = vImagePermuteChannels_ARGB8888(&v_src, &v_dst, map, kvImageNoFlags);
+    const bool converted = video_range_rgba(img_buf, out);
     CVPixelBufferUnlockBaseAddress(img_buf, kCVPixelBufferLock_ReadOnly);
-    if (converted != kvImageNoError) return;
+    if (!converted) return;
 
     RgbaCallback cb_copy;
     {

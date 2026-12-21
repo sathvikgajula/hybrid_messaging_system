@@ -44,6 +44,11 @@ void check(bool cond, const char* msg) {
 }
 
 #if defined(__APPLE__)
+void wait_tick(const MediaDeadline& timer, Clock::time_point deadline) {
+  if (timer.wait_until(deadline) != MediaDeadline::Result::due)
+    throw std::runtime_error("media timer unavailable");
+}
+
 CVPixelBufferRef make_synthetic_nv12_720p(int idx, int bits = 8) {
   CVPixelBufferRef pb = nullptr;
   if (CVPixelBufferCreate(kCFAllocatorDefault, 1280, 720,
@@ -87,6 +92,72 @@ unsigned source_id(const std::uint8_t* rgba, unsigned bits = 8) {
   for (unsigned bit = 0; bit < bits; ++bit)
     if (rgba[4 * (16 * 1280 + 16 + 32 * bit) + 1] > 128) id |= 1U << bit;
   return id;
+}
+
+// Compare waits on the same host, outside the scored media window.
+void wait_control() {
+  (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+  MediaDeadline timer;
+  for (bool precise : {false, true}) {
+    std::array<double, 90> lag{};
+    int no_wait = 0;
+    const auto origin = Clock::now();
+    for (int i = 1; i <= 90; ++i) {
+      auto target = origin + std::chrono::microseconds(i * 1000000LL / 30);
+      if (Clock::now() >= target) ++no_wait;
+      else if (precise) wait_tick(timer, target);
+      else std::this_thread::sleep_until(target);
+      lag[i-1] = std::chrono::duration<double, std::milli>(Clock::now() - target).count();
+    }
+    std::sort(lag.begin(), lag.end());
+    std::cout << "bench vt_h264_wait: kqueue=" << precise << " hz=30 slots=90 no_wait="
+              << no_wait << " median_ms=" << lag[44] << " p95_ms=" << lag[85]
+              << " max_ms=" << lag.back() << '\n';
+  }
+}
+
+void clock_and_pixels() {
+  using namespace std::chrono_literals;
+  using namespace sealed::bridge_media;
+  MediaDeadline timer;
+  auto due = Clock::now() + 5ms;
+  check(timer.wait_until(due) == MediaDeadline::Result::due && Clock::now() >= due,
+        "media timer never returns due before deadline");
+  timer.interrupt();
+  check(timer.wait_until(Clock::now() + 1s) == MediaDeadline::Result::interrupted,
+        "stop before timer blocks");
+  auto waiter = std::async(std::launch::async, [&] { return timer.wait_until(Clock::now() + 2s); });
+  std::this_thread::sleep_for(5ms);
+  timer.interrupt();
+  check(waiter.get() == MediaDeadline::Result::interrupted, "stop wakes timer");
+  check(timer.wait_until(Clock::now() + 1ms) == MediaDeadline::Result::due, "timer rearm");
+
+  DecodedRgbaFrame pixels;
+  if (video_range_rgba(nullptr, pixels)) throw std::runtime_error("accepted null buffer");
+  auto pb = make_synthetic_nv12_720p(17349, 16);
+  if (!pb || CVPixelBufferLockBaseAddress(pb, 0) != kCVReturnSuccess)
+    throw std::runtime_error("test pixel buffer unavailable");
+  auto* y = static_cast<std::uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pb, 0));
+  auto* uv = static_cast<std::uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pb, 1));
+  auto sample = [&](CFStringRef matrix, int luma, int cb, int cr, int r, int g, int b) {
+    CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, matrix, kCVAttachmentMode_ShouldPropagate);
+    y[0] = static_cast<std::uint8_t>(luma);
+    uv[0] = static_cast<std::uint8_t>(cb);
+    uv[1] = static_cast<std::uint8_t>(cr);
+    return video_range_rgba(pb, pixels) && pixels.width == 1280 && pixels.height == 720 &&
+        source_id(pixels.rgba.data(), 16) == 17349 &&
+        std::abs(pixels.rgba[0] - r) <= 3 && std::abs(pixels.rgba[1] - g) <= 3 &&
+        std::abs(pixels.rgba[2] - b) <= 3 && pixels.rgba[3] == 255;
+  };
+  const bool ok = sample(kCVImageBufferYCbCrMatrix_ITU_R_709_2, 16, 128, 128, 0, 0, 0) &&
+      sample(kCVImageBufferYCbCrMatrix_ITU_R_709_2, 235, 128, 128, 255, 255, 255) &&
+      sample(kCVImageBufferYCbCrMatrix_ITU_R_709_2, 63, 102, 240, 255, 0, 0) &&
+      sample(kCVImageBufferYCbCrMatrix_ITU_R_601_4, 41, 240, 110, 0, 0, 255);
+  CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, CFSTR("unknown"), kCVAttachmentMode_ShouldPropagate);
+  const bool refused = !video_range_rgba(pb, pixels);
+  CVPixelBufferUnlockBaseAddress(pb, 0);
+  CVPixelBufferRelease(pb);
+  check(ok && refused, "420v levels, channel order, alpha, matrix and 16-bit source ID");
 }
 
 // Single-host in-memory codec benchmark. No worker sockets, IPC, UI or devices.
@@ -158,6 +229,11 @@ int codec_only() {
 int main(int argc, char** argv) {
   try {
 #if defined(__APPLE__)
+    if (argc == 2 && std::string_view(argv[1]) == "--clock-pixels") {
+      clock_and_pixels();
+      wait_control();
+      return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--codec-only") return codec_only();
     const bool soak = argc == 2 && std::string_view(argv[1]) == "--soak";
     if (argc != 1 && !soak) return 64;
@@ -347,6 +423,7 @@ int main(int argc, char** argv) {
           previous_id = id;
           last_remote_seq = seq;
         };
+        MediaDeadline video_timer, audio_timer, poll_timer;
         const auto run_t0 = Clock::now();
         auto deadline = [run_t0](int slot, int hz) {
           return run_t0 + std::chrono::microseconds(slot * 1000000LL / hz);
@@ -357,7 +434,7 @@ int main(int argc, char** argv) {
           (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
           for (int slot = 1; slot <= seconds * 60 && !abort_workers.load(); ++slot) {
             const auto due = deadline(slot, 60);
-            std::this_thread::sleep_until(due);
+            wait_tick(poll_timer, due);
             poll_once(due);
             while (slot < seconds * 60 && deadline(slot + 1, 60) <= Clock::now()) {
               ++slot;
@@ -368,7 +445,7 @@ int main(int argc, char** argv) {
         auto audio = std::async(std::launch::async, [&] {
           (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
           for (int i = 0; i < seconds * 50 && !abort_workers.load(); ++i) {
-            std::this_thread::sleep_until(run_t0 + std::chrono::milliseconds(20 * i));
+            wait_tick(audio_timer, run_t0 + std::chrono::milliseconds(20 * i));
             alice.send_audio_pcm(pcm);
             bob.send_audio_pcm(pcm);
           }
@@ -400,7 +477,7 @@ int main(int argc, char** argv) {
           submit_ms.push_back(ms(stage.tx.sent - frame_t0));
           const auto target_next = deadline(i + 1, 30);
           if (Clock::now() < target_next) {
-            std::this_thread::sleep_until(target_next);
+            wait_tick(video_timer, target_next);
             wake_late_ms.push_back(ms(Clock::now() - target_next));
           } else {
             ++no_wait;
@@ -451,6 +528,7 @@ int main(int argc, char** argv) {
                   << " poll_hz=" << (soak ? 60 : 30)
                   << " polls=" << poll_call_ms.size()
                   << " skipped_poll_slots=" << skipped_polls
+                  << " clock_failures=" << b_tel.playout_timer_failures + a_tel.playout_timer_failures
                   << " source_qos_status=" << qos_status
                   << " source_qos=" << static_cast<unsigned>(qos_class_self())
                   << " source_late_p95_ms=" << p95_ms(source_late_ms)
@@ -523,7 +601,8 @@ int main(int argc, char** argv) {
             std::cout << ",,,";
           std::cout << '\n';
         }
-        check(a_tel.tx_video_frames == static_cast<unsigned>(total_frames) &&
+        check(a_tel.playout_timer_failures == 0 && b_tel.playout_timer_failures == 0 &&
+                  a_tel.tx_video_frames == static_cast<unsigned>(total_frames) &&
                   b_tel.video_published >= last_remote_seq &&
                   b_tel.video_peak <= VideoDecodeQueue::startup_capacity &&
                   b_tel.video_peak_bytes <= VideoDecodeQueue::payload_limit &&
@@ -531,6 +610,10 @@ int main(int argc, char** argv) {
                       b_tel.video_pending + b_tel.video_queue_drops <= b_tel.rx_video_frames,
               "bounded compressed queue and consistent delivery counters");
         if (soak) {
+          check(binary_rgba_updates / run_s >= 24.0 &&
+                    poll_ms[(poll_ms.size() - 1) / 2] <= 150 &&
+                    poll_ms[(poll_ms.size() * 95 + 99) / 100 - 1] <= 250,
+                "ten-minute native polling target (presentation remains unmeasured)");
           check(run_s >= 600 && b_tel.rx_video_frames >= 15000 && binary_rgba_updates >= 4000 &&
                     b_tel.rx_audio_frames >= 27000 && a_tel.rx_audio_frames >= 27000 &&
                     bob_playout_frames.load() >= 25000 && bob_admitted.load() >= 25000,

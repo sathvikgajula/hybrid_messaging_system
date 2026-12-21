@@ -18,6 +18,7 @@
 #include "sealed/media_call.hpp"
 #include "sealed/video_frame.hpp"
 #include "sealed/playout_clock.hpp"
+#include "sealed/media_deadline.hpp"
 #include "sealed/preview_lan.hpp"
 #if defined(__APPLE__)
 #include "vt_h264_mac.hpp"
@@ -84,6 +85,7 @@ struct CallMediaTelemetry {
   std::uint64_t decrypt_failures = 0;
   std::uint64_t audio_resets = 0;
   std::uint64_t playout_skipped = 0;
+  std::uint64_t playout_timer_failures = 0;
   std::uint64_t playout_overruns = 0;
   std::uint64_t video_queue_drops = 0, video_sync_rejected = 0;
   std::uint64_t video_reference_only = 0, video_published = 0;
@@ -393,6 +395,9 @@ class NativeCallSession {
     peer_ready_.store(false);
     running_.store(false);
     audio_ready_.notify_one();
+#if defined(__APPLE__)
+    playout_deadline_.interrupt();
+#endif
 #if !defined(_WIN32)
     if (sock_fd_ >= 0) ::shutdown(sock_fd_, SHUT_RDWR);
 #endif
@@ -451,6 +456,7 @@ class NativeCallSession {
     t.decrypt_failures = decrypt_failures_.load();
     t.audio_resets = audio_resets_.load();
     t.playout_skipped = playout_skipped_.load();
+    t.playout_timer_failures = playout_timer_failures_.load();
     t.playout_overruns = playout_overruns_.load();
 #if defined(__APPLE__)
     {
@@ -583,7 +589,15 @@ class NativeCallSession {
     auto last_fb = std::chrono::steady_clock::now();
 
     while (running_.load() && !stopped_.load()) {
+#if defined(__APPLE__)
+      const auto result = playout_deadline_.wait_until(clock.next);
+      if (result == sealed::media_call::MediaDeadline::Result::interrupted) break;
+      if (result == sealed::media_call::MediaDeadline::Result::unavailable)
+#endif
       {
+#if defined(__APPLE__)
+        ++playout_timer_failures_;
+#endif
         std::unique_lock<std::mutex> lk(jitter_mu_);
         audio_ready_.wait_until(lk, clock.next, [&] {
           return stopped_.load() || Clock::now() >= clock.next;
@@ -840,6 +854,10 @@ class NativeCallSession {
   std::unique_ptr<sealed::media_call::OpusCodec> opus_enc_;
   std::unique_ptr<sealed::media_call::OpusCodec> opus_dec_;
 
+#if defined(__APPLE__)
+  sealed::media_call::MediaDeadline playout_deadline_;
+#endif
+  std::atomic<std::uint64_t> playout_timer_failures_{0};
   std::condition_variable audio_ready_;
   std::mutex jitter_mu_;
   bool jitter_init_ = false;

@@ -141,6 +141,7 @@ export interface CallMediaTelemetry {
   audio_resets?: number;
   playout_overruns?: number;
   playout_skipped?: number;
+  playout_timer_failures?: number;
   video_incomplete_drops?: number;
   reordered_fragments?: number;
   target_bitrate_bps?: number;

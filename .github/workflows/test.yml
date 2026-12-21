@@ -234,6 +234,7 @@ jobs:
         cmake --build build/native --config Release --parallel 3
         ctest --test-dir build/native -C Release --output-on-failure --no-tests=error
         if [[ "$RUNNER_OS" == macOS ]]; then
+          build/native/sealed-media-quality-test --clock-pixels
           # Report the measured stage (or the explicit encoder skip) even on green runs.
           grep -E '^(bench vt_h264_|frame_trace,|skip VideoToolbox|SKIP VideoToolbox)' build/native/Testing/Temporary/LastTest.log
         fi
