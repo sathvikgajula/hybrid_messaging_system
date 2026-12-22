@@ -1400,7 +1400,7 @@ struct SealedDesktopBridge {
       ++state_version;
       hydrate_call_history_locked();
       (void)recover_committed_d2b_wires_locked();
-      log_diag("Vault unlocked cleanly (SQLCipher schema 8 / SLWK v2 Argon2id)");
+      log_diag("Vault unlocked cleanly (SQLCipher schema 9 / SLWK v2 Argon2id)");
 #if defined(SEALED_HAVE_SERVICES)
       if (preview_mode) publish_self_prekey_and_vk_locked();
 #endif

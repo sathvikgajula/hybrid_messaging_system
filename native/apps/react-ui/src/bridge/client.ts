@@ -326,7 +326,7 @@ export class SyntheticFixtureBridge implements BridgeTransport {
             device_hex: "29cb718b9c8ef1fe9b25353f0f4b6bf39a4eb3ec14546d4fea956d13824e5d7c",
             label: this.label,
             has_root_authority: true,
-            protection_marker: "SLWK v2 Argon2id (>=64 MiB) + SQLCipher schema 8",
+            protection_marker: "SLWK v2 Argon2id (>=64 MiB) + SQLCipher schema 9",
           }
         : undefined,
       privacy: this.unlocked

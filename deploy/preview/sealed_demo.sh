@@ -4,7 +4,7 @@
 # Reuses deploy/preview/run_preview_stack.sh, deploy/preview/package_macos_preview.sh,
 # and deploy/controlled/run_local_cluster.sh to run the complete self-hosted stack,
 # isolated synthetic Alice & Bob accounts, native Sealed.app, optional SwiftUI SealedApp,
-# service health verification, and real encrypted cross-platform interoperability tests.
+# service health verification, and local encrypted CLI message and file tests.
 #
 # Usage:
 #   bash deploy/preview/sealed_demo.sh [--start | --alice-bob] [--with-swiftui]
@@ -131,7 +131,7 @@ run_interop() {
   mb_pin="$(tr -d '\r\n' <"$CLUSTER/pki/mailbox-1/spki.pin")"
   local pass="interop-demo-passphrase"
 
-  echo "=== Sealed Real Cross-Platform Protocol Interoperability Check ==="
+  echo "=== Sealed CLI file exchange and local mailbox health ==="
   echo "Live Pure-PQ Mailbox : 127.0.0.1:$MB_PORT (SPKI pin ${mb_pin:0:16}...)"
   echo "Work dir             : $work"
 
@@ -188,7 +188,7 @@ run_interop() {
   cmp -s "$work/file-test/plain.txt" "$work/file-test/recovered.txt"
   echo "  ok byte-exact attachment recovery after 2-shard loss"
 
-  echo "[5/5] Checking Swift Mobile C ABI D2b interop smoke (if built)..."
+  echo "[5/5] Checking separate Swift Mobile C ABI D2b smoke (if built)..."
   local swift_smoke="$ROOT/native/mobile/ios/.build/debug/SealedMobileSmoke"
   if [[ -x "$swift_smoke" ]]; then
     rm -rf "$work/swift-smoke"
@@ -198,7 +198,7 @@ run_interop() {
     echo "  SKIP: $swift_smoke not built yet (build via swift build --package-path native/mobile/ios)"
   fi
 
-  echo "PASS: Real cross-platform protocol interoperability verified."
+  echo "PASS: Two CLI vaults exchanged local files and checked mailbox health. Live cross-client delivery remains untested."
 }
 
 launch_swiftui_if_requested() {

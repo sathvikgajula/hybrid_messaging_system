@@ -380,15 +380,68 @@ int main(int argc, char** argv) {
       fs::create_directories(dest / "snapshot");
       fs::copy_file(root / "snapshot" / "history-backup.db",
                     dest / "snapshot" / "history-backup.db", fs::copy_options::overwrite_existing);
-      expect(run_op(fixture, "import-status", dest) == "1,1,0,0,0", "t8 initial");
+      run_op(fixture, "v8-fixture", dest);
+      expect(run_op(fixture, "import-status", dest) == "1,1,0,0,0", "t8 v8 upgrade retains trust");
       run_op(fixture, "import-fresh", dest, 71, "import-after-phase1");
       expect(run_op(fixture, "import-status", dest) == "1,0,1,1,0", "t8 after phase1");
+      run_op(fixture, "import-fresh", dest, 71, "import-before-history-commit");
+      expect(run_op(fixture, "import-status", dest) == "1,0,1,1,0", "t8 receipt and rows roll back");
       run_op(fixture, "import-fresh", dest, 71, "import-after-phase2");
       expect(run_op(fixture, "import-status", dest) == "1,0,1,1,1", "t8 after phase2");
-      run_op(fixture, "import-fresh", dest, 0);
+      run_op(fixture, "import-fresh", dest, 71, "import-after-phase3");
       expect(run_op(fixture, "import-status", dest) == "1,0,0,1,1", "t8 complete");
+      expect(run_op(fixture, "import-count", dest) == "1", "t8 retained count after phase2 crash");
       run_op(fixture, "import-fresh", dest, 0);
       expect(run_op(fixture, "import-status", dest) == "1,0,0,1,1", "t8 idempotent");
+      expect(run_op(fixture, "import-count", dest) == "1", "t8 replay keeps first count");
+      auto prepare = [&](const fs::path& target) {
+        run_op(fixture, "init", target);
+        fs::create_directories(target / "snapshot");
+        fs::copy_file(root / "snapshot" / "history-backup.db", target / "snapshot" / "history-backup.db");
+      };
+      const auto recovered = root / "recovered";
+      prepare(recovered);
+      run_op(fixture, "import-fresh", recovered, 71, "import-after-phase2");
+      expect(run_op(fixture, "import-report", recovered) == "0,0", "t8 recovery adds no new rows");
+      expect(run_op(fixture, "import-report", recovered) == "0,1", "t8 completed replay");
+      expect(run_op(fixture, "import-count", recovered) == "1", "t8 recovery retains total");
+      fs::rename(recovered / "snapshot", recovered / "original");
+      run_op(fixture, "backup", recovered);
+      run_op(fixture, "check-backup", recovered / "snapshot");
+
+      // Older history stores had no receipt. Only post-upgrade inserts can be counted.
+      const auto legacy = root / "legacy";
+      prepare(legacy);
+      run_op(fixture, "import-fresh", legacy, 71, "import-after-phase2");
+      run_op(fixture, "v8-fixture", legacy);
+      expect(run_op(fixture, "import-report", legacy) == "0,0", "t8 legacy upgrade adds zero rows");
+      expect(run_op(fixture, "import-status", legacy) == "0,0,0,1,1", "t8 legacy history retained");
+      expect(run_op(fixture, "import-count", legacy) == "0", "t8 no invented legacy insert count");
+
+      const auto future = root / "future";
+      prepare(future);
+      run_op(fixture, "seed-contact", future);
+      run_op(fixture, "future-backup", future);
+      run_op(fixture, "import-fresh", future, 1);
+      expect(run_op(fixture, "import-status", future) == "1,1,0,0,0", "t8 unknown backup before reset");
+      const auto malformed = root / "malformed";
+      prepare(malformed);
+      run_op(fixture, "invalid-history", malformed);
+      run_op(fixture, "import-fresh", malformed, 1);
+      expect(run_op(fixture, "import-status", malformed) == "0,0,1,1,0", "t8 invalid row rolls back");
+
+      const auto concurrent = root / "concurrent";
+      prepare(concurrent);
+      const auto outcomes = run_race(fixture, {"import-fresh", "import-fresh", "import-fresh"}, concurrent);
+      expect(outcomes == std::vector<int>({0, 0, 0}), "t8 concurrent imports");
+      expect(run_op(fixture, "import-count", concurrent) == "1", "t8 concurrent count");
+      expect(run_op(fixture, "import-status", concurrent) == "0,0,0,1,1", "t8 one durable row");
+      const auto mismatch = root / "mismatch";
+      prepare(mismatch);
+      run_op(fixture, "import-fresh", mismatch, 71, "import-after-phase2");
+      run_op(fixture, "damage-receipt", mismatch);
+      run_op(fixture, "import-fresh", mismatch, 1);
+      expect(run_op(fixture, "import-status", mismatch) == "0,0,1,1,1", "t8 receipt conflict stays pending");
       std::cout << "ok test_import_fresh_trust_crash_boundaries\n";
     }
 

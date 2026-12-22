@@ -108,7 +108,7 @@ Java_app_sealed_mobile_NativeSession_nativeUnlockPassphrase(JNIEnv* env, jclass,
   return rc;
 }
 
-// --- NativeVaultClient (full encrypted SQLCipher schema 8 + device linking + streaming files) ---
+// --- NativeVaultClient (full encrypted SQLCipher schema 9 + device linking + streaming files) ---
 
 JNIEXPORT jlong JNICALL
 Java_app_sealed_mobile_NativeVaultClient_nativeCreate(JNIEnv* env, jclass, jstring root,

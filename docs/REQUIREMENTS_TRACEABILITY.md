@@ -1,5 +1,7 @@
 # Requirements Traceability Ledger (Canonical Photon-to-Eye + V3 + Historical V1)
 
+**#78 · P0 history imports.** [Crash and concurrency tests](../native/tests/vault_restarts_test.cpp), [active destination tests](../native/tests/client_test.cpp), [CLI reporting](../native/tests/cli_smoke.sh) and [process measurements](../native/bench/2026-12-22/import-macos-arm64.csv) support [the recovery contract](v2/IDENTITY_GATE.md#history-import-and-local-trust). Sustained live interoperability and independent review remain open.
+
 **#77 · Interrupted transfer.** [Repair](../native/tests/files_4gib_soak.cpp), [resume accounting and receipt binding](../native/tests/network_4gib_soak.cpp), [scratch cleanup](../native/tests/soak_workspace_test.sh) and [local samples](../native/bench/2026-12-21/file-soak-macos-arm64.txt) support [V2-09](v2/FILES_GATE.md). Operational key delivery, tests across independent hosts and external review remain open.
 
 **#72 · P0 preview.** [First-contact trust and conflicting roots](v2/IDENTITY_GATE.md#peer-key-continuity-in-the-p0-preview) map to [transaction tests](../native/tests/vault_restarts_test.cpp), [client and mobile tests](../native/tests/direct_messaging_client_e2e_test.cpp), [desktop verification](../native/tests/desktop_bridge_test.cpp), [queued dispatch](../native/tests/blackout_acceptance_test.cpp) and [storage samples](../native/bench/2026-12-21/peer-pin-macos-arm64.csv). This is partial evidence for the shared clients in #78 and #79. Directory freshness, authorized replacement and independent review remain open.

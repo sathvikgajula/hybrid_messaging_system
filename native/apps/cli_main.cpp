@@ -405,13 +405,24 @@ int main(int argc, char** argv) {
     if (cmd == "history-backup" && pos.size() > 2) {
       auto backup_pass = read_passphrase("Backup recovery passphrase: ", pass_stdin, pass_fd);
       core.backup_history(std::filesystem::path{pos[2]}, backup_pass.view());
-      std::cout << "history-backup-ok\n";
+      std::cout << "history-backup-ok preview-dms=excluded sessions=excluded\n";
       return 0;
     }
     if (cmd == "history-import" && pos.size() > 2) {
       auto backup_pass = read_passphrase("Backup recovery passphrase: ", pass_stdin, pass_fd);
-      const auto n = core.import_offline_history(std::filesystem::path{pos[2]}, backup_pass.view());
-      std::cout << "history-import-ok rows=" << n << " fresh-trust=yes sessions=none\n";
+      sealed::storage::HistoryImportResult result;
+      try {
+        result = core.import_offline_history_report(std::filesystem::path{pos[2]}, backup_pass.view());
+      } catch (...) {
+        if (core.has_incomplete_import()) {
+          std::cerr << "Import incomplete. Contact verification may have been reset. "
+                       "Retry with the original archive.\n";
+        }
+        throw;
+      }
+      std::cout << "history-import-ok rows=" << result.rows_added
+                << (result.already_complete ? " replay=yes trust=unchanged" : " replay=no trust=reset")
+                << " sessions-imported=0 existing-sessions=preserved preview-dms=excluded\n";
       return 0;
     }
     if (cmd == "link-approve" && pos.size() > 3) {

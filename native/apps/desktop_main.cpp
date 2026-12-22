@@ -833,7 +833,7 @@ int main(int argc, char** argv) {
       if (shell->profile_qr_btn) shell->profile_qr_btn->setEnabled(true);
       if (shell->top_lock_btn) shell->top_lock_btn->setText(QStringLiteral("Lock"));
       lock_btn->setText(QStringLiteral("Lock vault"));
-      lock_state->setText(QStringLiteral("State: UNLOCKED (SLWK v2 Argon2id + SQLCipher schema 8)"));
+      lock_state->setText(QStringLiteral("State: UNLOCKED (SLWK v2 Argon2id + SQLCipher schema 9)"));
 
       contacts_list->clear();
       cached_contacts = core->contacts();
@@ -1743,7 +1743,7 @@ int main(int argc, char** argv) {
         core->backup_history(std::filesystem::path{dest.toStdString()}, bp.view());
         QMessageBox::information(
             &window, QStringLiteral("Backup Exported"),
-            QStringLiteral("History-only encrypted backup created (no active keys/sessions included)."));
+            QStringLiteral("Exported encrypted history. Preview direct messages, keys and sessions are excluded."));
       } catch (const std::exception& ex) {
         QMessageBox::warning(&window, QStringLiteral("Backup Error"), QString::fromUtf8(ex.what()));
       }
@@ -1757,15 +1757,37 @@ int main(int argc, char** argv) {
         if (src.isEmpty()) return;
         auto bp = prompt_gui_passphrase(&window, QStringLiteral("Import Backup"),
                                         QStringLiteral("Enter backup recovery passphrase:"));
-        const auto n =
-            core->import_offline_history(std::filesystem::path{src.toStdString()}, bp.view());
+        const auto result =
+            core->import_offline_history_report(std::filesystem::path{src.toStdString()}, bp.view());
         refresh();
+        const auto detail = result.already_complete
+            ? QStringLiteral("This archive was already imported. Contact verification was unchanged.")
+            : QStringLiteral("Added %1 history records in this attempt. Contact verification was reset.")
+                  .arg(result.rows_added);
         QMessageBox::information(
-            &window, QStringLiteral("History Imported"),
-            QString::fromStdString("Imported " + std::to_string(n) +
-                                   " encrypted history records. All contact trust reset to unverified."));
+            &window, QStringLiteral("History Import"),
+            detail + QStringLiteral(" Existing sessions and queued messages were preserved. "
+                                    "Preview direct messages are excluded from these archives."));
       } catch (const std::exception& ex) {
-        QMessageBox::warning(&window, QStringLiteral("Import Error"), QString::fromUtf8(ex.what()));
+        // The first phase may have cleared verification even if copying history failed.
+        auto warning = QString::fromUtf8(ex.what());
+        try {
+          refresh();
+          update_contact_detail_pane(contacts_list->currentRow());
+          if (core->unlocked() && core->has_incomplete_import()) {
+            warning += QStringLiteral("\nAn import is incomplete. Contact verification may have been "
+                                      "reset. Retry with the original archive.");
+          }
+        } catch (const std::exception&) {
+          cached_contacts.clear();
+          contacts_list->clear();
+          shell->conversation_list->clear();
+          shell->peer_inspector->setVisible(false);
+          shell->show_conversation(false);
+          update_contact_detail_pane(-1);
+          warning += QStringLiteral("\nContact status is unavailable. Reopen the vault before continuing.");
+        }
+        QMessageBox::warning(&window, QStringLiteral("Import Error"), warning);
       }
     });
 

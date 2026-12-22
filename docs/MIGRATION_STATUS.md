@@ -1,5 +1,7 @@
 # Migration status
 
+**#78 · P0 import recovery.** [Schema 9](v2/IDENTITY_GATE.md#history-import-and-local-trust) records inserted row counts in the same SQLCipher transaction as the imported history. Completed replay preserves re-verification. Synthetic tests cover existing sessions and pending messages. Pre-upgrade counts lost to a crash cannot be recovered. Live migration remains closed.
+
 **#77 · Synthetic file transfer.** The [resume checks](v2/FILES_GATE.md#reproducing-the-interrupted-transfer-for-77) now measure exact remaining payload and validate partials after interruption. Two 64 MiB local smoke runs passed. Operational key delivery, multi-host trials and independent review remain open.
 
 **21 December 2026 · #72 · P0 preview.** [Peer key continuity](v2/IDENTITY_GATE.md#peer-key-continuity-in-the-p0-preview) now retains the original root, records mismatches across restart and holds new direct sends and queued desktop mailbox dispatch for that peer. Upgrading synthetic schema 7 fixtures resets unverifiable marks on pinned contacts. Live replacement, directory freshness under partitions, independent review and migration approval remain open.

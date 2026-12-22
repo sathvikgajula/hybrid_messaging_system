@@ -319,7 +319,19 @@ void migrate(sqlite3* db, int role) {
         exec(db, "PRAGMA user_version=8");
         version = 8;
     }
-    need(version == 8, "unsupported vault schema");
+    if (version == 8) {
+        // Receipts stay in the destination history store. Backups only copy history rows.
+        if (role == history_role) {
+            exec(db, "CREATE TABLE history_import_receipts("
+                     " import_id BLOB PRIMARY KEY CHECK(length(import_id)=16),"
+                     " source_sha256 BLOB NOT NULL CHECK(length(source_sha256)=32),"
+                     " imported_rows INTEGER NOT NULL CHECK(imported_rows BETWEEN 0 AND 4294967295)"
+                     ") WITHOUT ROWID;");
+        }
+        exec(db, "PRAGMA user_version=9");
+        version = 9;
+    }
+    need(version == 9, "unsupported vault schema");
     tx.commit();
 }
 crypto::Bytes pair_id(sqlite3* db) {
@@ -347,18 +359,38 @@ void capacity(sqlite3* db, const Limits& limits, std::size_t added, bool outgoin
         static_cast<std::uint64_t>(q.number(1)) + added <= limits.pending_bytes, "queue full");
 }
 
-std::uint32_t import_history_rows_locked(sqlite3* h, const std::filesystem::path& backup_directory, View backup_key) {
+struct ImportCounts {
+    std::uint32_t added;
+    std::uint32_t recorded;
+};
+
+ImportCounts import_history_rows_locked(sqlite3* h, const std::filesystem::path& backup_directory,
+                                        View backup_key, const ImportRecord* journal = nullptr) {
     need(backup_key.size() == 32, "invalid backup key");
     need(std::filesystem::exists(backup_directory / "history-backup.db"), "history backup db missing");
     need(!std::filesystem::exists(backup_directory / "active.db"), "active db forbidden in backup");
     auto src = connect(backup_directory / "history-backup.db", backup_key, false, false);
-    need(setting(src.get(), "PRAGMA application_id") == backup_role, "backup role");
+    (void)validate(src.get(), backup_role);
     Query complete(src.get(), "SELECT version FROM snapshot_complete");
     need(complete.row() && complete.number() == 1 && !complete.row(), "incomplete snapshot");
     Tx write(h);
+    std::optional<std::uint32_t> saved;
+    if (journal) {
+        Query prior(h, "SELECT source_sha256,imported_rows FROM history_import_receipts WHERE import_id=?");
+        prior.blob(1, journal->import_id);
+        if (prior.row()) {
+            need(std::ranges::equal(prior.bytes(0), journal->source_sha256), "history receipt conflict");
+            const auto count = prior.number(1);
+            need(count >= 0 && count <= std::numeric_limits<std::uint32_t>::max(), "invalid import count");
+            saved = static_cast<std::uint32_t>(count);
+        }
+    }
     std::uint32_t imported = 0;
     Query rows(src.get(), "SELECT op,stream,wire_hash,payload FROM history");
     while (rows.row()) {
+        need(rows.bytes(0).size() == Id{}.size() && rows.bytes(1).size() == Id{}.size() &&
+                 rows.bytes(2).size() == 48, "invalid history backup row");
+        bounded(rows.bytes(3));
         Query existing(h, "SELECT stream,wire_hash,payload FROM history WHERE op=?");
         existing.blob(1, rows.bytes(0));
         if (existing.row()) {
@@ -369,13 +401,25 @@ std::uint32_t import_history_rows_locked(sqlite3* h, const std::filesystem::path
             need(!existing.row(), "duplicate history op");
             continue;
         }
+        need(!saved, "history incomplete after import receipt");
+        need(imported < std::numeric_limits<std::uint32_t>::max(), "too many history records");
         Query add(h, "INSERT INTO history VALUES(?,?,?,?)");
         for (int i = 0; i < 4; ++i) add.blob(i + 1, rows.bytes(i));
         add.done();
         ++imported;
     }
+    // Keep the first insert count across a crash between the two store commits.
+    if (journal && !saved) {
+        Query receipt(h, "INSERT INTO history_import_receipts(import_id,source_sha256,imported_rows)"
+                         " VALUES(?,?,?)");
+        receipt.blob(1, journal->import_id);
+        receipt.blob(2, journal->source_sha256);
+        receipt.integer(3, imported);
+        receipt.done();
+        fault("import-before-history-commit");
+    }
     write.commit();
-    return imported;
+    return {imported, saved.value_or(imported)};
 }
 }  // namespace
 
@@ -1289,13 +1333,19 @@ void Vault::backup_history(const std::filesystem::path& dest, View key) {
 
 std::uint32_t Vault::import_history_backup(const std::filesystem::path& backup_directory, View backup_key) {
     std::lock_guard lock(db_->mutex);
-    return import_history_rows_locked(db_->history.get(), backup_directory, backup_key);
+    return import_history_rows_locked(db_->history.get(), backup_directory, backup_key).added;
 }
 
 std::uint32_t Vault::import_history_with_fresh_trust(const std::filesystem::path& backup_directory,
                                                      View backup_key,
                                                      const std::array<crypto::Byte, 16>& import_id,
                                                      const std::array<crypto::Byte, 32>& source_sha256) {
+    return import_history_report(backup_directory, backup_key, import_id, source_sha256).rows_added;
+}
+
+HistoryImportResult Vault::import_history_report(const std::filesystem::path& backup_directory,
+                                                View backup_key, const Id& import_id,
+                                                const std::array<crypto::Byte, 32>& source_sha256) {
     std::lock_guard lock(db_->mutex);
     auto* a = db_->active.get();
     auto* h = db_->history.get();
@@ -1306,7 +1356,7 @@ std::uint32_t Vault::import_history_with_fresh_trust(const std::filesystem::path
         need(std::filesystem::exists(backup_directory / "history-backup.db"), "history backup db missing");
         need(!std::filesystem::exists(backup_directory / "active.db"), "active db forbidden in backup");
         auto probe = connect(backup_directory / "history-backup.db", backup_key, false, false);
-        need(setting(probe.get(), "PRAGMA application_id") == backup_role, "backup role");
+        (void)validate(probe.get(), backup_role);
         Query complete(probe.get(), "SELECT version FROM snapshot_complete");
         need(complete.row() && complete.number() == 1 && !complete.row(), "incomplete snapshot");
     }
@@ -1322,7 +1372,7 @@ std::uint32_t Vault::import_history_with_fresh_trust(const std::filesystem::path
             need(std::ranges::equal(prior.bytes(0), source_sha256), "import provenance conflict");
             if (prior.number(1) == 1) {
                 tx.commit();
-                return 0;  // idempotent replay of an already-committed import
+                return {.rows_added = 0, .already_complete = true};
             }
             // Recovering an interrupted import (state == 0): ensure trust remains cleared.
             exec(a, "UPDATE contacts SET trust=0");
@@ -1338,22 +1388,26 @@ std::uint32_t Vault::import_history_with_fresh_trust(const std::filesystem::path
     fault("import-after-phase1");
 
     // Phase 2 (history.db): idempotently import rows; fail closed on conflicting ops.
-    const std::uint32_t imported = import_history_rows_locked(h, backup_directory, backup_key);
+    const ImportRecord journal{.import_id = import_id, .source_sha256 = source_sha256};
+    const auto counts = import_history_rows_locked(h, backup_directory, backup_key, &journal);
     fault("import-after-phase2");
 
     // Phase 3 (active.db): mark import committed with provenance.
     {
         Tx tx(a);
-        Query fin(a, "UPDATE import_journal SET state=1, imported_rows=? WHERE import_id=? AND source_sha256=?");
-        fin.integer(1, imported);
+        // A concurrent importer may already have finalized the same receipt.
+        Query fin(a, "UPDATE import_journal SET state=1, imported_rows=? WHERE import_id=?"
+                     " AND source_sha256=? AND (state=0 OR imported_rows=?)");
+        fin.integer(1, counts.recorded);
         fin.blob(2, import_id);
         fin.blob(3, source_sha256);
+        fin.integer(4, counts.recorded);
         fin.done();
         need(sqlite3_changes(a) == 1, "import journal update failed");
         tx.commit();
     }
     fault("import-after-phase3");
-    return imported;
+    return {.rows_added = counts.added, .already_complete = false};
 }
 
 std::vector<ImportRecord> Vault::import_provenance() {

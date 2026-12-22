@@ -28,8 +28,9 @@ test -f "$root/backup/history-backup.db"
 test -f "$root/backup/backup.wrap"
 test ! -e "$root/backup/backup.key"
 
-printf '%s\n%s\n' "$pass" "$bpass" | "$cli" --passphrase-stdin "$root/acct" history-import "$root/backup" | grep -q 'fresh-trust=yes'
+printf '%s\n%s\n' "$pass" "$bpass" | "$cli" --passphrase-stdin "$root/acct" history-import "$root/backup" | grep -q 'replay=no trust=reset sessions-imported=0 existing-sessions=preserved'
 printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" contacts | grep -q 'trust=unverified label=bob-cli'
+printf '%s\n%s\n' "$pass" "$bpass" | "$cli" --passphrase-stdin "$root/acct" history-import "$root/backup" | grep -q 'rows=0 replay=yes trust=unchanged sessions-imported=0 existing-sessions=preserved'
 printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" history-search '' | grep -q 'history-matches='
 
 printf '%s\n' 'linked-pass-production-kdf' | "$cli" --passphrase-stdin "$root/linked-acct" link-request "$root/device.slrq1" 'tablet-cli' 600 | grep -q 'link-request-created pending=yes'

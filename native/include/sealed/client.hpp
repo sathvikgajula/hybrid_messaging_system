@@ -60,7 +60,7 @@ struct ProtocolStatus {
   std::string network_reason =
       "durable 3-of-4 Byzantine witness directory & loopback daemons; permissionless blocked";
   std::string platform_reason =
-      "SLWK v2 Argon2id wrap + encrypted SQLCipher schema 8 metadata; mobile hardware verification open";
+      "SLWK v2 Argon2id wrap + encrypted SQLCipher schema 9 metadata; mobile hardware verification open";
 };
 
 enum class Trust : std::uint8_t { unverified = 0, locally_marked = 1 };
@@ -366,6 +366,8 @@ public:
   // Authenticated crash-recoverable offline history-only import with atomic fresh-trust reset.
   std::uint32_t import_offline_history(const std::filesystem::path& backup_directory,
                                        View backup_passphrase);
+  storage::HistoryImportResult import_offline_history_report(
+      const std::filesystem::path& backup_directory, View backup_passphrase);
   std::vector<ImportProvenance> import_provenance() const;
   bool has_incomplete_import() const;
 
