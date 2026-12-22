@@ -1,5 +1,7 @@
 # Migration status
 
+**21 December 2026 · #80 · RES.** [PR #168](https://github.com/sathvikgajula/hybrid_messaging_system/issues/80#issuecomment-7933253319) integrated paced Opus and the audio clock test correction at `4437fc2`. The [publisher comparison](v2/MEDIA_GATE.md#paced-opus-subscriptions) adds ordered two-worker preparation, serial controls and per-tick dispatch measurements in the isolated fixture. Production call keying, member removal, peer isolation on separate devices and independent review remain open.
+
 **#80 · test correction.** [Cumulative sample accounting](v2/MEDIA_GATE.md#audio-clock-control-for-the-separate-mac-test) removes per-refill rounding drift from the Mac audio simulation. The first trial at `7e45ce8` predates the correction. Operational audio and acceptance thresholds are unchanged.
 
 **21 December 2026 · #80 · RES.** [PR #167 integrated](https://github.com/sathvikgajula/hybrid_messaging_system/issues/80#issuecomment-7931424231) at `b7e4004`. The follow-up exercises [paced Opus subscriptions](v2/MEDIA_GATE.md#paced-opus-subscriptions) with clean and predefined loss schedules. The socket-free matrix checks codec and routing logic. Linux CI separately checks paced namespace delivery. Neither qualifies a real call, the media key lifecycle or the production gates.

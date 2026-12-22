@@ -1,6 +1,6 @@
-// Codec and routing checks with no sockets or devices. The optional larger
-// run still uses virtual ticks and measures CPU work on a single thread.
-#include "voice.hpp"
+// Socket-free, unpaced elapsed times. --matrix exercises a serial pipeline.
+// --publishers compares one and two workers with verification outside timing.
+#include "publisher.hpp"
 #include <iostream>
 #include <string_view>
 
@@ -41,6 +41,88 @@ void controls() {
   auto stale = src.send(2);
   rx.install(clean, 2, fresh.view());
   need(!rx.call.decrypt_audio_packet(stale), "old epoch accepted after change");
+}
+
+void failure_controls() {
+  auto packet = [](std::size_t slot, std::size_t) { return Bytes{static_cast<Byte>(slot)}; };
+  auto discard = [](const Bytes&) {};
+  refused([&] { OrderedPublisher invalid(2, 3, packet); });
+  for (unsigned workers : {1U, 2U}) {
+    // A misordered request must not advance the state.
+    OrderedPublisher order(5, workers, packet);
+    refused([&] { order.publish(1, discard); });
+    order.publish(0, discard);
+    refused([&] { order.publish(0, discard); });
+
+    for (std::size_t failure : {0, 4}) {
+      OrderedPublisher broken(5, workers, [&](std::size_t slot, std::size_t tick) {
+        if (slot == failure && tick == 1) throw std::runtime_error("encode stopped");
+        return packet(slot, tick);
+      });
+      broken.publish(0, discard);
+      std::size_t writes = 0;
+      refused([&] { broken.publish(1, [&](const Bytes&) { ++writes; }); });
+      need(writes == (failure == 0 ? 0 : (workers == 1 ? 4 : 2)), "partial helper batch sent");
+      refused([&] { broken.publish(1, discard); });
+      refused([&] { broken.publish(2, discard); });
+    }
+    OrderedPublisher writer(5, workers, packet);
+    refused([&] {
+      writer.publish(0, [](const Bytes&) { throw std::runtime_error("send stopped"); });
+    });
+    refused([&] { writer.publish(1, discard); });
+  }
+}
+
+// Fresh secrets per arm. Compare authenticated compressed payloads, not
+// ciphertext under duplicated key material. Keep verification outside timing.
+void compare_publishers(std::size_t slots, bool parallel_first) {
+  std::vector<Bytes> reference(ticks * slots);
+  for (unsigned workers : {parallel_first ? 2U : 1U, parallel_first ? 1U : 2U}) {
+    auto keys = sealed::crypto::random_secret(64);
+    std::vector<Speaker> sources;
+    sources.reserve(slots);
+    CallParticipant observer({1}, {2}, device(slots), slots + 1);
+    for (std::size_t s = 0; s < slots; ++s) {
+      sources.emplace_back(s);
+      sources.back().call.install_local_epoch(1, keys.view().first(32));
+      observer.install_peer_epoch(s + 1, device(s), 1, keys.view().first(32));
+    }
+    const auto next_key = keys.view().last(32);
+    OrderedPublisher publishers(slots, workers, [&](std::size_t s, std::size_t k) {
+      if (k == change) sources[s].call.install_local_epoch(2, next_key);
+      return sources[s].send(k);
+    });
+    std::vector<Bytes> batch(slots);
+    std::vector<double> times;
+    for (std::size_t k = 0; k < ticks; ++k) {
+      if (k == change)
+        for (std::size_t s = 0; s < slots; ++s)
+          observer.install_peer_epoch(s + 1, device(s), 2, next_key);
+      std::size_t writes = 0;
+      const auto started = Clock::now();
+      publishers.publish(k, [&](const Bytes& packet) { batch.at(writes++) = packet; });
+      times.push_back(elapsed_ms(started));
+      need(writes == slots, "incomplete publisher tick");
+      for (std::size_t s = 0; s < slots; ++s) {
+        auto packet = observer.decrypt_audio_packet(batch[s]);
+        need(packet && !packet->payload.empty(), "publisher authentication");
+        check_header(packet->header, s, k);
+        need(parse_ciphertext(View{batch[s]}.subspan(kMediaHeaderBytes)).ctr == k % change,
+             "publisher counter mismatch");
+        auto& ref = reference[k * slots + s];
+        if (ref.empty()) ref = packet->payload;
+        else need(ref == packet->payload, "serial and parallel Opus bytes differ");
+      }
+    }
+    auto first = times.front();
+    std::sort(times.begin(), times.end());
+    std::cout << "publishers slots=" << slots << " workers=" << workers
+              << " packets=" << slots * ticks << " first_ms=" << first
+              << " work_p95_ms=" << percentile(times, 95) << " max_ms=" << times.back()
+              << " over_20ms=" << std::count_if(times.begin(), times.end(), [](auto t) { return t > 20; })
+              << '\n';
+  }
 }
 
 void exercise(Trial t) {
@@ -92,7 +174,15 @@ void exercise(Trial t) {
 
 int main(int argc, char** argv) try {
   bool all = argc == 2 && std::string_view{argv[1]} == "--matrix";
-  need(argc == 1 || all, "expected optional --matrix");
+  bool publishers = argc == 2 && std::string_view{argv[1]} == "--publishers";
+  need(argc == 1 || all || publishers, "expected --matrix or --publishers");
+  failure_controls();
+  if (publishers) {
+    compare_publishers(50, false);
+    compare_publishers(50, true);
+    return 0;
+  }
+  compare_publishers(5, false);
   controls();
   for (std::size_t n : {2, 6, 25, 50}) {
     if (n > 6 && !all) continue;
