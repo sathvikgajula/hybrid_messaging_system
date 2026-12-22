@@ -3,12 +3,10 @@
 // non-sparse streaming transfer (default 4 GiB = 4,294,967,296 B, or smaller --bytes for CTest)
 // with real SIGKILL interruption + exact server-offset resume on both uploader and downloader
 // child processes, concurrent ordinary transactional mailbox RPCs, committed-shard exact-retry
-// & conflict-refusal checks, 2-of-5 storage daemon failure, and full Tink decrypt + SHA-256 match.
+// & conflict-refusal checks, 2-of-5 storage daemon failure, and full decrypt + SHA-256 match.
 
 #include "sealed/services.hpp"
-#include "sealed/streaming_files.hpp"
-
-#include <openssl/evp.h>
+#include "soak_workspace.hpp"
 
 #include <algorithm>
 #include <array>
@@ -31,6 +29,8 @@
 #include <vector>
 
 #include <fcntl.h>
+#include <poll.h>
+#include <cerrno>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -74,52 +74,6 @@ void need(bool ok, const std::string& msg) {
 }
 
 std::string hex_of(View v) { return to_hex(v); }
-
-Digest generate_non_sparse(const fs::path& dest, std::uint64_t total_bytes) {
-  std::uint64_t s[4] = {
-      0x243f6a8885a308d3ULL,
-      0x13198a2e03707344ULL,
-      0xa4093822299f31d0ULL,
-      0x082efa98ec4e6c89ULL,
-  };
-  auto rotl = [](std::uint64_t x, int k) { return (x << k) | (x >> (64 - k)); };
-  auto next64 = [&]() -> std::uint64_t {
-    const std::uint64_t res = rotl(s[1] * 5, 7) * 9;
-    const std::uint64_t t = s[1] << 17;
-    s[2] ^= s[0];
-    s[3] ^= s[1];
-    s[1] ^= s[2];
-    s[0] ^= s[3];
-    s[2] ^= t;
-    s[3] = rotl(s[3], 45);
-    return res;
-  };
-  EVP_MD_CTX* md = EVP_MD_CTX_new();
-  need(md != nullptr && EVP_DigestInit_ex(md, EVP_sha256(), nullptr) == 1, "sha256 init");
-  std::ofstream out(dest, std::ios::binary | std::ios::trunc);
-  need(static_cast<bool>(out), "open input file");
-
-  constexpr std::size_t kBuf = 1024U * 1024U;
-  std::vector<std::uint64_t> words(kBuf / sizeof(std::uint64_t));
-  std::uint64_t rem = total_bytes;
-  while (rem > 0) {
-    const std::size_t chunk = static_cast<std::size_t>(std::min<std::uint64_t>(rem, kBuf));
-    const std::size_t nw = (chunk + 7) / 8;
-    for (std::size_t i = 0; i < nw; ++i) words[i] = next64();
-    const auto* raw = reinterpret_cast<const Byte*>(words.data());
-    out.write(reinterpret_cast<const char*>(raw), static_cast<std::streamsize>(chunk));
-    need(static_cast<bool>(out), "write input stream");
-    need(EVP_DigestUpdate(md, raw, chunk) == 1, "sha256 update");
-    rem -= chunk;
-  }
-  out.flush();
-  out.close();
-  Digest d{};
-  unsigned int dlen = 0;
-  need(EVP_DigestFinal_ex(md, d.data(), &dlen) == 1 && dlen == 32, "sha256 final");
-  EVP_MD_CTX_free(md);
-  return d;
-}
 
 struct DaemonProc {
   pid_t pid = -1;
@@ -301,6 +255,7 @@ int run_uploader_child(const fs::path& cfg_path, const fs::path& shards_dir,
 
   std::uint64_t chunks_sent = 0;
   std::uint64_t total_net_bytes = 0;
+  std::uint64_t payload_bytes = 0;
   constexpr std::size_t kChunk = kMaxShardChunkBytes;  // 1 MiB bounded RPC chunk
   Bytes buf(kChunk);
 
@@ -330,6 +285,7 @@ int run_uploader_child(const fs::path& cfg_path, const fs::path& shards_dir,
       rcpt = cli.shard_put_chunk(nodes[idx].cap_token, oid, static_cast<std::uint8_t>(idx), off,
                                  total_size, View{buf.data(), n});
       off += n;
+      payload_bytes += n;
       ++chunks_sent;
 
       if (kill_after_chunks > 0 && chunks_sent >= kill_after_chunks && off < total_size) {
@@ -354,7 +310,10 @@ int run_uploader_child(const fs::path& cfg_path, const fs::path& shards_dir,
   }
 
   std::ofstream sf(stats_path, std::ios::trunc);
-  sf << total_net_bytes << ' ' << rusage_maxrss_mib(RUSAGE_SELF) << '\n';
+  sf << payload_bytes << ' ' << chunks_sent << ' ' << total_net_bytes << ' '
+     << rusage_maxrss_mib(RUSAGE_SELF) << '\n';
+  sf.close();
+  need(bool(sf), "cannot save upload statistics");
   return 0;
 }
 
@@ -409,7 +368,9 @@ int run_downloader_child(const fs::path& cfg_path, const fs::path& manifest_path
   need(dl.verified_shard_count() == 3, "expected 3 committed downloaded shards");
 
   std::ofstream sf(stats_path, std::ios::trunc);
-  sf << total_dl_bytes << ' ' << rusage_maxrss_mib(RUSAGE_SELF) << '\n';
+  sf << total_dl_bytes << ' ' << chunks_got << ' ' << rusage_maxrss_mib(RUSAGE_SELF) << '\n';
+  sf.close();
+  need(bool(sf), "cannot save download statistics");
   return 0;
 }
 
@@ -417,6 +378,7 @@ int run_downloader_child(const fs::path& cfg_path, const fs::path& manifest_path
 
 int main(int argc, char** argv) {
   try {
+    need(std::signal(SIGPIPE, SIG_IGN) != SIG_ERR, "SIGPIPE setup");
     std::string mode = "orchestrate";
     fs::path work_dir;
     fs::path mailbox_bin;
@@ -437,9 +399,12 @@ int main(int argc, char** argv) {
       if (a == "--mode" && i + 1 < argc) mode = argv[++i];
       else if (a == "--work-dir" && i + 1 < argc) work_dir = argv[++i];
       else if (a == "--mailbox-bin" && i + 1 < argc) mailbox_bin = argv[++i];
-      else if (a == "--tink-helper" && i + 1 < argc) tink_helper = argv[++i];
+      else if (a == "--tink-helper" && i + 1 < argc) {
+        tink_helper = argv[++i];
+        need(!tink_helper.empty(), "empty Tink helper path");
+      }
       else if (a == "--csv" && i + 1 < argc) csv_path = argv[++i];
-      else if (a == "--bytes" && i + 1 < argc) target_bytes = std::stoull(argv[++i]);
+      else if (a == "--bytes" && i + 1 < argc) target_bytes = sealed::soak::bytes(argv[++i]);
       else if (a == "--cfg" && i + 1 < argc) cfg_path = argv[++i];
       else if (a == "--shards-dir" && i + 1 < argc) shards_dir = argv[++i];
       else if (a == "--receipts-dir" && i + 1 < argc) receipts_dir = argv[++i];
@@ -466,8 +431,12 @@ int main(int argc, char** argv) {
     need(!work_dir.empty() && !mailbox_bin.empty(), "--work-dir and --mailbox-bin are required");
     const fs::path self_bin = fs::canonical(argv[0]);
 
-    std::error_code ec;
-    fs::remove_all(work_dir, ec);
+    need(mode == "orchestrate", "unknown soak mode");
+    need(target_bytes >= 4ULL * 1024 * 1024, "network interruption requires at least 4 MiB");
+    sealed::soak::Workspace workspace(work_dir);
+    work_dir = workspace.path();
+    const std::string backend = tink_helper.empty() ? "openssl-tink-wire" : "tink-helper-process";
+    std::cout << "network_soak_backend=" << backend << '\n';
     fs::create_directories(work_dir / "pki");
     fs::create_directories(work_dir / "receipts");
     fs::create_directories(work_dir / "download");
@@ -484,6 +453,7 @@ int main(int argc, char** argv) {
     std::vector<DaemonProc> nodes;
     nodes.reserve(5);
     std::array<Bytes, 5> shard_vks{};
+    std::array<sealed::mailbox::NodeId, 5> expected_nodes{};
     for (int i = 0; i < 5; ++i) {
       const fs::path cert = work_dir / "pki" / ("mb-" + std::to_string(i) + ".crt.pem");
       const fs::path key = work_dir / "pki" / ("mb-" + std::to_string(i) + ".key.pem");
@@ -498,6 +468,8 @@ int main(int argc, char** argv) {
       ServiceClient cli(Protocol::Http2, nodes.back().h2_port, ca_cert, nodes.back().spki);
       need(cli.health(), "mailbox daemon health failed");
       auto info = cli.mailbox_info();
+      need(info.node_id == nid, "wrong mailbox identity");
+      expected_nodes[i] = nid;
       shard_vks[i] = info.shard_verify_key;
     }
 
@@ -511,8 +483,9 @@ int main(int argc, char** argv) {
     }
     const fs::path src = work_dir / "input.bin";
     auto t0 = Clock::now();
-    const Digest src_sha = generate_non_sparse(src, target_bytes);
+    const Digest src_sha = sealed::soak::generate_non_sparse(src, target_bytes);
     const double t_gen = sec_since(t0);
+    const double generate_rss = rusage_maxrss_mib(RUSAGE_SELF);
     std::cout << "stage_generate_sec=" << t_gen << " mib_per_s=" << (mib / std::max(1e-6, t_gen))
               << " sha256=" << hex_of(src_sha) << '\n';
 
@@ -524,8 +497,13 @@ int main(int argc, char** argv) {
     const auto manifest =
         seal_and_shard_resumable(obj_dir, obj_id, obj_key, src, sopts, TransferPhase::Completed);
     const double t_seal_shard = sec_since(t0);
+    const double seal_rss = rusage_maxrss_mib(RUSAGE_SELF);
     const auto amp = compute_amplification(manifest);
     const std::uint64_t shard_sz = manifest.shard_sizes[0];
+    need(shard_sz > kMaxShardChunkBytes &&
+             std::all_of(manifest.shard_sizes.begin(), manifest.shard_sizes.end(),
+                         [&](auto size) { return size == shard_sz; }),
+         "expected equal multi-chunk shards");
     std::cout << "stage_seal_and_shard_sec=" << t_seal_shard
               << " mib_per_s=" << (mib / std::max(1e-6, t_seal_shard))
               << " shard_size=" << shard_sz
@@ -535,8 +513,7 @@ int main(int argc, char** argv) {
 
     // Delete plaintext input and monolithic ciphertext immediately so recovery is strictly network-only
     // and peak workspace disk usage stays bounded.
-    fs::remove(src);
-    fs::remove(obj_dir / "object.ct");
+    need(fs::remove(src) && fs::remove(obj_dir / "object.ct"), "source cleanup failed");
 
     // 3. Issue per-node shard capabilities (commitment-only on disk).
     std::array<TransferNodeCfg, 5> tcfg{};
@@ -589,6 +566,15 @@ int main(int argc, char** argv) {
     });
 
     // Helper to spawn uploader/downloader child, optionally SIGKILLing it on notification.
+    struct JoinOnFailure {
+      std::atomic<bool>& stop;
+      std::thread& thread;
+      ~JoinOnFailure() {
+        stop.store(true);
+        if (thread.joinable()) thread.join();
+      }
+    } join_on_failure{stop_ordinary, ordinary_thr};
+
     auto run_child = [&](const std::string& child_mode, std::uint64_t kill_chunks,
                          const fs::path& stats_out) {
       int npipe[2]{-1, -1};
@@ -620,12 +606,19 @@ int main(int argc, char** argv) {
       if (kill_chunks > 0) {
         ::close(npipe[1]);
         char sig_byte = 0;
-        ssize_t n = ::read(npipe[0], &sig_byte, 1);
+        pollfd ready{npipe[0], POLLIN, 0};
+        const auto result = ::poll(&ready, 1, 600000);
+        const auto n = result > 0 ? ::read(npipe[0], &sig_byte, 1) : -1;
         ::close(npipe[0]);
-        need(n == 1 && sig_byte == 'K', "expected child ready-for-SIGKILL signal");
+        // Also reap an early exit or a stalled child before propagating a test failure.
         ::kill(pid, SIGKILL);
         int st = 0;
-        need(::waitpid(pid, &st, 0) == pid && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL,
+        pid_t reaped;
+        do {
+          reaped = ::waitpid(pid, &st, 0);
+        } while (reaped < 0 && errno == EINTR);
+        need(n == 1 && sig_byte == 'K', "expected child ready-for-SIGKILL signal");
+        need(reaped == pid && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL,
              "expected child killed by SIGKILL");
         return;
       }
@@ -637,10 +630,13 @@ int main(int argc, char** argv) {
     // 5. Phase A: Interrupted upload (commit shard 0 + partway through shard 1, then real SIGKILL).
     const std::uint64_t chunks_per_shard =
         (shard_sz + kMaxShardChunkBytes - 1) / kMaxShardChunkBytes;
-    const std::uint64_t upload_kill_at = chunks_per_shard + std::max<std::uint64_t>(1, chunks_per_shard / 2);
+    const auto partial_chunks = chunks_per_shard / 2;
+    const auto partial_bytes = partial_chunks * kMaxShardChunkBytes;
+    const auto interrupt_at = chunks_per_shard + partial_chunks;
+    need(partial_bytes > 0 && partial_bytes < shard_sz, "interruption must be inside shard 1");
 
     t0 = Clock::now();
-    run_child("uploader", upload_kill_at, work_dir / "up-kill.stats");
+    run_child("uploader", interrupt_at, work_dir / "up-kill.stats");
 
     // Verify server HEAD shows shard 0 committed and shard 1 partially persisted!
     {
@@ -670,14 +666,14 @@ int main(int argc, char** argv) {
       try {
         (void)c0.shard_put_chunk(tcfg[0].cap_token, obj_id, 0, tail_off, manifest.shard_sizes[0],
                                  bad_tail);
-      } catch (...) {
+      } catch (const sealed::mailbox::Denied&) {
         conflict_refused = true;
       }
       need(conflict_refused, "conflicting-byte committed shard retry must fail closed");
 
       ServiceClient c1(Protocol::Http2, nodes[1].h2_port, ca_cert, nodes[1].spki);
       auto h1 = c1.shard_head(tcfg[1].cap_token, obj_id, 1);
-      need(!h1.exists && h1.partial_offset > 0 && h1.partial_offset < manifest.shard_sizes[1],
+      need(!h1.exists && h1.partial_offset == partial_bytes,
            "shard 1 should report exact persisted partial offset after uploader SIGKILL");
     }
 
@@ -690,11 +686,15 @@ int main(int argc, char** argv) {
     ordinary_thr.join();
     need(ordinary_err.load() == 0 && ordinary_ok.load() > 0, "concurrent ordinary mailbox traffic");
 
-    std::uint64_t up_resume_net_bytes = 0;
+    std::uint64_t up_resume_net_bytes = 0, up_payload = 0, up_chunks = 0;
     double up_rss_mib = 0.0;
     {
       std::ifstream sf(up_stats);
-      sf >> up_resume_net_bytes >> up_rss_mib;
+      need(bool(sf >> up_payload >> up_chunks >> up_resume_net_bytes >> up_rss_mib),
+           "missing upload statistics");
+      need(up_payload == 4 * shard_sz - partial_bytes &&
+               up_chunks == 4 * chunks_per_shard - partial_chunks,
+           "unexpected upload resume bytes or chunks");
     }
 
     // Verify all 5 offline ML-DSA-65 ShardReceipts against each daemon's verify key.
@@ -704,6 +704,8 @@ int main(int argc, char** argv) {
       Bytes raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
       auto rcpt = decode_shard_receipt_wire(raw);
       need(verify_shard_receipt(rcpt, shard_vks[i]), "offline ML-DSA ShardReceipt verify failed");
+      need(rcpt.node_id == expected_nodes[i] && rcpt.object_id == obj_id &&
+               rcpt.shard_index == static_cast<std::uint8_t>(i), "ShardReceipt binding mismatch");
       need(rcpt.total_size == manifest.shard_sizes[i] && rcpt.shard_sha256 == manifest.shard_sha256[i],
            "ShardReceipt digest/size mismatch");
     }
@@ -714,12 +716,15 @@ int main(int argc, char** argv) {
       max_daemon_rss_mib = std::max(max_daemon_rss_mib, sample_pid_rss_mib(d.pid));
     }
 
+    const double upload_daemon_rss = max_daemon_rss_mib;
     std::sort(ordinary_ms.begin(), ordinary_ms.end());
     const double ord_p50 = ordinary_ms[ordinary_ms.size() / 2];
     const double ord_p95 = ordinary_ms[std::min(ordinary_ms.size() - 1, (ordinary_ms.size() * 95) / 100)];
     std::cout << "stage_upload_sigkill_resume_sec=" << t_upload_total
-              << " shard_gib_per_s=" << ((static_cast<double>(amp.total_shard_bytes) / (1024.0 * 1024.0)) / std::max(1e-6, t_upload_total))
-              << " MiB/s ordinary_rpc_ok=" << ordinary_ok.load()
+              << " upload_partial_bytes=" << partial_bytes << " resumed_payload_bytes=" << up_payload
+              << " resumed_client_bytes_sent=" << up_resume_net_bytes
+              << " shard_mib_per_s=" << ((static_cast<double>(amp.total_shard_bytes) / (1024.0 * 1024.0)) / std::max(1e-6, t_upload_total))
+              << " ordinary_rpc_ok=" << ordinary_ok.load()
               << " ord_p50_ms=" << ord_p50 << " ord_p95_ms=" << ord_p95
               << " uploader_rss_mib=" << up_rss_mib << " max_daemon_rss_mib=" << max_daemon_rss_mib
               << '\n';
@@ -727,16 +732,27 @@ int main(int argc, char** argv) {
     // Delete local source shards so download MUST come strictly over the network.
     fs::remove_all(obj_dir / "shards");
 
-    // 7. Kill 2 of 5 storage daemons (mailbox-1 and mailbox-3) and verify clean exit 0.
+    // 7. Stop 2 of 5 storage daemons (mailbox-1 and mailbox-3) and verify clean exit 0.
     need(nodes[1].stop_clean() == 0, "mailbox-1 clean SIGTERM");
     need(nodes[3].stop_clean() == 0, "mailbox-3 clean SIGTERM");
 
     // 8. Interrupted network download from 3 surviving nodes {0, 2, 4}: SIGKILL mid-shard-2 -> resume!
-    const std::uint64_t dl_kill_at = chunks_per_shard + std::max<std::uint64_t>(1, chunks_per_shard / 2);
     t0 = Clock::now();
-    run_child("downloader", dl_kill_at, work_dir / "dl-kill.stats");
+    run_child("downloader", interrupt_at, work_dir / "dl-kill.stats");
 
-    // Confirm zero plaintext artifacts exist in download dir after SIGKILL.
+    // Check sizes before reopening can trim partial tails. Then inspect the authenticated checkpoint.
+    {
+      const auto dir = work_dir / "download";
+      need(fs::file_size(dir / "shards" / "shard-0.bin") == shard_sz &&
+               fs::file_size(dir / "shards" / "shard-2.bin.part") == partial_bytes,
+           "unexpected persisted download lengths");
+      auto dl = ResumableEncryptedDownload::open_or_create(dir, manifest, obj_key);
+      const auto checkpoint = dl.checkpoint();
+      const std::array<std::uint64_t, 5> expected{shard_sz, 0, partial_bytes, 0, 0};
+      need(checkpoint.shards_verified_mask == 1 && checkpoint.shard_received_bytes == expected,
+           "unexpected download checkpoint after SIGKILL");
+    }
+    // Supplementary filename hygiene only. Final content is independently checked below.
     for (const auto& entry : fs::recursive_directory_iterator(work_dir / "download")) {
       const auto fname = entry.path().filename().string();
       need(fname.find("plain") == std::string::npos && fname.find("recovered") == std::string::npos,
@@ -747,11 +763,14 @@ int main(int argc, char** argv) {
     run_child("downloader", 0, dl_stats);
     const double t_download_total = sec_since(t0);
 
-    std::uint64_t dl_resume_bytes = 0;
+    std::uint64_t dl_resume_bytes = 0, dl_chunks = 0;
     double dl_rss_mib = 0.0;
     {
       std::ifstream sf(dl_stats);
-      sf >> dl_resume_bytes >> dl_rss_mib;
+      need(bool(sf >> dl_resume_bytes >> dl_chunks >> dl_rss_mib), "missing download statistics");
+      need(dl_resume_bytes == 2 * shard_sz - partial_bytes &&
+               dl_chunks == 2 * chunks_per_shard - partial_chunks,
+           "unexpected download resume bytes or chunks");
     }
     for (const auto& d : nodes) {
       if (d.pid > 0) {
@@ -760,10 +779,15 @@ int main(int argc, char** argv) {
     }
     std::cout << "stage_download_3of5_sigkill_resume_sec=" << t_download_total
               << " mib_per_s=" << ((static_cast<double>(shard_sz * 3ULL) / (1024.0 * 1024.0)) / std::max(1e-6, t_download_total))
+              << " download_partial_bytes=" << partial_bytes << " resumed_payload_bytes=" << dl_resume_bytes
               << " downloader_rss_mib=" << dl_rss_mib << " max_daemon_rss_mib=" << max_daemon_rss_mib
               << '\n';
 
-    // 9. Reconstruct + Tink-decrypt from the 3 network-downloaded shards + verify exact SHA-256!
+    // Remove the test servers' copies before reconstruction to bound disk use and exclude fallback.
+    for (int i : {0, 2, 4}) need(nodes[i].stop_clean() == 0, "mailbox shutdown failed");
+    for (int i = 0; i < 5; ++i) fs::remove_all(work_dir / ("node-" + std::to_string(i)));
+
+    // 9. Reconstruct + decrypt from the 3 network-downloaded shards + verify exact SHA-256!
     const fs::path recovered = work_dir / "recovered.bin";
     t0 = Clock::now();
     {
@@ -776,11 +800,6 @@ int main(int argc, char** argv) {
     const Digest rec_sha = hash_file_streaming(recovered, &rec_size);
     need(rec_size == target_bytes && rec_sha == src_sha, "recovered SHA-256 mismatch");
 
-    // 10. Cleanly shut down remaining 3 storage daemons and assert exit code 0.
-    need(nodes[0].stop_clean() == 0, "mailbox-0 clean SIGTERM");
-    need(nodes[2].stop_clean() == 0, "mailbox-2 clean SIGTERM");
-    need(nodes[4].stop_clean() == 0, "mailbox-4 clean SIGTERM");
-
     const double parent_rss = rusage_maxrss_mib(RUSAGE_SELF);
     const double child_rss = rusage_maxrss_mib(RUSAGE_CHILDREN);
     std::cout << "stage_reconstruct_decrypt_sec=" << t_reconstruct
@@ -790,32 +809,42 @@ int main(int argc, char** argv) {
               << " max_daemon_rss_mib=" << max_daemon_rss_mib << '\n';
 
     if (!csv_path.empty()) {
-      std::ofstream csv(csv_path, std::ios::trunc);
+      std::ostringstream csv;
       csv << "stage,target_bytes,transferred_bytes,wall_sec,mib_per_s,rss_mib,note\n";
       csv << "generate," << target_bytes << "," << target_bytes << "," << t_gen << ","
-          << (mib / std::max(1e-6, t_gen)) << "," << parent_rss << ",non-sparse-xoshiro256\n";
+          << (mib / std::max(1e-6, t_gen)) << "," << generate_rss << ",non-sparse-xoshiro256\n";
       csv << "seal_and_shard," << target_bytes << "," << amp.total_shard_bytes << ","
-          << t_seal_shard << "," << (mib / std::max(1e-6, t_seal_shard)) << "," << parent_rss
-          << ",tink_3of5_rs_amp=" << std::fixed << std::setprecision(6) << amp.shard_ratio << "\n";
+          << t_seal_shard << "," << (mib / std::max(1e-6, t_seal_shard)) << "," << seal_rss
+          << "," << backend << "_3of5_rs_amp=" << std::fixed << std::setprecision(6) << amp.shard_ratio << "\n";
       csv << "network_upload_5nodes_sigkill_resume," << target_bytes << ","
           << amp.total_shard_bytes << "," << t_upload_total << ","
           << ((static_cast<double>(amp.total_shard_bytes) / (1024.0 * 1024.0)) /
               std::max(1e-6, t_upload_total))
-          << "," << std::setprecision(2) << std::max(up_rss_mib, max_daemon_rss_mib)
-          << ",ordinary_ok=" << ordinary_ok.load() << ";ord_p50_ms=" << ord_p50
-          << ";ord_p95_ms=" << ord_p95 << ";max_daemon_rss_mib=" << max_daemon_rss_mib << "\n";
+          << "," << up_rss_mib
+          << ",partial_bytes=" << partial_bytes << ";resumed_payload=" << up_payload
+          << ";resumed_client_bytes_sent=" << up_resume_net_bytes
+          << ";ordinary_ok=" << ordinary_ok.load() << ";ord_p50_ms=" << ord_p50
+          << ";ord_p95_ms=" << ord_p95 << ";max_daemon_rss_mib=" << upload_daemon_rss << "\n";
       csv << "network_download_3of5_sigkill_resume," << target_bytes << ","
           << (shard_sz * 3ULL) << "," << t_download_total << ","
           << ((static_cast<double>(shard_sz * 3ULL) / (1024.0 * 1024.0)) /
               std::max(1e-6, t_download_total))
-          << "," << std::max(dl_rss_mib, max_daemon_rss_mib) << ",2_of_5_daemons_killed\n";
-      csv << "reconstruct_and_tink_decrypt," << target_bytes << "," << rec_size << ","
+          << "," << dl_rss_mib << ",2_of_5_daemons_stopped"
+          << ";partial_bytes=" << partial_bytes << ";resumed_payload=" << dl_resume_bytes << "\n";
+      csv << "reconstruct_and_decrypt," << target_bytes << "," << rec_size << ","
           << t_reconstruct << "," << (mib / std::max(1e-6, t_reconstruct)) << ","
-          << std::max(parent_rss, child_rss) << ",sha256_match=true\n";
+          << parent_rss << ",sha256_match=true;max_child_rss_mib=" << child_rss << ";backend=" << backend
+          << ";sha256=" << hex_of(rec_sha) << '\n';
+      const auto report = csv.str();
+      const int fd = ::open(csv_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+      need(fd >= 0, "cannot create new CSV (existing files are preserved)");
+      const auto written = ::write(fd, report.data(), report.size());
+      const auto closed = ::close(fd);
+      need(written == static_cast<ssize_t>(report.size()) && closed == 0, "CSV write failed");
     }
 
-    fs::remove_all(work_dir, ec);
-    std::cout << "network-4gib-soak-ok\n";
+    workspace.cleanup();
+    std::cout << "network-soak-ok bytes=" << rec_size << " backend=" << backend << '\n';
     return 0;
   } catch (const std::exception& e) {
     std::cerr << "FAIL: " << e.what() << '\n';

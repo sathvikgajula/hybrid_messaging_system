@@ -1,0 +1,16 @@
+soak_target_bytes=67108864 (64.00 MiB)
+soak_backend=openssl-tink-wire
+stage_generate_sec=0.35 mib_per_s=180.60 sha256=75fb65091594d0c64d8b412afa4ed2800c0b9187319191dbd9f90e41a90a4d0b rss_mib=4.41
+stage_encrypt_sec=0.19 mib_per_s=332.55 rss_mib=7.44
+stage_resume_shard_sec=0.28 mib_per_s=232.58 ct_bytes=67109944 shard_total_bytes=112721920 ct_ratio=1.000016 shard_ratio=1.679688 rss_mib=7.77
+stage_repair_2shards_sec=0.11 mib_per_s=571.48 rss_mib=7.78
+stage_reconstruct_decrypt_sec=0.28 mib_per_s=232.37 recovered_bytes=67108864 sha256_match=true peak_rss_mib=9.83
+file-soak-ok bytes=67108864
+soak_target_bytes=67108864 (64.00 MiB)
+soak_backend=tink-helper-process
+stage_generate_sec=0.35 mib_per_s=181.04 sha256=75fb65091594d0c64d8b412afa4ed2800c0b9187319191dbd9f90e41a90a4d0b rss_mib=4.38
+stage_encrypt_sec=0.15 mib_per_s=429.34 rss_mib=5.23
+stage_resume_shard_sec=0.20 mib_per_s=320.90 ct_bytes=67109944 shard_total_bytes=112721920 ct_ratio=1.000016 shard_ratio=1.679688 rss_mib=6.88
+stage_repair_2shards_sec=0.13 mib_per_s=511.55 rss_mib=7.39
+stage_reconstruct_decrypt_sec=0.32 mib_per_s=197.38 recovered_bytes=67108864 sha256_match=true peak_rss_mib=7.64
+file-soak-ok bytes=67108864

@@ -713,6 +713,12 @@ if(BUILD_TESTING)
            "${CMAKE_BINARY_DIR}/streaming-files-run")
   add_executable(sealed-files-4gib-soak tests/files_4gib_soak.cpp)
   target_link_libraries(sealed-files-4gib-soak PRIVATE sealed-streaming-files)
+  if(UNIX AND NOT ANDROID)
+    add_test(NAME soak-workspace-safety COMMAND bash
+             "${CMAKE_CURRENT_SOURCE_DIR}/tests/soak_workspace_test.sh"
+             "$<TARGET_FILE:sealed-files-4gib-soak>" "${CMAKE_BINARY_DIR}")
+    set_tests_properties(soak-workspace-safety PROPERTIES TIMEOUT 60)
+  endif()
   if(SEALED_RESEARCH_MEDIA)
     add_executable(sealed-media-test tests/media_test.cpp)
     target_link_libraries(sealed-media-test PRIVATE sealed-media)

@@ -238,6 +238,45 @@ jobs:
           # Report the measured stage (or the explicit encoder skip) even on green runs.
           grep -E '^(bench vt_h264_|frame_trace,|skip VideoToolbox|SKIP VideoToolbox)' build/native/Testing/Temporary/LastTest.log
         fi
+    - name: Measure interrupted 4 GiB transfers with the pinned Tink helper
+      if: runner.os == 'Linux' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.body, '[file-soak]')) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[file-soak]')))
+      shell: bash
+      timeout-minutes: 20
+      run: |
+        set -euo pipefail
+        umask 077
+        root=$(mktemp -d "$RUNNER_TEMP/sealed-files.XXXXXX")
+        trap 'rm -rf "$root"' EXIT
+        out="$PWD/build/ci-artifacts/linux-x64"
+        mkdir -p "$out"
+        helper="$PWD/build/tink-bin/sealed-tink-stream-helper"
+        free=$(df -B1 --output=avail "$root" | tail -1)
+        echo "available_bytes=$free"
+        # Input, staged ciphertext and five shards peak at about 14.67 GiB before overhead.
+        if (( free < 16 * 1024 * 1024 * 1024 )); then
+          echo "::error::Insufficient space for the full 4 GiB transfer"
+          exit 1
+        fi
+        printf '%s\n' preserve > "$root/sentinel"
+        args=(--work-dir "$root" --bytes 4294967296 --tink-helper "$helper")
+        {
+          git rev-parse HEAD
+          sha256sum "$helper" build/native/sealed-{files,network}-4gib-soak
+          "$helper" probe
+          /usr/bin/time -f 'local_sec=%e local_maxrss_kib=%M' \
+            build/native/sealed-files-4gib-soak "${args[@]}" 2>&1
+          /usr/bin/time -f 'network_sec=%e network_maxrss_kib=%M' \
+            build/native/sealed-network-4gib-soak "${args[@]}" \
+              --mailbox-bin "$PWD/build/native/sealed-mailbox-node" --csv "$out/transfer.csv" 2>&1
+        } > "$out/transfer.log" 2>&1
+        cat "$out/transfer.log"
+        grep -Fxq 'soak_backend=tink-helper-process' "$out/transfer.log"
+        grep -Fxq 'file-soak-ok bytes=4294967296' "$out/transfer.log"
+        grep -Fxq 'network-soak-ok bytes=4294967296 backend=tink-helper-process' "$out/transfer.log"
+        grep -Fxq preserve "$root/sentinel"
+        leftovers=$(find "$root" -mindepth 1 ! -name sentinel -print)
+        test -z "$leftovers"
+        cat "$out/transfer.csv"
     - name: Record five authenticated loopback relay trials
       if: runner.os == 'macOS' || runner.os == 'Linux'
       shell: bash
