@@ -19,6 +19,7 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -356,7 +357,13 @@ struct SocketFd {
   SocketFd& operator=(const SocketFd&) = delete;
 };
 
-bool set_nonblocking(int fd) {
+bool set_nonblocking(int fd, bool listener = false) {
+  // nghttp2 can emit HEADERS and DATA in consecutive TLS writes. Do not hold
+  // the next small write while a peer delays its TCP acknowledgement.
+  if (!listener) {
+    const int enabled = 1;
+    if (::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled)) != 0) return false;
+  }
   const int flags = ::fcntl(fd, F_GETFL, 0);
   if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
     return false;
@@ -545,7 +552,7 @@ bool tcp_loopback_exchange(SSL_CTX* client_ctx, SSL_CTX* server_ctx,
   }
   socklen_t alen = sizeof(addr);
   if (::getsockname(listen_fd.fd, reinterpret_cast<sockaddr*>(&addr), &alen) != 0 ||
-      !set_nonblocking(listen_fd.fd)) {
+      !set_nonblocking(listen_fd.fd, true)) {
     return false;
   }
 
@@ -719,7 +726,7 @@ Server Server::bind_loopback(SSL_CTX* server_ctx, std::uint16_t port, Handler ha
   }
   socklen_t alen = sizeof(addr);
   if (::getsockname(lfd.fd, reinterpret_cast<sockaddr*>(&addr), &alen) != 0 ||
-      !set_nonblocking(lfd.fd)) {
+      !set_nonblocking(lfd.fd, true)) {
     throw std::runtime_error("http2::Server getsockname/nonblocking failed");
   }
   auto impl = std::make_unique<Impl>();

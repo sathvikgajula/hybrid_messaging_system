@@ -1,5 +1,7 @@
 # Migration status
 
+**#77 · Synthetic file transfer.** The [resume checks](v2/FILES_GATE.md#reproducing-the-interrupted-transfer-for-77) now measure exact remaining payload and validate partials after interruption. Two 64 MiB local smoke runs passed. Operational key delivery, multi-host trials and independent review remain open.
+
 **21 December 2026 · #72 · P0 preview.** [Peer key continuity](v2/IDENTITY_GATE.md#peer-key-continuity-in-the-p0-preview) now retains the original root, records mismatches across restart and holds new direct sends and queued desktop mailbox dispatch for that peer. Upgrading synthetic schema 7 fixtures resets unverifiable marks on pinned contacts. Live replacement, directory freshness under partitions, independent review and migration approval remain open.
 
 **21 December 2026 · #80 · RES.** [PR #169](https://github.com/sathvikgajula/hybrid_messaging_system/issues/80#issuecomment-7934134933) integrated paired sender measurements at `1363065`. The [two-way fixture](v2/MEDIA_GATE.md#two-way-voice-across-namespaces) adds simultaneous transmit and receive on both private links. The shared-host setup cannot qualify the product for relay-only calls or attest to membership removal. No gate changes.

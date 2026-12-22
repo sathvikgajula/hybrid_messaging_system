@@ -1,5 +1,7 @@
 # Sealed V3 — Persistent Project Memory
 
+**#77 · File transfer.** Use the [full helper workflow](v2/FILES_GATE.md#reproducing-the-interrupted-transfer-for-77) for 4 GiB evidence. The routine network smoke uses 4 MiB. Keep the synthetic transfer configuration and generated keys inside a private scratch directory. Five local daemons share one host.
+
 **21 December 2026 · #72.** [Schema 8 and peer comparison](v2/IDENTITY_GATE.md#peer-key-continuity-in-the-p0-preview) distinguish label marks from verified pins. Do not replace a saved root on mailbox refresh. A retained-key comparison resolves a conflict only for the original key. No automated rotation or live migration is authorized. The [open issue ledger](v3/COMPLETION_LEDGER.md) records remaining evidence for #72 through #82.
 
 **21 December 2026 · #80.** [PR #169 integrated](https://github.com/sathvikgajula/hybrid_messaging_system/issues/80#issuecomment-7934134933) at `1363065` with seven successful jobs on both commits. [The paired measurements](v2/MEDIA_GATE.md#paired-results-from-pr-169) retain all 28 schedules. Two-worker publication lowered receiver p95 in 8/8 comparisons. On main both modes met every tested deadline. The short Mac run observed 86/90 native updates, four overwrites, zero queue discards and 150/150 simulated audio admissions. The [two-way follow-up](v2/MEDIA_GATE.md#two-way-voice-across-namespaces) uses synthetic provisioning. Real peer administration, removal and hardware evidence remain outstanding.

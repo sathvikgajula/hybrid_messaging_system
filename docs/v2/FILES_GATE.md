@@ -1,5 +1,19 @@
 # Files and shards (V2-09) — format gate, streaming engine and 4 GiB soak
 
+## Reproducing the interrupted transfer for #77
+
+The [workflow](../../.github/workflows/test.yml) selects the full Linux run on manual dispatch, on a pull request with `[file-soak]` in its body or on a main push with that marker in its head commit message. It requires 16 GiB free, passes the pinned Tink helper explicitly to both executables and checks both backend and byte count before accepting the results. The Linux artifact contains `transfer.log`, `transfer.csv` and checksums. Run the commands below with fresh output paths. The CSV writer refuses an existing file. Both executables allocate a unique child under the supplied work directory and clean up that child on success or handled failure. A hard kill of the orchestrator can leave scratch data. Use a private temporary volume and synthetic inputs only.
+
+The [local test](../../native/tests/files_4gib_soak.cpp) pauses after encryption, resumes sharding, removes the input and staged ciphertext, repairs two missing shards and uses both repaired shards to recover the original. The [network test](../../native/tests/network_4gib_soak.cpp) runs five daemons on one host. It interrupts the uploader with SIGKILL, checks committed and partial offsets and verifies five signed receipts against the expected node, object, shard index, size and digest. It stops two daemons, interrupts the downloader with SIGKILL and checks the encrypted files on disk before reopening. The checkpoint must identify exactly the committed shard and partial offset. Both tests compare recovered length and SHA-256 against the generated source.
+
+For equal shard size `S`, chunk size `C = 1 MiB`, and partial length `P = floor(ceil(S/C)/2) × C`, each interrupted child has transferred one full shard and P bytes of the next. The resumed upload must transfer exactly `4S − P` bytes and the resumed download `2S − P`. Both chunk counts are checked. Client write counters include protocol data. Storage amplification uses the sum of all five shard lengths divided by plaintext bytes. Network rates use all five uploaded or three downloaded shards over each interrupted stage, including restart.
+
+For concurrent traffic, each successful issue, put and get cycle consumes one new 1 KiB object on the first daemon. Its test clock never advances. To stay within the 1,024-object limit during a long upload, pause 50, 250, 1,000 and 5,000 ms after cycles in successive quarters of the quota. Every cycle must succeed. This is a changing background workload, so do not compare its latency directly with a fixed-rate test. HTTP/2 TCP data sockets now request `TCP_NODELAY` on both ends to avoid buffering sequential small writes behind an unacknowledged segment. This can increase packet count. The tests do not isolate its impact.
+
+CSV memory samples for generation, sealing and recovery use the parent's cumulative high-water mark through each stage. Transfer rows use the corresponding resumed child's high-water mark. The daemon reading samples running processes, so transient peaks can be missed. GNU time and individual process readings cannot establish simultaneous whole-system memory usage.
+
+[Two 64 MiB macOS arm64 smoke samples](../../native/bench/2026-12-21/file-soak-macos-arm64.txt) cover the native and helper backends separately. Each recovered 67,108,864 bytes with a matching digest after two repairs. These runs used the local Release build and the local helper probe reported OpenSSL 3.6.2 headers. The historical 4 GiB measurements below predate the stricter offset, accounting and workspace assertions.
+
 ## Reviewed streaming format: Tink `AES256_GCM_HKDF_1MB`
 
 Target wire format: Google Tink Streaming AEAD **`AES256_GCM_HKDF_1MB`**
@@ -83,16 +97,12 @@ Command:
 | Reconstruct from `{0, 2, 4}` + Tink decrypt + full 4 GiB SHA-256 verify | 4,294,967,296 | 28.52 | 143.63 | 9.62 (parent) |
 | **Total end-to-end 4 GiB multi-process network soak (`/usr/bin/time -l`)** | — | **121.88** | — | **41.53 MiB OS max RSS (incl. children); 9.78 MiB max daemon RSS** |
 
-CI continuously executes the exact same multi-process `SIGKILL` upload/download resume + 2-node-loss binary at 4 MiB via CTest `controlled-network-soak-smoke`.
+The ordinary POSIX CTest `controlled-network-soak-smoke` runs the network executable at 4 MiB with the native OpenSSL streaming backend. The full helper run is selected separately as described above.
 
 ## Research-only legacy harness isolation
 
 `SEALED_RESEARCH_FILES` (legacy 16 MiB segmented-GCM harness `sealed-files`) now defaults to **`OFF`** in `native/CMakeLists.txt` so product builds exclude it automatically. CI explicitly passes `-DSEALED_RESEARCH_FILES=ON` only in test jobs.
 
-## Remaining before closing V2-09 / COR-42 / COR-44
+## Remaining before closing V2-09
 
-- Owner approval for CI dependency budget / reproducible packaging of `sealed-tink-stream-helper` (or pinned prebuilt artifact) if upstream Tink binary is required in default CI builds.
-- Evaluation of a maintained SIMD erasure-coding library (e.g. ISA-L / reed-solomon-simd) if higher multi-GB/s throughput is needed beyond the portable GF(2^8) table codec.
-- WAN packet-loss/reconnect and multi-host public-network soak (requires public-network authorization; loopback multi-process 4 GiB soak is complete above).
-
-Keep [V2-09](https://github.com/sathvikgajula/hybrid_messaging_system/issues/77), [COR-42](https://github.com/sathvikgajula/hybrid_messaging_system/issues/42) and [COR-44](https://github.com/sathvikgajula/hybrid_messaging_system/issues/44) open.
+[Issue #77](https://github.com/sathvikgajula/hybrid_messaging_system/issues/77) carries the surviving attachment requirements from retired issues #42 and #44. The synthetic fixture passes test keys through a private scratch file. It cannot validate operational PQ file-key delivery. Require reviewed key delivery, multi-host memory and recovery measurements under competing traffic on a controlled private network and independent review. Release packaging remains gated. See the [completion ledger](../v3/COMPLETION_LEDGER.md).
