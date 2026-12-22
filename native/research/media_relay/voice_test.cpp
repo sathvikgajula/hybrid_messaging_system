@@ -152,10 +152,23 @@ void duplex_controls() {
   need(a.sent_bytes == b.received_bytes && b.sent_bytes == a.received_bytes,
        "duplex delivery bytes");
 
+  // Invalid setup must fail before either callback. A later packet error
+  // would also throw runtime_error and must not satisfy this check.
+  auto reject_config = [&](std::size_t slot, View material) {
+    try {
+      voice::exchange(slot, material, origin,
+          [](const Bytes&) { throw std::logic_error("sent with invalid duplex setup"); },
+          []() -> Bytes { throw std::logic_error("received with invalid duplex setup"); });
+    } catch (const std::runtime_error& error) {
+      need(std::string_view(error.what()) == "duplex configuration", "wrong duplex setup error");
+      return;
+    }
+    throw std::runtime_error("invalid duplex setup accepted");
+  };
+  reject_config(2, keys.view());
+  reject_config(0, keys.view().first(32));
   auto discard = [](const Bytes&) {};
   auto missing = [] { return Bytes{}; };
-  refused([&] { voice::exchange(2, keys.view(), origin, discard, missing); });
-  refused([&] { voice::exchange(0, keys.view().first(32), origin, discard, missing); });
   auto fresh = sealed::crypto::random_secret(64);
   refused([&] { voice::exchange(0, fresh.view(), origin, discard, missing); });
 
