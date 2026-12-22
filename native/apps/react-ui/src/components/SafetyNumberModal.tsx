@@ -22,6 +22,8 @@ export const SafetyNumberModal: React.FC<SafetyNumberModalProps> = ({
   onConfirmFullVerification,
 }) => {
   const [checkedFull, setCheckedFull] = useState(false);
+  const [comparison, setComparison] = useState("");
+  const ready = checkedFull && (!info?.key_changed || /^[0-9]{60}$/.test(comparison.replace(/ /g, "")));
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -29,11 +31,11 @@ export const SafetyNumberModal: React.FC<SafetyNumberModalProps> = ({
   const groups = (info?.safety_number || "").trim().split(/\s+/).filter(Boolean);
 
   const handleConfirm = async () => {
-    if (!info || !checkedFull) return;
+    if (!info || !ready) return;
     setBusy(true);
     setErr(null);
     try {
-      await onConfirmFullVerification(info.safety_number);
+      await onConfirmFullVerification(info.key_changed ? comparison : info.safety_number);
       setCheckedFull(false);
       onOpenChange(false);
     } catch (e) {
@@ -90,8 +92,8 @@ export const SafetyNumberModal: React.FC<SafetyNumberModalProps> = ({
             >
               <AlertTriangle size={15} className="mt-0.5 shrink-0" />
               <span>
-                Identity key change detected for {peerLabel}. Do not confirm until you verify all 60
-                digits directly with the peer.
+                A different key was rejected for {peerLabel}. These 60 digits identify the original
+                key. Confirm only if the peer gives you the same number through a separate channel.
               </span>
             </div>
           )}
@@ -154,6 +156,22 @@ export const SafetyNumberModal: React.FC<SafetyNumberModalProps> = ({
                 </button>
               </div>
 
+              {!currentlyVerified && info.key_changed && (
+                <label className="mt-3 block text-xs">
+                  Enter all 60 digits from the contact’s device
+                  <input
+                    className="mt-2 block w-full rounded-md border p-2 font-mono-code"
+                    autoComplete="off"
+                    inputMode="numeric"
+                    value={comparison}
+                    onChange={(event) => {
+                      setComparison(event.target.value);
+                      setCheckedFull(false);
+                      setErr(null);
+                    }}
+                  />
+                </label>
+              )}
               {!currentlyVerified && (
                 <label className="mt-4 flex cursor-pointer items-start gap-2.5 text-xs">
                   <input
@@ -193,7 +211,7 @@ export const SafetyNumberModal: React.FC<SafetyNumberModalProps> = ({
             {!currentlyVerified && info?.identity_pinned && groups.length === 12 && (
               <button
                 type="button"
-                disabled={!checkedFull || busy}
+                disabled={!ready || busy}
                 onClick={handleConfirm}
                 className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold disabled:opacity-45"
                 style={{

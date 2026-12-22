@@ -1,7 +1,7 @@
 package app.sealed.mobile
 
 /**
- * Full encrypted SQLCipher v6 + ML-DSA-65 device-linking + streaming-files JNI client.
+ * Full encrypted SQLCipher schema 8 + ML-DSA-65 device-linking + streaming-files JNI client.
  * Raw vault keys and ML-DSA-65 private keys remain strictly inside native C++.
  */
 class NativeVaultClient private constructor(private var handle: Long) : AutoCloseable {
@@ -21,6 +21,10 @@ class NativeVaultClient private constructor(private var handle: Long) : AutoClos
     fun statusJson(): String? = if (handle != 0L) nativeStatusJson(handle) else null
     fun contactsJson(): String? = if (handle != 0L) nativeContactsJson(handle) else null
     fun devicesJson(): String? = if (handle != 0L) nativeDevicesJson(handle) else null
+    fun peerNumber(peer: String): String? =
+        if (handle != 0L) nativePeerNumber(handle, peer) else null
+    fun confirmPeer(peer: String, digits: String, sawChange: Boolean): Boolean =
+        handle != 0L && nativeConfirmPeer(handle, peer, digits, sawChange) == 0
     fun exportRootVk(): ByteArray? = if (handle != 0L) nativeExportRootVk(handle) else null
     fun pinPeer(peerHex64: String, rootVk: ByteArray, label: String): Boolean =
         handle != 0L && nativePinPeer(handle, peerHex64, rootVk, label) == 0
@@ -95,6 +99,8 @@ class NativeVaultClient private constructor(private var handle: Long) : AutoClos
         @JvmStatic private external fun nativeSetPrivacy(handle: Long, retentionDays: Int, autoLockMin: Int, hidePreviews: Boolean, noClobber: Boolean): Int
         @JvmStatic private external fun nativeFileSeal(inFile: String, objDir: String, keyOut: String): Int
         @JvmStatic private external fun nativeFileOpen(shardsDir: String, manifest: String, keyIn: String, outFile: String, noClobber: Boolean): Int
+        @JvmStatic private external fun nativePeerNumber(handle: Long, peer: String): String?
+        @JvmStatic private external fun nativeConfirmPeer(handle: Long, peer: String, digits: String, sawChange: Boolean): Int
         @JvmStatic private external fun nativeExportRootVk(handle: Long): ByteArray?
         @JvmStatic private external fun nativePinPeer(handle: Long, peerHex: String, rootVk: ByteArray, label: String): Int
         @JvmStatic private external fun nativeExportPrekeyBundle(handle: Long): ByteArray?

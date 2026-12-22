@@ -833,7 +833,7 @@ int main(int argc, char** argv) {
       if (shell->profile_qr_btn) shell->profile_qr_btn->setEnabled(true);
       if (shell->top_lock_btn) shell->top_lock_btn->setText(QStringLiteral("Lock"));
       lock_btn->setText(QStringLiteral("Lock vault"));
-      lock_state->setText(QStringLiteral("State: UNLOCKED (SLWK v2 Argon2id + SQLCipher v7)"));
+      lock_state->setText(QStringLiteral("State: UNLOCKED (SLWK v2 Argon2id + SQLCipher schema 8)"));
 
       contacts_list->clear();
       cached_contacts = core->contacts();
@@ -862,7 +862,7 @@ int main(int argc, char** argv) {
         const QString label = QString::fromStdString(c.label.empty() ? short_hex(c.peer) : c.label);
         const QString hex = QString::fromStdString(device_hex64(c.peer));
         contacts_list->addItem(
-            label + (c.trust == sealed::client::Trust::locally_marked
+            label + (c.verified()
                          ? QStringLiteral(" · verified locally")
                          : QStringLiteral(" · unverified")));
         QString preview;
@@ -916,7 +916,7 @@ int main(int argc, char** argv) {
         } catch (...) {
         }
         const int unread = unread_counts[hex.toStdString()];
-        const bool is_ver = (c.trust == sealed::client::Trust::locally_marked);
+        const bool is_ver = (c.verified());
         auto* item = new QListWidgetItem();
         item->setData(Qt::UserRole, hex);
         item->setData(Qt::UserRole + 1, label);
@@ -1597,9 +1597,15 @@ int main(int argc, char** argv) {
         for (const auto& c : cached_contacts) {
           if (c.peer == peer) {
             if (!c.label.empty()) use_label = c.label;
-            cur_verified = (c.trust == sealed::client::Trust::locally_marked);
+            cur_verified = (c.verified());
             break;
           }
+        }
+        const bool changed = core->peer_key_changed(peer);
+        if (changed) {
+          QMessageBox::warning(&window, QStringLiteral("Peer key changed"),
+              QStringLiteral("A different key was rejected. Verify the original 60 digits directly "
+                             "with this contact before resuming sends."));
         }
         sealed::messenger::SafetyNumberDialog dlg(
             QString::fromStdString(use_label.empty() ? short_hex(peer) : use_label),
@@ -1607,7 +1613,7 @@ int main(int argc, char** argv) {
             &window);
         if (dlg.exec() == QDialog::Accepted) {
           if (dlg.decision() == sealed::messenger::SafetyNumberDialog::Decision::MarkVerified) {
-            core->upsert_contact(peer, use_label, sealed::client::Trust::locally_marked);
+            core->confirm_peer_safety_number(peer, dlg.comparison().toStdString(), changed);
           } else if (dlg.decision() ==
                      sealed::messenger::SafetyNumberDialog::Decision::RevokeTrust) {
             core->upsert_contact(peer, use_label, sealed::client::Trust::unverified);
@@ -1639,11 +1645,12 @@ int main(int argc, char** argv) {
       }
       const auto& c = cached_contacts[static_cast<std::size_t>(row)];
       const QString disp = QString::fromStdString(c.label.empty() ? short_hex(c.peer) : c.label);
-      const bool verified = (c.trust == sealed::client::Trust::locally_marked);
+      const bool verified = (c.verified());
       shell->contact_detail_avatar->setPixmap(sealed::messenger::make_avatar(disp, 56));
       shell->contact_detail_name->setText(disp);
       shell->contact_detail_trust->setText(
-          verified ? QStringLiteral("✓ Verified locally after out-of-band safety number comparison")
+          c.key_changed ? QStringLiteral("⚠ Key changed. Check the original safety number before sending")
+          : verified ? QStringLiteral("✓ Verified locally after out-of-band safety number comparison")
                    : QStringLiteral("⚠ Unverified — compare 60-digit safety number in person"));
       shell->contact_detail_device->setText(QString::fromStdString(device_hex64(c.peer)));
       try {
@@ -2021,7 +2028,7 @@ int main(int argc, char** argv) {
       }
       bool verified = false;
       for (const auto& c : cached_contacts) {
-        if (c.peer == peer && c.trust == sealed::client::Trust::locally_marked) {
+        if (c.peer == peer && c.verified()) {
           verified = true;
           break;
         }
@@ -2034,15 +2041,18 @@ int main(int argc, char** argv) {
     auto refresh_peer_inspector = [&](const sealed::client::DeviceId& peer, const QString& label) {
       if (!shell->peer_inspector) return;
       bool verified = false;
+      bool changed = false;
       for (const auto& c : cached_contacts) {
         if (c.peer == peer) {
-          verified = (c.trust == sealed::client::Trust::locally_marked);
+          changed = c.key_changed;
+          verified = (c.verified());
           break;
         }
       }
       shell->insp_avatar->setPixmap(sealed::messenger::make_avatar(label, 56));
       shell->insp_name->setText(label);
-      shell->insp_trust_pill->setText(verified ? QStringLiteral("✓ Verified locally")
+      shell->insp_trust_pill->setText(changed ? QStringLiteral("⚠ Key changed")
+                                               : verified ? QStringLiteral("✓ Verified locally")
                                                : QStringLiteral("⚠ Unverified"));
       shell->insp_trust_pill->setObjectName(verified ? QStringLiteral("pillSuccess")
                                                      : QStringLiteral("pillWarning"));
@@ -2068,7 +2078,7 @@ int main(int argc, char** argv) {
         const auto peer = parse_hex32(hex.toStdString());
         bool verified = false;
         for (const auto& c : cached_contacts) {
-          if (c.peer == peer && c.trust == sealed::client::Trust::locally_marked) {
+          if (c.peer == peer && c.verified()) {
             verified = true;
             break;
           }
@@ -2110,9 +2120,10 @@ int main(int argc, char** argv) {
 #endif
 
 #if defined(SEALED_HAVE_SERVICES)
-    auto flush_pending_outbox = [&]() -> sealed::preview_transport::OutboxFlushResult {
+    auto flush_pending_outbox = [&](sealed::preview_transport::DispatchReceipt* receipt = nullptr)
+        -> sealed::preview_transport::OutboxFlushResult {
       return sealed::preview_transport::PendingWireOutbox::flush(
-          outbox_dir, account.device,
+          outbox_dir, *core,
           [&](const sealed::mailbox::ObjectId& oid, sealed::crypto::View w) {
             try {
               sealed::preview_transport::mailbox_put_bytes(mailbox_client(), oid, w);
@@ -2120,7 +2131,7 @@ int main(int argc, char** argv) {
               cached_mb_cli.reset();
               sealed::preview_transport::mailbox_put_bytes(mailbox_client(), oid, w);
             }
-          });
+          }, std::nullopt, receipt);
     };
 #endif
 
@@ -2140,7 +2151,7 @@ int main(int argc, char** argv) {
         const auto fr = flush_pending_outbox();
         if (fr.remaining > 0) {
           dm_spool_status->setText(
-              QStringLiteral("ACK queued offline (%1 pending retry)")
+              QStringLiteral("%1 encrypted wires pending retry")
                   .arg(static_cast<qulonglong>(fr.remaining)));
         }
         return;
@@ -2361,18 +2372,18 @@ int main(int argc, char** argv) {
 
     auto ensure_peer_pinned = [&](const sealed::client::DeviceId& peer,
                                   const std::string& label_hint = {}) {
-      try {
-        (void)core->compute_peer_safety_number(peer);
-        return;  // already pinned in vault
-      } catch (...) {
-      }
       if (std::getenv("SEALED_LAN_IP")) {
         const auto* home = std::getenv("SEALED_PREVIEW_HOME");
         if (!home) throw std::runtime_error("Missing LAN configuration");
         const auto path = std::filesystem::path(home) / "lan-keys" / device_hex64(peer);
         const auto key = read_entire_file(path);
-        core->pin_peer_identity(peer, key, lookup_preview_handle(peer), sealed::client::Trust::unverified);
+        core->pin_peer_identity(peer, key, label_hint.empty() ? lookup_preview_handle(peer) : label_hint);
         return;
+      }
+      try {
+        (void)core->compute_peer_safety_number(peer);
+        return;  // Offline composition with a retained pin does not require a mailbox lookup.
+      } catch (...) {
       }
       const std::string resolved_label =
           !label_hint.empty() ? label_hint
@@ -2390,8 +2401,7 @@ int main(int argc, char** argv) {
           fetched = sealed::preview_transport::mailbox_fetch(mailbox_client(), oid);
         }
         if (fetched.status == sealed::preview_transport::FetchStatus::ok) {
-          core->pin_peer_identity(peer, fetched.bytes, resolved_label,
-                                  sealed::client::Trust::unverified);
+          core->pin_peer_identity(peer, fetched.bytes, resolved_label);
           return;
         }
         if (fetched.status == sealed::preview_transport::FetchStatus::transport_error) {
@@ -2403,7 +2413,7 @@ int main(int argc, char** argv) {
         const auto vk_path = spool_root / device_hex64(peer) / "identity.vk";
         if (std::filesystem::exists(vk_path)) {
           auto vk = read_entire_file(vk_path);
-          core->pin_peer_identity(peer, vk, resolved_label, sealed::client::Trust::unverified);
+          core->pin_peer_identity(peer, vk, resolved_label);
           return;
         }
       }
@@ -2452,8 +2462,10 @@ int main(int argc, char** argv) {
         // mailbox never silently discards an already-ratcheted D2b ciphertext.
         sealed::preview_transport::PendingWireOutbox::enqueue(outbox_dir, peer, seq, wire);
         sealed::preview_transport::store_seq(seq_path, seq + 1);
-        const auto fr = flush_pending_outbox();
-        if (fr.remaining == 0) {
+        sealed::preview_transport::DispatchReceipt receipt{
+            sealed::preview_transport::dm_oid(peer, account.device, seq)};
+        const auto fr = flush_pending_outbox(&receipt);
+        if (receipt.accepted) {
           shell->set_connectivity_state(QStringLiteral("● Local relay connected"),
                                         QStringLiteral("pillSuccess"));
           shell->append_diagnostic_line(
@@ -2498,7 +2510,7 @@ int main(int argc, char** argv) {
           try {
             auto peer = parse_hex32(name);
             auto vk = read_entire_file(vk_path);
-            core->pin_peer_identity(peer, vk, "preview-peer", sealed::client::Trust::unverified);
+            core->pin_peer_identity(peer, vk, "preview-peer");
           } catch (...) {
           }
         }
@@ -2701,6 +2713,7 @@ int main(int argc, char** argv) {
         dm_msg_edit->clear();
         refresh_dm_timeline(peer);
       } catch (const std::exception& ex) {
+        if (core->unlocked()) refresh();
         QMessageBox::warning(&window, QStringLiteral("Send Error"), QString::fromUtf8(ex.what()));
       }
     });
@@ -3260,25 +3273,21 @@ int main(int argc, char** argv) {
           std::getline(in, vk_path);
           if (devhex.size() != 64) return false;
           auto peer = parse_hex32(devhex);
-          if (std::getenv("SEALED_LAN_IP")) {
-            ensure_peer_pinned(peer);
-          } else if (!vk_path.empty() && std::filesystem::exists(vk_path)) {
-            auto vk = read_entire_file(vk_path);
-            try {
-              (void)core->compute_peer_safety_number(peer);
-            } catch (...) {
-              // Pin identity from the local preview index, but do not mark user-verified.
-              core->pin_peer_identity(peer, vk, "@" + handle, sealed::client::Trust::unverified);
+          try {
+            if (std::getenv("SEALED_LAN_IP")) {
+              ensure_peer_pinned(peer, "@" + handle);
+            } else if (!vk_path.empty() && std::filesystem::exists(vk_path)) {
+              const auto vk = read_entire_file(vk_path);
+              core->pin_peer_identity(peer, vk, "@" + handle);
+            } else if (std::none_of(cached_contacts.begin(), cached_contacts.end(),
+                                    [&](const auto& c) { return c.peer == peer; })) {
+              core->upsert_contact(peer, "@" + handle, sealed::client::Trust::unverified);
             }
+          } catch (const std::exception& ex) {
+            refresh();
+            QMessageBox::warning(&window, QStringLiteral("Identity check failed"), QString::fromUtf8(ex.what()));
+            return true;  // Handled here. Do not report a key conflict as an unknown username.
           }
-          auto preserved_trust = sealed::client::Trust::unverified;
-          for (const auto& c : cached_contacts) {
-            if (c.peer == peer) {
-              preserved_trust = c.trust;
-              break;
-            }
-          }
-          core->upsert_contact(peer, "@" + handle, preserved_trust);
           refresh();
           select_conversation(QString::fromStdString(devhex), QString::fromStdString("@" + handle));
           return true;

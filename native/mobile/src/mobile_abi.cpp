@@ -453,7 +453,8 @@ int sealed_mobile_vault_contacts_json(const sealed_mobile_vault* vault, char** o
       ss << "{\"peer\":\"" << full_hex(list[i].peer) << "\",\"label\":\""
          << json_escape(list[i].label) << "\",\"trust\":\""
          << (list[i].trust == sealed::client::Trust::locally_marked ? "local" : "unverified")
-         << "\"}";
+         << "\",\"key_changed\":" << (list[i].key_changed ? "true" : "false")
+         << ",\"identity_pinned\":" << (list[i].identity_pinned ? "true" : "false") << "}";
     }
     ss << "]";
     *out_json = dup_heap_string(ss.str());
@@ -757,6 +758,35 @@ int sealed_mobile_vault_pin_peer(sealed_mobile_vault* vault, const char* peer_de
     return map_exception(ex);
   } catch (...) {
     return SEALED_MOBILE_ERR_INTERNAL;
+  }
+}
+
+int sealed_mobile_vault_peer_number(const sealed_mobile_vault* vault, const char* peer_dev_hex64,
+                                    char** out_number) {
+  if (!out_number) return SEALED_MOBILE_ERR_ARGS;
+  *out_number = nullptr;
+  if (!vault || !peer_dev_hex64) return SEALED_MOBILE_ERR_ARGS;
+  try {
+    std::lock_guard<std::mutex> lock(vault->mu);
+    if (!vault->core) return SEALED_MOBILE_ERR_INTERNAL;
+    *out_number = dup_heap_string(vault->core->compute_peer_safety_number(parse_hex32(peer_dev_hex64)));
+    return *out_number ? SEALED_MOBILE_OK : SEALED_MOBILE_ERR_INTERNAL;
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  }
+}
+
+int sealed_mobile_vault_confirm_peer(sealed_mobile_vault* vault, const char* peer_dev_hex64,
+                                     const char* compared, int saw_key_change) {
+  if (!vault || !peer_dev_hex64 || !compared || (saw_key_change != 0 && saw_key_change != 1))
+    return SEALED_MOBILE_ERR_ARGS;
+  try {
+    std::lock_guard<std::mutex> lock(vault->mu);
+    if (!vault->core) return SEALED_MOBILE_ERR_INTERNAL;
+    vault->core->confirm_peer_safety_number(parse_hex32(peer_dev_hex64), compared, saw_key_change != 0);
+    return SEALED_MOBILE_OK;
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
   }
 }
 

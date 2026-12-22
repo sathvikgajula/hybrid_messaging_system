@@ -267,6 +267,28 @@ int main(int argc, char** argv) {
       std::cout << "ok test_history_only_encrypted_backup_and_roles\n";
     }
 
+    {
+      const auto root = fresh_root(work, "peer-pin");
+      run_op(fixture, "init", root);
+      run_op(fixture, "peer-pin", root, 71, "peer-pin-before-contact");
+      expect(run_op(fixture, "peer-status", root) == "0,0,0,0,0", "no partial pin");
+      run_op(fixture, "peer-pin", root);
+      run_op(fixture, "peer-verify", root);
+      run_op(fixture, "v7-fixture", root);
+      expect(run_op(fixture, "peer-status", root) == "1,1,0,0,0", "v7 pin retained, trust removed");
+      run_op(fixture, "peer-verify", root);
+      run_op(fixture, "peer-conflict", root, 71, "peer-conflict-before-commit");
+      expect(run_op(fixture, "peer-status", root) == "1,1,1,0,0", "conflict transaction rolled back");
+      run_op(fixture, "peer-conflict", root, 1);
+      run_op(fixture, "peer-reverify", root, 71, "peer-confirm-before-commit");
+      run_op(fixture, "peer-send", root, 1);
+      expect(run_op(fixture, "peer-status", root) == "1,1,0,1,0", "conflict held across crash and send");
+      run_op(fixture, "peer-reverify", root);
+      run_op(fixture, "peer-send", root);
+      expect(run_op(fixture, "peer-status", root) == "1,1,1,0,1", "verified and able to send");
+      std::cout << "ok test_peer_pin_conflict_and_confirmation_restarts\n";
+    }
+
     // 4. Schema migration & unsupported schema
     {
       const auto root = fresh_root(work, "t4");

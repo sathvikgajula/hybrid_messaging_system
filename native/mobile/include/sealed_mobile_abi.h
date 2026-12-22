@@ -53,7 +53,7 @@ int sealed_mobile_wakeup_decode(const uint8_t* bytes, size_t len, sealed_mobile_
 
 int sealed_mobile_assert_history_backup_only(const char* backup_root_utf8);
 
-/* --- Full encrypted-vault mobile client API (backed by sealed-client + SQLCipher v6) --- */
+/* --- Full encrypted-vault mobile client API (backed by sealed-client + SQLCipher schema 8) --- */
 
 /* Frees any heap string returned by *_json APIs (cleanses memory before free). */
 void sealed_mobile_free_string(char* str);
@@ -131,6 +131,13 @@ int sealed_mobile_vault_export_root_vk(const sealed_mobile_vault* vault, uint8_t
 int sealed_mobile_vault_pin_peer(sealed_mobile_vault* vault, const char* peer_dev_hex64,
                                  const uint8_t* peer_root_vk, size_t peer_root_vk_len,
                                  const char* label_utf8);
+
+/* Read the original pin's grouped safety number. Caller frees with sealed_mobile_free_string.
+ * Confirmation requires all digits from the peer and the conflict status shown to the user. */
+int sealed_mobile_vault_peer_number(const sealed_mobile_vault* vault, const char* peer_dev_hex64,
+                                    char** out_number);
+int sealed_mobile_vault_confirm_peer(sealed_mobile_vault* vault, const char* peer_dev_hex64,
+                                     const char* compared, int saw_key_change);
 
 int sealed_mobile_vault_export_prekey_bundle(sealed_mobile_vault* vault, uint8_t* out_buf,
                                              size_t out_cap, size_t* out_len);

@@ -198,8 +198,14 @@ int main(int argc, char** argv) {
       auto alice_core = sealed::client::Core::create_with_passphrase(
           v_alice, {reinterpret_cast<const sealed::crypto::Byte*>(alice_pass.data()), alice_pass.size()},
           "Alice");
-      alice_core.pin_peer_identity(bob_dev, bob_vk, "Bob <script>alert(1)</script>",
-                                   sealed::client::Trust::unverified);
+      alice_core.pin_peer_identity(bob_dev, bob_vk, "Bob <script>alert(1)</script>");
+      bool rejected = false;
+      try {
+        alice_core.pin_peer_identity(bob_dev, alice_core.export_root_verify_key(), "different");
+      } catch (const std::runtime_error&) {
+        rejected = true;
+      }
+      check(rejected, "a conflicting root is rejected before the bridge opens");
       alice_core.lock();
     }
 
@@ -226,6 +232,9 @@ int main(int argc, char** argv) {
 
     // Full 60-digit safety number check (rejects partial 10-digit shortcut!)
     const auto sn_json = invoke(b, "contact_safety_number", tok, "{\"peer_hex\":\"" + bob_hex + "\"}");
+    check(boot.find("\"trust\":\"key_changed\"") != std::string::npos &&
+              sn_json.find("\"key_changed\":true") != std::string::npos,
+          "key conflict survives bridge restart in both contact and comparison views");
     const std::string full_sn = extract_json_str(sn_json, "safety_number");
     check(full_sn.size() >= 60, "computed full 60-digit ML-DSA-65 safety number");
 
@@ -244,10 +253,16 @@ int main(int argc, char** argv) {
     check(unconfirmed_try.find("\"ok\":false") != std::string::npos,
           "unconfirmed flag rejected even with full safety number");
 
-    const auto verified_ok = invoke(
+    const auto stale = invoke(
         b, "contact_confirm_verified", tok,
         "{\"peer_hex\":\"" + bob_hex + "\",\"expected_full_safety_number\":\"" + full_sn +
             "\",\"confirmed_full_comparison\":true}");
+    check(stale.find("\"ok\":false") != std::string::npos,
+          "comparison started before key conflict cannot clear it");
+    const auto verified_ok = invoke(
+        b, "contact_confirm_verified", tok,
+        "{\"peer_hex\":\"" + bob_hex + "\",\"expected_full_safety_number\":\"" + full_sn +
+            "\",\"confirmed_full_comparison\":true,\"saw_key_change\":true}");
     check(verified_ok.find("\"ok\":true") != std::string::npos &&
               verified_ok.find("\"trust\":\"verified\"") != std::string::npos,
           "exact 60-digit confirmed comparison marks peer verified locally");

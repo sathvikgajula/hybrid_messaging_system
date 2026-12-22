@@ -113,6 +113,11 @@ struct SealedMobileSmokeMain {
             let bobVk = try bobVault.exportRootVerifyKey()
             try vault.pinPeer(deviceHex64: bobSt.device, rootVerifyKey: bobVk, label: "Bob")
             try bobVault.pinPeer(deviceHex64: st0.device, rootVerifyKey: aliceVk, label: "Alice")
+            let bobNumber = try bobVault.peerNumber(deviceHex64: st0.device)
+            try check((try vault.peerNumber(deviceHex64: bobSt.device)) == bobNumber, "swift peer numbers match")
+            try vault.confirmPeer(deviceHex64: bobSt.device, digits: bobNumber, sawChange: false)
+            try check((try vault.contacts()).contains { $0.peer == bobSt.device && $0.trust == "local" },
+                      "swift retained key confirmed")
             let bobBundle = try bobVault.exportPrekeyBundle()
             let wire0 = try vault.sendDirectMessage(peerHex64: bobSt.device, plaintext: Data("Hello Bob from Swift!".utf8), peerBundle: bobBundle)
             let recv0 = try bobVault.receiveDirectWire(wire0)

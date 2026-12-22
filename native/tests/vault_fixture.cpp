@@ -43,6 +43,13 @@ int run(std::string_view action,const fs::path& dir) {
               "BEGIN; DROP INDEX handoffs; DROP TABLE delivered; PRAGMA user_version=1; COMMIT;",nullptr,nullptr,nullptr)==SQLITE_OK);
         return 0;
     }
+    if(action=="v7-fixture") {
+        Inspector i(dir/"active.db",1);
+        check(i.number("SELECT count(*) FROM contacts WHERE trust=1")==1);
+        check(sqlite3_exec(i.db,"BEGIN; DROP TABLE d2b_peer_conflicts; PRAGMA user_version=7; COMMIT;",
+                           nullptr,nullptr,nullptr)==SQLITE_OK);
+        return 0;
+    }
     if(action=="check-backup"){
         Inspector i(dir/"history-backup.db",3);
         check(i.number("PRAGMA application_id")==0x53564231 && i.number("SELECT version FROM snapshot_complete")==1);
@@ -67,6 +74,39 @@ int run(std::string_view action,const fs::path& dir) {
     else if(action=="collision") v.stage_verified(incoming,sender,1,state_marker,record,record);
     else if(action=="finish") v.complete_received(incoming);
     else if(action=="backup") v.backup_history(dir/"snapshot",b);
+    else if(action=="peer-pin" || action=="peer-conflict") {
+        D2bPeerRootRecord pin{};
+        pin.peer_device_id.fill(0x77);
+        pin.account_id.fill(0x11);
+        pin.root_vk.assign(1952, action=="peer-pin" ? 0x11 : 0x22);
+        v.pin_d2b_peer_root(pin, "pinned peer");
+    }
+    else if(action=="peer-verify" || action=="peer-reverify" || action=="peer-status") {
+        std::array<Byte,32> peer{};
+        peer.fill(0x77);
+        if(action=="peer-status") {
+            auto pin=v.d2b_peer_root(peer);
+            if(pin) check(pin->root_vk==Bytes(1952,0x11));
+            const auto contacts=v.contacts();
+            std::cout << bool(pin) << ',' << contacts.size() << ','
+                      << (contacts.empty() ? 0 : int(contacts[0].trust)) << ','
+                      << v.peer_key_changed(peer) << ',' << v.list_d2b_sessions().size() << '\n';
+        } else {
+            v.confirm_d2b_peer_root(peer, action=="peer-reverify");
+        }
+    }
+    else if(action=="peer-send") {
+        D2bSessionRecord session{};
+        session.peer_device_id.fill(0x77);
+        session.session_id.fill(0x55);
+        session.state_blob=Secret(32);
+        session.revision=1;
+        D2bMessageRecord message{};
+        message.peer_device_id=session.peer_device_id;
+        message.body=Secret(32);
+        message.wire_blob.assign(32,0x22);
+        v.store_d2b_session_atomic(session, &message);
+    }
     else if(action=="seed-contact") {
         ContactRecord c{}; c.peer.fill(0x77); c.label="trusted-bob"; c.trust=1;
         v.upsert_contact(c);
@@ -149,6 +189,36 @@ int run(std::string_view action,const fs::path& dir) {
         if(hist) check(std::ranges::equal(hist->view(),record));
         std::cout << (send?send->revision:0) << ',' << (recv?recv->revision:0) << ',' << bool(out) << ','
                   << (v.pending_outgoing()==op) << ',' << (v.pending_received()==incoming) << ',' << bool(hist) << '\n';
+    } else if(action=="bench-peer"){
+        // Synthetic storage paths only. No passphrase, key derivation or network work is timed.
+        D2bPeerRootRecord pin{};
+        pin.root_vk.assign(1952,0x11);
+        pin.account_id.fill(0x11);
+        std::cout << "sample,pin_ns,refresh_ns,conflict_ns,confirm_ns\n";
+        auto elapsed=[](auto fn) {
+            const auto start=std::chrono::steady_clock::now();
+            fn();
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now()-start).count();
+        };
+        for(int n=0;n<110;++n) {
+            pin.peer_device_id[0]=static_cast<Byte>(n);
+            auto observe=[&]{v.pin_d2b_peer_root(pin,"test");};
+            const auto first=elapsed(observe);
+            const auto refresh=elapsed(observe);
+            pin.root_vk[0]=0x22;
+            const auto conflict=elapsed([&]{
+                try { observe(); } catch(const std::runtime_error&) { return; }
+                throw std::runtime_error("conflicting observation accepted");
+            });
+            check(v.peer_key_changed(pin.peer_device_id));
+            pin.root_vk[0]=0x11;
+            const auto confirm=elapsed([&]{v.confirm_d2b_peer_root(pin.peer_device_id,true);});
+            const auto saved=v.d2b_peer_root(pin.peer_device_id);
+            check(!v.peer_key_changed(pin.peer_device_id) && saved && saved->root_vk==pin.root_vk);
+            if(n>=10) std::cout << n-9 << ',' << first << ',' << refresh << ',' << conflict
+                                << ',' << confirm << '\n';
+        }
     } else if(action=="bench"){
         // Warm incremental writer with a growing 2 KiB synthetic outbox.
         // No service traffic or crypto cost is included.

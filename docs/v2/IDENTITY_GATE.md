@@ -1,4 +1,40 @@
-# V2-04: device credentials work in isolation; directory and recovery not approved
+# V2-04 identity and directory
+
+## Peer key continuity in the P0 preview
+
+The [client](../../native/src/client.cpp) treats an observed device ID and root as a local pin. A matching label or a key supplied by a mailbox does not prove who controls the device. Verification requires a separate comparison. The software cannot establish whether the user actually made that comparison.
+
+| Observation or action | Durable effect in the [vault](../../native/src/vault.cpp) |
+|---|---|
+| First pin | Save the account, root and contact in one transaction. Drop any prior label-only mark. |
+| Same key and account | Preserve the label, trust and any conflict. A removed contact reappears unverified. |
+| Different key or account for the same device | Keep the original root. Clear local verification and commit a warning before reporting the error. |
+| Remove, recreate or edit the contact | The pin and conflict survive. A generic local mark cannot verify a pinned peer. |
+| Confirm the original number | Require the displayed conflict state to match and compare all 60 digits, ignoring ASCII spaces only. Mark the existing contact and clear the warning together. |
+| Legitimate replacement | No automatic rotation. If the numbers differ, leave the warning in place. |
+
+Schema 8 upgrades the preview databases on open. Version 7 could carry a verification mark across replacement, so the upgrade preserves pins and resets marks on pinned contacts. It cannot reconstruct the key originally seen before a past overwrite. Older clients reject the new version. The migration fixture uses synthetic data. No live migration is approved.
+
+The guard applies when a root is presented to the pin path. There is no continuous directory monitor. An unresolved conflict prevents new D2b sends even on an existing session. The storage transaction checks again before changing session state. The [desktop mailbox](../../native/include/sealed/preview_transport.hpp) retains queued wires, including queued acknowledgments, in peer order while other peers can drain. This check cannot recall a transmission already started. Authenticated receives, raw acknowledgment output from the direct API and the separate opt-in Qt spool acknowledgment path are outside that hold. No production gate changes.
+
+Use `safety-number` to display the original number and `peer-confirm` to enter the peer's number on standard input. Qt takes the full entry. React requires explicit comparison and, for a conflict, entry of all digits. Android and Swift expose comparison for existing pins. Mobile provisioning of an initial authenticated key, approval of a replacement, independent review, directory consistency and freshness during partitions still need evidence.
+
+### Reproduction
+
+Run CTest for `vault-restarts`, `direct-messaging-client-e2e`, `cli-passphrase-smoke`, `desktop-ui-behavior`, `desktop-bridge-security` and `blackout-independence-acceptance`. The last two require loopback. The restart fixture interrupts first pin, conflict recording and confirmation before commit. It also checks migration and send rejection inside storage. The blackout test reopens a mixed-peer queue and checks bytes, order, progress and a second empty flush. React tests exercise the conflict dialog. Swift smoke checks the two numbers and confirmation across two synthetic vaults.
+
+[Raw storage samples](../../native/bench/2026-12-21/peer-pin-macos-arm64.csv) were collected on macOS 15.5 arm64 in a Release build. Create a new synthetic directory with `sealed-vault-fixture init <new-path>`, then run `sealed-vault-fixture bench-peer <same-path>` once. Each iteration uses a fresh device ID in a growing database. After 10 warmups, the next 100 samples yielded the following nearest-rank times in microseconds.
+
+| Operation | p50 | p95 |
+|---|---:|---:|
+| Pin and create contact | 253.708 | 1485.208 |
+| Observe same root | 15.250 | 173.542 |
+| Record conflict and report error | 82.958 | 470.000 |
+| Mark and clear conflict | 123.833 | 763.708 |
+
+The benchmark uses fixed synthetic blobs. Timings include storage calls only, excluding key derivation, number computation, human interaction and network delivery. A single run cannot establish a throughput target or a regression relative to schema 7.
+
+## Isolated credential experiment
 
 The experiment answers a narrow question: can a pinned, independently generated ML-DSA-65 account root certify and revoke a separate ML-DSA-65 device key using an existing signed-object format? Yes, using OpenSSL's [RFC 9881](https://www.rfc-editor.org/rfc/rfc9881) X.509 certificate/CRL APIs and RFC 5280 path validation. This is not a selection of PKIX as the Sealed credential format.
 

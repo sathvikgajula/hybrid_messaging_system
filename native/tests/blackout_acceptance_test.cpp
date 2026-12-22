@@ -4,7 +4,7 @@
 // zero-Python pure-PQ messenger stack with ZERO public internet, ZERO public DNS,
 // ZERO third-party STUN/TURN/push/IdP services, and explicit private SPKI pins:
 //   1. Independent local pure-PQ ML-DSA-65 CA + `sealed-mailbox-node` daemon on 127.0.0.1.
-//   2. Clean Alice & Bob account init (`Core::create_with_passphrase`, SQLCipher v7),
+//   2. Clean Alice & Bob account init (`Core::create_with_passphrase`, SQLCipher schema 8),
 //      in-person identity pinning, 60-digit safety number agreement, prekey publish/fetch,
 //      and verification that production Gates D & G remain closed (`can_send_direct/group=false`).
 //   3. Direct messaging over pure-PQ HTTP/2 mailbox (`preview_transport` + `PendingWireOutbox`),
@@ -279,8 +279,8 @@ int run_blackout_suite(const fs::path& root, const fs::path& mailbox_bin) {
   bob.upsert_network_endpoint(ep);
 
   // In-person identity pinning & safety number agreement
-  alice.pin_peer_identity(bob_dev, bob_vk, "@bob", sealed::client::Trust::locally_marked);
-  bob.pin_peer_identity(alice_dev, alice_vk, "@alice", sealed::client::Trust::locally_marked);
+  alice.pin_peer_identity(bob_dev, bob_vk, "@bob");
+  bob.pin_peer_identity(alice_dev, alice_vk, "@alice");
   expect(alice.compute_peer_safety_number(bob_dev) == bob.compute_peer_safety_number(alice_dev),
          "Alice and Bob derive identical 60-digit ML-DSA-65 safety number");
 
@@ -292,8 +292,7 @@ int run_blackout_suite(const fs::path& root, const fs::path& mailbox_bin) {
     bad_vk[0] ^= 0x01;
     expect_throws(
         [&]() {
-          carol.pin_peer_identity(alice_dev, bad_vk, "@bad-alice",
-                                  sealed::client::Trust::locally_marked);
+          carol.pin_peer_identity(alice_dev, bad_vk, "@bad-alice");
           auto bob_prekey_tmp = bob.d2b_export_prekey_bundle();
           auto init_tmp = alice.d2b_send_message(bob_dev, as_view("wrong-key-check"),
                                                  sealed::crypto::View{bob_prekey_tmp});
@@ -312,8 +311,8 @@ int run_blackout_suite(const fs::path& root, const fs::path& mailbox_bin) {
   const auto b_vk = bob.export_root_verify_key();
   alice.upsert_network_endpoint(ep);
   bob.upsert_network_endpoint(ep);
-  alice.pin_peer_identity(b_dev, b_vk, "@bob", sealed::client::Trust::locally_marked);
-  bob.pin_peer_identity(a_dev, a_vk, "@alice", sealed::client::Trust::locally_marked);
+  alice.pin_peer_identity(b_dev, b_vk, "@bob");
+  bob.pin_peer_identity(a_dev, a_vk, "@alice");
 
   const auto alice_outbox = root / "alice-clean" / "preview-outbox";
   const auto bob_outbox = root / "bob-clean" / "preview-outbox";
@@ -338,7 +337,34 @@ int run_blackout_suite(const fs::path& root, const fs::path& mailbox_bin) {
     const auto seq0 = PendingWireOutbox::next_seq_for(alice_outbox, b_dev, load_seq(alice_out_seq));
     PendingWireOutbox::enqueue(alice_outbox, b_dev, seq0, send1.wire);
     store_seq(alice_out_seq, seq0 + 1);
-    auto fl1 = PendingWireOutbox::flush(alice_outbox, a_dev,
+    try {
+      alice.pin_peer_identity(b_dev, a_vk, "conflict");
+    } catch (const std::runtime_error&) {
+      // Check the committed state and absence of mailbox puts below.
+    }
+    // A local synthetic queue checks routing independently of the live mailbox below.
+    const auto probe_dir = root / "dispatch-probe";
+    PendingWireOutbox::enqueue(probe_dir, b_dev, 0, as_view("first"));
+    PendingWireOutbox::enqueue(probe_dir, b_dev, 1, as_view("second"));
+    PendingWireOutbox::enqueue(probe_dir, bob_dev, 0, as_view("other"));
+    alice.lock();
+    alice = sealed::client::Core::open_with_passphrase(root / "alice-clean", as_view(alice_pass));
+    DispatchReceipt receipt{dm_oid(bob_dev, a_dev, 0)};
+    std::vector<std::string> submitted;
+    auto collect = [&](const auto&, auto wire) {
+      submitted.emplace_back(reinterpret_cast<const char*>(wire.data()), wire.size());
+    };
+    auto held = PendingWireOutbox::flush(probe_dir, alice, collect, std::nullopt, &receipt);
+    expect(alice.peer_key_changed(b_dev) && held.remaining == 2 && held.flushed == 1 &&
+               receipt.accepted && submitted == std::vector<std::string>{"other"},
+           "reopened outbox holds conflicting peer and reports other submission correctly");
+    alice.confirm_peer_safety_number(b_dev, bob.compute_peer_safety_number(a_dev), true);
+    auto resumed = PendingWireOutbox::flush(probe_dir, alice, collect);
+    auto drained = PendingWireOutbox::flush(probe_dir, alice, collect);
+    expect(resumed.flushed == 2 && drained.flushed == 0 && drained.remaining == 0 &&
+               submitted == std::vector<std::string>{"other", "first", "second"},
+           "held bytes drain in order once after comparison");
+    auto fl1 = PendingWireOutbox::flush(alice_outbox, alice,
                                         [&](const auto& oid, auto w) { mailbox_put_bytes(cli, oid, w); });
     expect(fl1.flushed == 1 && fl1.remaining == 0, "M1 flushed through PendingWireOutbox");
 
@@ -353,7 +379,7 @@ int run_blackout_suite(const fs::path& root, const fs::path& mailbox_bin) {
     const auto bseq0 = PendingWireOutbox::next_seq_for(bob_outbox, a_dev, load_seq(bob_out_seq));
     PendingWireOutbox::enqueue(bob_outbox, a_dev, bseq0, recv1.ack_wire);
     store_seq(bob_out_seq, bseq0 + 1);
-    auto fl_ack1 = PendingWireOutbox::flush(bob_outbox, b_dev,
+    auto fl_ack1 = PendingWireOutbox::flush(bob_outbox, bob,
                                             [&](const auto& oid, auto w) { mailbox_put_bytes(cli, oid, w); });
     expect(fl_ack1.flushed == 1 && fl_ack1.remaining == 0, "Bob ACK1 flushed");
 
@@ -371,7 +397,7 @@ int run_blackout_suite(const fs::path& root, const fs::path& mailbox_bin) {
     const auto bseq_r = PendingWireOutbox::next_seq_for(bob_outbox, a_dev, load_seq(bob_out_seq));
     PendingWireOutbox::enqueue(bob_outbox, a_dev, bseq_r, b_reply.wire);
     store_seq(bob_out_seq, bseq_r + 1);
-    auto fl_br = PendingWireOutbox::flush(bob_outbox, b_dev,
+    auto fl_br = PendingWireOutbox::flush(bob_outbox, bob,
                                           [&](const auto& oid, auto w) { mailbox_put_bytes(cli, oid, w); });
     expect(fl_br.flushed == 1 && fl_br.remaining == 0, "Bob reply flushed");
     auto got_br = mailbox_fetch(cli, dm_oid(a_dev, b_dev, load_seq(alice_in_seq)));
@@ -444,7 +470,7 @@ int run_blackout_suite(const fs::path& root, const fs::path& mailbox_bin) {
     store_seq(alice_out_seq, s2 + 1);
 
     // Flushing while mailbox is down MUST fail cleanly without dropping queued wires!
-    auto fl_down = PendingWireOutbox::flush(alice_outbox, a_dev, [&](const auto&, auto) {
+    auto fl_down = PendingWireOutbox::flush(alice_outbox, alice, [&](const auto&, auto) {
       throw std::runtime_error("mailbox unreachable (SIGKILL outage)");
     });
     expect(fl_down.flushed == 0 && fl_down.remaining == 2 &&
@@ -456,7 +482,7 @@ int run_blackout_suite(const fs::path& root, const fs::path& mailbox_bin) {
   mb = spawn_mailbox(mailbox_bin, mb_data, mb_cert, mb_key, to_hex(mb_id), mb_ports, 10060);
   {
     auto cli = make_client();
-    auto fl_up = PendingWireOutbox::flush(alice_outbox, a_dev,
+    auto fl_up = PendingWireOutbox::flush(alice_outbox, alice,
                                           [&](const auto& oid, auto w) { mailbox_put_bytes(cli, oid, w); });
     expect(fl_up.flushed == 2 && fl_up.remaining == 0,
            "both offline messages flushed automatically on mailbox restart");
@@ -488,7 +514,7 @@ int run_blackout_suite(const fs::path& root, const fs::path& mailbox_bin) {
   mb = spawn_mailbox(mailbox_bin, mb_data, mb_cert, mb_key, to_hex(mb_id), mb_ports, 10120);
   {
     auto cli = make_client();
-    auto fl_ack3 = PendingWireOutbox::flush(bob_outbox, b_dev,
+    auto fl_ack3 = PendingWireOutbox::flush(bob_outbox, bob,
                                             [&](const auto& oid, auto w) { mailbox_put_bytes(cli, oid, w); });
     expect(fl_ack3.flushed == 1 && fl_ack3.remaining == 0,
            "Bob queued ACK3 flushed after mailbox recovery");
@@ -687,10 +713,8 @@ int run_cross_ns_client(const std::string& host, std::uint16_t port, const fs::p
                                                           as_view("cross-ns-bob-2026"), "bob");
   const auto a_dev = alice.account().device;
   const auto b_dev = bob.account().device;
-  alice.pin_peer_identity(b_dev, bob.export_root_verify_key(), "@bob",
-                          sealed::client::Trust::locally_marked);
-  bob.pin_peer_identity(a_dev, alice.export_root_verify_key(), "@alice",
-                        sealed::client::Trust::locally_marked);
+  alice.pin_peer_identity(b_dev, bob.export_root_verify_key(), "@bob");
+  bob.pin_peer_identity(a_dev, alice.export_root_verify_key(), "@alice");
   expect(alice.compute_peer_safety_number(b_dev) == bob.compute_peer_safety_number(a_dev),
          "cross-ns Alice & Bob derive identical 60-digit safety number");
 

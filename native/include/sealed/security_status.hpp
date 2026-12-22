@@ -56,7 +56,7 @@ inline std::vector<CapabilityEntry> collect_capability_status(bool has_media_cal
   out.push_back({"Direct messaging (sealed.v3.d2b.v1 FS/PCS)", CapabilityState::unverified,
                  true, true, false, false, false,
                  "Compiled & ProVerif CI-verified; production Gate D awaits external audit (enabled=false)"});
-  out.push_back({"Local encrypted vault (SQLCipher v7 + Argon2id)", CapabilityState::active,
+  out.push_back({"Local encrypted vault (SQLCipher schema 8 + Argon2id)", CapabilityState::active,
                  true, true, true, true, true,
                  "Separate active/history keys; SLWK v2 >= 64 MiB Argon2id"});
   out.push_back({"Streaming files (Tink AEAD + 3-of-5 RS)", CapabilityState::active,

@@ -88,7 +88,7 @@ export class SyntheticFixtureBridge implements BridgeTransport {
       label: "David (Key Changed)",
       trust: "key_changed" as const,
       unread: 0,
-      last_preview: "Rotated device credential — confirm new 60-digit safety number.",
+      last_preview: "Different key rejected. Compare the original safety number.",
       last_timestamp_s: 1797210000,
       session_active: false,
       key_confirmed: false,
@@ -326,7 +326,7 @@ export class SyntheticFixtureBridge implements BridgeTransport {
             device_hex: "29cb718b9c8ef1fe9b25353f0f4b6bf39a4eb3ec14546d4fea956d13824e5d7c",
             label: this.label,
             has_root_authority: true,
-            protection_marker: "SLWK v2 Argon2id (>=64 MiB) + SQLCipher v7",
+            protection_marker: "SLWK v2 Argon2id (>=64 MiB) + SQLCipher schema 8",
           }
         : undefined,
       privacy: this.unlocked
@@ -408,6 +408,9 @@ export class SyntheticFixtureBridge implements BridgeTransport {
       }
       case "message_send": {
         const ph = String(args.peer_hex || "");
+        if (this.contacts.some((c) => c.peer_hex === ph && c.trust === "key_changed")) {
+          throw new Error("Peer key changed");
+        }
         const body = String(args.body || "");
         const list = (this.messagesByPeer[ph] ||= []);
         const msg: ChatMessage = {
@@ -429,13 +432,15 @@ export class SyntheticFixtureBridge implements BridgeTransport {
           peer_hex: ph,
           identity_pinned: true,
           safety_number: "43690 96293 84805 22420 72436 93569 06676 96695 00700 83716 12611 47816",
-          key_changed: ph.startsWith("d91e"),
+          key_changed: this.contacts.some((c) => c.peer_hex === ph && c.trust === "key_changed"),
         };
         return resp as T;
       }
       case "contact_confirm_verified": {
         const ph = String(args.peer_hex || "");
-        const expected = String(args.expected_full_safety_number || "").replace(/\D/g, "");
+        const expected = String(args.expected_full_safety_number || "").replace(/ /g, "");
+        const changed = this.contacts.some((c) => c.peer_hex === ph && c.trust === "key_changed");
+        if (changed !== Boolean(args.saw_key_change)) throw new Error("Repeat the comparison");
         if (!args.confirmed_full_comparison || expected !== "436909629384805224207243693569066769669500700837161261147816") {
           throw new Error("Safety number mismatch: all 60 digits must match before marking verified");
         }

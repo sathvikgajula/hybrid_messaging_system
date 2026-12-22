@@ -108,7 +108,7 @@ Java_app_sealed_mobile_NativeSession_nativeUnlockPassphrase(JNIEnv* env, jclass,
   return rc;
 }
 
-// --- NativeVaultClient (full encrypted SQLCipher v6 + device linking + streaming files) ---
+// --- NativeVaultClient (full encrypted SQLCipher schema 8 + device linking + streaming files) ---
 
 JNIEXPORT jlong JNICALL
 Java_app_sealed_mobile_NativeVaultClient_nativeCreate(JNIEnv* env, jclass, jstring root,
@@ -284,6 +284,28 @@ Java_app_sealed_mobile_NativeVaultClient_nativeExportRootVk(JNIEnv* env, jclass,
   jbyteArray out = env->NewByteArray(static_cast<jsize>(len));
   if (out) env->SetByteArrayRegion(out, 0, static_cast<jsize>(len), reinterpret_cast<const jbyte*>(buf.data()));
   return out;
+}
+
+JNIEXPORT jstring JNICALL
+Java_app_sealed_mobile_NativeVaultClient_nativePeerNumber(JNIEnv* env, jclass, jlong handle,
+                                                         jstring peer_hex) {
+  if (!peer_hex) return nullptr;
+  JniUtf p(env, peer_hex);
+  char* number = nullptr;
+  if (sealed_mobile_vault_peer_number(reinterpret_cast<const sealed_mobile_vault*>(handle),
+                                       p.c_str(), &number) != SEALED_MOBILE_OK) return nullptr;
+  return to_jstring_and_free(env, number);
+}
+
+JNIEXPORT jint JNICALL
+Java_app_sealed_mobile_NativeVaultClient_nativeConfirmPeer(JNIEnv* env, jclass, jlong handle,
+                                                         jstring peer_hex, jstring digits,
+                                                         jboolean saw_change) {
+  if (!peer_hex || !digits) return SEALED_MOBILE_ERR_ARGS;
+  JniUtf p(env, peer_hex);
+  JniUtf d(env, digits);
+  return sealed_mobile_vault_confirm_peer(reinterpret_cast<sealed_mobile_vault*>(handle),
+                                           p.c_str(), d.c_str(), saw_change == JNI_TRUE ? 1 : 0);
 }
 
 JNIEXPORT jint JNICALL

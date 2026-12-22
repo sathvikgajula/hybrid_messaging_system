@@ -60,7 +60,7 @@ struct ProtocolStatus {
   std::string network_reason =
       "durable 3-of-4 Byzantine witness directory & loopback daemons; permissionless blocked";
   std::string platform_reason =
-      "SLWK v2 Argon2id wrap + encrypted SQLCipher v6 metadata; mobile hardware verification open";
+      "SLWK v2 Argon2id wrap + encrypted SQLCipher schema 8 metadata; mobile hardware verification open";
 };
 
 enum class Trust : std::uint8_t { unverified = 0, locally_marked = 1 };
@@ -75,6 +75,11 @@ struct Contact {
   PeerId peer{};
   std::string label;
   Trust trust = Trust::unverified;
+  bool key_changed = false;
+  bool identity_pinned = false;
+  bool verified() const noexcept {
+    return identity_pinned && !key_changed && trust == Trust::locally_marked;
+  }
 };
 
 struct ImportProvenance {
@@ -374,8 +379,11 @@ public:
   // Owner-selected D2b direct-messaging development-candidate APIs (Gate D production review
   // remains open; all state, prekeys, sessions, and messages live strictly in encrypted active.db).
   Bytes export_root_verify_key() const;
-  void pin_peer_identity(const DeviceId& peer_device_id, View peer_root_vk, std::string_view label,
-                         Trust trust = Trust::locally_marked);
+  // First observation is unverified. A different root records a durable conflict and throws.
+  void pin_peer_identity(const DeviceId& peer_device_id, View peer_root_vk, std::string_view label);
+  bool peer_key_changed(const DeviceId& peer_device_id) const;
+  void confirm_peer_safety_number(const DeviceId& peer_device_id, std::string_view compared,
+                                  bool saw_conflict = false);
   std::string compute_peer_safety_number(const DeviceId& peer_device_id) const;
   Bytes d2b_export_prekey_bundle(std::size_t replenish_batch = 16,
                                  std::int64_t ttl_seconds = 7 * 86400,

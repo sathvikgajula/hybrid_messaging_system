@@ -23,6 +23,16 @@ void check(bool ok, const char* msg) {
   if (!ok) throw std::runtime_error(std::string("FAIL: ") + msg);
 }
 
+template <class Fn>
+void must_reject(Fn&& fn, const char* msg) {
+  try {
+    fn();
+  } catch (const std::runtime_error&) {
+    return;
+  }
+  check(false, msg);
+}
+
 View as_view(std::string_view s) {
   return {reinterpret_cast<const Byte*>(s.data()), s.size()};
 }
@@ -68,7 +78,7 @@ int main(int argc, char** argv) {
     const fs::path alice_dir = root / "alice";
     const fs::path bob_dir = root / "bob";
 
-    // 1. Provision Alice & Bob SQLCipher v7 vaults + pin peer root keys + verify 60-digit safety numbers
+    // 1. Provision Alice & Bob SQLCipher schema 8 vaults + pin peer root keys + verify 60-digit safety numbers
     sealed::client::DeviceId alice_dev{};
     sealed::client::DeviceId bob_dev{};
     Bytes bob_bundle;
@@ -91,15 +101,34 @@ int main(int argc, char** argv) {
       auto alice_rvk = alice.export_root_verify_key();
       auto bob_rvk = bob.export_root_verify_key();
 
+      using sealed::client::Trust;
+      must_reject([&] { alice.pin_peer_identity(bob_dev, alice_rvk, std::string(257, 'x')); },
+                  "oversized label rejected before first pin");
+      must_reject([&] { (void)alice.compute_peer_safety_number(bob_dev); }, "no partial pin");
+      alice.upsert_contact(bob_dev, "label", Trust::locally_marked);
+      check(!alice.contacts().at(0).verified(), "a label alone is never a verified identity");
       alice.pin_peer_identity(bob_dev, bob_rvk, "Bob");
+      check(alice.contacts().at(0).trust == Trust::unverified, "first observation inherits no trust");
       bob.pin_peer_identity(alice_dev, alice_rvk, "Alice");
 
       const auto sn_a = alice.compute_peer_safety_number(bob_dev);
       const auto sn_b = bob.compute_peer_safety_number(alice_dev);
       check(sn_a == sn_b && sn_a.size() >= 60, "symmetric 60-digit safety numbers match");
 
+      alice.confirm_peer_safety_number(bob_dev, sn_b);
+      alice.pin_peer_identity(bob_dev, bob_rvk, "untrusted refresh");
+      check(alice.contacts().at(0).trust == Trust::locally_marked &&
+                alice.contacts().at(0).label == "Bob", "same root retains user label and trust");
+
       // 2. Bob exports signed SLPK1 prekey bundle; Alice initiates 0-RTT SLD2I
       bob_bundle = bob.d2b_export_prekey_bundle();
+      must_reject([&] { alice.pin_peer_identity(bob_dev, alice_rvk, "replacement"); },
+                  "different key rejected before first session");
+      must_reject([&] { (void)alice.d2b_send_message(bob_dev, as_view("held"), bob_bundle); },
+                  "conflicted first send rejected with valid bundle");
+      check(alice.d2b_sessions().empty(), "no session created for conflicted peer");
+      alice.confirm_peer_safety_number(bob_dev, sn_b, true);
+      check(alice.contacts().at(0).verified(), "confirmed pinned identity");
       auto send0 = alice.d2b_send_message(bob_dev, as_view(secret_msg0), bob_bundle);
       check(send0.initiated_new_session && send0.epoch == 0 && send0.msg_index == 0, "Alice SLD2I");
       dm0_wire = send0.wire;
@@ -131,6 +160,19 @@ int main(int argc, char** argv) {
       reply1_ack = recv_r1.ack_wire;
       (void)bob.d2b_receive_wire(reply1_ack);
 
+      must_reject([&] { alice.pin_peer_identity(bob_dev, alice_rvk, "replacement"); },
+                  "different root rejected for an existing session");
+      check(alice.peer_key_changed(bob_dev) && alice.compute_peer_safety_number(bob_dev) == sn_b &&
+                alice.contacts().at(0).label == "Bob" &&
+                alice.contacts().at(0).trust == Trust::unverified, "original pin retained, mark removed");
+      alice.pin_peer_identity(bob_dev, bob_rvk, "refresh");
+      must_reject([&] { alice.upsert_contact(bob_dev, "Bob", Trust::locally_marked); },
+                  "generic trust cannot clear a conflict");
+      alice.remove_contact(bob_dev);
+      must_reject([&] { alice.confirm_peer_safety_number(bob_dev, sn_b, true); },
+                  "removed contact cannot be confirmed");
+      alice.upsert_contact(bob_dev, "Bob", Trust::unverified);
+      check(alice.contacts().at(0).key_changed, "contact recreation cannot clear a conflict");
       // Locked vault refuses all D2b operations!
       alice.lock();
       bool locked_threw = false;
@@ -151,6 +193,21 @@ int main(int argc, char** argv) {
       auto alice = sealed::client::Core::open_with_passphrase(alice_dir, pass_a);
       auto bob = sealed::client::Core::open_with_passphrase(bob_dir, pass_b);
 
+      const auto original = bob.compute_peer_safety_number(alice_dev);
+      auto wrong = original;
+      wrong[0] = wrong[0] == '9' ? '0' : '9';
+      must_reject([&] { alice.confirm_peer_safety_number(bob_dev, wrong, true); }, "wrong digits");
+      must_reject([&] { alice.confirm_peer_safety_number(bob_dev, original + "x", true); },
+                  "garbage around digits");
+      must_reject([&] { alice.confirm_peer_safety_number(bob_dev, original); }, "stale confirmation");
+      must_reject([&] { (void)alice.d2b_send_message(bob_dev, as_view("held")); },
+                  "existing session cannot send after restart during conflict");
+      check(alice.contacts().at(0).key_changed && alice.d2b_conversation_messages(bob_dev).size() == 2,
+            "no new outgoing message persisted");
+      alice.confirm_peer_safety_number(bob_dev, original, true);
+      check(!alice.peer_key_changed(bob_dev) &&
+                alice.contacts().at(0).trust == sealed::client::Trust::locally_marked,
+            "original number verified and conflict cleared");
       bool replay_rejected = false;
       try {
         (void)alice.d2b_receive_wire(reply1_wire);
@@ -259,6 +316,26 @@ int main(int argc, char** argv) {
       check(sealed_mobile_vault_pin_peer(mv_b, dev_a_hex.c_str(), vk_a.data(), vk_a_len,
                                          "MobAlice") == SEALED_MOBILE_OK,
             "mobile pin A");
+      char* mobile_contacts = nullptr;
+      check(sealed_mobile_vault_contacts_json(mv_a, &mobile_contacts) == SEALED_MOBILE_OK &&
+                mobile_contacts && std::strstr(mobile_contacts, "\"trust\":\"unverified\"") &&
+                std::strstr(mobile_contacts, "\"key_changed\":false"), "mobile first pin unverified");
+      sealed_mobile_free_string(mobile_contacts);
+      check(sealed_mobile_vault_pin_peer(mv_a, dev_b_hex.c_str(), vk_a.data(), vk_a_len,
+                                         "Changed") != SEALED_MOBILE_OK, "mobile rejects replacement");
+      char* peer_number = nullptr;
+      check(sealed_mobile_vault_peer_number(mv_b, dev_a_hex.c_str(), &peer_number) == SEALED_MOBILE_OK &&
+                peer_number, "mobile peer comparison");
+      check(sealed_mobile_vault_confirm_peer(mv_a, dev_b_hex.c_str(), peer_number, 0) != SEALED_MOBILE_OK &&
+                sealed_mobile_vault_confirm_peer(mv_a, dev_b_hex.c_str(), "12345", 1) != SEALED_MOBILE_OK,
+            "mobile blocks stale or incomplete comparisons");
+      check(sealed_mobile_vault_contacts_json(mv_a, &mobile_contacts) == SEALED_MOBILE_OK &&
+                mobile_contacts && std::strstr(mobile_contacts, "\"key_changed\":true"),
+            "mobile conflict visible");
+      sealed_mobile_free_string(mobile_contacts);
+      check(sealed_mobile_vault_confirm_peer(mv_a, dev_b_hex.c_str(), peer_number, 1) == SEALED_MOBILE_OK,
+            "mobile verifies original key after warning");
+      sealed_mobile_free_string(peer_number);
 
       std::vector<uint8_t> bundle(32768);
       size_t bundle_len = 0;
@@ -295,7 +372,7 @@ int main(int argc, char** argv) {
       sealed_mobile_vault_destroy(mv_b);
     }
 
-    std::cout << "ALL INTEGRATED CLIENT + SQLCIPHER v7 + RESTART + REVOCATION + MOBILE C ABI D2b TESTS PASSED.\n";
+    std::cout << "ALL INTEGRATED CLIENT + SQLCIPHER SCHEMA 8 + RESTART + REVOCATION + MOBILE C ABI D2b TESTS PASSED.\n";
     return 0;
   } catch (const std::exception& e) {
     std::cerr << e.what() << "\n";

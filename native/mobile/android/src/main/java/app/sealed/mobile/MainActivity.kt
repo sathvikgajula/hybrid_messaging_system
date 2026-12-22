@@ -143,6 +143,13 @@ class MainActivity : ComponentActivity() {
                     onUnlockOrCreate = { pass -> unlockOrCreate(vaultRoot, pass) },
                     onLock = { lockVault() },
                     onRefreshPerms = { refreshMediaPermissions() },
+                    peerNumber = { peer -> vault?.peerNumber(peer) },
+                    onVerify = { peer, digits, changed ->
+                        val verified = vault?.confirmPeer(peer, digits, changed) == true
+                        errorState.value = if (verified) null else "Verification failed. Check all 60 digits."
+                        refreshState()
+                        verified
+                    },
                     onAddContact = { peer, label ->
                         if (vault?.upsertContact(peer, label, false) == true) {
                             refreshState()
@@ -240,6 +247,8 @@ private fun SealedAndroidScreen(
     onUnlockOrCreate: (String) -> Unit,
     onLock: () -> Unit,
     onRefreshPerms: () -> Unit,
+    peerNumber: (String) -> String?,
+    onVerify: (String, String, Boolean) -> Boolean,
     onAddContact: (String, String) -> Unit
 ) {
     var pass by remember { mutableStateOf("") }
@@ -300,7 +309,7 @@ private fun SealedAndroidScreen(
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            "SLWK v2 Argon2id + SQLCipher v6 · FLAG_SECURE enabled · Automatic background lock",
+                            "SLWK v2 Argon2id + SQLCipher schema 8 · FLAG_SECURE enabled · Automatic background lock",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -344,10 +353,45 @@ private fun SealedAndroidScreen(
                                 verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 Text("Contacts", style = MaterialTheme.typography.titleMedium)
-                                Text(
-                                    contactsJson,
-                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
-                                )
+                                val rows = remember(contactsJson) {
+                                    runCatching { org.json.JSONArray(contactsJson) }.getOrNull()
+                                }
+                                if (rows == null) {
+                                    Text("Contacts unavailable")
+                                } else {
+                                    for (i in 0 until rows.length()) {
+                                        val contact = rows.getJSONObject(i)
+                                        val id = contact.getString("peer")
+                                        val changed = contact.optBoolean("key_changed")
+                                        val pinned = contact.optBoolean("identity_pinned")
+                                        val status = when {
+                                            changed -> "Key changed. New sends held."
+                                            pinned && contact.optString("trust") == "local" -> "Verified locally"
+                                            else -> "Unverified"
+                                        }
+                                        Text(contact.getString("label") + " · " + status)
+                                        Text(id, style = MaterialTheme.typography.bodySmall)
+                                        if (pinned) key(id, changed) {
+                                            var number by remember { mutableStateOf<String?>(null) }
+                                            var digits by remember { mutableStateOf("") }
+                                            TextButton(onClick = { number = peerNumber(id) }) {
+                                                Text("Compare original safety number")
+                                            }
+                                            number?.let { original ->
+                                                Text(original, fontFamily = FontFamily.Monospace)
+                                                OutlinedTextField(
+                                                    value = digits,
+                                                    onValueChange = { digits = it },
+                                                    label = { Text("60 digits from the other device") }
+                                                )
+                                                Button(onClick = {
+                                                    if (onVerify(id, digits, changed)) number = null
+                                                    digits = ""
+                                                }) { Text("Verify original key") }
+                                            }
+                                        }
+                                    }
+                                }
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     OutlinedTextField(
                                         value = peer,

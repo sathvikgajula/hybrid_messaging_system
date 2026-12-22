@@ -66,6 +66,30 @@ describe("Sealed V3 React Product UI", () => {
     expect(document.querySelectorAll("script").length).toBe(0);
   });
 
+  it("holds sends and requires the original 60 digits after a key conflict", async () => {
+    const fixture = new SyntheticFixtureBridge({ unlocked: true });
+    render(<App bridgeOverride={fixture} />);
+    fireEvent.click(await screen.findByText("David (Key Changed)"));
+    fireEvent.change(screen.getByLabelText("Message composer"), { target: { value: "held" } });
+    const send = screen.getByRole("button", { name: /Send encrypted message/i });
+    expect(send).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Compare 60 Digits" }));
+    const entry = await screen.findByLabelText(/Enter all 60 digits/);
+    const mark = screen.getByRole("button", { name: /Mark Verified Locally/i });
+    fireEvent.change(entry, { target: { value: "12611 47816" } });
+    fireEvent.click(screen.getByRole("checkbox"));
+    expect(mark).toBeDisabled();
+    fireEvent.change(entry, { target: { value: "0".repeat(60) } });
+    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(mark);
+    expect(await screen.findByText(/Safety number mismatch/)).toBeInTheDocument();
+    fireEvent.change(entry, { target: { value: "43690 96293 84805 22420 72436 93569 06676 96695 00700 83716 12611 47816" } });
+    expect(mark).toBeDisabled();
+    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(mark);
+    await waitFor(() => expect(send).not.toBeDisabled());
+  });
+
   it("opens full 60-digit safety number modal and requires explicit checkbox before marking verified", async () => {
     const fixture = new SyntheticFixtureBridge({ unlocked: true });
     render(<App bridgeOverride={fixture} />);

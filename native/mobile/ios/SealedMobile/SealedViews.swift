@@ -158,6 +158,24 @@ public final class SealedAppModel: ObservableObject {
         }
     }
 
+    func number(for contact: MobileContact) -> String? {
+        guard let vault, vault.isUnlocked else { return nil }
+        return try? vault.peerNumber(deviceHex64: contact.peer)
+    }
+
+    func confirm(_ contact: MobileContact, digits: String) -> Bool {
+        guard let vault, vault.isUnlocked else { return false }
+        defer { refresh() }
+        do {
+            try vault.confirmPeer(deviceHex64: contact.peer, digits: digits, sawChange: contact.key_changed == true)
+            lastError = nil
+            return true
+        } catch {
+            lastError = "Verification failed. Check all 60 digits."
+            return false
+        }
+    }
+
     public func addContact(peerHex64: String, label: String) {
         do {
             try vault?.upsertContact(peerHex64: peerHex64, label: label, locallyMarked: false)
@@ -178,6 +196,29 @@ public final class SealedAppModel: ObservableObject {
             refresh()
         } catch {
             lastError = "Privacy error: \(error)"
+        }
+    }
+}
+
+private struct PeerComparison: View {
+    @ObservedObject var model: SealedAppModel
+    let contact: MobileContact
+    @State private var number: String?
+    @State private var digits = ""
+
+    var body: some View {
+        if let original = number {
+            Text(original).font(.system(.caption, design: .monospaced))
+            TextField("60 digits from the other device", text: $digits)
+                .textFieldStyle(.roundedBorder)
+            Button("Verify original key") {
+                if model.confirm(contact, digits: digits) { number = nil }
+                digits = ""
+            }.buttonStyle(.borderless)
+        } else {
+            Button("Compare original safety number") {
+                number = model.number(for: contact)
+            }.buttonStyle(.borderless)
         }
     }
 }
@@ -237,13 +278,17 @@ public struct SealedRootView: View {
                                     HStack {
                                         Text(c.label).font(.headline)
                                         Spacer()
-                                        Text(c.trust)
+                                        Text(c.key_changed == true ? "Key changed · verify original" :
+                                            (c.identity_pinned == true && c.trust == "local" ? "Verified locally" : "Unverified"))
                                             .font(.caption2.bold())
                                             .padding(.horizontal, 8)
                                             .padding(.vertical, 3)
                                             .background(accentColor.opacity(0.16))
                                             .foregroundStyle(accentColor)
                                             .clipShape(Capsule())
+                                    }
+                                    if c.identity_pinned == true {
+                                        PeerComparison(model: model, contact: c).id(c.key_changed)
                                     }
                                     Text(String(c.peer.prefix(24)) + "…")
                                         .font(.system(.caption, design: .monospaced))
@@ -387,7 +432,7 @@ public struct SealedRootView: View {
                     Text("Sealed")
                         .font(.largeTitle.bold())
 
-                    Text("Post-quantum encrypted workspace · SLWK v2 Argon2id + SQLCipher v6 · Automatic background lock")
+                    Text("Post-quantum encrypted workspace · SLWK v2 Argon2id + SQLCipher schema 8 · Automatic background lock")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)

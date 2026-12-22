@@ -176,18 +176,32 @@ using outbox::OutboxLock;
 using outbox::OutboxUsage;
 using outbox::PendingOutboxEntry;
 
+// A conflict or connection failure for another peer need not delay this submission.
+struct DispatchReceipt {
+  mailbox::ObjectId oid;
+  bool accepted = false;
+};
+
 class PendingWireOutbox : public outbox::PendingWireOutbox {
  public:
   template <class PutFn>
   static OutboxFlushResult flush(const std::filesystem::path& outbox_dir,
-                                 const std::array<crypto::Byte, 32>& sender_device,
+                                 const client::Core& core,
                                  PutFn&& put_fn,
-                                 std::optional<crypto::View> mac_key = std::nullopt) {
+                                 std::optional<crypto::View> mac_key = std::nullopt,
+                                 DispatchReceipt* receipt = nullptr) {
+    if (receipt) receipt->accepted = false;
     return outbox::PendingWireOutbox::flush_with_oid(
-        outbox_dir, sender_device,
-        [](const std::array<crypto::Byte, 32>& peer, const std::array<crypto::Byte, 32>& sender,
-           std::uint64_t seq) { return dm_oid(peer, sender, seq); },
-        std::forward<PutFn>(put_fn), mac_key);
+        outbox_dir, core.account().device,
+        [&core](const auto& peer, const auto& sender, std::uint64_t seq) {
+          // The outbox retains this peer's sequence and continues with other peers on error.
+          if (core.peer_key_changed(peer)) throw std::runtime_error("peer key changed, dispatch held");
+          return dm_oid(peer, sender, seq);
+        },
+        [&](const auto& oid, crypto::View wire) {
+          put_fn(oid, wire);
+          if (receipt && receipt->oid == oid) receipt->accepted = true;
+        }, mac_key);
   }
 };
 

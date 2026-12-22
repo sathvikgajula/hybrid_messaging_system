@@ -163,7 +163,7 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
   }, [messages.length, selectedPeerHex, isNearBottom, rowVirtualizer]);
 
   const handleSend = async () => {
-    if (!selectedPeerHex || !draft.trim() || sending) return;
+    if (!selectedPeerHex || selectedContact?.trust === "key_changed" || !draft.trim() || sending) return;
     setSending(true);
     setSendErr(null);
     const text = draft.trim();
@@ -355,7 +355,7 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
               </h2>
               <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
                 Messages are end-to-end encrypted with ML-KEM-768 + ML-DSA-65 (`sealed.v3.d2b.v1`)
-                and stored locally inside your SQLCipher v7 vault.
+                and stored locally inside your SQLCipher vault.
               </p>
               <button
                 type="button"
@@ -497,8 +497,8 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
                 <span className="flex items-center gap-2">
                   <AlertTriangle size={14} className="shrink-0" />
                   <span>
-                    {selectedContact.label}&apos;s identity key changed. Verify all 60 safety-number
-                    digits out of band before trusting new messages.
+                    A different key was rejected for {selectedContact.label}. New messages are blocked
+                    until you compare the original 60 digits with the contact.
                   </span>
                 </span>
                 <button
@@ -786,7 +786,7 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
                 />
                 <button
                   type="button"
-                  disabled={!draft.trim() || sending}
+                  disabled={selectedContact.trust === "key_changed" || !draft.trim() || sending}
                   onClick={handleSend}
                   aria-label="Send encrypted message"
                   className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-opacity disabled:opacity-40"
@@ -844,7 +844,8 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
                   : { backgroundColor: "var(--bg-surface)", borderColor: "var(--border-subtle)", color: "var(--ink-secondary)" }
               }
             >
-              {selectedContact.trust === "verified" ? "Verified locally" : "Unverified"}
+              {selectedContact.trust === "verified" ? "Verified locally" :
+                selectedContact.trust === "key_changed" ? "Key changed" : "Unverified"}
             </span>
           </div>
 

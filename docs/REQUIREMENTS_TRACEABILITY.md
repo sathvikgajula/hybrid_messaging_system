@@ -1,5 +1,7 @@
 # Requirements Traceability Ledger (Canonical Photon-to-Eye + V3 + Historical V1)
 
+**#72 · P0 preview.** [First-contact trust and conflicting roots](v2/IDENTITY_GATE.md#peer-key-continuity-in-the-p0-preview) map to [transaction tests](../native/tests/vault_restarts_test.cpp), [client and mobile tests](../native/tests/direct_messaging_client_e2e_test.cpp), [desktop verification](../native/tests/desktop_bridge_test.cpp), [queued dispatch](../native/tests/blackout_acceptance_test.cpp) and [storage samples](../native/bench/2026-12-21/peer-pin-macos-arm64.csv). This is partial evidence for the shared clients in #78 and #79. Directory freshness, authorized replacement and independent review remain open.
+
 **#80 · RES.** [Two-way Opus](v2/MEDIA_GATE.md#two-way-voice-across-namespaces) maps to [endpoint scheduling](../native/research/media_relay/duplex.hpp), `research-media-relay-voice`, the [two-interface relay](../native/research/media_relay/isolated_test.cpp) and [per-direction evidence checks](../deploy/controlled/verify_duplex.awk). Require 250 authenticated decodes and 125 stale-context rejections each way. This covers one Linux host with an out-of-band test pipe. Independent devices, approved key establishment and member removal remain open.
 
 **#80 · RES.** The [simulated audio clock control](v2/MEDIA_GATE.md#audio-clock-control-for-the-separate-mac-test) exercises cumulative 48 kHz accounting, real overflow and boundary conditions in `media-playout-clock`. Mac CI records both late wakes and declined writes. Device playback remains unmeasured.
