@@ -22,6 +22,7 @@ inline std::uint32_t epoch(std::size_t tick) { return tick < change ? 1 : 2; }
 struct Trial {
   std::size_t slots;
   bool loss;
+  unsigned workers = 1, pair = 1;
 
   std::size_t fanout() const { return std::min<std::size_t>(slots - 1, 4); }
   // Zero-based subscription j of sender s goes to the (j+1)-th next slot.
@@ -32,6 +33,16 @@ struct Trial {
     return loss && tick % 50 == (phase == 25 ? 24 : phase);
   }
 };
+
+// Mirrored order at 50 slots. Each adjacent pair changes only the number
+// of publishing workers. Every entry starts with fresh codec and key state.
+inline constexpr std::array<Trial, 14> schedules{{
+    {2, false}, {2, true}, {6, false}, {6, true}, {25, false}, {25, true},
+    {50, false, 1, 1}, {50, false, 2, 1},
+    {50, true,  2, 1}, {50, true,  1, 1},
+    {50, true,  1, 2}, {50, true,  2, 2},
+    {50, false, 2, 2}, {50, false, 1, 2},
+}};
 
 inline void check_header(const MediaPacketHeader& h, std::size_t s, std::size_t tick) {
   need(h.version == 1 && h.track == TrackKind::audio && h.flags == 0 &&
