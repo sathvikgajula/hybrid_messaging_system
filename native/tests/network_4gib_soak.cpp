@@ -379,6 +379,7 @@ int run_downloader_child(const fs::path& cfg_path, const fs::path& manifest_path
 int main(int argc, char** argv) {
   try {
     need(std::signal(SIGPIPE, SIG_IGN) != SIG_ERR, "SIGPIPE setup");
+    std::cout << std::unitbuf;
     std::string mode = "orchestrate";
     fs::path work_dir;
     fs::path mailbox_bin;
@@ -539,7 +540,14 @@ int main(int argc, char** argv) {
         ServiceClient cli(Protocol::Http2, nodes[0].h2_port, ca_cert, nodes[0].spki);
         const Bytes msg(1024, 0xAB);
         std::uint32_t seq = 0;
+        // The fixture clock is fixed. Each fresh put consumes one of 1,024 slots
+        // until shutdown. Spread new objects over more than the 20-minute CI budget.
+        constexpr std::array<int, 4> pause_ticks{1, 5, 20, 100};
+        constexpr auto slots = sealed::mailbox::Limits{}.max_objects;
+        static_assert(slots >= 4 && slots % 4 == 0);
         while (!stop_ordinary.load()) {
+          need(seq < slots, "ordinary traffic exhausted the test object budget");
+          const auto ticks = pause_ticks[seq / (slots / 4)];
           sealed::mailbox::ObjectId moid{};
           moid[0] = 0xEE;
           moid[12] = static_cast<Byte>((seq >> 24) & 0xff);
@@ -558,7 +566,9 @@ int main(int argc, char** argv) {
             ++ordinary_err;
           }
           ++seq;
-          std::this_thread::sleep_for(std::chrono::milliseconds(50));
+          for (int tick = 0; tick < ticks && !stop_ordinary.load(); ++tick) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+          }
         }
       } catch (...) {
         ++ordinary_err;
@@ -638,6 +648,7 @@ int main(int argc, char** argv) {
     t0 = Clock::now();
     run_child("uploader", interrupt_at, work_dir / "up-kill.stats");
 
+    std::cout << "upload_interrupted_after_chunks=" << interrupt_at << '\n';
     // Verify server HEAD shows shard 0 committed and shard 1 partially persisted!
     {
       ServiceClient c0(Protocol::Http2, nodes[0].h2_port, ca_cert, nodes[0].spki);
@@ -684,6 +695,8 @@ int main(int argc, char** argv) {
 
     stop_ordinary.store(true);
     ordinary_thr.join();
+    std::cout << "ordinary_rpc_ok=" << ordinary_ok.load() << " ordinary_rpc_errors="
+              << ordinary_err.load() << " interval_ms_per_quarter=50/250/1000/5000\n";
     need(ordinary_err.load() == 0 && ordinary_ok.load() > 0, "concurrent ordinary mailbox traffic");
 
     std::uint64_t up_resume_net_bytes = 0, up_payload = 0, up_chunks = 0;

@@ -259,17 +259,15 @@ jobs:
         fi
         printf '%s\n' preserve > "$root/sentinel"
         args=(--work-dir "$root" --bytes 4294967296 --tink-helper "$helper")
-        {
-          git rev-parse HEAD
-          sha256sum "$helper" build/native/sealed-{files,network}-4gib-soak
-          "$helper" probe
-          /usr/bin/time -f 'local_sec=%e local_maxrss_kib=%M' \
-            build/native/sealed-files-4gib-soak "${args[@]}" 2>&1
-          /usr/bin/time -f 'network_sec=%e network_maxrss_kib=%M' \
-            build/native/sealed-network-4gib-soak "${args[@]}" \
-              --mailbox-bin "$PWD/build/native/sealed-mailbox-node" --csv "$out/transfer.csv" 2>&1
-        } > "$out/transfer.log" 2>&1
-        cat "$out/transfer.log"
+        log="$out/transfer.log"
+        git rev-parse HEAD | tee "$log"
+        sha256sum "$helper" build/native/sealed-{files,network}-4gib-soak | tee -a "$log"
+        "$helper" probe 2>&1 | tee -a "$log"
+        /usr/bin/time -f 'local_sec=%e local_maxrss_kib=%M' \
+          build/native/sealed-files-4gib-soak "${args[@]}" 2>&1 | tee -a "$log"
+        /usr/bin/time -f 'network_sec=%e network_maxrss_kib=%M' \
+          build/native/sealed-network-4gib-soak "${args[@]}" \
+            --mailbox-bin "$PWD/build/native/sealed-mailbox-node" --csv "$out/transfer.csv" 2>&1 | tee -a "$log"
         grep -Fxq 'soak_backend=tink-helper-process' "$out/transfer.log"
         grep -Fxq 'file-soak-ok bytes=4294967296' "$out/transfer.log"
         grep -Fxq 'network-soak-ok bytes=4294967296 backend=tink-helper-process' "$out/transfer.log"
