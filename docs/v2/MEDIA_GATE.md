@@ -51,6 +51,36 @@ Each size has 50 unpaced batches. The sender times protection through the return
 
 The Linux workflow builds `sealed-isolated-relay-test` under the same research flag, then runs `sudo bash deploy/controlled/media_relay_netns.sh "$PWD/build/native/sealed-isolated-relay-test"` on its disposable runner. Setup requires Linux network namespaces, iproute2, setpriv and the ability to create veth pairs. See `media-netns.log` in the matching Linux CI artifact. The driver removes only the namespaces it created.
 
+### Paced Opus subscriptions
+
+The Linux driver now requires libopus and follows the unpaced trial with eight five-second schedules. The same private links, source checks and separate unprivileged processes apply. Each of 2, 6, 25 and 50 logical slots publishes a distinct synthetic tone every 20 ms. Each listens to the preceding four slots in a ring, or the only other slot at size two. All publishers share a process and one source socket. The receivers share a second endpoint process with distinct UDP sockets, call state per listener and Opus state per subscription. This is bounded selective forwarding. No physical peer count or all-to-all capacity follows.
+
+Each [speaker](../../native/research/media_relay/voice.hpp) encodes 960 mono samples at 48 kHz with the existing 24 kbit/s target. The [driver](../../native/research/media_relay/isolated_test.cpp) uses the existing `CallParticipant` headers, key derivation and authenticated packet path. Fresh test material for two epochs and a common schedule origin travel on the endpoint pipe. The relay gets neither. After readiness the sender has no per-tick barrier. Tick 125 installs the second epoch without resetting the voice sequence. The checks cover sender, subscription, time, flags, epoch, sequence and SFrame counter, successful authentication and 960-sample decode, and some nonzero PCM per stream. They cannot establish speech quality, identify the physical speaker or qualify the key distribution mechanism.
+
+At each size one schedule forwards every copy. In the other the relay withholds one copy per subscription per 50 ticks, staggered by sender and destination, leaving epoch starts intact. The receiver knows that exact loss schedule and requests PLC once per omission. This deliberate simplification tests accounting and decoder continuity. It cannot assess network loss detection, jitter buffering, FEC recovery or speech intelligibility. Any unplanned gap, unexpected delivery before the end marker, wrong stream, failed decode or packet/byte discrepancy fails the run. The relay checks the header before routing. The receiver checks it again after authentication. All 50 sockets must see their end marker. A trial with missing measurements cannot count as a successful timing sample.
+
+**Reading the artifact.** The Linux `media-netns.log` contains the original rows, a `voice` summary for each role and condition, and `voice_trace` rows of 250 millisecond values each for sender and receiver. Tick zero is the first value. Both endpoint processes use the same Linux host monotonic clock. Time starts at the scheduled release, including wake lag, encoding and encryption. Sender time ends after the last send. Receiver time ends after every selected copy has been decoded or deliberately concealed. Report nearest-rank p50 and p95, maximum, tick 125, completion later than the next 20 ms deadline and wakes more than a whole tick late. Distinguish late completions from loss. No timing samples are discarded. A delayed sender can catch up in bursts. Performance is diagnostic and does not control the integrity verdict.
+
+For each five seconds of source audio, multiply `opus_bytes` by 8 and divide by 5 and the slot count for the mean encoded bits/s per publisher. Multiply the relay UDP payload byte totals by 8 and divide by 5 for the corresponding offered and forwarded payload rates. Include the media headers and SFrame overhead in these latter figures. Exclude control, IP, UDP and link headers. Report elapsed time separately, especially if work exceeds the schedule. This measures offered load and batch completion on one machine. Acoustic delay, video contention, hardware clocks, multi-host behavior, admission, member removal and the production gate remain open.
+
+Build the executables with research media and libopus enabled. On a supported Unix host, run the socket-free controls and optional larger virtual matrix with the following commands. The virtual work time includes setup in tick zero and uses one thread with no pacing. Use the namespace command above to exercise paced UDP on a disposable Linux runner.
+
+```sh
+cmake --build build/native --target sealed-relay-voice-test
+ctest --test-dir build/native -R '^research-media-relay-voice$' --no-tests=error -V
+build/native/sealed-relay-voice-test --matrix
+```
+
+**Measurement references.** [RFC 6716 §2.1.4](https://www.rfc-editor.org/rfc/rfc6716.html#section-2.1.4) discusses the Opus packet duration tradeoff. [RFC 7679 §3.7](https://www.rfc-editor.org/rfc/rfc7679.html#section-3.7) distinguishes clock and host timing errors. The [10 December 2026 W3C statistics draft](https://www.w3.org/TR/2026/CRD-webrtc-stats-20261210/) distinguishes processing, buffering and concealment. We use these distinctions without asserting RTP or WebRTC interoperability. [Valin et al. §IV-C](https://jmvalin.ca/papers/valin_dred_journal.pdf) and the [IETF test battery draft §§2.1.3–4](https://datatracker.ietf.org/doc/draft-ietf-mlcodec-test-battery/00/) motivate separate tests with real loss traces, overlapping speech and playout buffering. The [BabelFish preprint](https://arxiv.org/abs/2612.30159) studies multimodal model serving over WAN. Its audio/video contention question is relevant to later shared-link tests. Its model cadence and results do not validate this Opus workload.
+
+### Audio clock control for the separate Mac test
+
+The [first Mac run](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/50934510937/job/157234922691) on this branch (`7e45ce8`) reported 30,000 playout callbacks and 29,990 simulated ring admissions in 600.19065 s. Four playout overruns meant four wakes with more than one tick due. The ten declined writes are separate. The old fixture rounded down the elapsed samples on each callback. No callback timing trace was retained to assign the exact cause of those ten declines.
+
+In a deterministic control with 30,000 intervals alternating 20.01 and 19.99 ms, every pair spans exactly 1,920 samples at 48 kHz. Per-interval truncation requests 960 + 959. Over ten minutes this lost 15,000 requested reads and led to 11 declined writes in the six-frame ring. Rounding the cumulative sample position requested all 28,800,000 reads and declined none. Both local Release and ASan/UBSan controls agreed. The [test sink](../../native/tests/simulated_audio_sink.hpp) uses the difference between consecutive cumulative positions. Empty time is consumed immediately. The [regression](../../native/tests/media_playout_test.cpp) also requires an actual burst to overflow, refusal with only 959 samples free, and admission at exactly 960.
+
+The [Mac fixture](../../native/tests/media_quality_acceptance_test.cpp) records declined writes separately and reconciles all attempts after stopping the worker. The production ring, playout worker, encryption, deadlines and acceptance floors are unchanged. This simulation cannot measure a device underrun or acoustic playback. Keep the original results separate from subsequent runs.
+
 ### Historical receipt counts (`native/bench/v2-12-media-relay-macos-arm64.csv`)
 
 Only the first receiver decrypted and checked length in this historical run. Other counts reflect receipt of media-tagged datagrams. The old test could succeed despite missing deliveries. Preserve these timing samples for provenance only. The new batch times include every receiver's verification.
@@ -71,7 +101,7 @@ Measured on Apple M1 (macOS 15.5 arm64, Release, OpenSSL 3.6.2), 50 synthetic 1,
 | SFrame `0x0005` primitive encrypt/decrypt + RFC 9605 vectors | Verified (`research-media-sframe`) |
 | Bidirectional byte-for-byte interop with maintained `cisco/sframe` (`6a37f061`) + `MLSContext` | Verified locally (Release + ASan/UBSan, optional `-DSEALED_CISCO_SFRAME_DIR`) |
 | Loopback fault injection and authenticated replication | Research fixture only. See the two CTests above and their revision-specific results. |
-| Real audio/video and network transport | P0 has a separate [Mac media path](../v3/VIDEO_EVIDENCE_2026-12-21.md). This fixture uses synthetic bytes. |
+| Real audio/video and network transport | P0 has a separate [Mac media path](../v3/VIDEO_EVIDENCE_2026-12-21.md). The batch trial uses synthetic bytes and the paced fixture uses Opus tones. |
 | PQ session- or MLS-derived `base_key` (non-synthetic call keying) | **Blocked on Gates D and G** |
 | WAN/lossy-network multi-party calls and mobile battery/thermal impact | **Unmeasured / open** |
 | Individual sender authentication beyond shared media secrets | RFC 9605 limit acknowledged; unresolved for release |

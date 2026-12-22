@@ -10,6 +10,7 @@
 //   5. 100-cycle lifecycle teardown (post-stop binary frame checks).
 
 #include "call_session.hpp"
+#include "simulated_audio_sink.hpp"
 #include "sealed/crypto.hpp"
 #include "sealed/media_call.hpp"
 
@@ -337,8 +338,7 @@ int main(int argc, char** argv) {
     {
       std::atomic<int> bob_playout_frames{0};
       std::atomic<int> bob_admitted{0};
-      PlayoutRing sink;
-      auto drain_at = Clock::now();
+      sealed::media_test::SimulatedAudioSink sink(Clock::now());
       std::atomic<bool> refresh{false};
       NativeCallSession alice(dev_a, dev_b, cid, sid, 1, 2, secret.view(), true);
       NativeCallSession bob(dev_b, dev_a, cid, sid, 2, 1, secret.view(), true);
@@ -350,12 +350,7 @@ int main(int argc, char** argv) {
       });
       bob.set_playout_callback([&](const PlayoutRing::Pcm& frame) {
         // Model a 48 kHz consumer between refills. No hardware or acoustic claim.
-        const auto now = Clock::now();
-        const auto samples = std::chrono::duration<double>(now - drain_at).count() * 48000;
-        drain_at = now;
-        std::int16_t sample;
-        for (int j = 0; j < static_cast<int>(samples) && sink.pop_sample(sample); ++j) {}
-        if (sink.push(frame)) ++bob_admitted;
+        if (sink.refill(Clock::now(), frame)) ++bob_admitted;
         bob_playout_frames.fetch_add(1);
       });
 
@@ -559,6 +554,7 @@ int main(int argc, char** argv) {
                   << " bob_overruns=" << b_tel.playout_overruns
                   << " bob_skipped=" << b_tel.playout_skipped
                   << " bob_ring_admitted=" << bob_admitted.load()
+                  << " bob_ring_declined=" << sink.declined()
                   << " bob_plc=" << b_tel.audio_plc_frames
                   << " bob_fec=" << b_tel.audio_fec_frames
                   << " video_queue_drops=" << b_tel.video_queue_drops
@@ -633,6 +629,8 @@ int main(int argc, char** argv) {
       }
       alice.stop();
       bob.stop();
+      check(bob_admitted.load() + sink.declined() == static_cast<std::uint64_t>(bob_playout_frames.load()),
+            "every simulated ring write was admitted or declined");
       check(bob.poll_binary_frames(0, 0).empty(),
             "stop() clears all cached local/remote video frame buffers");
     }
