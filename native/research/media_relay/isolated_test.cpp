@@ -1,6 +1,7 @@
 // Linux-only integration fixture. Run via deploy/controlled/media_relay_netns.sh.
 // Fixed private veth addresses, no DNS, persistent state or product connection.
-#include "fixture.hpp"
+#include "voice.hpp"
+#include <thread>
 
 #include <arpa/inet.h>
 #include <net/if.h>
@@ -67,6 +68,148 @@ struct Datagram {
   }
 };
 
+// Separate, open-loop Opus trial. A receiver readiness byte starts each
+// run. There is no per-tick acknowledgement or receiver backpressure.
+using voice::Trial;
+constexpr std::array<Byte, 1> ready{0x81};
+
+std::ostream& report(const char* role, Trial t) {
+  return std::cout << std::fixed << std::setprecision(4) << "voice " << role
+                   << " slots=" << t.slots << " loss_pct=" << (t.loss ? 2 : 0);
+}
+
+struct Timing {
+  std::vector<double> ms;
+  void record(Clock::time_point due) {
+    const double cost = elapsed_ms(due);
+    need(cost >= 0, "voice clock mismatch");
+    ms.push_back(cost);
+  }
+  void finish(Trial t, const char* role) {
+    need(ms.size() == voice::ticks, "incomplete timing");
+    std::cout << " rotate_ms=" << ms.at(voice::change) << " elapsed_ms="
+              << (ms.size() - 1) * voice::period.count() + ms.back();
+    const auto trace = ms;
+    std::sort(ms.begin(), ms.end());
+    std::cout << " p50_ms=" << percentile(ms, 50) << " p95_ms=" << percentile(ms, 95)
+              << " max_ms=" << ms.back() << " late_ticks="
+              << std::count_if(ms.begin(), ms.end(), [](double d) { return d > voice::period.count(); })
+              << std::endl;
+    std::cout << "voice_trace " << role << " slots=" << t.slots
+              << " loss_pct=" << (t.loss ? 2 : 0) << " ms";
+    for (double sample : trace) std::cout << ' ' << sample;
+    std::cout << std::endl;
+  }
+};
+
+void route_voice(Trial t, Datagram& incoming, Datagram& outgoing) {
+  need(outgoing.receive(sink, sink_port) == Bytes{ready[0]}, "Opus readiness");
+  incoming.send(source, source_port, ready);
+  std::size_t ingress = 0, egress = 0, copies = 0, dropped = 0, dropped_bytes = 0;
+  for (std::size_t k = 0; k < voice::ticks; ++k) {
+    for (std::size_t s = 0; s < t.slots; ++s) {
+      auto pkt = incoming.receive(source, source_port);
+      // The relay sees clear routing metadata. Only endpoints authenticate it.
+      voice::check_header(sealed::media_call::decode_media_header(pkt), s, k);
+      ingress += pkt.size();
+      for (std::size_t j = 0; j < t.fanout(); ++j) {
+        if (t.omit(k, s, j)) {
+          ++dropped;
+          dropped_bytes += pkt.size();
+          continue;
+        }
+        outgoing.send(sink, static_cast<Port>(sink_port + t.target(s, j)), pkt);
+        egress += pkt.size();
+        ++copies;
+      }
+    }
+  }
+  for (std::size_t r = 0; r < voice::max_slots; ++r)
+    outgoing.send(sink, static_cast<Port>(sink_port + r), end_marker);
+  report("relay", t) << " udp_in_bytes=" << ingress << " udp_out_bytes=" << egress
+                     << " copies=" << copies << " dropped=" << dropped
+                     << " dropped_bytes=" << dropped_bytes << std::endl;
+}
+
+void send_voice(Trial t, Datagram& driver) {
+  auto keys = sealed::crypto::random_secret(64);
+  std::vector<voice::Speaker> senders;
+  senders.reserve(t.slots);
+  for (std::size_t i = 0; i < t.slots; ++i) {
+    senders.emplace_back(i);
+    senders.back().call.install_local_epoch(1, keys.view().first(32));
+  }
+  need(::write(key_pipe, keys.view().data(), 64) == 64, "Opus key write");
+  need(driver.receive(upstream, relay_port) == Bytes{ready[0]}, "Opus receiver not ready");
+
+  // These Linux processes run the same executable on one monotonic clock.
+  // The pipe shares a test start time before any measured packets are sent.
+  auto start = Clock::now() + std::chrono::milliseconds(50);
+  const auto origin = start.time_since_epoch().count();
+  need(::write(key_pipe, &origin, sizeof(origin)) == sizeof(origin), "schedule write");
+  std::size_t sent = 0, late_wakes = 0, opus_bytes = 0;
+  Timing timing;
+  for (std::size_t k = 0; k < voice::ticks; ++k) {
+    const auto due = start + voice::period * static_cast<int>(k);
+    std::this_thread::sleep_until(due);
+    if (Clock::now() > due + voice::period) ++late_wakes;
+    for (auto& s : senders) {
+      if (k == voice::change) s.call.install_local_epoch(2, keys.view().last(32));
+      auto pkt = s.send(k);
+      driver.send(upstream, relay_port, pkt);
+      sent += pkt.size();
+    }
+    timing.record(due);
+  }
+  for (const auto& s : senders) opus_bytes += s.encoded_bytes;
+  report("sender", t) << " frames=" << t.slots * voice::ticks << " udp_bytes=" << sent
+                      << " opus_bytes=" << opus_bytes << " late_wakes=" << late_wakes;
+  timing.finish(t, "sender");
+}
+
+void receive_voice(Trial t, std::vector<Datagram>& sockets) {
+  Secret keys(64);
+  need(::read(key_pipe, keys.writable().data(), 64) == 64, "Opus key read");
+  std::vector<voice::Listener> receivers;
+  receivers.reserve(t.slots);
+  for (std::size_t i = 0; i < t.slots; ++i) {
+    receivers.emplace_back(t, i);
+    receivers.back().install(t, 1, keys.view().first(32));
+  }
+  sockets.front().send(downstream, relay_port, ready);
+  Clock::duration::rep origin{};
+  need(::read(key_pipe, &origin, sizeof(origin)) == sizeof(origin), "schedule read");
+  const Clock::time_point start{Clock::duration{origin}};
+  Timing timing;
+  for (std::size_t k = 0; k < voice::ticks; ++k) {
+    const auto due = start + voice::period * static_cast<int>(k);
+    if (k == voice::change) {
+      std::this_thread::sleep_until(due);
+      for (auto& r : receivers) r.install(t, 2, keys.view().last(32));
+    }
+    for (std::size_t s = 0; s < t.slots; ++s) {
+      for (std::size_t j = 0; j < t.fanout(); ++j) {
+        auto r = t.target(s, j);
+        Bytes pkt;
+        if (!t.omit(k, s, j)) pkt = sockets[r].receive(downstream, relay_port);
+        receivers[r].accept(t, k, s, j, pkt);
+      }
+    }
+    timing.record(due);
+  }
+  for (const auto& socket : sockets)
+    need(socket.receive(downstream, relay_port) == Bytes{end_marker[0]}, "extra Opus delivery");
+  std::size_t decoded = 0, plc = 0, received = 0;
+  for (const auto& r : receivers) {
+    r.complete(t);
+    decoded += r.decoded;
+    plc += r.concealed;
+    received += r.bytes;
+  }
+  report("receiver", t) << " decoded=" << decoded << " plc=" << plc << " udp_bytes=" << received;
+  timing.finish(t, "receiver");
+}
+
 // Barrier bytes only coordinate the synthetic test. No call signaling or
 // authenticated delivery receipt is inferred from these one-byte responses.
 void relay() {
@@ -97,6 +240,8 @@ void relay() {
     std::cout << "namespace relay slots=" << n << " udp_in_bytes=" << ingress
               << " udp_out_bytes=" << egress << " copies=" << copies << std::endl;
   }
+  for (auto n : sizes)
+    for (bool loss : {false, true}) route_voice({n, loss}, incoming, outgoing);
 }
 
 // Test-only out-of-band provisioning. The relay is launched separately,
@@ -176,6 +321,16 @@ void endpoint(bool sending) {
                 << " udp_bytes=" << bytes << " first_key_only_rejected=" << frames/2 << std::endl;
     }
   }
+  if (!sending) {
+    for (auto i = sockets.size(); i < voice::max_slots; ++i)
+      sockets.emplace_back(sink, static_cast<Port>(sink_port + i));
+  }
+  for (auto n : sizes) {
+    for (bool loss : {false, true}) {
+      if (sending) send_voice({n, loss}, sockets.front());
+      else receive_voice({n, loss}, sockets);
+    }
+  }
   ::close(key_pipe);
 }
 }  // namespace
@@ -183,6 +338,7 @@ void endpoint(bool sending) {
 int main(int argc, char** argv) {
   try {
     need(argc == 2 && ::geteuid() != 0, "use the unprivileged namespace fixture");
+    need(sealed::media_call::OpusCodec::available(), "namespace voice trial requires libopus");
     const std::string_view role = argv[1];
     if (role == "relay" && ::if_nametoindex("sm-u") && ::if_nametoindex("sm-d")) relay();
     else if (role == "send" && ::if_nametoindex("sm-a")) endpoint(true);

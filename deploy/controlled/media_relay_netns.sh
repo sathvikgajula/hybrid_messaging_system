@@ -64,7 +64,7 @@ run_in() {
   local ns=$1
   shift
   ip netns exec "$ns" setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" \
-    --clear-groups --no-new-privs timeout 20 "$@"
+    --clear-groups --no-new-privs timeout 100 "$@"
 }
 run_in "$r" "$binary" relay >"$log/relay" &
 pid=$!
@@ -73,7 +73,7 @@ for ((i=0; i<100; ++i)); do
   sleep 0.02
 done
 grep -qx relay-ready "$log/relay"
-# FD 3 carries fresh test material between endpoints only. Neither stdout log
+# FD 3 carries test keys and a schedule origin between endpoints. Neither stdout log
 # nor the independently launched relay gets the write end of this pipe.
 if ! run_in "$a" bash -c 'exec "$1" send 3>&1 1>&2' _ "$binary" 2>"$log/sender" |
     run_in "$b" bash -c 'exec "$1" receive 3<&0 </dev/null' _ "$binary" >"$log/receiver"; then
@@ -108,3 +108,57 @@ awk '
     }
   }' "$log/sender" "$log/relay" "$log/receiver"
 echo "isolated-relay-ok"
+# Two five-second voice schedules per tier. Count every dropped copy and
+# byte separately. A late completion is reported, never erased or retried.
+awk '
+  /^voice / {
+    split($3,a,"="); split($4,b,"=")
+    id=a[2] "/" b[2]
+    if (++seen[id,$2] != 1) exit 1
+    if (($2=="sender" && NF!=14) || ($2=="receiver" && NF!=13) ||
+        ($2=="relay" && NF!=9)) exit 1
+    ++rows
+    for (i=5; i<=NF; ++i) {
+      split($i, kv, "=")
+      if (kv[2] !~ /^[0-9]+([.][0-9]+)?$/ || ((id,$2,kv[1]) in val)) exit 1
+      val[id,$2,kv[1]]=kv[2]+0
+    }
+  }
+  /^voice_trace / {
+    split($3,a,"="); split($4,b,"=")
+    id=a[2] "/" b[2]
+    if (++traces[id,$2] != 1 || $5!="ms" || NF!=255) exit 1
+    for (i=6; i<=NF; ++i) if ($i !~ /^[0-9]+[.][0-9]+$/) exit 1
+  }
+  END {
+    if (rows!=24) exit 1
+    split("2 6 25 50", tiers, " ")
+    for (i in tiers) for (loss=0; loss<=2; loss+=2) {
+      n=tiers[i]+0
+      id=n "/" loss
+      fan=(n==2 ? 1 : 4)
+      offered=250*n*fan
+      drops=offered*loss/100
+      bytes=val[id,"sender","udp_bytes"]
+      out=val[id,"relay","udp_out_bytes"]
+      erased=val[id,"relay","dropped_bytes"]
+      if (val[id,"sender","frames"]!=250*n ||
+          val[id,"sender","opus_bytes"]<=0 || val[id,"sender","opus_bytes"]>=bytes ||
+          val[id,"relay","udp_in_bytes"]!=bytes || out<=0 ||
+          out+erased!=bytes*fan || (erased>0)!=(drops>0) ||
+          val[id,"relay","copies"]!=offered-drops || val[id,"relay","dropped"]!=drops ||
+          val[id,"receiver","decoded"]!=offered-drops || val[id,"receiver","plc"]!=drops ||
+          val[id,"receiver","udp_bytes"]!=out) exit 1
+      if (!((id,"sender","late_wakes") in val) || val[id,"sender","late_wakes"]>250 ||
+          !((id,"relay","dropped") in val) || !((id,"relay","dropped_bytes") in val) ||
+          !((id,"receiver","plc") in val)) exit 1
+      for (r=0; r<2; ++r) {
+        role=(r==0 ? "sender" : "receiver")
+        if (traces[id,role]!=1 || val[id,role,"rotate_ms"]<=0 || val[id,role,"elapsed_ms"]<4980 ||
+            val[id,role,"p50_ms"]<=0 || val[id,role,"p95_ms"]<val[id,role,"p50_ms"] ||
+            val[id,role,"max_ms"]<val[id,role,"p95_ms"] ||
+            !((id,role,"late_ticks") in val) || val[id,role,"late_ticks"]>250) exit 1
+      }
+    }
+  }' "$log/sender" "$log/relay" "$log/receiver"
+echo "isolated-voice-ok"

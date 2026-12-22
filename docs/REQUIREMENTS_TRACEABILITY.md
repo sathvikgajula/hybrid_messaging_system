@@ -1,5 +1,7 @@
 # Requirements Traceability Ledger (Canonical Photon-to-Eye + V3 + Historical V1)
 
+**#80 · RES.** [Paced Opus subscriptions](v2/MEDIA_GATE.md#paced-opus-subscriptions) map to [the audio fixture](../native/research/media_relay/voice.hpp), [socket-free controls](../native/research/media_relay/voice_test.cpp) in `research-media-relay-voice`, the [namespace processes](../native/research/media_relay/isolated_test.cpp) and [cross-process accounting](../deploy/controlled/media_relay_netns.sh). Record scheduled completion, omitted copies, decoded frames and PLC separately. Physical endpoints, sustained competing video, real loss detection, removal and independent review remain outstanding.
+
 **#80 · RES.** [Relay acceptance](v2/MEDIA_GATE.md#receiver-verification) maps to [the fixture](../native/research/media_relay/media_relay_test.cpp), `research-media-relay-verifier` and `research-media-sfu-relay`. The former checks rejection and ordering in memory. The latter requires exact counts through a separate UDP relay. Historical runs decrypted only the first receiver. Production key management, enforced relay-only routing between independent devices and sustained multi-party calls remain blocked. [PR #166 measurements](PROJECT_MEMORY.md) cover a separate P0 native path.
 
 The separate [Linux namespace trial](v2/MEDIA_GATE.md#three-isolated-linux-network-namespaces) checks private routes, relay forwarding and first-key-only rejection on a shared kernel. It uses generated traffic and no real group admission.
