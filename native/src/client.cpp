@@ -1434,6 +1434,11 @@ void Core::backup_history(const std::filesystem::path& destination, View backup_
 
 std::uint32_t Core::import_offline_history(const std::filesystem::path& backup_directory,
                                            View backup_passphrase) {
+  return import_offline_history_report(backup_directory, backup_passphrase).rows_added;
+}
+
+storage::HistoryImportResult Core::import_offline_history_report(
+    const std::filesystem::path& backup_directory, View backup_passphrase) {
   impl_->require_activated();
   need(!backup_passphrase.empty(), "backup passphrase required");
   platform::assert_history_backup_only(backup_directory);
@@ -1446,8 +1451,8 @@ std::uint32_t Core::import_offline_history(const std::filesystem::path& backup_d
   need(CRYPTO_memcmp(actual_sha256.data(), payload.db_sha256.data(), actual_sha256.size()) == 0,
        "backup archive integrity mismatch");
 
-  return impl_->vault->import_history_with_fresh_trust(backup_directory, payload.backup_key.view(),
-                                                       payload.backup_id, payload.db_sha256);
+  return impl_->vault->import_history_report(backup_directory, payload.backup_key.view(),
+                                             payload.backup_id, payload.db_sha256);
 }
 
 std::vector<ImportProvenance> Core::import_provenance() const {

@@ -13,7 +13,7 @@ The [client](../../native/src/client.cpp) treats an observed device ID and root 
 | Confirm the original number | Require the displayed conflict state to match and compare all 60 digits, ignoring ASCII spaces only. Mark the existing contact and clear the warning together. |
 | Legitimate replacement | No automatic rotation. If the numbers differ, leave the warning in place. |
 
-Schema 8 upgrades the preview databases on open. Version 7 could carry a verification mark across replacement, so the upgrade preserves pins and resets marks on pinned contacts. It cannot reconstruct the key originally seen before a past overwrite. Older clients reject the new version. The migration fixture uses synthetic data. No live migration is approved.
+The schema 8 migration runs when opening older preview databases, before the schema 9 history change below. Version 7 could carry a verification mark across replacement, so the upgrade preserves pins and resets marks on pinned contacts. It cannot reconstruct the key originally seen before a past overwrite. Older clients reject the new version. The migration fixture uses synthetic data. No live migration is approved.
 
 The guard applies when a root is presented to the pin path. There is no continuous directory monitor. An unresolved conflict prevents new D2b sends even on an existing session. The storage transaction checks again before changing session state. The [desktop mailbox](../../native/include/sealed/preview_transport.hpp) retains queued wires, including queued acknowledgments, in peer order while other peers can drain. This check cannot recall a transmission already started. Authenticated receives, raw acknowledgment output from the direct API and the separate opt-in Qt spool acknowledgment path are outside that hold. No production gate changes.
 
@@ -33,6 +33,26 @@ Run CTest for `vault-restarts`, `direct-messaging-client-e2e`, `cli-passphrase-s
 | Mark and clear conflict | 123.833 | 763.708 |
 
 The benchmark uses fixed synthetic blobs. Timings include storage calls only, excluding key derivation, number computation, human interaction and network delivery. A single run cannot establish a throughput target or a regression relative to schema 7.
+
+## History import and local trust
+
+The P0 [client](../../native/src/client.cpp) checks the archive layout, unwraps the backup key and verifies the file digest before calling the [vault](../../native/src/vault.cpp). The snapshot contains the portable history table. It excludes device keys, contact pins, verification state, ratchets, queued operations, D2b preview messages and local import receipts. Import preserves the destination's own sessions and pending messages. A separate backup of those items is outside the scope of this feature.
+
+| Step | Durable state and restart behavior |
+|---|---|
+| Authenticate | Reject wrong credentials, an invalid role, an unknown backup version or an incomplete snapshot before changing contact trust. |
+| Record intent | In one active database transaction, check the import ID and digest, record pending work and clear local verification. Existing key conflicts survive. A later failure can leave verification cleared. A new explicit comparison after this transaction is a separate user action. |
+| Apply history | A single history database transaction checks row sizes and equality of duplicate operations, inserts missing rows and saves a receipt with the import ID, source digest and inserted count. An interruption before commit rolls back rows and receipt together. |
+| Resume pending work | Reset verification on retry, validate shared rows and reuse the saved count, even when zero rows are new on this attempt. A mismatched receipt or missing recorded data fails the pending import. |
+| Finalize | Copy the receipt count to the active journal. Concurrent finalizers must agree. Completed replays use the active journal, return zero new rows and leave subsequent verification intact. They do not audit an already completed history database. |
+
+Schema 9 adds the receipt table only to the destination history store and advances both local database versions. The archive stays at version 1. Older builds reject the new vault version. The preview upgrade cannot recover counts lost before receipts existed. For a pending legacy import, only new inserts after upgrade are counted. Previously completed journal entries retain their original counts. The tests use synthetic vaults. There is no approval for live migration or downgrade.
+
+The [restart suite](../../native/tests/vault_restarts_test.cpp) checks faults before the history commit and after each durable phase, a three-process race, archive version and malformed-row failures, receipt conflict, snapshot exclusion and schema 8 recovery. The [client test](../../native/tests/client_test.cpp) verifies a queued D2b wire byte for byte, reopens the destination, re-verifies a peer, replays the archive, reopens again and delivers and acknowledges the original wire. The [CLI](../../native/tests/cli_smoke.sh) distinguishes an empty first import from a completed replay. Qt refreshes contacts after a failure and warns about incomplete work. The local Qt smoke does not drive every modal dialog.
+
+[Raw process timings](../../native/bench/2026-12-22/import-macos-arm64.csv) on macOS 15.5 arm64, Release, give medians of 7.461 ms for a fresh import, 7.019 ms for retry after the history commit and 6.479 ms for completed replay. One warm-up preceded 20 trials. For each trial, use [the fixture](../../native/tests/vault_fixture.cpp) to initialize two new destinations with one contact and the same one-row synthetic backup. Time `import-report` by elapsed monotonic time from process launch through exit. Before timing the second destination, stop `import-fresh` with `SEALED_TEST_CRASH_AT=import-after-phase2` and require exit 71. Time a completed replay on this recovered destination. Check `import-status` and `import-count` in separate processes. These timings include process startup and SQLCipher reopen with synthetic keys. They exclude backup creation, password processing and archive authentication in the client.
+
+The CLI file exchange in `sealed_demo.sh --interop` does not test live delivery among CLI, desktop and mobile. Cross-client soak, independent cross-store review, Windows packaging and Gates D and G remain open for #78.
 
 ## Isolated credential experiment
 

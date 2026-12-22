@@ -251,7 +251,8 @@ int main(int argc, char** argv) {
       }
     }
     expect(all_unverified && !dest.contacts().empty(), "contacts reset to unverified");
-    expect(!dest.can_send_direct() && !dest.can_send_group(), "no sessions after import");
+    expect(dest.d2b_sessions().empty() && !dest.pending_outgoing(), "fresh import has no direct sessions or outbox");
+    expect(!dest.can_send_direct() && !dest.can_send_group(), "production gates remain closed");
 
     // Idempotent replay of the same backup returns 0 new rows.
     expect(dest.import_offline_history(backup1, backup_pass) == 0, "idempotent import replay");
@@ -260,6 +261,72 @@ int main(int argc, char** argv) {
     expect(dest.list_history(50).size() == 1, "list_history returns imported row");
     expect(dest.search_history("secret-history-message-7777", 50).size() == 1, "search_history match");
     expect(dest.search_history("no-such-phrase", 50).empty(), "search_history miss");
+  }
+
+  // History is portable. Preview sessions, pins, messages and retry bytes are device-local.
+  {
+    using sealed::client::Core;
+    const auto dest_path = root / "active-import";
+    const auto archive = root / "active-archive";
+    auto source = Core::create_with_passphrase(root / "active-source", pass, "source");
+    auto dest = Core::create_with_passphrase(dest_path, pass, "destination");
+    const auto remote = core.account().device;
+    const auto local = dest.account().device;
+    const auto from = source.account().device;
+    source.stage_verified(incoming, in_stream, 0, state, wire, hist_payload);
+    source.complete_received(incoming);
+    source.pin_peer_identity(remote, core.export_root_verify_key(), "source peer");
+    const auto src_bundle = core.d2b_export_prekey_bundle();
+    (void)source.d2b_send_message(remote, hist_payload, src_bundle);
+    expect(source.d2b_pending_outgoing_wires(remote).size() == 1, "source has queued preview wire");
+    source.enqueue(op, stream, 0, state, wire);
+    source.backup_history(archive, backup_pass);
+
+    dest.pin_peer_identity(from, source.export_root_verify_key(), "destination peer");
+    const auto number = dest.compute_peer_safety_number(from);
+    dest.confirm_peer_safety_number(from, number);
+    source.pin_peer_identity(local, dest.export_root_verify_key(), "return peer");
+    const auto dest_bundle = source.d2b_export_prekey_bundle();
+    const auto sent = dest.d2b_send_message(from, hist_payload, dest_bundle);
+    const auto session = dest.d2b_sessions().at(0);
+    const auto pending = dest.d2b_pending_outgoing_wires(from).at(0);
+    auto check_destination = [&](Core& target, bool verified) {
+      const auto sessions = target.d2b_sessions();
+      const auto queued = target.d2b_pending_outgoing_wires(from);
+      const auto pins = target.contacts();
+      expect(target.account().device == local && pins.size() == 1 && pins[0].peer == from &&
+                 pins[0].verified() == verified && target.compute_peer_safety_number(from) == number,
+             "destination identity and pin retained with expected trust");
+      expect(sessions.size() == 1 && sessions[0].session_id == session.session_id &&
+                 sessions[0].peer_device == from && sessions[0].send_epoch == session.send_epoch &&
+                 sessions[0].send_msg_index == session.send_msg_index,
+             "only destination session survives without rollback");
+      expect(queued.size() == 1 && queued[0].msg_id == pending.msg_id && queued[0].wire == sent.wire &&
+                 queued[0].wire == pending.wire && target.d2b_pending_outgoing_wires(remote).empty() &&
+                 target.d2b_conversation_messages(remote).empty() && !target.pending_outgoing(),
+             "exact pending wire retained and source messages and queues excluded");
+      expect(throws_any([&] { (void)target.compute_peer_safety_number(remote); }),
+             "source pin excluded");
+      expect(target.list_history().size() == 1 && target.history(incoming).has_value(),
+             "portable history imported once");
+    };
+    const auto report = dest.import_offline_history_report(archive, backup_pass);
+    expect(!report.already_complete && report.rows_added == 1, "first import report");
+    check_destination(dest, false);
+    dest.lock();
+    auto reopened = Core::open_with_passphrase(dest_path, pass);
+    check_destination(reopened, false);
+    reopened.confirm_peer_safety_number(from, number);
+    const auto replay = reopened.import_offline_history_report(archive, backup_pass);
+    expect(replay.already_complete && replay.rows_added == 0, "replay distinguished from empty import");
+    check_destination(reopened, true);
+    reopened.lock();
+    auto final_dest = Core::open_with_passphrase(dest_path, pass);
+    check_destination(final_dest, true);
+    auto delivered = source.d2b_receive_wire(pending.wire);
+    expect(std::ranges::equal(delivered.plaintext.view(), hist_payload), "preserved wire decrypts");
+    (void)final_dest.d2b_receive_wire(delivered.ack_wire);
+    expect(final_dest.d2b_pending_outgoing_wires(from).empty(), "preserved wire acknowledges after restart");
   }
 
   // ML-DSA-65 request/approval device linking (SLRQ1 -> SLCR1), copied-credential refusal,

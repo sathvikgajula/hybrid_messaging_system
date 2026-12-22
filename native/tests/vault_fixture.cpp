@@ -21,7 +21,7 @@ struct Inspector {
     Inspector(const fs::path& path,int key) {
         check(sqlite3_open_v2(path.c_str(),&db,SQLITE_OPEN_READWRITE|SQLITE_OPEN_NOFOLLOW,nullptr)==SQLITE_OK);
         std::string hex="x'";
-        for(int i=0;i<32;++i) hex+=key==3?"03":"01";
+        for(int i=0;i<32;++i) hex+=key==3?"03":key==2?"02":"01";
         hex+="'";
         check(sqlite3_key(db,hex.data(),static_cast<int>(hex.size()))==SQLITE_OK);
     }
@@ -50,11 +50,30 @@ int run(std::string_view action,const fs::path& dir) {
                            nullptr,nullptr,nullptr)==SQLITE_OK);
         return 0;
     }
+    if(action=="v8-fixture") {
+        Inspector active(dir/"active.db",1), history(dir/"history.db",2);
+        check(sqlite3_exec(history.db,"BEGIN; DROP TABLE history_import_receipts; PRAGMA user_version=8; COMMIT;",
+                           nullptr,nullptr,nullptr)==SQLITE_OK);
+        check(sqlite3_exec(active.db,"PRAGMA user_version=8",nullptr,nullptr,nullptr)==SQLITE_OK);
+        return 0;
+    }
+    if(action=="future-backup" || action=="invalid-history") {
+        Inspector backup(dir/"snapshot"/"history-backup.db",3);
+        check(sqlite3_exec(backup.db,action=="future-backup"?"PRAGMA user_version=999":
+                           "UPDATE history SET wire_hash=zeroblob(47)",nullptr,nullptr,nullptr)==SQLITE_OK);
+        return 0;
+    }
+    if(action=="damage-receipt") {
+        Inspector history(dir/"history.db",2);
+        check(sqlite3_exec(history.db,"UPDATE history_import_receipts SET source_sha256=zeroblob(32)",
+                           nullptr,nullptr,nullptr)==SQLITE_OK && sqlite3_changes(history.db)==1);
+        return 0;
+    }
     if(action=="check-backup"){
         Inspector i(dir/"history-backup.db",3);
         check(i.number("PRAGMA application_id")==0x53564231 && i.number("SELECT version FROM snapshot_complete")==1);
         check(i.number("SELECT count(*) FROM history WHERE payload=CAST('synthetic-local-history-never-on-disk-in-clear' AS BLOB)")==1);
-        check(i.number("SELECT count(*) FROM sqlite_schema WHERE name IN ('received','streams','outbox','delivered')")==0);
+        check(i.number("SELECT count(*) FROM sqlite_schema WHERE name IN ('received','streams','outbox','delivered','history_import_receipts','d2b_messages','d2b_sessions','import_journal')")==0);
         return 0;
     }
     const bool slot_test=action=="claim-a" || action=="claim-b";
@@ -111,10 +130,18 @@ int run(std::string_view action,const fs::path& dir) {
         ContactRecord c{}; c.peer.fill(0x77); c.label="trusted-bob"; c.trust=1;
         v.upsert_contact(c);
     }
-    else if(action=="import-fresh") {
+    else if(action=="import-fresh" || action=="import-report") {
         std::array<Byte,16> iid{}; iid.fill(0x91);
         std::array<Byte,32> dig{}; dig.fill(0x92);
-        v.import_history_with_fresh_trust(dir/"snapshot",b,iid,dig);
+        if(action=="import-report") {
+            const auto result=v.import_history_report(dir/"snapshot",b,iid,dig);
+            std::cout << result.rows_added << ',' << result.already_complete << '\n';
+        } else v.import_history_with_fresh_trust(dir/"snapshot",b,iid,dig);
+    }
+    else if(action=="import-count") {
+        const auto entries=v.import_provenance();
+        check(entries.size()==1 && entries.front().complete);
+        std::cout << entries.front().imported_rows << '\n';
     }
     else if(action=="import-status") {
         auto cs=v.contacts();

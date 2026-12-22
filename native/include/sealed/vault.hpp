@@ -28,6 +28,11 @@ struct ContactRecord {
     bool identity_pinned = false;
 };
 
+struct HistoryImportResult {
+    std::uint32_t rows_added = 0;   // New rows in this call, including zero on recovery.
+    bool already_complete = false;  // A completed replay makes no trust changes.
+};
+
 struct ImportRecord {
     std::array<crypto::Byte, 16> import_id{};
     std::array<crypto::Byte, 32> source_sha256{};
@@ -262,6 +267,9 @@ public:
                                                   View backup_key,
                                                   const std::array<crypto::Byte, 16>& import_id,
                                                   const std::array<crypto::Byte, 32>& source_sha256);
+    HistoryImportResult import_history_report(const std::filesystem::path& backup_directory,
+                                              View backup_key, const Id& import_id,
+                                              const std::array<crypto::Byte, 32>& source_sha256);
     std::vector<ImportRecord> import_provenance();
     bool has_incomplete_import();
 

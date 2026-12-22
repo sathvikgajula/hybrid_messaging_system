@@ -1326,7 +1326,7 @@ class MainShell : public QWidget {
     about_label = new QLabel(QStringLiteral(
         "Sealed V3 · Independent Post-Quantum Messenger (Private Development Preview — Unaudited)\n\n"
         "Cryptographic baseline: FIPS 203 ML-KEM-768, FIPS 204 ML-DSA-65, FIPS 205 SLH-DSA-SHAKE-192s, "
-        "AES-256-GCM, HKDF-SHA-384, SQLCipher schema 8 + Argon2id SLWK v2.\n"
+        "AES-256-GCM, HKDF-SHA-384, SQLCipher schema 9 + Argon2id SLWK v2.\n"
         "Direct-messaging candidate: sealed.v3.d2b.v1 (Production Gate D closed pending independent audit).\n"
         "Group messaging: Gate G closed (isolated OpenMLS draft research only).\n"
         "Media preview: Opus 48 kHz + RFC 9605 SFrame over loopback or private LAN.\n"

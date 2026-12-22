@@ -4,7 +4,7 @@
 // zero-Python pure-PQ messenger stack with ZERO public internet, ZERO public DNS,
 // ZERO third-party STUN/TURN/push/IdP services, and explicit private SPKI pins:
 //   1. Independent local pure-PQ ML-DSA-65 CA + `sealed-mailbox-node` daemon on 127.0.0.1.
-//   2. Clean Alice & Bob account init (`Core::create_with_passphrase`, SQLCipher schema 8),
+//   2. Clean Alice & Bob account init (`Core::create_with_passphrase`, SQLCipher schema 9),
 //      in-person identity pinning, 60-digit safety number agreement, prekey publish/fetch,
 //      and verification that production Gates D & G remain closed (`can_send_direct/group=false`).
 //   3. Direct messaging over pure-PQ HTTP/2 mailbox (`preview_transport` + `PendingWireOutbox`),

@@ -309,7 +309,7 @@ private fun SealedAndroidScreen(
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            "SLWK v2 Argon2id + SQLCipher schema 8 · FLAG_SECURE enabled · Automatic background lock",
+                            "SLWK v2 Argon2id + SQLCipher schema 9 · FLAG_SECURE enabled · Automatic background lock",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
