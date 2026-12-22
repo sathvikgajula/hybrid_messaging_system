@@ -24,6 +24,8 @@ struct ContactRecord {
     std::array<crypto::Byte, 32> peer{};
     std::string label;
     std::uint8_t trust = 0;  // 0 = unverified, 1 = locally_marked
+    bool key_changed = false;  // derived from the pin, never set by contact edits
+    bool identity_pinned = false;
 };
 
 struct ImportRecord {
@@ -270,10 +272,12 @@ public:
     void remove_network_endpoint(std::string_view role);
     std::vector<NetworkEndpointRecord> network_endpoints();
 
-    // Schema v7 encrypted D2b direct-session persistence (strictly inside active.db).
+    // Schema v8 encrypted D2b direct-session persistence (strictly inside active.db).
     void store_d2b_prekeys(View slks1_blob);
     std::optional<crypto::Secret> load_d2b_prekeys();
-    void upsert_d2b_peer_root(const D2bPeerRootRecord& rec);
+    void pin_d2b_peer_root(const D2bPeerRootRecord& rec, std::string_view label);
+    bool peer_key_changed(const std::array<crypto::Byte, 32>& peer);
+    void confirm_d2b_peer_root(const std::array<crypto::Byte, 32>& peer, bool saw_conflict);
     std::optional<D2bPeerRootRecord> d2b_peer_root(const std::array<crypto::Byte, 32>& peer_device_id);
     std::vector<D2bPeerRootRecord> d2b_peer_roots();
     void store_d2b_session_atomic(const D2bSessionRecord& session,

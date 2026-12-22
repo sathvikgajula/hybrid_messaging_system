@@ -308,7 +308,18 @@ void migrate(sqlite3* db, int role) {
         exec(db, "PRAGMA user_version=7");
         version = 7;
     }
-    need(version == 7, "unsupported vault schema");
+    if (version == 7) {
+        if (role == active_role) {
+            // A v7 mark could predate a root replacement. Require a new comparison.
+            exec(db, "CREATE TABLE IF NOT EXISTS d2b_peer_conflicts("
+                     " peer_device_id BLOB PRIMARY KEY CHECK(length(peer_device_id)=32)"
+                     " REFERENCES d2b_peer_roots(peer_device_id)) WITHOUT ROWID;"
+                     "UPDATE contacts SET trust=0 WHERE peer IN (SELECT peer_device_id FROM d2b_peer_roots);");
+        }
+        exec(db, "PRAGMA user_version=8");
+        version = 8;
+    }
+    need(version == 8, "unsupported vault schema");
     tx.commit();
 }
 crypto::Bytes pair_id(sqlite3* db) {
@@ -316,6 +327,11 @@ crypto::Bytes pair_id(sqlite3* db) {
     auto b = q.bytes(); crypto::Bytes out(b.begin(), b.end()); need(!q.row(), "ambiguous vault identity"); return out;
 }
 void bounded(View b) { need(!b.empty() && b.size() <= record_limit, "invalid record length"); }
+bool has_peer_conflict(sqlite3* db, View peer) {
+    Query q(db, "SELECT 1 FROM d2b_peer_conflicts WHERE peer_device_id=?");
+    q.blob(1, peer);
+    return q.row();
+}
 void bounded_label(std::string_view label) { need(label.size() <= max_label_bytes, "label too long"); }
 void advance(sqlite3* db, const Id& stream, std::int64_t rev, View state) {
     need(rev >= 0 && rev < std::numeric_limits<std::int64_t>::max(), "invalid revision");
@@ -1084,6 +1100,11 @@ void Vault::upsert_contact(const ContactRecord& contact) {
     std::lock_guard lock(db_->mutex);
     auto* a = db_->active.get();
     Tx tx(a);
+    if (contact.trust != 0) {
+        Query pinned(a, "SELECT 1 FROM d2b_peer_roots WHERE peer_device_id=?");
+        pinned.blob(1, contact.peer);
+        need(!pinned.row(), "pinned peers require full safety number comparison");
+    }
     Query q(a, "INSERT INTO contacts(peer,label,trust) VALUES(?,?,?) "
                "ON CONFLICT(peer) DO UPDATE SET label=excluded.label, trust=excluded.trust");
     q.blob(1, contact.peer);
@@ -1105,7 +1126,10 @@ void Vault::remove_contact(const std::array<crypto::Byte, 32>& peer) {
 
 std::vector<ContactRecord> Vault::contacts() {
     std::lock_guard lock(db_->mutex);
-    Query q(db_->active.get(), "SELECT peer,label,trust FROM contacts ORDER BY label ASC, peer ASC");
+    Query q(db_->active.get(), "SELECT peer,label,trust,EXISTS("
+                               "SELECT 1 FROM d2b_peer_conflicts WHERE peer_device_id=contacts.peer),"
+                               "EXISTS(SELECT 1 FROM d2b_peer_roots WHERE peer_device_id=contacts.peer) "
+                               "FROM contacts ORDER BY label ASC, peer ASC");
     std::vector<ContactRecord> out;
     while (q.row()) {
         ContactRecord c{};
@@ -1115,7 +1139,9 @@ std::vector<ContactRecord> Vault::contacts() {
         c.label = std::string(q.text(1));
         const auto t = q.number(2);
         need(t == 0 || t == 1, "invalid trust stored");
-        c.trust = static_cast<std::uint8_t>(t);
+        c.key_changed = q.number(3) != 0;
+        c.identity_pinned = q.number(4) != 0;
+        c.trust = c.key_changed ? 0 : static_cast<std::uint8_t>(t);
         out.push_back(std::move(c));
     }
     return out;
@@ -1467,18 +1493,69 @@ std::optional<crypto::Secret> Vault::load_d2b_prekeys() {
     return out;
 }
 
-void Vault::upsert_d2b_peer_root(const D2bPeerRootRecord& rec) {
+void Vault::pin_d2b_peer_root(const D2bPeerRootRecord& rec, std::string_view label) {
     need(rec.root_vk.size() == 1952, "d2b peer root_vk must be 1952 bytes");
+    bounded_label(label);
     std::lock_guard lock(db_->mutex);
-    Tx tx(db_->active.get());
-    Query q(db_->active.get(),
-            "INSERT INTO d2b_peer_roots(peer_device_id,account_id,root_vk) VALUES(?,?,?) "
-            "ON CONFLICT(peer_device_id) DO UPDATE SET "
-            "account_id=excluded.account_id,root_vk=excluded.root_vk");
-    q.blob(1, rec.peer_device_id);
-    q.blob(2, rec.account_id);
-    q.blob(3, rec.root_vk);
-    q.done();
+    auto* a = db_->active.get();
+    Tx tx(a);
+    bool known = false;
+    bool changed = false;
+    {
+        Query prior(a, "SELECT account_id,root_vk FROM d2b_peer_roots WHERE peer_device_id=?");
+        prior.blob(1, rec.peer_device_id);
+        known = prior.row();
+        changed = known && (!std::ranges::equal(prior.bytes(0), rec.account_id) ||
+                            !std::ranges::equal(prior.bytes(1), rec.root_vk));
+    }
+    if (changed) {
+        Query conflict(a, "INSERT INTO d2b_peer_conflicts(peer_device_id) VALUES(?) ON CONFLICT DO NOTHING");
+        conflict.blob(1, rec.peer_device_id);
+        conflict.done();
+        Query clear(a, "UPDATE contacts SET trust=0 WHERE peer=?");
+        clear.blob(1, rec.peer_device_id);
+        clear.done();
+        fault("peer-conflict-before-commit");
+        tx.commit();  // The warning must survive the error returned to the caller.
+        throw std::runtime_error("Peer key changed. Original key retained. Compare all 60 digits before sending.");
+    }
+    if (!known) {
+        Query pin(a, "INSERT INTO d2b_peer_roots(peer_device_id,account_id,root_vk) VALUES(?,?,?)");
+        pin.blob(1, rec.peer_device_id);
+        pin.blob(2, rec.account_id);
+        pin.blob(3, rec.root_vk);
+        pin.done();
+        fault("peer-pin-before-contact");
+    }
+    // A refresh preserves the user's label and trust. A new pin never inherits a label's trust.
+    Query contact(a, known ? "INSERT INTO contacts(peer,label,trust) VALUES(?,?,0) ON CONFLICT DO NOTHING"
+                           : "INSERT INTO contacts(peer,label,trust) VALUES(?,?,0) "
+                             "ON CONFLICT(peer) DO UPDATE SET label=excluded.label,trust=0");
+    contact.blob(1, rec.peer_device_id);
+    contact.text_arg(2, label);
+    contact.done();
+    tx.commit();
+}
+
+bool Vault::peer_key_changed(const std::array<crypto::Byte, 32>& peer) {
+    std::lock_guard lock(db_->mutex);
+    return has_peer_conflict(db_->active.get(), peer);
+}
+
+void Vault::confirm_d2b_peer_root(const std::array<crypto::Byte, 32>& peer, bool saw_conflict) {
+    std::lock_guard lock(db_->mutex);
+    auto* a = db_->active.get();
+    Tx tx(a);
+    need(has_peer_conflict(a, peer) == saw_conflict, "peer key status changed, repeat comparison");
+    Query mark(a, "UPDATE contacts SET trust=1 WHERE peer=? AND peer IN "
+                  "(SELECT peer_device_id FROM d2b_peer_roots)");
+    mark.blob(1, peer);
+    mark.done();
+    need(sqlite3_changes(a) == 1, "missing pinned contact");
+    Query clear(a, "DELETE FROM d2b_peer_conflicts WHERE peer_device_id=?");
+    clear.blob(1, peer);
+    clear.done();
+    fault("peer-confirm-before-commit");
     tx.commit();
 }
 
@@ -1523,6 +1600,13 @@ void Vault::store_d2b_session_atomic(const D2bSessionRecord& session,
     need(session.revision >= 1, "session revision must be >= 1");
     std::lock_guard lock(db_->mutex);
     Tx tx(db_->active.get());
+    if (msg) {
+        need(msg->peer_device_id == session.peer_device_id, "message peer differs from session peer");
+        if (msg->direction == 0) {
+            need(!has_peer_conflict(db_->active.get(), session.peer_device_id),
+                 "peer key changed, compare original safety number before sending");
+        }
+    }
     if (updated_prekeys_blob.has_value()) {
         bounded(*updated_prekeys_blob);
         Query pq(db_->active.get(),

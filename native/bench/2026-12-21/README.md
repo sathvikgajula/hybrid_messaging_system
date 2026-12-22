@@ -1,5 +1,7 @@
 # Replaying the December 21 evidence
 
+The additional [peer pin samples](peer-pin-macos-arm64.csv) capture schema 8 operations. Their [fixture, sampling method and limitations](../../../docs/v2/IDENTITY_GATE.md#reproduction) are separate from the earlier handover snapshot and its hashes.
+
 [Environment, commands and limitations](../../../docs/v3/HANDOVER_2026-12-21.md) · [media definitions](../../../docs/MEDIA_QUALITY_ACCEPTANCE.md) · [capacity model](../../../docs/TRANSPORT_QOS.md)
 
 The data are synthetic. `test-results.csv` preserves per-test CTest status and elapsed time, including all ten repeated failures. `primitive.csv.gz` has individual wall-clock primitive observations. `d2b.csv` and `media.csv` contain harness summaries. Group samples are independent invocations of the pinned adapter. The three network-free CSVs report deterministic packet counts or simulated timing. Hex digests cover the exact captured bytes. `build-inputs.sha256` is relative to the repository root. `local-package.sha256` is relative to one uncommitted local ad hoc package. Neither is a signing manifest.

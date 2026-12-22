@@ -951,7 +951,7 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
                   React 19.3 + TypeScript + Tailwind CSS v4 + Radix UI inside hardened Tauri 2
                   (native OS WKWebView / WebKitGTK / WebView2, zero optional plugins, strict CSP)
                   calling the authoritative in-process C++23 core (`libsealed-desktop-bridge.a`) +
-                  OpenSSL 3.5+ + SQLCipher v7.
+                  OpenSSL 3.5+ + SQLCipher schema 8.
                 </p>
                 <div className="font-mono-code mt-2 text-[11px]" style={{ color: "var(--ink-muted)" }}>
                   App bundle identity: {state.permissions.bundle_identity}

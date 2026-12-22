@@ -926,6 +926,8 @@ std::vector<Contact> Core::contacts() const {
         .peer = r.peer,
         .label = std::move(r.label),
         .trust = static_cast<Trust>(r.trust),
+        .key_changed = r.key_changed,
+        .identity_pinned = r.identity_pinned,
     });
   }
   return out;
@@ -1534,15 +1536,36 @@ Bytes Core::export_root_verify_key() const {
 }
 
 void Core::pin_peer_identity(const DeviceId& peer_device_id, View peer_root_vk,
-                             std::string_view label, Trust trust) {
+                             std::string_view label) {
   impl_->require_activated();
   const auto acct_id = direct::derive_account_id(peer_root_vk);
   storage::D2bPeerRootRecord rec{};
   rec.peer_device_id = peer_device_id;
   rec.account_id = acct_id;
   rec.root_vk.assign(peer_root_vk.begin(), peer_root_vk.end());
-  impl_->vault->upsert_d2b_peer_root(rec);
-  upsert_contact(peer_device_id, label, trust);
+  impl_->vault->pin_d2b_peer_root(rec, label);
+}
+
+bool Core::peer_key_changed(const DeviceId& peer_device_id) const {
+  impl_->require_activated();
+  return impl_->vault->peer_key_changed(peer_device_id);
+}
+
+void Core::confirm_peer_safety_number(const DeviceId& peer_device_id, std::string_view compared,
+                                      bool saw_conflict) {
+  const auto actual = compute_peer_safety_number(peer_device_id);
+  auto digits = [](std::string_view value) {
+    std::string result;
+    for (char c : value) {
+      if (c == ' ') continue;
+      need(c >= '0' && c <= '9' && result.size() < 60, "invalid safety number");
+      result.push_back(c);
+    }
+    return result;
+  };
+  const auto expected = digits(compared);
+  need(expected.size() == 60 && expected == digits(actual), "Safety number mismatch");
+  impl_->vault->confirm_d2b_peer_root(peer_device_id, saw_conflict);
 }
 
 std::string Core::compute_peer_safety_number(const DeviceId& peer_device_id) const {
@@ -1606,6 +1629,8 @@ DirectSendResult Core::d2b_send_message(const DeviceId& peer_device_id, View pla
   need(cred.has_value(), "missing local SLCR1 device credential");
   auto peer_root = impl_->vault->d2b_peer_root(peer_device_id);
   need(peer_root.has_value(), "peer identity root_vk must be pinned before messaging");
+  need(!impl_->vault->peer_key_changed(peer_device_id),
+       "peer key changed, compare original safety number before sending");
 
   direct::RevocationList revs;
   for (const auto& r : impl_->vault->list_d2b_peer_revocations()) {

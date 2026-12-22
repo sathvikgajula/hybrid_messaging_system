@@ -21,6 +21,8 @@ public struct MobileContact: Codable, Equatable, Identifiable {
     public let peer: String
     public let label: String
     public let trust: String
+    public let key_changed: Bool?
+    public let identity_pinned: Bool?
 }
 
 public struct MobileDevice: Codable, Equatable, Identifiable {
@@ -45,7 +47,7 @@ public struct MobileDirectReceiveResult: Equatable {
     public let ackWire: Data
 }
 
-/// High-level Swift client over `sealed_mobile_vault` (SQLCipher v6 + SLWK v2 Argon2id).
+/// High-level Swift client over `sealed_mobile_vault` (SQLCipher + SLWK v2 Argon2id).
 /// Raw vault keys and ML-DSA-65 private keys remain strictly inside native C++.
 public final class SealedVaultClient {
     private var handle: OpaquePointer?
@@ -327,6 +329,26 @@ public final class SealedVaultClient {
                     sealed_mobile_vault_pin_peer(h, dptr, rbuf.bindMemory(to: UInt8.self).baseAddress, rootVerifyKey.count, lptr)
                 }
             }
+        }
+        try Self.check(rc)
+    }
+
+    public func peerNumber(deviceHex64: String) throws -> String {
+        guard let h = handle else { throw MobileSessionError.locked }
+        var number: UnsafeMutablePointer<CChar>?
+        try Self.check(deviceHex64.withCString { sealed_mobile_vault_peer_number(h, $0, &number) })
+        guard let value = number else { throw MobileSessionError.internalError }
+        defer { sealed_mobile_free_string(value) }
+        return String(cString: value)
+    }
+
+    public func confirmPeer(deviceHex64: String, digits: String, sawChange: Bool) throws {
+        guard let h = handle else { throw MobileSessionError.locked }
+        guard !digits.utf8.contains(0), !deviceHex64.utf8.contains(0) else {
+            throw MobileSessionError.internalError
+        }
+        let rc = deviceHex64.withCString { peer in
+            digits.withCString { sealed_mobile_vault_confirm_peer(h, peer, $0, sawChange ? 1 : 0) }
         }
         try Self.check(rc)
     }

@@ -110,7 +110,7 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
         >
           <div className="flex items-center gap-2 text-xs font-medium" style={{ color: "var(--accent)" }}>
             <KeyRound size={14} />
-            <span>Zero central account servers · Local SQLCipher v7 vault</span>
+            <span>Zero central account servers · Local SQLCipher vault</span>
           </div>
 
           <h1 className="mt-2.5 text-2xl font-semibold tracking-tight">

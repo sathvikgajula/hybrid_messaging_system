@@ -80,6 +80,18 @@ printf '%s\n' "$pass_bob" | "$cli" --passphrase-stdin "$root/bob" peer-pin "$ali
 sn_a="$(printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" safety-number "$bob_dev")"
 sn_b="$(printf '%s\n' "$pass_bob" | "$cli" --passphrase-stdin "$root/bob" safety-number "$alice_dev")"
 test "$sn_a" = "$sn_b"
+printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" contacts | grep -Fq "${bob_dev:0:8}... trust=unverified label=Bob"
+if printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" peer-pin "$bob_dev" "$root/alice.vk" 'Changed'; then
+  echo "Unexpected root replacement" >&2
+  exit 1
+fi
+printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" contacts | grep -Fq "${bob_dev:0:8}... trust=key_changed label=Bob"
+if printf '%s\n' "$pass" '12345' | "$cli" --passphrase-stdin "$root/acct" peer-confirm "$bob_dev"; then
+  echo "Incomplete peer comparison accepted" >&2
+  exit 1
+fi
+printf '%s\n' "$pass" "$sn_b" | "$cli" --passphrase-stdin "$root/acct" peer-confirm "$bob_dev" | grep -q 'peer-confirmed'
+printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" contacts | grep -Fq "${bob_dev:0:8}... trust=local label=Bob"
 printf '%s\n' "$pass_bob" | "$cli" --passphrase-stdin "$root/bob" prekey-export "$root/bob.slpk1" | grep -q 'prekey-exported'
 printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" dm-send "$bob_dev" "$root/dm0.bin" 'hello-bob-cli-v3' "$root/bob.slpk1" | grep -q 'dm-sent epoch=0 index=0 init=yes'
 printf '%s\n' "$pass_bob" | "$cli" --passphrase-stdin "$root/bob" dm-recv "$root/dm0.bin" "$root/ack0.bin" | grep -q 'text=hello-bob-cli-v3'

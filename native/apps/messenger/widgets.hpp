@@ -541,7 +541,7 @@ class CommandPaletteDialog : public QDialog {
 
 // Explicit Out-of-Band Safety Number Verification Dialog.
 // Prevents accidental blind trust toggling: marking verified REQUIRES confirming
-// the final 10 digits of the 60-digit ML-DSA-65 safety number compared out of band.
+// all 60 digits obtained from the peer out of band.
 class SafetyNumberDialog : public QDialog {
  public:
   enum class Decision { Unchanged, MarkVerified, RevokeTrust };
@@ -549,7 +549,7 @@ class SafetyNumberDialog : public QDialog {
   SafetyNumberDialog(const QString& contact_name, const QString& device_id_hex,
                      const QString& safety_number, bool currently_verified,
                      QWidget* parent = nullptr)
-      : QDialog(parent), expected_tail_(extract_last_digits(safety_number, 10)) {
+      : QDialog(parent), expected_(digits(safety_number)) {
     setObjectName(QStringLiteral("modernDialog"));
     setWindowTitle(QStringLiteral("Verify Identity — %1").arg(contact_name));
     setModal(true);
@@ -603,13 +603,12 @@ class SafetyNumberDialog : public QDialog {
 
     if (!currently_verified) {
       auto* prompt = new QLabel(QStringLiteral(
-          "To confirm out-of-band comparison, type the last 10 digits (%1) shown on %2's screen:")
-                                    .arg(expected_tail_, contact_name));
+          "Enter all 60 digits obtained directly from your contact on a separate channel."));
       prompt->setWordWrap(true);
       prompt->setObjectName(QStringLiteral("cardLabel"));
       confirm_edit_ = new QLineEdit();
-      confirm_edit_->setPlaceholderText(QStringLiteral("Enter last 10 digits (spaces ignored)"));
-      confirm_edit_->setAccessibleName(QStringLiteral("Confirm final 10 safety number digits"));
+      confirm_edit_->setPlaceholderText(QStringLiteral("Enter all 60 digits (spaces ignored)"));
+      confirm_edit_->setAccessibleName(QStringLiteral("Confirm all 60 safety number digits"));
       error_lbl_ = new QLabel();
       error_lbl_->setStyleSheet(QStringLiteral("color:#EF4444;font-size:12.5px;"));
       lay->addWidget(prompt);
@@ -640,19 +639,23 @@ class SafetyNumberDialog : public QDialog {
     lay->addLayout(btns);
   }
 
-  static QString extract_last_digits(const QString& sn, int n) {
-    QString digits;
+  static QString digits(const QString& sn) {
+    QString result;
     for (QChar ch : sn) {
-      if (ch.isDigit()) digits.append(ch);
+      if (ch == QLatin1Char(' ')) continue;
+      if (ch < QLatin1Char('0') || ch > QLatin1Char('9')) return {};
+      result.append(ch);
     }
-    return digits.right(n);
+    return result;
   }
 
-  // Testable verification logic (returns true iff confirmation digits match exact tail).
+  QString comparison() const {
+    return confirm_edit_ ? confirm_edit_->text() : QString{};
+  }
+
   bool attempt_verify() {
     if (!confirm_edit_) return false;
-    const QString entered = extract_last_digits(confirm_edit_->text(), 64);
-    if (entered.size() != expected_tail_.size() || entered != expected_tail_) {
+    if (expected_.size() != 60 || digits(comparison()) != expected_) {
       if (error_lbl_) {
         error_lbl_->setText(QStringLiteral(
             "Confirmation digits do not match. Compare the safety number again before verifying."));
@@ -670,7 +673,7 @@ class SafetyNumberDialog : public QDialog {
   Decision decision() const noexcept { return decision_; }
 
  private:
-  QString expected_tail_;
+  QString expected_;
   QLineEdit* confirm_edit_ = nullptr;
   QLabel* error_lbl_ = nullptr;
   QPushButton* verify_btn_ = nullptr;

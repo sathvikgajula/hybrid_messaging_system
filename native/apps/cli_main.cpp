@@ -136,6 +136,7 @@ void usage() {
             << "  identity-export <root-vk-out>\n"
             << "  peer-pin <peer-dev-hex64> <peer-root-vk-in> <label>\n"
             << "  safety-number <peer-dev-hex64>\n"
+            << "  peer-confirm <peer-dev-hex64> (enter all 60 digits from peer on stdin)\n"
             << "  prekey-export <slpk1-out> [ttl-sec]\n"
             << "  dm-send <peer-dev-hex64> <wire-out> <message> [slpk1-in]\n"
             << "  dm-recv <wire-in> [ack-out]\n"
@@ -369,7 +370,8 @@ int main(int argc, char** argv) {
     if (cmd == "contacts") {
       for (const auto& c : core.contacts()) {
         std::cout << hex32(c.peer) << " trust="
-                  << (c.trust == sealed::client::Trust::locally_marked ? "local" : "unverified")
+                  << (c.key_changed ? "key_changed" :
+                      c.trust == sealed::client::Trust::locally_marked ? "local" : "unverified")
                   << " label=" << c.label << '\n';
       }
       return 0;
@@ -580,13 +582,27 @@ int main(int argc, char** argv) {
       if (!in) throw std::runtime_error("cannot read peer root_vk file");
       sealed::crypto::Bytes vk((std::istreambuf_iterator<char>(in)),
                                std::istreambuf_iterator<char>());
-      core.pin_peer_identity(peer_dev, vk, pos[4], sealed::client::Trust::locally_marked);
+      core.pin_peer_identity(peer_dev, vk, pos[4]);
       std::cout << "peer-pinned device=" << hex32(peer_dev) << " label=" << pos[4] << '\n';
       return 0;
     }
     if (cmd == "safety-number" && pos.size() > 2) {
       auto peer_dev = parse_hex32(pos[2]);
+      if (core.peer_key_changed(peer_dev)) {
+        std::cerr << "Peer key changed. Showing the retained original safety number.\n";
+      }
       std::cout << core.compute_peer_safety_number(peer_dev) << '\n';
+      return 0;
+    }
+    if (cmd == "peer-confirm" && pos.size() == 3) {
+      const auto peer = parse_hex32(pos[2]);
+      const bool changed = core.peer_key_changed(peer);
+      if (changed) std::cerr << "Peer key changed. Only the original key can be confirmed.\n";
+      std::cerr << "Enter all 60 digits obtained directly from the peer to verify the retained key.\n";
+      std::string compared;
+      if (!std::getline(std::cin, compared)) throw std::runtime_error("missing safety number");
+      core.confirm_peer_safety_number(peer, compared, changed);
+      std::cout << "peer-confirmed device=" << hex32(peer) << '\n';
       return 0;
     }
     if (cmd == "prekey-export" && pos.size() > 2) {

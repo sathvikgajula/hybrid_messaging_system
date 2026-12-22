@@ -168,9 +168,14 @@ void test_safety_number_explicit_verification() {
   dlg.set_confirmation_input(QStringLiteral("12611 47817"));  // 1 digit wrong
   check(!dlg.attempt_verify(), "1-digit wrong safety number confirmation rejected");
 
-  // Exact last 10 digits (with or without spaces) succeeds
   dlg.set_confirmation_input(QStringLiteral("12611 47816"));
-  check(dlg.attempt_verify(), "exact last-10-digit confirmation accepted");
+  check(!dlg.attempt_verify(), "correct suffix alone rejected");
+  dlg.set_confirmation_input(QStringLiteral("5") + sn.mid(1));
+  check(!dlg.attempt_verify(), "wrong first digit with correct suffix rejected");
+  dlg.set_confirmation_input(sn + QStringLiteral("x"));
+  check(!dlg.attempt_verify(), "non-digit rejected");
+  dlg.set_confirmation_input(sn);
+  check(dlg.attempt_verify() && dlg.comparison() == sn, "full comparison accepted");
   check(dlg.decision() == SafetyNumberDialog::Decision::MarkVerified, "decision becomes MarkVerified");
 }
 

@@ -260,15 +260,6 @@ JsonArgs parse_json_args(std::string_view raw) {
   return out;
 }
 
-std::string normalize_digits_only(std::string_view s) {
-  std::string out;
-  out.reserve(60);
-  for (char c : s) {
-    if (c >= '0' && c <= '9') out.push_back(c);
-  }
-  return out;
-}
-
 std::int64_t unix_now_s() {
   return std::chrono::duration_cast<std::chrono::seconds>(
              std::chrono::system_clock::now().time_since_epoch())
@@ -375,8 +366,6 @@ struct SealedDesktopBridge {
   std::string connectivity_summary = "No local relay configured";
   std::deque<std::string> diagnostics;
   std::map<std::string, int> unread_counts;
-  std::set<std::string> key_changed_peers;
-  std::map<std::string, std::string> last_known_safety_by_peer;
 
 #if defined(SEALED_HAVE_SERVICES)
   std::unique_ptr<sealed::services::ServiceClient> cached_mb_cli;
@@ -462,15 +451,15 @@ struct SealedDesktopBridge {
     return *cached_mb_cli;
   }
 
-  sealed::outbox::OutboxFlushResult flush_outbox_locked() {
+  sealed::outbox::OutboxFlushResult flush_outbox_locked(
+      sealed::preview_transport::DispatchReceipt* receipt = nullptr) {
     if (!is_unlocked() || !mailbox_endpoint().has_value()) {
       sealed::outbox::OutboxFlushResult r{};
       r.remaining = sealed::outbox::PendingWireOutbox::pending_count(outbox_dir);
       return r;
     }
-    const auto self_dev = core->account().device;
     auto fr = sealed::preview_transport::PendingWireOutbox::flush(
-        outbox_dir, self_dev,
+        outbox_dir, *core,
         [&](const sealed::mailbox::ObjectId& oid, sealed::crypto::View w) {
           try {
             sealed::preview_transport::mailbox_put_bytes(mailbox_client(), oid, w);
@@ -478,7 +467,7 @@ struct SealedDesktopBridge {
             cached_mb_cli.reset();
             sealed::preview_transport::mailbox_put_bytes(mailbox_client(), oid, w);
           }
-        });
+        }, std::nullopt, receipt);
     if (fr.flushed > 0) {
       log_diag("Flushed " + std::to_string(fr.flushed) + " queued encrypted wire(s) to pure-PQ mailbox");
     }
@@ -653,15 +642,18 @@ struct SealedDesktopBridge {
           mailbox_client(), sealed::preview_transport::vk_oid(peer));
       if (vk_res.status == sealed::preview_transport::FetchStatus::ok) {
         std::string lbl = "Peer";
-        auto trust = sealed::client::Trust::unverified;
         for (const auto& c : core->contacts()) {
           if (c.peer == peer) {
             lbl = c.label;
-            trust = c.trust;
             break;
           }
         }
-        core->pin_peer_identity(peer, vk_res.bytes, lbl, trust);
+        try {
+          core->pin_peer_identity(peer, vk_res.bytes, lbl);
+        } catch (...) {
+          ++state_version;  // A conflicting root can commit a warning before returning an error.
+          throw;
+        }
       }
       peer_bundle = fetch_peer_prekey_locked(peer);
     }
@@ -674,8 +666,10 @@ struct SealedDesktopBridge {
 #if defined(SEALED_HAVE_SERVICES)
     sealed::preview_transport::store_seq(seq_path, next_seq + 1);
     record_dispatched_msg_id_locked(hex_encode(sent.msg_id));
-    const auto fr = flush_outbox_locked();
-    if (fr.remaining == 0 && mailbox_endpoint().has_value()) {
+    sealed::preview_transport::DispatchReceipt receipt{
+        sealed::preview_transport::dm_oid(peer, core->account().device, next_seq)};
+    const auto fr = flush_outbox_locked(&receipt);
+    if (receipt.accepted) {
       connectivity_state = "connected";
       connectivity_summary = "Pure-PQ HTTP/2 mailbox connected (127.0.0.1:" +
                              std::to_string(mailbox_endpoint()->h2_port) + ")";
@@ -1232,15 +1226,14 @@ struct SealedDesktopBridge {
         }
         auto u_it = unread_counts.find(ph);
         const int unread = (u_it == unread_counts.end()) ? 0 : u_it->second;
-        const bool kchg = key_changed_peers.count(ph) > 0;
+        const bool kchg = c.key_changed;
         const bool has_sess = sess_by_peer.count(ph) > 0;
         const bool key_conf = has_sess && sess_by_peer[ph].key_confirmed;
         oss << "{\"peer_hex\":" << json_escape(ph)
             << ",\"label\":" << json_escape(c.label)
             << ",\"trust\":"
             << json_escape(kchg ? "key_changed"
-                                : (c.trust == sealed::client::Trust::locally_marked ? "verified"
-                                                                                    : "unverified"))
+                                : (c.verified() ? "verified" : "unverified"))
             << ",\"unread\":" << unread
             << ",\"last_preview\":" << json_escape(last_preview)
             << ",\"last_timestamp_s\":" << last_ts
@@ -1407,7 +1400,7 @@ struct SealedDesktopBridge {
       ++state_version;
       hydrate_call_history_locked();
       (void)recover_committed_d2b_wires_locked();
-      log_diag("Vault unlocked cleanly (SQLCipher v7 / SLWK v2 Argon2id)");
+      log_diag("Vault unlocked cleanly (SQLCipher schema 8 / SLWK v2 Argon2id)");
 #if defined(SEALED_HAVE_SERVICES)
       if (preview_mode) publish_self_prekey_and_vk_locked();
 #endif
@@ -1545,7 +1538,6 @@ struct SealedDesktopBridge {
       const auto peer = parse_hex_fixed<32>(args.str("peer_hex"));
       core->remove_contact(peer);
       unread_counts.erase(hex_encode(peer));
-      key_changed_peers.erase(hex_encode(peer));
       ++state_version;
       return build_bootstrap_json();
     }
@@ -1576,31 +1568,20 @@ struct SealedDesktopBridge {
       oss << "{\"peer_hex\":" << json_escape(ph)
           << ",\"identity_pinned\":" << (pinned ? "true" : "false")
           << ",\"safety_number\":" << json_escape(sn)
-          << ",\"key_changed\":" << (key_changed_peers.count(ph) > 0 ? "true" : "false") << "}";
+          << ",\"key_changed\":" << (core->peer_key_changed(peer) ? "true" : "false") << "}";
       return oss.str();
     }
 
     if (cmd == "contact_confirm_verified") {
       const auto peer = parse_hex_fixed<32>(args.str("peer_hex"));
-      const std::string expected = normalize_digits_only(args.str("expected_full_safety_number"));
+      const std::string expected = args.str("expected_full_safety_number");
       const bool confirmed = args.boolean("confirmed_full_comparison", false);
       if (!confirmed) {
         throw std::runtime_error(
             "Full out-of-band 60-digit safety number comparison must be explicitly confirmed");
       }
-      const std::string actual = normalize_digits_only(core->compute_peer_safety_number(peer));
-      if (actual.size() != 60 || expected != actual) {
-        throw std::runtime_error(
-            "Safety number mismatch: all 60 digits must match the peer's device before marking verified");
-      }
-      std::string lbl = "Peer";
-      for (const auto& c : core->contacts()) {
-        if (c.peer == peer) { lbl = c.label; break; }
-      }
-      core->upsert_contact(peer, lbl, sealed::client::Trust::locally_marked);
+      core->confirm_peer_safety_number(peer, expected, args.boolean("saw_key_change", false));
       const auto ph = hex_encode(peer);
-      key_changed_peers.erase(ph);
-      last_known_safety_by_peer[ph] = actual;
       ++state_version;
       log_diag("Peer " + ph.substr(0, 12) + "... marked locally verified after full 60-digit comparison");
       return build_bootstrap_json();
@@ -1800,7 +1781,7 @@ struct SealedDesktopBridge {
               auto vk = sealed::preview_transport::mailbox_fetch(
                   mailbox_client(), sealed::preview_transport::vk_oid(peer));
               if (vk.status == sealed::preview_transport::FetchStatus::ok) {
-                core->pin_peer_identity(peer, vk.bytes, label, sealed::client::Trust::unverified);
+                core->pin_peer_identity(peer, vk.bytes, label);
               }
             }
             try {

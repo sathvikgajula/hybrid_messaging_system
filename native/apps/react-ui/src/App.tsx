@@ -152,6 +152,16 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
     }
   }, [bridge]);
 
+  // An identity observation can persist a conflict before the command reports failure.
+  const runPeerAction = async <T,>(cmd: string, args: Record<string, unknown>) => {
+    try {
+      return await bridge.call<T>(cmd, token, args);
+    } catch (error) {
+      await refreshBootstrap();
+      throw error;
+    }
+  };
+
   const refreshMessages = useCallback(
     async (peerHex: string, tok: string) => {
       if (!peerHex || !tok) return;
@@ -596,17 +606,17 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
               messages={messages}
               pendingOutboxForPeer={pendingOutboxForPeer}
               onSendMessage={async (peerHex, body) => {
-                await bridge.call("message_send", token, { peer_hex: peerHex, body });
+                await runPeerAction("message_send", { peer_hex: peerHex, body });
                 await refreshMessages(peerHex, token);
                 await refreshBootstrap();
               }}
               onAttachFile={async (peerHex) => {
-                await bridge.call("attachment_pick_and_seal", token, { peer_hex: peerHex });
+                await runPeerAction("attachment_pick_and_seal", { peer_hex: peerHex });
                 await refreshMessages(peerHex, token);
                 await refreshBootstrap();
               }}
               onStartCall={async (peerHex, video) => {
-                const next = await bridge.call<BootstrapState>("call_start", token, {
+                const next = await runPeerAction<BootstrapState>("call_start", {
                   peer_hex: peerHex,
                   video,
                 });
@@ -642,14 +652,14 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
               key={state.active_call.call_id}
               state={state}
               onStartCall={async (peerHex, video) => {
-                const next = await bridge.call<BootstrapState>("call_start", token, {
+                const next = await runPeerAction<BootstrapState>("call_start", {
                   peer_hex: peerHex,
                   video,
                 });
                 setState(next);
               }}
               onAcceptCall={async (video) => {
-                const next = await bridge.call<BootstrapState>("call_accept", token, { video });
+                const next = await runPeerAction<BootstrapState>("call_accept", { video });
                 setState(next);
               }}
               onDeclineCall={async () => {
@@ -698,7 +708,7 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
                 setSection("conversations");
               }}
               onCallPeer={async (peerHex, video) => {
-                const next = await bridge.call<BootstrapState>("call_start", token, {
+                const next = await runPeerAction<BootstrapState>("call_start", {
                   peer_hex: peerHex,
                   video,
                 });
@@ -820,7 +830,7 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
                 onClick={async () => {
                   setIncomingCallErr(null);
                   try {
-                    const next = await bridge.call<BootstrapState>("call_accept", token, { video: false });
+                    const next = await runPeerAction<BootstrapState>("call_accept", { video: false });
                     setState(next);
                     setSection("calls");
                   } catch (e) {
@@ -838,7 +848,7 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
                   onClick={async () => {
                     setIncomingCallErr(null);
                     try {
-                      const next = await bridge.call<BootstrapState>("call_accept", token, { video: true });
+                      const next = await runPeerAction<BootstrapState>("call_accept", { video: true });
                       setState(next);
                       setSection("calls");
                     } catch (e) {
@@ -888,19 +898,21 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
         />
 
         <SafetyNumberModal
+          key={verifyPeerHex ?? "closed"}
           open={verifyPeerHex !== null}
           onOpenChange={(open) => {
             if (!open) setVerifyPeerHex(null);
           }}
           peerLabel={verifyContact?.label ?? "Peer"}
-          info={verifyInfo}
+          info={verifyInfo?.peer_hex === verifyPeerHex ? verifyInfo : null}
           currentlyVerified={verifyContact?.trust === "verified"}
           onConfirmFullVerification={async (fullSafetyNumber) => {
-            if (!verifyPeerHex) return;
+            if (!verifyPeerHex || verifyInfo?.peer_hex !== verifyPeerHex) return;
             const next = await bridge.call<BootstrapState>("contact_confirm_verified", token, {
               peer_hex: verifyPeerHex,
               expected_full_safety_number: fullSafetyNumber,
               confirmed_full_comparison: true,
+              saw_key_change: verifyInfo.key_changed,
             });
             setState(next);
           }}
