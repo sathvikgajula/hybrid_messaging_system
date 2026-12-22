@@ -1,5 +1,6 @@
 // Socket-free, unpaced elapsed times. --matrix exercises a serial pipeline.
 // --publishers compares one and two workers with verification outside timing.
+#include "duplex.hpp"
 #include "publisher.hpp"
 #include <iostream>
 #include <string_view>
@@ -125,6 +126,72 @@ void compare_publishers(std::size_t slots, bool parallel_first) {
   }
 }
 
+void duplex_controls() {
+  // One bounded in-memory channel per direction. Each tick has one writer
+  // and one reader. A timeout turns a missing send into a test failure.
+  auto keys = sealed::crypto::random_secret(64);
+  std::array<std::array<std::promise<Bytes>, ticks>, 2> channels;
+  const auto origin = Clock::now() - period * static_cast<int>(ticks);
+  auto peer = [&](std::size_t local) {
+    std::size_t sent = 0, received = 0;
+    auto result = voice::exchange(local, keys.view(), origin,
+        [&](const Bytes& wire) { channels[local].at(sent++).set_value(wire); },
+        [&] {
+          auto packet = channels[1 - local].at(received++).get_future();
+          need(packet.wait_for(std::chrono::seconds(3)) == std::future_status::ready,
+               "socket-free duplex timeout");
+          return packet.get();
+        });
+    need(sent == ticks && received == ticks && result.decoded == ticks &&
+         result.rejected == ticks - change && result.opus_bytes > 0, "duplex coverage");
+    return result;
+  };
+  auto first = std::async(std::launch::async, peer, 0);
+  auto b = peer(1);
+  auto a = first.get();
+  need(a.sent_bytes == b.received_bytes && b.sent_bytes == a.received_bytes,
+       "duplex delivery bytes");
+
+  // Invalid setup must fail before either callback. A later packet error
+  // would also throw runtime_error and must not satisfy this check.
+  auto reject_config = [&](std::size_t slot, View material) {
+    try {
+      voice::exchange(slot, material, origin,
+          [](const Bytes&) { throw std::logic_error("sent with invalid duplex setup"); },
+          []() -> Bytes { throw std::logic_error("received with invalid duplex setup"); });
+    } catch (const std::runtime_error& error) {
+      need(std::string_view(error.what()) == "duplex configuration", "wrong duplex setup error");
+      return;
+    }
+    throw std::runtime_error("invalid duplex setup accepted");
+  };
+  reject_config(2, keys.view());
+  reject_config(0, keys.view().first(32));
+  auto discard = [](const Bytes&) {};
+  auto missing = [] { return Bytes{}; };
+  auto fresh = sealed::crypto::random_secret(64);
+  refused([&] { voice::exchange(0, fresh.view(), origin, discard, missing); });
+
+  // A failed sender must propagate its own error even if RX also fails.
+  auto other = sealed::crypto::random_secret(64);
+  std::promise<void> failed;
+  auto ready = failed.get_future();
+  try {
+    voice::exchange(1, other.view(), origin, [&](const Bytes&) {
+      failed.set_value();
+      throw std::runtime_error("duplex send failed");
+    }, [&] {
+      need(ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready,
+           "sender never ran");
+      return Bytes{};
+    });
+  } catch (const std::runtime_error& error) {
+    need(std::string_view(error.what()) == "duplex send failed", "lost duplex sender error");
+    return;
+  }
+  throw std::runtime_error("duplex sender failure accepted");
+}
+
 void exercise(Trial t) {
   auto keys = sealed::crypto::random_secret(64);
   std::vector<Speaker> senders;
@@ -182,6 +249,7 @@ int main(int argc, char** argv) try {
     compare_publishers(50, true);
     return 0;
   }
+  duplex_controls();
   compare_publishers(5, false);
   controls();
   for (std::size_t n : {2, 6, 25, 50}) {

@@ -1,5 +1,6 @@
 // Linux-only integration fixture. Run via deploy/controlled/media_relay_netns.sh.
 // Fixed private veth addresses, no DNS, persistent state or product connection.
+#include "duplex.hpp"
 #include "publisher.hpp"
 #include <thread>
 
@@ -223,6 +224,74 @@ void receive_voice(Trial t, std::vector<Datagram>& sockets) {
   timing.finish(t, "receiver");
 }
 
+// On both links, readiness and the final marker are fixture controls only.
+// The relay has no access to FD 3. It routes by interface and visible header.
+constexpr std::array<Byte, 1> duplex_ready{0x82};
+
+void route_duplex(Datagram& a, Datagram& b) {
+  need(b.receive(sink, sink_port) == Bytes{duplex_ready[0]}, "duplex receiver readiness");
+  a.send(source, source_port, duplex_ready);
+  const std::array<Datagram*, 2> links{&a, &b};
+  const std::array<const char*, 2> hosts{source, sink};
+  const std::array<Port, 2> ports{source_port, sink_port};
+  std::array<std::size_t, 2> next{}, bytes{};
+  std::array<pollfd, 2> fds{{{a.fd, POLLIN, 0}, {b.fd, POLLIN, 0}}};
+  while (fds[0].fd >= 0 || fds[1].fd >= 0) {
+    need(::poll(fds.data(), fds.size(), 3000) > 0, "duplex relay timeout");
+    for (std::size_t i = 0; i < links.size(); ++i) {
+      if (!fds[i].revents) continue;
+      need(fds[i].revents == POLLIN, "duplex input failed");
+      const auto wire = links[i]->receive(hosts[i], ports[i]);
+      const auto other = 1 - i;
+      if (next[i] == voice::ticks) {
+        need(wire == Bytes{end_marker[0]}, "duplex sender tail");
+        links[other]->send(hosts[other], ports[other], end_marker);
+        fds[i].fd = -1;
+        continue;
+      }
+      voice::check_header(sealed::media_call::decode_media_header(wire), i, next[i]);
+      links[other]->send(hosts[other], ports[other], wire);
+      ++next[i];
+      bytes[i] += wire.size();
+    }
+  }
+  for (std::size_t i = 0; i < links.size(); ++i)
+    std::cout << "duplex relay from=" << i + 1 << " packets=" << next[i]
+              << " udp_bytes=" << bytes[i] << std::endl;
+}
+
+void duplex(bool first, Datagram& socket) {
+  Secret keys(64);
+  const auto* relay_ip = first ? upstream : downstream;
+  Clock::duration::rep origin{};
+  if (first) {
+    keys = sealed::crypto::random_secret(64);
+    need(::write(key_pipe, keys.view().data(), 64) == 64, "duplex keys");
+    need(socket.receive(relay_ip, relay_port) == Bytes{duplex_ready[0]}, "duplex readiness");
+    origin = (Clock::now() + std::chrono::milliseconds(100)).time_since_epoch().count();
+    need(::write(key_pipe, &origin, sizeof(origin)) == sizeof(origin), "duplex origin");
+  } else {
+    need(::read(key_pipe, keys.writable().data(), 64) == 64, "duplex keys");
+    socket.send(relay_ip, relay_port, duplex_ready);
+    need(::read(key_pipe, &origin, sizeof(origin)) == sizeof(origin), "duplex origin");
+  }
+  const std::size_t slot = first ? 0 : 1;
+  const auto result = voice::exchange(slot, keys.view(), Clock::time_point{Clock::duration{origin}},
+      [&](View wire) { socket.send(relay_ip, relay_port, wire); },
+      [&] { return socket.receive(relay_ip, relay_port); });
+  socket.send(relay_ip, relay_port, end_marker);
+  need(socket.receive(relay_ip, relay_port) == Bytes{end_marker[0]}, "duplex receiver tail");
+  std::cout << std::fixed << std::setprecision(6)
+            << "duplex sender from=" << slot + 1 << " packets=" << result.sent.size()
+            << " udp_bytes=" << result.sent_bytes << " opus_bytes=" << result.opus_bytes << " ms";
+  for (double d : result.sent) std::cout << ' ' << d;
+  std::cout << std::endl << "duplex receiver from=" << 2 - slot << " packets=" << result.decoded
+            << " udp_bytes=" << result.received_bytes << " first_only_rejected=" << result.rejected
+            << " ms";
+  for (double d : result.received) std::cout << ' ' << d;
+  std::cout << std::endl;
+}
+
 // Barrier bytes only coordinate the synthetic test. No call signaling or
 // authenticated delivery receipt is inferred from these one-byte responses.
 void relay() {
@@ -254,6 +323,7 @@ void relay() {
               << " udp_out_bytes=" << egress << " copies=" << copies << std::endl;
   }
   for (auto t : voice::schedules) route_voice(t, incoming, outgoing);
+  route_duplex(incoming, outgoing);
 }
 
 // Test-only out-of-band provisioning. The relay is launched separately,
@@ -341,6 +411,7 @@ void endpoint(bool sending) {
     if (sending) send_voice(t, sockets.front());
     else receive_voice(t, sockets);
   }
+  duplex(sending, sockets.front());
   ::close(key_pipe);
 }
 }  // namespace

@@ -110,3 +110,5 @@ awk '
 echo "isolated-relay-ok"
 awk -f "$(dirname "$0")/verify_voice.awk" "$log/sender" "$log/relay" "$log/receiver"
 echo "isolated-voice-ok"
+awk -f "$(dirname "$0")/verify_duplex.awk" "$log/sender" "$log/relay" "$log/receiver"
+echo "isolated-duplex-ok"

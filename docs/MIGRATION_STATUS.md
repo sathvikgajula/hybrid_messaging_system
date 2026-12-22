@@ -1,5 +1,7 @@
 # Migration status
 
+**21 December 2026 · #80 · RES.** [PR #169](https://github.com/sathvikgajula/hybrid_messaging_system/issues/80#issuecomment-7934134933) integrated paired sender measurements at `1363065`. The [two-way fixture](v2/MEDIA_GATE.md#two-way-voice-across-namespaces) adds simultaneous transmit and receive on both private links. The shared-host setup cannot qualify the product for relay-only calls or attest to membership removal. No gate changes.
+
 **21 December 2026 · #80 · RES.** [PR #168](https://github.com/sathvikgajula/hybrid_messaging_system/issues/80#issuecomment-7933253319) integrated paced Opus and the audio clock test correction at `4437fc2`. The [publisher comparison](v2/MEDIA_GATE.md#paced-opus-subscriptions) adds ordered two-worker preparation, serial controls and per-tick dispatch measurements in the isolated fixture. Production call keying, member removal, peer isolation on separate devices and independent review remain open.
 
 **#80 · test correction.** [Cumulative sample accounting](v2/MEDIA_GATE.md#audio-clock-control-for-the-separate-mac-test) removes per-refill rounding drift from the Mac audio simulation. The first trial at `7e45ce8` predates the correction. Operational audio and acceptance thresholds are unchanged.
