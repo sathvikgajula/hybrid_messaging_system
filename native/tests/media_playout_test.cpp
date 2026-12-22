@@ -2,6 +2,7 @@
 // Opus. No sockets, camera, microphone, hardware playout or signaling.
 #include "sealed/media_call.hpp"
 #include "sealed/playout_clock.hpp"
+#include "simulated_audio_sink.hpp"
 #include "sealed/video_frame.hpp"
 
 #include <algorithm>
@@ -78,6 +79,31 @@ void clean_run() {
           "feedback consumed audio playout slots");
 }
 using Action = JitterBuffer::Action;
+
+void simulated_render_clock() {
+  using namespace std::chrono;
+  using sealed::media_test::SimulatedAudioSink;
+  const steady_clock::time_point start{};
+  SimulatedAudioSink balanced(start);
+  PlayoutRing::Pcm pcm{};
+  // Each pair consumes 1,920 samples. Per-refill truncation consumes 1,919
+  // and rejects 11 writes over ten minutes despite a balanced schedule.
+  for (int tick = 1; tick <= 30000; ++tick) {
+    const auto now = start + 20ms * tick + (tick % 2 ? 10us : 0us);
+    require(balanced.refill(now, pcm), "fractional render drift");
+    require(balanced.samples_due() == tick * 960, "48 kHz cumulative sample position");
+  }
+  require(balanced.declined() == 0, "balanced render overflow");
+
+  SimulatedAudioSink burst(start);
+  // Once the sink has been idle, it cannot borrow those missed reads.
+  for (unsigned i = 0; i < PlayoutRing::frames; ++i)
+    require(burst.refill(start + 1s, pcm), "premature render overflow");
+  require(!burst.refill(start + 1s, pcm) && burst.declined() == 1, "real burst hidden");
+  require(!burst.refill(start + 1s + 19999us, pcm), "partial frame admitted");
+  require(burst.refill(start + 1s + 20ms, pcm) && burst.declined() == 2,
+          "exact frame boundary rejected");
+}
 
 void delayed_wakeups() {
   using namespace std::chrono_literals;
@@ -335,6 +361,7 @@ void matrix() {
 
 int main() try {
   clean_run();
+  simulated_render_clock();
   delayed_wakeups();
   capture_cadence();
   video_boundaries();

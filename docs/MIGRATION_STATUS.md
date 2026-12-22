@@ -1,5 +1,7 @@
 # Migration status
 
+**#80 · test correction.** [Cumulative sample accounting](v2/MEDIA_GATE.md#audio-clock-control-for-the-separate-mac-test) removes per-refill rounding drift from the Mac audio simulation. The first trial at `7e45ce8` predates the correction. Operational audio and acceptance thresholds are unchanged.
+
 **21 December 2026 · #80 · RES.** [PR #167 integrated](https://github.com/sathvikgajula/hybrid_messaging_system/issues/80#issuecomment-7931424231) at `b7e4004`. The follow-up exercises [paced Opus subscriptions](v2/MEDIA_GATE.md#paced-opus-subscriptions) with clean and predefined loss schedules. The socket-free matrix checks codec and routing logic. Linux CI separately checks paced namespace delivery. Neither qualifies a real call, the media key lifecycle or the production gates.
 
 **21 December 2026 · #80.** [PR #166](https://github.com/sathvikgajula/hybrid_messaging_system/pull/166) is integrated at `4cd520a`. See the [short and sustained measurements](PROJECT_MEMORY.md) for the P0 native poll. The [relay follow-up](v2/MEDIA_GATE.md#receiver-verification) changes the isolated research benchmark to require authenticated contents at every receiver. No operational media, deployment or physical gate changes.
