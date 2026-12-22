@@ -1,5 +1,13 @@
 # Where video time goes • 21 December 2026
 
+## Follow-up after PR #166
+
+[PR #166](https://github.com/sathvikgajula/hybrid_messaging_system/pull/166) merged at `4cd520a`. The [candidate Mac job](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/50914131822/job/157166077109) measured 17,985 distinct native updates from 18,000 inputs in 600.12 seconds. The [merged Mac job](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/50918195608/job/157179932480) repeated the short workload only, with 85/90 observed, two decoder references, three replacements and no queue losses.
+
+The [first relay PR Mac run](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/50927147537/job/157210016983) passed the native tests and then recorded zero JS bridge polls in the test for a paused image. That job did not log both clocks. A local control set the duration clock to 5,000 ms and supplied a first display tick of 0 ms. The earlier code used a duration-clock reading as the first display deadline and skipped that tick. This reproduces the symptom without establishing the exact clock offset on the runner.
+
+The reader now sets its first deadline from the first display timestamp. The duration clock still measures staleness and the FPS window. The test checks 0, 8, 17 and 34 ms and a jump to 2,000 ms. The reader must poll immediately, skip the early tick and avoid a burst after the gap. The existing real-time draw, acknowledgement, pause and resume assertions retain their original deadlines. These are UI behavior tests. They do not establish scanout rate or an improvement in physical latency.
+
 **Decision for #80, P0 only.** Keep a single submitted source on the serial Mac camera queue. Finish compression through that source's presentation timestamp before passing the result to the sender. This bounds application submissions to the codec. A slow encode or send may block that queue and lose camera captures. There is no wall-clock bound. The receiver keeps the existing independent compressed-frame worker. No new wire fields, users, codec dependencies, session rules, public service or profile changes.
 
 ## Why measure beyond reassembly

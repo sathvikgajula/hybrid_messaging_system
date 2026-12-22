@@ -1,5 +1,9 @@
 # Requirements Traceability Ledger (Canonical Photon-to-Eye + V3 + Historical V1)
 
+**#80 · RES.** [Relay acceptance](v2/MEDIA_GATE.md#receiver-verification) maps to [the fixture](../native/research/media_relay/media_relay_test.cpp), `research-media-relay-verifier` and `research-media-sfu-relay`. The former checks rejection and ordering in memory. The latter requires exact counts through a separate UDP relay. Historical runs decrypted only the first receiver. Production key management, enforced relay-only routing between independent devices and sustained multi-party calls remain blocked. [PR #166 measurements](PROJECT_MEMORY.md) cover a separate P0 native path.
+
+The separate [Linux namespace trial](v2/MEDIA_GATE.md#three-isolated-linux-network-namespaces) checks private routes, relay forwarding and first-key-only rejection on a shared kernel. It uses generated traffic and no real group admission.
+
 #80 · [15.89 fps diagnosis and new measurements](v3/VIDEO_EVIDENCE_2026-12-21.md#why-1589-frames-per-second) covers bounded cold-start decoding, explicit losses and the optional ten-minute native test. Physical presentation, audio and production gates remain outstanding.
 
 [Video evidence and reproduction](v3/VIDEO_EVIDENCE_2026-12-21.md) · #80 • 12f8a89 reassembled 90 frames with 25 observed at the native poll. The follow-up traces individual IDs. Physical and multi-peer acceptance remain blocked.
