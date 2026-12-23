@@ -1,5 +1,24 @@
 # V2-04 identity and directory
 
+## Read-only controlled directory
+
+The [offline operator procedure](../../deploy/controlled/README.md#offline-issuance-and-read-only-directory) separates the authority signing key from the TLS listener. The operator tool takes an exclusive local lock, checks the provisioned witness digest, requires an authenticated predecessor pin for renewal and creates a new public export. Provisioning, publication, revocation and signing stay local. The reader has no mutation RPCs, runtime write option, automatic setup of missing keys or automatic renewal. The mailbox-only preview starts independently.
+
+Only a trusted operator ID and checkpoint digest supplied outside the public export can select the snapshot. Before binding, the reader checks the public file set, checkpoint signature, issuer and witness bindings, local time, descriptor signatures and canonical signed state including revocations. Acceptance by a client still requires an independently trusted quorum and its own chain checks. Descriptor membership does not grant access. Check role and validity when authorizing a node.
+
+| Condition | Required result |
+|---|---|
+| Missing, unsigned, inconsistent, unpinned or expired snapshot | Refuse startup before binding |
+| Non-GET request or GET with a body reaching the handler | Return 403 before parsing any directory payload |
+| Current snapshot | Serve only health, information, checkpoint and descriptor GETs |
+| Live server outside the checkpoint interval | Return 503 for directory data. Health reports process liveness only |
+| New offline issuance | Keep serving the original snapshot until expiry or an explicit reader restart with new inputs |
+| Interrupted export | Recover the historical digest locally. Re-export only while current, or renew explicitly |
+
+The native tests pair valid snapshots with isolated changes to the key, signature, witness binding, descriptor or revocation. Each restoration must load successfully. `controlled-directory-offline` checks concurrent renewal and pre-TLS refusal, `controlled-directory-freshness` checks live expiry and `controlled-network-services` exercises the installed daemon design over pinned H2 and, when compiled, H3. These tests adapt the [evidence and negative-control practices](https://github.com/anthropics/crypto-notes/blob/a9d52cd52f439085d5bcb306a8c318cd258878e9/tools/README.md) to C++ and CTest. No third-party proof or timing result applies to these binaries. No new cryptographic implementation or Python dependency is included.
+
+Separate processes do not enforce filesystem isolation under the same account. Keep the offline state on a distinct host or restrict access by OS identity. Client trust, independent host operation, rollback-resistant time and recovery across expired gaps remain open.
+
 ## Controlled directory checkpoint freshness
 
 The controlled directory caps each signed checkpoint at **300 seconds**. The authority samples its host clock on each issuance. Each witness checks its own host clock, including on a retry after restart. The verifier also checks the lifetime and local time. A checkpoint is valid from issuance up to, but excluding, expiry. Witness operator descriptors likewise expire at `not_after`. These hosts need trustworthy, aligned clocks. No public time service is required. An authority whose clock is behind its persisted issuance time refuses to advance.

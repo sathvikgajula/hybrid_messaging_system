@@ -154,7 +154,8 @@ struct RpcResponse {
 
 using RpcHandler = std::function<RpcResponse(const RpcRequest&)>;
 
-RpcHandler make_authority_handler(network::Directory& dir, std::mutex& mu);
+// Only a previously verified public snapshot can be served. No signing handle or live reload.
+RpcHandler make_authority_handler(const network::DirectorySnapshot& snapshot);
 RpcHandler make_witness_handler(network::WitnessNode& witness, std::mutex& mu);
 RpcHandler make_mailbox_handler(mailbox::Node& mb, ShardStore& shards, std::mutex& mu);
 
@@ -204,10 +205,7 @@ public:
   // Authority endpoints
   AuthorityInfo authority_info();
   std::optional<network::DirectoryCheckpoint> authority_latest_checkpoint();
-  network::DirectoryCheckpoint authority_sign_checkpoint(std::uint64_t ttl);
-  void authority_publish(const network::NodeDescriptor& desc);
   std::vector<network::NodeDescriptor> authority_list_descriptors();
-  void authority_revoke(const network::NodeId& id);
 
   // Witness endpoints
   WitnessInfo witness_info();

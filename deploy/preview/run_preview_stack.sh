@@ -59,19 +59,19 @@ stop_owned_apps() {
 
 if [[ "$MODE" == "stop" ]]; then
   stop_owned_apps
-  bash "$ROOT/deploy/controlled/run_local_cluster.sh" --stop "$CLUSTER" || true
+  bash "$ROOT/deploy/controlled/run_local_cluster.sh" --mailboxes-only --stop "$CLUSTER" || true
   echo "Preview stack stopped (all account data preserved in $PREVIEW_HOME)."
   exit 0
 fi
 
-for need in sealed-cli sealed-mailbox-node sealed-authority-node; do
+for need in sealed-cli sealed-mailbox-node; do
   [[ -x "$BIN/$need" ]] || { echo "FAIL: missing $BIN/$need" >&2; exit 1; }
 done
 
 mkdir -p "$PREVIEW_HOME/app-pids" "$PREVIEW_HOME/username-index"
 
 if [[ ! -f "$CLUSTER/pki/ca.crt" ]]; then
-  bash "$ROOT/deploy/controlled/provision_cluster.sh" "$CLUSTER"
+  bash "$ROOT/deploy/controlled/provision_cluster.sh" --mailboxes-only "$CLUSTER"
 fi
 
 cluster_healthy() {
@@ -79,8 +79,8 @@ cluster_healthy() {
 }
 
 if ! cluster_healthy; then
-  bash "$ROOT/deploy/controlled/run_local_cluster.sh" --stop "$CLUSTER" >/dev/null 2>&1 || true
-  bash "$ROOT/deploy/controlled/run_local_cluster.sh" "$BIN" "$CLUSTER" "$BASE_PORT"
+  bash "$ROOT/deploy/controlled/run_local_cluster.sh" --mailboxes-only --stop "$CLUSTER" >/dev/null 2>&1 || true
+  bash "$ROOT/deploy/controlled/run_local_cluster.sh" --mailboxes-only "$BIN" "$CLUSTER" "$BASE_PORT"
   ready=0
   for _ in $(seq 1 50); do
     if cluster_healthy; then

@@ -2,7 +2,7 @@
 # Sealed V3 — Zero-Python Local Demo Launcher (Apple Silicon & POSIX)
 #
 # Reuses deploy/preview/run_preview_stack.sh, deploy/preview/package_macos_preview.sh,
-# and deploy/controlled/run_local_cluster.sh to run the complete self-hosted stack,
+# and deploy/controlled/run_local_cluster.sh to run the mailbox-only preview,
 # isolated synthetic Alice & Bob accounts, native Sealed.app, optional SwiftUI SealedApp,
 # service health verification, and local encrypted CLI message and file tests.
 #
@@ -35,7 +35,6 @@ PREVIEW_HOME="${SEALED_PREVIEW_HOME:-$ROOT/build/preview-owner}"
 CLUSTER="${SEALED_PREVIEW_CLUSTER:-$PREVIEW_HOME/cluster}"
 BASE_PORT="${SEALED_PREVIEW_BASE_PORT:-19440}"
 MB_PORT=$((BASE_PORT + 20))
-AUTH_PORT="$BASE_PORT"
 export SEALED_PREVIEW_HOME="$PREVIEW_HOME"
 export SEALED_PREVIEW_CLUSTER="$CLUSTER"
 export SEALED_PREVIEW_BASE_PORT="$BASE_PORT"
@@ -91,11 +90,9 @@ show_status() {
   echo "Build bin dir : $BIN"
   echo "Preview home  : $PREVIEW_HOME"
   echo "Cluster dir   : $CLUSTER"
-  echo "Authority H2  : 127.0.0.1:$AUTH_PORT"
   echo "Mailbox-1 H2  : 127.0.0.1:$MB_PORT"
   echo ""
   echo "Processes:"
-  check_pid_file "authority-1" "$CLUSTER/pids/authority-1.pid" || true
   for i in 1 2 3; do
     check_pid_file "mailbox-$i" "$CLUSTER/pids/mailbox-$i.pid" || true
   done

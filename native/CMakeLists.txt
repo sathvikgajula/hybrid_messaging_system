@@ -243,6 +243,9 @@ if(SEALED_SQLCIPHER_DIR)
     endif()
     add_executable(sealed-authority-node apps/authority_node_main.cpp)
     target_link_libraries(sealed-authority-node PRIVATE sealed-services)
+    # Build on the controlled operator host only. Never install in a service bundle.
+    add_executable(sealed-directory-local EXCLUDE_FROM_ALL apps/directory_local_main.cpp)
+    target_link_libraries(sealed-directory-local PRIVATE sealed-network)
     add_executable(sealed-witness-node apps/witness_node_main.cpp)
     target_link_libraries(sealed-witness-node PRIVATE sealed-services)
     add_executable(sealed-mailbox-node apps/mailbox_node_main.cpp)
@@ -425,7 +428,11 @@ if(SEALED_SQLCIPHER_DIR)
              "${CMAKE_BINARY_DIR}/controlled-e2e-run")
     if(SEALED_HAVE_NGHTTP2)
       add_executable(sealed-directory-freshness-test tests/directory_freshness_test.cpp)
+      add_dependencies(sealed-directory-freshness-test sealed-directory-local sealed-authority-node)
       target_link_libraries(sealed-directory-freshness-test PRIVATE sealed-services)
+      add_test(NAME controlled-directory-offline COMMAND bash
+               "${CMAKE_CURRENT_SOURCE_DIR}/tests/directory_offline_test.sh"
+               "$<TARGET_FILE:sealed-directory-local>" "$<TARGET_FILE:sealed-authority-node>")
       add_test(NAME controlled-directory-freshness COMMAND sealed-directory-freshness-test
                "${CMAKE_BINARY_DIR}/directory-freshness-run")
       add_executable(sealed-services-e2e-test tests/services_e2e_test.cpp)

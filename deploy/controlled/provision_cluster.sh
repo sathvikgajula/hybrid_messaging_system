@@ -5,7 +5,12 @@ set -euo pipefail
 # for a controlled private Sealed V3 cluster (1 Authority, 4 Witnesses, 3 Mailboxes).
 # Requires OpenSSL >= 3.5 (no Python).
 
-OUT_DIR="${1:?usage: provision_cluster.sh <cluster-state-dir> [openssl-bin]}"
+mailboxes_only=0
+if [[ "${1:-}" == "--mailboxes-only" ]]; then
+  mailboxes_only=1
+  shift
+fi
+OUT_DIR="${1:?usage: provision_cluster.sh [--mailboxes-only] <cluster-state-dir> [openssl-bin]}"
 # Prefer Homebrew OpenSSL 3.5+ (Apple /usr/bin/openssl is LibreSSL and lacks ML-DSA).
 if [[ -n "${2:-}" ]]; then
   OPENSSL_BIN="$2"
@@ -28,7 +33,7 @@ fi
 
 umask 077
 # Only create PKI/log/pid scaffolding here. Daemon data dirs are created by the
-# node binaries on first start (Directory/Mailbox refuse pre-existing empty roots).
+# mailbox daemons on first start. Directory signing uses a separate offline operator root.
 mkdir -p "$OUT_DIR/pki" "$OUT_DIR/logs" "$OUT_DIR/pids"
 
 # 1. Pure-PQ ML-DSA-65 Cluster CA
@@ -54,8 +59,10 @@ issue_node_cert() {
   echo "provisioned $name spki_pin=$pin"
 }
 
-issue_node_cert "authority" "sealed-authority.internal"
-for i in 1 2 3 4; do issue_node_cert "witness-$i" "sealed-witness-$i.internal"; done
+if [[ "$mailboxes_only" == 0 ]]; then
+  issue_node_cert "authority" "sealed-authority.internal"
+  for i in 1 2 3 4; do issue_node_cert "witness-$i" "sealed-witness-$i.internal"; done
+fi
 for i in 1 2 3; do issue_node_cert "mailbox-$i" "sealed-mailbox-$i.internal"; done
 
 echo "PASS: Controlled pure-PQ ML-DSA-65 cluster PKI provisioned in $OUT_DIR"

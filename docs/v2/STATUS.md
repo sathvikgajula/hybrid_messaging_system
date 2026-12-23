@@ -1,5 +1,7 @@
 # Sealed V2/V3 implementation status
 
+**V2-04 controlled directory** · [Read-only snapshot service](IDENTITY_GATE.md#read-only-controlled-directory) with manual local renewal and a separate mailbox preview. Independent transparency, partition recovery and review remain open under #72.
+
 > **Authoritative V3 Status:** For current Sealed V3 capabilities, merged PRs `#138`–`#145`, exact CI run IDs, benchmarks, and external release gates, see **[docs/v3/COMPLETION_LEDGER.md](../v3/COMPLETION_LEDGER.md)**, **[docs/v3/D2B_PROTOCOL_SPEC.md](../v3/D2B_PROTOCOL_SPEC.md)**, **[docs/v3/FORMAL_VERIFICATION_LOG.md](../v3/FORMAL_VERIFICATION_LOG.md)**, **[docs/v3/SBOM_AND_DEPENDENCY_ASSURANCE.md](../v3/SBOM_AND_DEPENDENCY_ASSURANCE.md)**, and **[docs/v3/INDEPENDENT_REVIEW_PACKAGE.md](../v3/INDEPENDENT_REVIEW_PACKAGE.md)**.
 
 [V3 Completion Ledger](../v3/COMPLETION_LEDGER.md) · [Architecture](ARCHITECTURE.md) · [Threat model](THREAT_MODEL.md) · [Decision and activation gates](DECISIONS.md) · [V2.1 state audit](V2_1_STATE_AUDIT.md) · [COR evidence and successors](TRACEABILITY.md) · [Gate D dossier](GATE_D_OWNER_DOSSIER.md) · [Group gate](GROUP_GATE.md) · [Transport gate](TRANSPORT_GATE.md) · [Single-use capabilities](SINGLE_USE_CAPABILITIES.md) · [Files gate](FILES_GATE.md) · [Media gate](MEDIA_GATE.md) · [Release gate](RELEASE_GATE.md) · [V2 milestone](https://github.com/sathvikgajula/hybrid_messaging_system/milestone/18)

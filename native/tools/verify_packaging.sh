@@ -27,6 +27,7 @@ MANIFEST="$STAGE_PREFIX/share/sealed/build-manifest.json"
 mkdir -p "$(dirname "$MANIFEST")"
 
 test -x "$BIN_DIR/sealed-provider-check"
+test ! -e "$BIN_DIR/sealed-directory-local"
 test -x "$BIN_DIR/sealed-cli"
 test -f "$INC_DIR/crypto.hpp"
 test -f "$INC_DIR/client.hpp"

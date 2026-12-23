@@ -298,6 +298,24 @@ private:
   std::unique_ptr<Impl> impl_;
 };
 
+// Public-only view. The caller provisions the exact checkpoint digest out of band.
+// A verified authority signature does not replace the client's witness quorum.
+class DirectorySnapshot {
+public:
+  static DirectorySnapshot open(const std::filesystem::path& root, const NodeId& expected_operator,
+                                const Digest& expected_checkpoint, std::uint64_t now);
+  const DirectoryCheckpoint& checkpoint() const noexcept { return checkpoint_; }
+  const Bytes& authority_verify_key() const noexcept { return authority_vk_; }
+  const std::vector<NodeDescriptor>& descriptors() const noexcept { return descriptors_; }
+  bool current(std::uint64_t now) const noexcept;
+
+private:
+  DirectorySnapshot() = default;
+  DirectoryCheckpoint checkpoint_{};
+  Bytes authority_vk_;
+  std::vector<NodeDescriptor> descriptors_;
+};
+
 // Controlled directory backed by an independent ML-DSA-65 authority signing key and a single
 // atomic fsync'd directory.state snapshot.
 class Directory {
@@ -337,6 +355,11 @@ public:
   // directory.state atomically before returning.
   DirectoryCheckpoint sign_checkpoint(std::uint64_t ttl);
   std::optional<DirectoryCheckpoint> latest_checkpoint() const;
+  // Write only public state into a new directory. Never advance the sequence.
+  Digest export_snapshot(const std::filesystem::path& destination) const;
+  // For local continuity after an interrupted export, including after expiry.
+  // Authenticates the previous checkpoint only, never the freshness of the current state.
+  Digest authenticated_predecessor() const;
 
   // Two-phase authority key rotation & witness-set transition:
   // 1) prepare_trust_transition generates a fresh ML-DSA-65 authority keypair and signs a
