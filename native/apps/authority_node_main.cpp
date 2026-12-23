@@ -31,7 +31,6 @@ int main(int argc, char** argv) {
   sealed::services::LoopbackServiceConfig cfg;
   cfg.service_name = "sealed-authority-node";
   std::string operator_hex;
-  std::uint64_t clock_s = 1000;
 
   for (int i = 1; i < argc; ++i) {
     std::string_view a(argv[i]);
@@ -42,10 +41,9 @@ int main(int argc, char** argv) {
     else if (a == "--h2-port" && i + 1 < argc) cfg.h2_port = static_cast<std::uint16_t>(std::stoul(argv[++i]));
     else if (a == "--h3-port" && i + 1 < argc) cfg.h3_port = static_cast<std::uint16_t>(std::stoul(argv[++i]));
     else if (a == "--port-file" && i + 1 < argc) cfg.port_file = argv[++i];
-    else if (a == "--clock" && i + 1 < argc) clock_s = std::stoull(argv[++i]);
     else {
       std::cerr << "usage: sealed-authority-node --data-dir <dir> --cert <pem> --key <pem> "
-                   "--operator-hex <64hex> [--h2-port <p>] [--h3-port <p>] [--port-file <p>] [--clock <s>]\n";
+                   "--operator-hex <64hex> [--h2-port <p>] [--h3-port <p>] [--port-file <p>]\n";
       return 64;
     }
   }
@@ -62,7 +60,6 @@ int main(int argc, char** argv) {
     auto dir = std::filesystem::exists(data_dir / "operator.id")
                    ? sealed::network::Directory::open(data_dir, op_id)
                    : sealed::network::Directory::create(data_dir, op_id);
-    dir.set_clock(clock_s);
 
     std::mutex mu;
     sealed::services::serve_loopback_rpc(cfg, sealed::services::make_authority_handler(dir, mu), g_stop);

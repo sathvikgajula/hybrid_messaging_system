@@ -33,6 +33,8 @@ inline constexpr std::uint8_t kValidRolesMask = 1 | 2 | 4 | 8 | 16;
 inline constexpr std::size_t kMaxDescriptorFileBytes = 16384;
 inline constexpr std::size_t kMaxNetworkWireBytes = 262144;
 inline constexpr std::size_t kMaxWitnessCount = 64;
+// Upper bound for the controlled directory, including checkpoints received from other nodes.
+inline constexpr std::uint64_t kMaxCheckpointLifetimeSeconds = 300;
 
 enum class Role : std::uint8_t {
   mailbox = 1,
@@ -282,6 +284,7 @@ public:
   bool apply_trust_transition(const TrustTransition& tr, const WitnessQuorum& new_quorum,
                               std::uint64_t now);
 
+  // Historical anchor only. Revalidate endorsements and time with accept() before use.
   std::optional<DirectoryCheckpoint> latest() const;
   std::uint64_t epoch() const noexcept;
   std::optional<Bytes> pinned_authority_verify_key() const;

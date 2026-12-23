@@ -211,8 +211,8 @@ public:
 
   // Witness endpoints
   WitnessInfo witness_info();
-  network::WitnessEndorsement witness_endorse(const network::DirectoryCheckpoint& cp,
-                                              std::uint64_t now);
+  // Each witness uses its own local clock to decide whether to endorse.
+  network::WitnessEndorsement witness_endorse(const network::DirectoryCheckpoint& cp);
 
   // Mailbox endpoints
   MailboxInfo mailbox_info();

@@ -57,7 +57,9 @@
 
 ---
 
-## 3. Complete GitHub Issue Disposition Matrix (All 27 Open Issues)
+## 3. GitHub issue disposition
+
+On 22 December 2026, GitHub had **11 open issues**, all in [Milestone 18](https://github.com/sathvikgajula/hybrid_messaging_system/milestone/18). The historical count of 27 included 16 retired COR issues.
 
 Per Sealed governance, issues remain **OPEN** whenever any external review, standards finalization, physical hardware test, or owner release-signing prerequisite remains unmet.
 
@@ -65,7 +67,7 @@ Per Sealed governance, issues remain **OPEN** whenever any external review, stan
 
 | Issue | Title | Current V3 Classification | Remaining Blocker Keeping Issue Open |
 |---|---|---|---|
-| `#72` | V2-04 Identity and directory | `IMPLEMENTED` / `BLOCKED` | Existing-pin continuity is partial. Peer-visible rotation, an interoperable directory with freshness across partitions and independent credential review remain open. |
+| `#72` | V2-04 Identity and directory | `IMPLEMENTED` / `BLOCKED` | [Controlled checkpoint expiry and renewal](../v2/IDENTITY_GATE.md#controlled-directory-checkpoint-freshness) cover local tests. Peer-visible rotation, independent-host partition recovery, interoperable transparency and independent credential review remain open. |
 | `#73` | V2-05 Direct session gate D | `INTEGRATION VERIFIED` / `BLOCKED` | D2b composition, prekey and loss recovery review, licensing and explicit Gate D authorization. |
 | `#74` | V2-06 MLS gate G | `INTEGRATION VERIFIED` / `BLOCKED` | Final suite selection, second-implementation interoperability, authenticated ordering, independent review and Gate G authorization. |
 | `#75` | V2-07 Pure-PQ transport | `INTEGRATION VERIFIED` | Private multi-host H2/H3 qualification, live certificate and pin rotation under load, Windows packaging and independent review. |
@@ -79,7 +81,8 @@ Per Sealed governance, issues remain **OPEN** whenever any external review, stan
 
 ### Historical COR Milestone (#17) Issues (`#37`–`#40`, `#42`–`#53`)
 
-All 16 open COR issues map to their V2/V3 native successors (detailed in `docs/v2/TRACEABILITY.md` and `docs/v2/COR_DISPOSITION.md`) and remain open strictly in lockstep with their V2/V3 successor external gates:
+The [retirement record](../LEGACY_RETIREMENT.md) maps the 16 superseded issues to native successors. GitHub lists those 16 as closed with reason `not_planned`. Five other COR issues closed as completed. Outstanding acceptance criteria still apply to the successors above.
+
 - `#37` (COR-04 replay/ACKs) → succeeded by `#73`/`#76` (D2b `SLD2A` ACKs + SQLCipher v7 + mailbox receipts verified; awaiting Gate D external review)
 - `#38` (COR-05 identity/rotation) → succeeded by `#72`/`#78` (`SLRQ1`/`SLCR1`/`SLRT1`/`SLRV1` verified; awaiting independent review)
 - `#39` (COR-06 RSA account migration) → succeeded by `#72`/`#82` (V1 Python archived at `archive/v1-python-baseline`; offline-only migration policy documented)
@@ -99,7 +102,7 @@ All 16 open COR issues map to their V2/V3 native successors (detailed in `docs/v
 
 ## 4. Genuine External Prerequisites Required Before Live Release
 
-No further unblocked engineering work blocks an independent security review or controlled invitation-only pilot build. Moving from `INTEGRATION VERIFIED` / `CI VERIFIED` to `ACCEPTED` requires these **external** actions outside autonomous agent authority:
+Alongside the remaining engineering work in section 3, acceptance requires the following external evidence and approvals.
 
 1. **Independent External Cryptographic Review:** Formal & computational audit of `docs/v3/D2B_PROTOCOL_SPEC.md`, `native/src/direct_session.cpp`, `native/research/formal/gate_d_d2b*.pv`, `native/src/client.cpp` (device auth), and `native/src/network.cpp` (3-of-4 witness directory).
 2. **Independent External Systems Security Audit:** Review of memory safety, SQLCipher vault boundaries, `fs_atomic.hpp`, 4-role PQ TUF verifier, `sealed-mailbox-node` HTTP/2/HTTP/3 daemons, and `sealed-mobile` FFI.

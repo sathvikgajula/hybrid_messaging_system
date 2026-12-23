@@ -130,7 +130,7 @@ int main(int argc, char** argv) {
   auto mb_dir_key = sealed::crypto::SigningKey::generate();
   auto desc = dir.provision(mb_dir_key, static_cast<std::uint8_t>(sealed::network::Role::mailbox),
                             7200, {});
-  auto cp = dir.sign_checkpoint(600);
+  auto cp = dir.sign_checkpoint(300);
 
   auto tracker = sealed::network::CheckpointTracker::open_or_create(
       root / "client_tracker.state", operator_id, dir.authority_verify_key(), quorum);

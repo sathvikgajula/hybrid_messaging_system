@@ -1,5 +1,37 @@
 # V2-04 identity and directory
 
+## Controlled directory checkpoint freshness
+
+The controlled directory caps each signed checkpoint at **300 seconds**. The authority samples its host clock on each issuance. Each witness checks its own host clock, including on a retry after restart. The verifier also checks the lifetime and local time. A checkpoint is valid from issuance up to, but excluding, expiry. Witness operator descriptors likewise expire at `not_after`. These hosts need trustworthy, aligned clocks. No public time service is required. An authority whose clock is behind its persisted issuance time refuses to advance.
+
+Upgrade the controlled client, authority and witnesses together. The authority no longer accepts `--clock`. The witness request takes exactly one `SLCP3` checkpoint, without a timestamp prefix. Older requests and checkpoints with lifetimes over 300 seconds fail. The checkpoint encoding, keys, endorsement threshold and recovery veto are unchanged. No automatic renewal service is enabled.
+
+| Event | Expected outcome |
+|---|---|
+| Two of four witnesses respond | Keep the existing anchor. Three distinct endorsements are required. |
+| The last accepted checkpoint expires | Keep its digest for continuity. A stored `latest()` is historical. Verify current evidence before relying on it. |
+| Missing successors are supplied in order while each is current | Advance atomically after verifying every step. An invalid suffix cannot commit a valid prefix. |
+| A missing intermediate has expired | Refuse the chain, even with a fresh tip. The authority RPC exposes only its latest checkpoint. The local test supplies the complete chain. Automatic recovery after a long partition remains open. |
+| A historical pair appears inconsistent | Require both authority signatures before recording conflict evidence. Compatible pairs need no signature work for this comparison. Admission still verifies the incoming authority signature and witness quorum. |
+
+Run `controlled-directory-freshness` for the RPC handlers without sockets, `controlled-network` for partitions, expiry and conflicting views, and `identity-recovery-freshness` for descriptor bounds. The separate `controlled-network-services` test uses loopback daemons and terminates a witness with `SIGKILL` after a successful response. It requires an identical endorsement after restart. This checks process restart after commit. Mid-write power loss, clock rollback, restored disks, independent operator clocks and global newest-state detection require separate evidence.
+
+### Cost of five-minute renewals
+
+The [benchmark](../../native/bench/directory_renewal.cpp) uses one local process, an empty directory, three active witnesses out of four and one durable tracker. The simulated shift spans eight hours. The test issues at time zero and every 80% of the lifetime. This test cadence leaves 60 seconds of margin with a five-minute lifetime. It is a measurement choice. The code executes real signing, verification and snapshot writes without waiting between rounds.
+
+| Variant | Rounds incl. first | CPU seconds | Elapsed seconds | p95 ms per round | Evidence bytes | Cumulative snapshot bytes |
+|---|---:|---:|---:|---:|---:|---:|
+| Historical 600 s, every 480 s | 60 | 1.970 | 2.033 | 59.54 | 812,640 | 28,298,040 |
+| 300 s before optimizing history checks | 120 | 7.413 | 7.524 | 115.91 | 1,625,280 | 107,082,480 |
+| 300 s after optimizing history checks | 120 | 0.543 | 0.590 | 7.12 | 1,625,280 | 107,082,480 |
+
+[Raw samples](../../native/bench/2026-12-22/directory-renewal-macos-arm64.csv) cover four runs per variant on macOS 15.5 arm64, Apple Clang 17.0.0, Release and OpenSSL 3.5.10. CPU and elapsed times are medians of the four per-run sums. The p95 is nearest rank across all rounds in the variant. Timing excludes setup, reporting and the final reopen check. Each evidence bundle contains one serialized checkpoint and three endorsements. Snapshot bytes sum the sizes of five replaced state files per round. The final set occupies 885,342 or 1,726,782 bytes respectively. Neither measure includes transport overhead, retries, physical disk amplification or device energy. Histories grow throughout these trials and stay below the 1,024-entry bound.
+
+Build with `-DSEALED_BENCHMARK=ON` and run `sealed-directory-renewal-bench <scratch-parent> 300`. The current library rejects 600. All three measurements used the same benchmark object. The `base` control linked the [900d2ea network source](https://github.com/sathvikgajula/hybrid_messaging_system/blob/900d2ea15dc6d6b79a7a070fe4c73b58b73d7870/native/src/network.cpp). The `prior` control used the five-minute source with only `WitnessQuorum::detect_equivocation` restored from that commit (network.cpp Git blob `a72e58fc1aecfe675937e01137aa6ce509b5c428`). The `new` variant used the optimized implementation. The CSV records execution order.
+
+This work covers #72 on the controlled network. Peer-visible authorized replacement, reviewed credential and recovery semantics, and interoperable transparency across independent hosts remain open. Production and strict hardware gates are unchanged.
+
 ## Peer key continuity in the P0 preview
 
 The [client](../../native/src/client.cpp) treats an observed device ID and root as a local pin. A matching label or a key supplied by a mailbox does not prove who controls the device. Verification requires a separate comparison. The software cannot establish whether the user actually made that comparison.

@@ -1,5 +1,7 @@
 # Migration status
 
+**22 December 2026 · #72 · Controlled directory.** [Five-minute checkpoints and renewal measurements](v2/IDENTITY_GATE.md#controlled-directory-checkpoint-freshness) cover local time checks, restart, expiry and partial quorum. Missing expired intermediates still block catch-up. Independent-host transparency, authorized peer replacement and credential review remain open. The [active ledger](v3/COMPLETION_LEDGER.md#3-github-issue-disposition) tracks eleven active issues. The legacy milestone is retired.
+
 **#78 · P0 import recovery.** [Schema 9](v2/IDENTITY_GATE.md#history-import-and-local-trust) records inserted row counts in the same SQLCipher transaction as the imported history. Completed replay preserves re-verification. Synthetic tests cover existing sessions and pending messages. Pre-upgrade counts lost to a crash cannot be recovered. Live migration remains closed.
 
 **#77 · Synthetic file transfer.** The [resume checks](v2/FILES_GATE.md#reproducing-the-interrupted-transfer-for-77) now measure exact remaining payload and validate partials after interruption. Two 64 MiB local smoke runs passed. Operational key delivery, multi-host trials and independent review remain open.

@@ -626,6 +626,11 @@ int main(int argc, char** argv) {
     const auto quorum = network::WitnessQuorum::for_byzantine_tolerance(wkeys, 1);
     expect(quorum.verify_operator_diversity(diverse_descs, 1500),
            "3-of-4 witness quorum passes operator diversity across 4 distinct operators");
+    expect(!quorum.verify_operator_diversity(diverse_descs, 999) &&
+               quorum.verify_operator_diversity(diverse_descs, 1000) &&
+               quorum.verify_operator_diversity(diverse_descs, 4599) &&
+               !quorum.verify_operator_diversity(diverse_descs, 4600),
+           "witness descriptors are current from not_before up to but excluding not_after");
 
     // Single-operator Sybil quorum (4 witness keys under the SAME operator) MUST be rejected!
     std::vector<network::WitnessKey> sybil_keys;
