@@ -1,5 +1,7 @@
 # Migration status
 
+**22 December 2026 · #78 · Desktop outbox.** An incomplete queue read pauses automatic delivery and disables retry and cancellation until a complete read succeeds. [Preview behavior](adr/0011-preview-boundaries.md#unreadable-desktop-outbox) distinguishes queue state from acknowledgement. Cross-store recovery and sustained client parity remain open.
+
 **22 December 2026 · #75 · Transport sockets.** POSIX HTTP/2 and HTTP/3 sockets close on exec. The macOS streaming helper only inherits its protocol pipes. The [controlled rotation test](v2/TRANSPORT_GATE.md#socket-lifetime-and-certificate-replacement) exercises live clients across an interrupted same-port restart. Independent hosts, sustained rotation under load and review remain open.
 
 **22 December 2026 · #78 · Desktop preview.** The main renderer has no Tauri window or event permissions. Native media authorization remains an explicit user action. [Preview boundaries](adr/0011-preview-boundaries.md) document both application commands and the remaining review requirements.

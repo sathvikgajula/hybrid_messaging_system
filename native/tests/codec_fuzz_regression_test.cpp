@@ -535,20 +535,45 @@ int main() {
       // (f) Explicit list_entries & cancel semantics (inherited COR-04/#37)
       require(PendingWireOutbox::list_entries(dir, mac_key.view()).size() == 3,
               "list_entries returns all 3 authenticated entries");
-      require(PendingWireOutbox::cancel(dir, peer2, 0), "cancel removes targeted entry");
+      require(PendingWireOutbox::cancel(dir, peer2, 0, mac_key.view()), "cancel removes targeted entry");
       require(PendingWireOutbox::pending_count(dir) == 2, "pending_count reflects cancel");
 
-      // (g) Corrupted on-disk record surfaced in flush result without crashing or deleting valid peers
+      // (g) A damaged record sorts after two valid records for a different peer.
       const auto bad_path = dir / PendingWireOutbox::entry_filename(peer2, 9);
       Bytes bad_bytes = seed_v2;
       bad_bytes[bad_bytes.size() - 1] ^= 0xFF;
       sealed::fs_atomic::write_file_atomic(bad_path, bad_bytes, 0600U);
       std::size_t delivered = 0;
-      auto fr = PendingWireOutbox::flush_with_oid(
-          dir, peer, [](const auto&, const auto&, std::uint64_t s) { return s; },
-          [&](std::uint64_t, View) { ++delivered; }, mac_key.view());
-      require(fr.flushed == 2 && fr.corrupted == 1 && fr.remaining == 1 && delivered == 2,
-              "flush delivers valid peer entries and surfaces corrupted record explicitly");
+      std::size_t routed = 0;
+      auto flush = [&] {
+        return PendingWireOutbox::flush_with_oid(
+            dir, peer, [&](const auto&, const auto&, std::uint64_t s) { ++routed; return s; },
+            [&](std::uint64_t, View) { ++delivered; }, mac_key.view());
+      };
+      auto fr = flush();
+      require(fr.unavailable && fr.flushed == 0 && fr.corrupted == 1 && fr.remaining == 3 && delivered == 0 &&
+                  routed == 0 && PendingWireOutbox::pending_count(dir) == 3,
+              "a late unreadable entry pauses dispatch of the entire queue");
+      expect_throws([&] { (void)PendingWireOutbox::list_entries(dir, mac_key.view()); },
+                    "no partial outbox list");
+      expect_throws([&] { (void)PendingWireOutbox::next_seq_for(dir, peer, 2, mac_key.view()); },
+                    "no sequence selection from an incomplete queue");
+      expect_throws([&] { (void)PendingWireOutbox::cancel(dir, peer, 0, mac_key.view()); },
+                    "no cancellation during an incomplete read");
+      expect_throws([&] { PendingWireOutbox::check_admission(dir, peer2, 3, 1, mac_key.view()); },
+                    "admission refused before ratchet advancement");
+      require(flush().flushed == 0 && delivered == 0 && PendingWireOutbox::pending_count(dir) == 3,
+              "a subsequent poll still preserves all entries");
+      const auto repaired = PendingWireOutbox::encode_authenticated_entry(peer2, 9, wire, mac_key.view());
+      sealed::fs_atomic::write_file_atomic(bad_path, seed_v2, 0600U);
+      require(flush().unavailable && delivered == 0, "a valid record under the wrong filename blocks retry");
+      sealed::fs_atomic::write_file_atomic(bad_path, repaired, 0600U);
+      require(PendingWireOutbox::list_entries(dir, mac_key.view()).size() == 3,
+              "a complete read recovers the queue");
+      fr = flush();
+      require(fr.flushed == 3 && fr.remaining == 0 && delivered == 3 &&
+                  PendingWireOutbox::pending_count(dir) == 0,
+              "all three records resume only after repair");
 
 #if !defined(_WIN32)
       // (h) Symlink directory & symlink entry rejection on POSIX
@@ -557,6 +582,13 @@ int main() {
       std::filesystem::create_directory_symlink(dir, sym_dir);
       expect_throws([&]() { (void)PendingWireOutbox::enqueue(sym_dir, peer, 5, wire, mac_key.view()); },
                     "symlinked outbox_dir must fail closed");
+      require(flush().remaining == 0, "clean queue after drain");
+      expect_throws([&] { (void)PendingWireOutbox::list_entries(sym_dir, mac_key.view()); },
+                    "unsafe directory cannot appear empty");
+      std::filesystem::create_symlink(dir / "absent", bad_path);
+      require(flush().unavailable && delivered == 3 && std::filesystem::is_symlink(bad_path),
+              "dangling link pauses delivery and remains untouched");
+      std::filesystem::remove(bad_path);
       std::filesystem::remove(sym_dir);
 #endif
       std::filesystem::remove_all(dir);

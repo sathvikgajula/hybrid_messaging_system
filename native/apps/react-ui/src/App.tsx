@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useOutbox } from "./useOutbox";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import * as Popover from "@radix-ui/react-popover";
 import * as Tooltip from "@radix-ui/react-tooltip";
@@ -33,7 +34,6 @@ import type {
   ChatMessage,
   MessagesListResponse,
   NavSection,
-  OutboxEntryItem,
   QrPairingResponse,
   SafetyNumberResponse,
   StudioPollResponse,
@@ -135,10 +135,33 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
   }, []);
 
   const token = state?.profile_token ?? "";
+  const outbox = useOutbox(bridge, state?.unlocked ? token : "");
+  const { reload: reloadOutbox, unavailable: outboxUnavailable, confirmEmpty } = outbox;
+  const live = useRef({ token, peer: selectedPeerHex });
+  const messageRead = useRef(0);
+  useLayoutEffect(() => {
+    live.current = { token, peer: selectedPeerHex };
+    ++messageRead.current;
+    setMessages([]);
+    setPendingOutboxForPeer(0);
+    return () => {
+      ++messageRead.current;
+      live.current = { token: "", peer: null };
+    };
+  }, [token, selectedPeerHex]);
+
+  useEffect(() => {
+    if (!token || !state?.unlocked) return;
+    if (state.outbox.available === false) outboxUnavailable();
+    else if (state.outbox.total_entries === 0) confirmEmpty();
+    else void reloadOutbox();
+  }, [token, state?.unlocked, state?.outbox, reloadOutbox, outboxUnavailable, confirmEmpty]);
 
   const refreshBootstrap = useCallback(async () => {
+    const session = live.current.token;
     try {
       const next = await bridge.call<BootstrapState>("bootstrap_state", "");
+      if (session !== live.current.token) return;
       setState(next);
       setBootError(null);
       if (next.unlocked && next.contacts && next.contacts.length > 0) {
@@ -163,19 +186,22 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
 
   const refreshMessages = useCallback(
     async (peerHex: string, tok: string) => {
-      if (!peerHex || !tok) return;
+      if (!peerHex || !tok || live.current.peer !== peerHex || live.current.token !== tok) return;
+      const id = ++messageRead.current;
       try {
         const res = await bridge.call<MessagesListResponse>("messages_list", tok, {
           peer_hex: peerHex,
           limit: 500,
         });
+        if (id !== messageRead.current) return;
+        if (res.outbox_available === false) outboxUnavailable();
         setMessages(res.messages);
         setPendingOutboxForPeer(res.pending_outbox_for_peer);
       } catch {
         // ignore if locked mid-flight
       }
     },
-    [bridge]
+    [bridge, outboxUnavailable]
   );
 
   useEffect(() => {
@@ -231,28 +257,45 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
   useEffect(() => {
     if (!state?.unlocked || !state.preview_mode || !token) return;
     const pollMs = state.active_call.active ? 500 : 1200;
+    let active = true;
+    let polling = false;
     const id = window.setInterval(async () => {
+      if (polling) return;
+      polling = true;
       try {
         const res = await bridge.call<{
           new_messages: number;
           new_call_events?: number;
           new_acks: number;
           flushed: number;
+          outbox_unavailable?: boolean;
+          connectivity?: BootstrapState["connectivity"];
         }>("mailbox_poll", token);
+        if (!active) return;
+        if (res.outbox_unavailable) {
+          outboxUnavailable();
+          return;
+        }
+        const connection = res.connectivity;
+        if (connection) setState(s => s?.profile_token === token &&
+          (s.connectivity.state !== connection.state || s.connectivity.summary !== connection.summary)
+          ? { ...s, connectivity: connection } : s);
         if (
           res.new_messages > 0 ||
           (res.new_call_events ?? 0) > 0 ||
           res.new_acks > 0 ||
           res.flushed > 0
         ) {
-          await refreshBootstrap();
-          if (selectedPeerHex) await refreshMessages(selectedPeerHex, token);
+          if (active) await refreshBootstrap();
+          if (active && selectedPeerHex) await refreshMessages(selectedPeerHex, token);
         }
       } catch {
-        // offline/transient poll error handled cleanly by bridge
+        if (active) outboxUnavailable();
+      } finally {
+        polling = false;
       }
     }, pollMs);
-    return () => window.clearInterval(id);
+    return () => { active = false; window.clearInterval(id); };
   }, [
     state?.unlocked,
     state?.preview_mode,
@@ -262,6 +305,7 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
     bridge,
     refreshBootstrap,
     refreshMessages,
+    outboxUnavailable,
   ]);
 
   // Global keyboard shortcuts
@@ -519,7 +563,8 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
                     <div className="flex justify-between">
                       <span>Durable Outbox Queue:</span>
                       <span className="font-mono-code">
-                        {state.outbox.total_entries} / {state.outbox.max_entries}
+                        {outbox.phase === "unavailable" ? "Status unavailable" : outbox.phase !== "ready"
+                          ? "Checking queue…" : `${outbox.entries.length} / ${state.outbox.max_entries}`}
                       </span>
                     </div>
                   </div>
@@ -615,7 +660,10 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
               selectedPeerHex={selectedPeerHex}
               onSelectPeer={(ph) => setSelectedPeerHex(ph)}
               messages={messages}
-              pendingOutboxForPeer={pendingOutboxForPeer}
+              outbox={outbox}
+              pendingOutboxForPeer={outbox.phase === "ready"
+                ? outbox.entries.filter(e => e.peer_hex === selectedPeerHex).length
+                : pendingOutboxForPeer}
               onSendMessage={async (peerHex, body) => {
                 await runPeerAction("message_send", { peer_hex: peerHex, body });
                 await refreshMessages(peerHex, token);
@@ -646,11 +694,6 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
                   peer_hex: peerHex,
                 });
                 setState(next);
-              }}
-              onRetryOutbox={async () => {
-                await bridge.call("message_retry_outbox", token);
-                if (selectedPeerHex) await refreshMessages(selectedPeerHex, token);
-                await refreshBootstrap();
               }}
               onOpenContacts={() => setSection("contacts")}
               inspectorOpen={inspectorOpen}
@@ -751,17 +794,7 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
                 setState(await bridge.call<BootstrapState>("device_revoke", token, { device_hex: deviceHex }));
               }}
               onHealthCheck={() => bridge.call<{ healthy: boolean; port?: number }>("network_health_check", token)}
-              onListOutbox={async () =>
-                (await bridge.call<{ entries: OutboxEntryItem[] }>("outbox_list", token)).entries
-              }
-              onRetryOutbox={async () => {
-                await bridge.call("message_retry_outbox", token);
-                await refreshBootstrap();
-              }}
-              onCancelOutbox={async (peerHex, seq) => {
-                await bridge.call("message_cancel_outbox", token, { peer_hex: peerHex, seq });
-                await refreshBootstrap();
-              }}
+              outbox={outbox}
               onLoadDiagnostics={async () =>
                 (await bridge.call<{ lines: string[] }>("diagnostics_tail", token)).lines
               }

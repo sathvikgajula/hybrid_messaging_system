@@ -1,5 +1,5 @@
 export type TrustState = "verified" | "unverified" | "key_changed";
-export type MessageDeliveryStatus = "queued" | "relay_accepted" | "acked" | "received" | "failed";
+export type MessageDeliveryStatus = "queued" | "unconfirmed" | "relay_accepted" | "acked" | "received" | "failed";
 export type MessageKind = "text" | "attachment" | "call_event" | "unsupported_binary";
 export type CallPhase =
   | "idle"
@@ -211,6 +211,7 @@ export interface BootstrapState {
     summary: string;
   };
   outbox: {
+    available?: boolean;
     total_entries: number;
     total_bytes: number;
     max_entries: number;
@@ -254,6 +255,7 @@ export interface ChatMessage {
 export interface MessagesListResponse {
   peer_hex: string;
   pending_outbox_for_peer: number;
+  outbox_available?: boolean;
   messages: ChatMessage[];
 }
 

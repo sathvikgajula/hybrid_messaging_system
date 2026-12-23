@@ -293,10 +293,28 @@ int main(int argc, char** argv) {
     const auto olist = invoke(b, "outbox_list", tok);
     check(olist.find("\"ok\":true") != std::string::npos && olist.find("\"seq\":0") != std::string::npos,
           "outbox_list exposes pending wires cleanly");
+    const auto target = "{\"peer_hex\":\"" + bob_hex + "\",\"seq\":0}";
+    const auto damaged = outbox_dir / "unreadable.wire";
+    sealed::fs_atomic::write_file_atomic(damaged, dummy_wire, 0600U);
+    check(invoke(b, "bootstrap_state", "").find("\"outbox\":{\"available\":false") != std::string::npos,
+          "unreadable queue is distinct from empty and leaves the vault usable");
+    check(invoke(b, "outbox_list", tok).find("\"ok\":false") != std::string::npos &&
+              invoke(b, "message_cancel_outbox", tok, target).find("\"ok\":false") != std::string::npos,
+          "bridge rejects partial lists and refuses to cancel a valid earlier entry");
+#if defined(SEALED_HAVE_SERVICES)
+    check(invoke(b, "message_retry_outbox", tok).find("\"ok\":false") != std::string::npos,
+          "manual retry blocked while offline with unreadable queue");
+#endif
+    check(std::filesystem::remove(damaged), "remove synthetic unreadable fixture");
+    check(invoke(b, "message_cancel_outbox", tok, "{\"peer_hex\":\"" + bob_hex + "\"}")
+              .find("\"ok\":false") != std::string::npos,
+          "missing sequence cannot silently target sequence zero");
     const auto ocancel = invoke(b, "message_cancel_outbox", tok,
                                 "{\"peer_hex\":\"" + bob_hex + "\",\"seq\":0}");
     check(ocancel.find("\"cancelled\":true") != std::string::npos,
           "message_cancel_outbox cancels queued wire cleanly");
+    check(invoke(b, "message_cancel_outbox", tok, target).find("\"cancelled\":false") != std::string::npos,
+          "repeated cancellation reports no removal");
 
     sealed_bridge_destroy(b);
   }
@@ -463,6 +481,18 @@ int main(int argc, char** argv) {
               s2.find("\"status\":\"relay_accepted\"") != std::string::npos,
           "Alice sent literal 'SCALL1' and Telugu/emoji text messages via pure-PQ mailbox");
 
+    const auto before_ack = invoke(alice, "messages_list", a_tok2, "{\"peer_hex\":\"" + b_hex + "\"}");
+    check(before_ack.find("\"status\":\"unconfirmed\"") != std::string::npos &&
+              before_ack.find("\"status\":\"relay_accepted\"") == std::string::npos,
+          "queue absence is not a per-message receipt");
+    const auto damaged = v_bob / "preview-outbox" / "unreadable.wire";
+    std::filesystem::create_directories(damaged.parent_path());
+    sealed::fs_atomic::write_file_atomic(damaged, sealed::crypto::Bytes{42}, 0600U);
+    const auto paused = invoke(bob, "mailbox_poll", b_tok2);
+    check(paused.find("\"outbox_unavailable\":true") != std::string::npos &&
+              extract_json_int(paused, "new_messages") == 0 && std::filesystem::exists(damaged),
+          "automatic poll pauses before consuming messages requiring an ACK");
+    check(std::filesystem::remove(damaged), "clear synthetic fault before resuming the poll");
     const auto b_poll1 = invoke(bob, "mailbox_poll", b_tok2);
     check(extract_json_int(b_poll1, "new_messages") == 2 &&
               extract_json_int(b_poll1, "new_call_events") == 0,

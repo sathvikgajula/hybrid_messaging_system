@@ -23,9 +23,9 @@ import {
   User,
   Volume2,
 } from "lucide-react";
+import type { OutboxControls } from "../useOutbox";
 import type {
   BootstrapState,
-  OutboxEntryItem,
   StudioPollResponse,
   ThemePreference,
 } from "../types/bridge";
@@ -53,9 +53,7 @@ interface SettingsWorkspaceProps {
   onRotateDevice: () => Promise<void>;
   onRevokeDevice: (deviceHex: string) => Promise<void>;
   onHealthCheck: () => Promise<{ healthy: boolean; port?: number }>;
-  onListOutbox: () => Promise<OutboxEntryItem[]>;
-  onRetryOutbox: () => Promise<void>;
-  onCancelOutbox: (peerHex: string, seq: number) => Promise<void>;
+  outbox: OutboxControls;
   onLoadDiagnostics: () => Promise<string[]>;
   onRequestPermission: (kind: "microphone" | "camera") => Promise<void>;
   onOpenSystemSettings: (kind: "microphone" | "camera") => Promise<void>;
@@ -77,9 +75,7 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
   onRotateDevice,
   onRevokeDevice,
   onHealthCheck,
-  onListOutbox,
-  onRetryOutbox,
-  onCancelOutbox,
+  outbox,
   onLoadDiagnostics,
   onRequestPermission,
   onOpenSystemSettings,
@@ -100,7 +96,7 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
   const [noClobber, setNoClobber] = useState(state.privacy?.no_clobber_downloads ?? true);
   const [expandedCap, setExpandedCap] = useState<Record<string, boolean>>({});
   const [showRawCaps, setShowRawCaps] = useState(false);
-  const [outboxEntries, setOutboxEntries] = useState<OutboxEntryItem[]>([]);
+  const { reload: reloadOutbox, phase, entries: outboxEntries } = outbox;
   const [diagLines, setDiagLines] = useState<string[]>([]);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [studioErr, setStudioErr] = useState<string | null>(null);
@@ -119,12 +115,14 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
   }, [initialTab]);
 
   useEffect(() => {
-    if (tab === "network") {
-      onListOutbox().then(setOutboxEntries).catch(() => {});
-    } else if (tab === "diagnostics") {
+    if (tab === "network") void reloadOutbox();
+  }, [tab, reloadOutbox]);
+
+  useEffect(() => {
+    if (tab === "diagnostics") {
       onLoadDiagnostics().then(setDiagLines).catch(() => {});
     }
-  }, [tab, onListOutbox, onLoadDiagnostics]);
+  }, [tab, onLoadDiagnostics]);
 
   useEffect(() => {
     if (tab !== "audio_video" || (!studio.mic_active && !studio.camera_active)) return;
@@ -880,27 +878,35 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
                 <div className="flex items-center justify-between">
                   <div>
                     <h2 className="text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--ink-muted)" }}>
-                      Durable Outbox Queue ({state.outbox.total_entries} / {state.outbox.max_entries})
+                      Durable Outbox Queue{phase === "ready" && ` (${outboxEntries.length} / ${state.outbox.max_entries})`}
                     </h2>
                     <p className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
-                      Pre-admission quota enforced before ratchet advancement; zero FIFO eviction.
+                      An empty queue does not confirm receipt by a contact.
                     </p>
                   </div>
                   <button
                     type="button"
-                    onClick={async () => {
-                      await onRetryOutbox();
-                      setOutboxEntries(await onListOutbox());
-                    }}
-                    className="rounded-md border px-2.5 py-1 text-xs font-medium"
+                    disabled={phase !== "ready" || !outboxEntries.length}
+                    onClick={outbox.retry}
+                    className="rounded-md border px-2.5 py-1 text-xs font-medium disabled:opacity-50"
                     style={{ borderColor: "var(--border-strong)" }}
                   >
                     Flush Queue
                   </button>
                 </div>
-                {outboxEntries.length === 0 ? (
+                {outbox.notice && <p role="status" className="text-xs">{outbox.notice}</p>}
+                {phase === "unavailable" ? (
+                  <div className="flex items-center justify-between gap-3 text-xs">
+                    <p role="alert">Status unavailable</p>
+                    <button type="button" onClick={reloadOutbox} className="rounded-md border px-2 py-1">
+                      Reload queue
+                    </button>
+                  </div>
+                ) : phase === "loading" ? (
+                  <p role="status" className="text-xs">Loading queue…</p>
+                ) : outboxEntries.length === 0 ? (
                   <p className="text-xs" style={{ color: "var(--ink-muted)" }}>
-                    Outbox queue empty — all encrypted wires delivered to local mailbox.
+                    No messages in the queue.
                   </p>
                 ) : (
                   <ul className="space-y-1.5">
@@ -915,11 +921,9 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
                         </span>
                         <button
                           type="button"
-                          onClick={async () => {
-                            await onCancelOutbox(o.peer_hex, o.seq);
-                            setOutboxEntries(await onListOutbox());
-                          }}
-                          className="inline-flex items-center gap-1 text-[11px]"
+                          disabled={phase !== "ready"}
+                          onClick={() => outbox.cancel(o)}
+                          className="inline-flex items-center gap-1 text-[11px] disabled:opacity-50"
                           style={{ color: "var(--danger)" }}
                         >
                           <Trash2 size={12} /> Cancel

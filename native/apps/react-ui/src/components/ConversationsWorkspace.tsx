@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
+import type { OutboxControls } from "../useOutbox";
 import {
   AlertTriangle,
   ArrowDown,
@@ -34,7 +35,7 @@ interface ConversationsWorkspaceProps {
   onOpenVerify: (peerHex: string) => void;
   onRevokeTrust: (peerHex: string) => Promise<void>;
   onRemoveContact: (peerHex: string) => Promise<void>;
-  onRetryOutbox: () => Promise<void>;
+  outbox: OutboxControls;
   onOpenContacts: () => void;
   inspectorOpen: boolean;
   onToggleInspector: () => void;
@@ -77,7 +78,7 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
   onOpenVerify,
   onRevokeTrust,
   onRemoveContact,
-  onRetryOutbox,
+  outbox,
   onOpenContacts,
   inspectorOpen,
   onToggleInspector,
@@ -512,8 +513,8 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
               </div>
             )}
 
-            {/* Pending offline outbox strip */}
-            {pendingOutboxForPeer > 0 && (
+            {outbox.notice && <p role="status" className="px-5 py-2 text-xs">{outbox.notice}</p>}
+            {(pendingOutboxForPeer > 0 || outbox.phase === "unavailable") && (
               <div
                 className="flex items-center justify-between gap-2 border-b px-5 py-2 text-xs"
                 style={{
@@ -524,15 +525,20 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
               >
                 <span className="flex items-center gap-1.5">
                   <Clock size={13} style={{ color: "var(--warn)" }} />
-                  {pendingOutboxForPeer} encrypted wire(s) queued in durable outbox awaiting relay reconnect.
+                  {outbox.phase === "unavailable" ? "Status unavailable" :
+                    outbox.phase === "ready" ? `${pendingOutboxForPeer} queued for this contact.` : "Checking queue…"}
                 </span>
+                {outbox.phase === "unavailable" && (
+                  <button type="button" onClick={outbox.reload}>Reload queue</button>
+                )}
                 <button
                   type="button"
-                  onClick={onRetryOutbox}
-                  className="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium"
+                  disabled={outbox.phase !== "ready" || !outbox.entries.length}
+                  onClick={outbox.retry}
+                  className="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium disabled:opacity-50"
                   style={{ borderColor: "var(--border-strong)", color: "var(--ink-primary)" }}
                 >
-                  <RefreshCw size={11} /> Retry now
+                  <RefreshCw size={11} /> Retry all queued
                 </button>
               </div>
             )}
@@ -684,7 +690,8 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
                                           ? "Recipient authenticated SLD2A HMAC ACK"
                                           : m.status === "relay_accepted"
                                           ? "Accepted by local pure-PQ mailbox"
-                                          : "Queued locally in durable outbox"
+                                          : m.status === "queued" ? "Queued locally in durable outbox"
+                                          : m.status === "failed" ? "Send failed" : "Delivery unconfirmed"
                                       }
                                     >
                                       {m.status === "acked" ? (
@@ -697,7 +704,8 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
                                         </>
                                       ) : (
                                         <>
-                                          <Clock size={11} /> Queued
+                                          <Clock size={11} /> {m.status === "queued" ? "Queued" :
+                                            m.status === "failed" ? "Failed" : "Unconfirmed"}
                                         </>
                                       )}
                                     </span>
