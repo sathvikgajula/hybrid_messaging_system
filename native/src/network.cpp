@@ -1482,26 +1482,18 @@ std::optional<EquivocationEvidence> CheckpointTracker::equivocation() const {
 // Atomic Durable Directory
 // ---------------------------------------------------------------------------
 
-struct Directory::Impl {
-  std::filesystem::path root;
+namespace {
+struct DirectoryState {
   NodeId operator_id{};
-  crypto::SigningKey authority_key;
   Bytes authority_vk;
   std::uint64_t epoch = 1;
-  std::uint64_t now = 0;
   std::uint64_t checkpoint_seq = 0;
   std::uint64_t last_checkpoint_issued_at = 0;
   Digest last_checkpoint_digest{};
   Digest witness_set_digest{};
   std::optional<DirectoryCheckpoint> latest_cp;
-  AdmissionPolicy policy{};
   std::map<std::string, NodeDescriptor> nodes;
   std::set<std::string> revoked;
-
-  explicit Impl(crypto::SigningKey ak) : authority_key(std::move(ak)) {}
-
-  std::filesystem::path state_path() const { return root / "directory.state"; }
-  std::filesystem::path pending_key_path() const { return root / "authority.pending.key"; }
 
   Digest compute_state_digest() const {
     std::vector<std::pair<std::string, Digest>> active;
@@ -1527,7 +1519,7 @@ struct Directory::Impl {
     return crypto::sha256(buf);
   }
 
-  void persist_state() const {
+  Bytes encode_state() const {
     Bytes out;
     append_bytes(out, "SLDR2", 5);
     out.insert(out.end(), operator_id.begin(), operator_id.end());
@@ -1557,9 +1549,135 @@ struct Directory::Impl {
       append_bytes(out, k.data(), 64);
     }
 
-    write_atomic(state_path(), out);
+    return out;
   }
 };
+
+void load_state(DirectoryState& state, const std::filesystem::path& root) {
+  const auto raw = read_bounded(root / "directory.state", kMaxStateFileBytes);
+  View in = raw;
+  std::size_t off = 0;
+  expect_magic(in, off, "SLDR2", 5);
+  NodeId state_op{};
+  read_array(in, off, state_op);
+  need(eq32(state_op, state.operator_id), "directory state operator mismatch");
+  state.epoch = read_u64(in, off);
+  need(state.epoch > 0, "corrupt directory epoch");
+  state.checkpoint_seq = read_u64(in, off);
+  state.last_checkpoint_issued_at = read_u64(in, off);
+  read_array(in, off, state.last_checkpoint_digest);
+  read_array(in, off, state.witness_set_digest);
+
+  const Byte has_latest = read_u8(in, off);
+  need(has_latest == 0 || has_latest == 1, "corrupt directory latest flag");
+  if (has_latest == 1) {
+    need(off + kCheckpointWireLen <= in.size(), "corrupt directory latest checkpoint");
+    auto cp = decode_checkpoint_wire(in.subspan(off, kCheckpointWireLen));
+    off += kCheckpointWireLen;
+    need(cp.sequence == state.checkpoint_seq &&
+             eq32(checkpoint_digest(cp), state.last_checkpoint_digest),
+         "corrupt directory checkpoint digest mismatch");
+    state.latest_cp = std::move(cp);
+  }
+
+  const auto node_count = read_u32(in, off);
+  for (std::uint32_t i = 0; i < node_count; ++i) {
+    const auto dlen = read_u32(in, off);
+    need(dlen <= kMaxDescriptorFileBytes && off + dlen <= in.size(),
+         "corrupt directory descriptor bounds");
+    auto desc = decode_descriptor_wire(in.subspan(off, dlen));
+    off += dlen;
+    need(verify_descriptor_offline(desc, state.authority_vk, state.operator_id),
+         "unauthenticated or tampered stored descriptor");
+    auto id = hex(desc.id);
+    need(state.nodes.empty() || state.nodes.rbegin()->first < id,
+         "noncanonical directory node order");
+    state.nodes.emplace(std::move(id), std::move(desc));
+  }
+
+  const auto rev_count = read_u32(in, off);
+  for (std::uint32_t i = 0; i < rev_count; ++i) {
+    need(off + 64 <= in.size(), "corrupt directory revoked entry");
+    std::string k(reinterpret_cast<const char*>(in.data() + off), 64);
+    off += 64;
+    need(k.find_first_not_of("0123456789abcdef") == std::string::npos &&
+             (state.revoked.empty() || *state.revoked.rbegin() < k) && !state.nodes.contains(k),
+         "noncanonical directory revocation");
+    state.revoked.insert(std::move(k));
+  }
+  need(off == in.size(), "trailing directory state bytes");
+}
+
+Digest authenticated_anchor(const DirectoryState& state) {
+  need(state.latest_cp.has_value(), "unsigned directory");
+  const auto& cp = *state.latest_cp;
+  const auto digest = checkpoint_digest(cp);
+  need(eq32(state.last_checkpoint_digest, digest) && eq32(cp.operator_id, state.operator_id) &&
+           cp.epoch == state.epoch && cp.sequence == state.checkpoint_seq &&
+           cp.issued_at == state.last_checkpoint_issued_at &&
+           !is_zero32(cp.witness_set_digest) && eq32(cp.witness_set_digest, state.witness_set_digest) &&
+           verify_checkpoint_authority(cp, state.authority_vk),
+       "unauthenticated directory checkpoint");
+  return digest;
+}
+
+void check_snapshot(const DirectoryState& state, const Digest& pin, std::uint64_t now) {
+  need(eq32(pin, authenticated_anchor(state)) && current_checkpoint(*state.latest_cp, now) &&
+           eq32(state.latest_cp->state_digest, state.compute_state_digest()),
+       "unverified or stale directory snapshot");
+}
+}  // namespace
+
+DirectorySnapshot DirectorySnapshot::open(const std::filesystem::path& root,
+                                          const NodeId& expected_operator,
+                                          const Digest& expected_checkpoint, std::uint64_t now) {
+  need(std::filesystem::is_directory(std::filesystem::symlink_status(root)),
+       "expected a public snapshot directory");
+  for (const auto& entry : std::filesystem::directory_iterator(root)) {
+    const auto name = entry.path().filename();
+    need(name == "authority.pub" || name == "directory.state", "unexpected snapshot file");
+  }
+  DirectoryState state;
+  state.operator_id = expected_operator;
+  state.authority_vk = read_bounded(root / "authority.pub", kVerifyKeyLen);
+  need(state.authority_vk.size() == kVerifyKeyLen, "invalid verification key length");
+  load_state(state, root);
+  check_snapshot(state, expected_checkpoint, now);
+  DirectorySnapshot result;
+  result.checkpoint_ = *state.latest_cp;
+  result.authority_vk_ = std::move(state.authority_vk);
+  result.descriptors_.reserve(state.nodes.size());
+  for (auto& [id, desc] : state.nodes) result.descriptors_.push_back(std::move(desc));
+  return result;
+}
+
+bool DirectorySnapshot::current(std::uint64_t now) const noexcept {
+  return authority_vk_.size() == kVerifyKeyLen && current_checkpoint(checkpoint_, now);
+}
+
+struct Directory::Impl : DirectoryState {
+  std::filesystem::path root;
+  crypto::SigningKey authority_key;
+  std::uint64_t now = 0;
+  AdmissionPolicy policy{};
+
+  explicit Impl(crypto::SigningKey ak) : authority_key(std::move(ak)) {}
+
+  std::filesystem::path pending_key_path() const { return root / "authority.pending.key"; }
+  void persist_state() const { write_atomic(root / "directory.state", encode_state()); }
+};
+
+Digest Directory::authenticated_predecessor() const { return authenticated_anchor(*impl_); }
+
+Digest Directory::export_snapshot(const std::filesystem::path& destination) const {
+  check_snapshot(*impl_, impl_->last_checkpoint_digest, impl_->now);
+  auto bytes = impl_->encode_state();
+  need(bytes.size() <= kMaxStateFileBytes, "directory snapshot exceeds limit");
+  need(std::filesystem::create_directory(destination), "snapshot destination exists");
+  write_atomic(destination / "authority.pub", impl_->authority_vk);
+  write_atomic(destination / "directory.state", bytes);
+  return impl_->last_checkpoint_digest;
+}
 
 Directory::Directory(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 Directory::~Directory() = default;
@@ -1568,8 +1686,7 @@ Directory& Directory::operator=(Directory&&) noexcept = default;
 
 Directory Directory::create(const std::filesystem::path& root, NodeId operator_id,
                             Digest witness_set_digest) {
-  need(!std::filesystem::exists(root), "directory exists");
-  std::filesystem::create_directories(root);
+  need(std::filesystem::create_directories(root), "directory exists");
   write_atomic(root / "operator.id", View{operator_id.data(), operator_id.size()});
 
   auto auth_key = crypto::SigningKey::generate();
@@ -1605,53 +1722,7 @@ Directory Directory::open(const std::filesystem::path& root, NodeId operator_id)
   impl->operator_id = operator_id;
   impl->authority_vk = std::move(vk);
 
-  auto raw = read_bounded(impl->state_path(), kMaxStateFileBytes);
-  View in = raw;
-  std::size_t off = 0;
-  expect_magic(in, off, "SLDR2", 5);
-  NodeId state_op{};
-  read_array(in, off, state_op);
-  need(eq32(state_op, operator_id), "directory state operator mismatch");
-  impl->epoch = read_u64(in, off);
-  need(impl->epoch > 0, "corrupt directory epoch");
-  impl->checkpoint_seq = read_u64(in, off);
-  impl->last_checkpoint_issued_at = read_u64(in, off);
-  read_array(in, off, impl->last_checkpoint_digest);
-  read_array(in, off, impl->witness_set_digest);
-
-  const Byte has_latest = read_u8(in, off);
-  need(has_latest == 0 || has_latest == 1, "corrupt directory latest flag");
-  if (has_latest == 1) {
-    need(off + kCheckpointWireLen <= in.size(), "corrupt directory latest checkpoint");
-    auto cp = decode_checkpoint_wire(in.subspan(off, kCheckpointWireLen));
-    off += kCheckpointWireLen;
-    need(cp.sequence == impl->checkpoint_seq &&
-             eq32(checkpoint_digest(cp), impl->last_checkpoint_digest),
-         "corrupt directory checkpoint digest mismatch");
-    impl->latest_cp = std::move(cp);
-  }
-
-  const auto node_count = read_u32(in, off);
-  for (std::uint32_t i = 0; i < node_count; ++i) {
-    const auto dlen = read_u32(in, off);
-    need(dlen <= kMaxDescriptorFileBytes && off + dlen <= in.size(),
-         "corrupt directory descriptor bounds");
-    auto desc = decode_descriptor_wire(in.subspan(off, dlen));
-    off += dlen;
-    need(verify_descriptor_offline(desc, impl->authority_vk, operator_id),
-         "unauthenticated or tampered stored descriptor");
-    impl->nodes[hex(desc.id)] = std::move(desc);
-  }
-
-  const auto rev_count = read_u32(in, off);
-  for (std::uint32_t i = 0; i < rev_count; ++i) {
-    need(off + 64 <= in.size(), "corrupt directory revoked entry");
-    std::string k(reinterpret_cast<const char*>(in.data() + off), 64);
-    off += 64;
-    impl->revoked.insert(k);
-    impl->nodes.erase(k);
-  }
-  need(off == in.size(), "trailing directory state bytes");
+  load_state(*impl, root);
   return Directory{std::move(impl)};
 }
 
@@ -1762,6 +1833,7 @@ std::vector<NodeDescriptor> Directory::list() const {
 }
 
 DirectoryCheckpoint Directory::sign_checkpoint(std::uint64_t ttl) {
+  need(impl_->checkpoint_seq != UINT64_MAX, "checkpoint sequence exhausted");
   need(ttl > 0 && ttl <= kMaxCheckpointLifetimeSeconds && impl_->now <= UINT64_MAX - ttl,
        "checkpoint ttl");
   need(!is_zero32(impl_->witness_set_digest),

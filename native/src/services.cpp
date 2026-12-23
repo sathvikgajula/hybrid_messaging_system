@@ -877,68 +877,39 @@ Bytes ShardStore::get_chunk(const mailbox::CapToken& token, const mailbox::Objec
 // Service Handlers
 // ---------------------------------------------------------------------------
 
-RpcHandler make_authority_handler(network::Directory& dir, std::mutex& mu) {
-  return [&dir, &mu](const RpcRequest& req) -> RpcResponse {
+RpcHandler make_authority_handler(const network::DirectorySnapshot& snapshot) {
+  const auto& cp = snapshot.checkpoint();
+  const auto& vk = snapshot.authority_verify_key();
+  Bytes info(cp.operator_id.begin(), cp.operator_id.end());
+  put_u64(info, cp.epoch);
+  info.insert(info.end(), vk.begin(), vk.end());
+  info.insert(info.end(), cp.witness_set_digest.begin(), cp.witness_set_digest.end());
+
+  Bytes list;
+  put_u32(list, static_cast<std::uint32_t>(snapshot.descriptors().size()));
+  for (const auto& d : snapshot.descriptors()) {
+    auto wire = network::encode_descriptor_wire(d);
+    put_u32(list, static_cast<std::uint32_t>(wire.size()));
+    list.insert(list.end(), wire.begin(), wire.end());
+  }
+  need(list.size() <= LoopbackServiceConfig{}.max_body, "directory exceeds service response limit");
+  need(snapshot.current(directory_time_seconds()), "stale directory snapshot");
+  return [info = bytes_to_str(info), checkpoint = bytes_to_str(network::encode_checkpoint_wire(cp)),
+          descriptors = bytes_to_str(list), start = cp.issued_at, end = cp.expires_at](
+             const RpcRequest& req) -> RpcResponse {
+    if (req.method != "GET" || !req.body.empty()) return {"403", "read-only"};
+    if (req.path == "/v2/health") return {"200", "ok"};
+    // The server can stay up past expiry. A restart with new pinned state is required.
     try {
-      std::lock_guard<std::mutex> lk(mu);
-      if (req.method == "GET" && req.path == "/v2/health") {
-        return {"200", "ok"};
-      }
-      if (req.method == "GET" && req.path == "/v2/directory/info") {
-        Bytes out;
-        auto op = dir.operator_id();
-        auto vk = dir.authority_verify_key();
-        auto wd = dir.witness_set_digest();
-        out.insert(out.end(), op.begin(), op.end());
-        put_u64(out, dir.epoch());
-        out.insert(out.end(), vk.begin(), vk.end());
-        out.insert(out.end(), wd.begin(), wd.end());
-        return {"200", bytes_to_str(out)};
-      }
-      if (req.method == "GET" && req.path == "/v2/directory/checkpoint") {
-        auto cp = dir.latest_checkpoint();
-        if (!cp) return {"404", "no-checkpoint"};
-        return {"200", bytes_to_str(network::encode_checkpoint_wire(*cp))};
-      }
-      if (req.method == "POST" && req.path == "/v2/directory/checkpoint") {
-        View in = str_to_view(req.body);
-        std::size_t off = 0;
-        const auto ttl = get_u64(in, off);
-        need(off == in.size(), "trailing ttl bytes");
-        dir.set_clock(directory_time_seconds());
-        auto cp = dir.sign_checkpoint(ttl);
-        return {"200", bytes_to_str(network::encode_checkpoint_wire(cp))};
-      }
-      if (req.method == "POST" && req.path == "/v2/directory/publish") {
-        auto desc = network::decode_descriptor_wire(str_to_view(req.body));
-        dir.publish_authorized(desc);
-        return {"200", "ok"};
-      }
-      if (req.method == "GET" && req.path == "/v2/directory/descriptors") {
-        auto list = dir.list();
-        Bytes out;
-        put_u32(out, static_cast<std::uint32_t>(list.size()));
-        for (const auto& d : list) {
-          auto dw = network::encode_descriptor_wire(d);
-          put_u32(out, static_cast<std::uint32_t>(dw.size()));
-          out.insert(out.end(), dw.begin(), dw.end());
-        }
-        return {"200", bytes_to_str(out)};
-      }
-      if (req.method == "POST" && req.path == "/v2/directory/revoke") {
-        View in = str_to_view(req.body);
-        need(in.size() == 32, "node_id size");
-        network::NodeId id{};
-        std::copy_n(in.begin(), 32, id.begin());
-        dir.revoke(id);
-        return {"200", "ok"};
-      }
-      return {"404", "not-found"};
-    } catch (const network::Denied& ex) {
-      return {"403", ex.what()};
-    } catch (const std::exception& ex) {
-      return {"400", ex.what()};
+      const auto now = directory_time_seconds();
+      if (now < start || now >= end) return {"503", "snapshot-unavailable"};
+    } catch (const std::exception&) {
+      return {"503", "snapshot-unavailable"};
     }
+    if (req.path == "/v2/directory/info") return {"200", info};
+    if (req.path == "/v2/directory/checkpoint") return {"200", checkpoint};
+    if (req.path == "/v2/directory/descriptors") return {"200", descriptors};
+    return {"404", "not-found"};
   };
 }
 
@@ -1264,29 +1235,14 @@ std::optional<network::DirectoryCheckpoint> ServiceClient::authority_latest_chec
   return network::decode_checkpoint_wire(str_to_view(r.body));
 }
 
-network::DirectoryCheckpoint ServiceClient::authority_sign_checkpoint(std::uint64_t ttl) {
-  Bytes req;
-  put_u64(req, ttl);
-  auto r = call("POST", "/v2/directory/checkpoint", bytes_to_str(req));
-  need(r.status == "200", "authority_sign_checkpoint failed: " + r.status + " " + r.body);
-  return network::decode_checkpoint_wire(str_to_view(r.body));
-}
-
-void ServiceClient::authority_publish(const network::NodeDescriptor& desc) {
-  auto r = call("POST", "/v2/directory/publish",
-                bytes_to_str(network::encode_descriptor_wire(desc)));
-  if (r.status == "403") throw network::Denied(r.body);
-  need(r.status == "200", "authority_publish failed: " + r.status + " " + r.body);
-}
-
 std::vector<network::NodeDescriptor> ServiceClient::authority_list_descriptors() {
   auto r = call("GET", "/v2/directory/descriptors", "");
   need(r.status == "200", "authority_list_descriptors failed: " + r.status);
   View in = str_to_view(r.body);
   std::size_t off = 0;
   const auto n = get_u32(in, off);
+  need(n <= (in.size() - off) / 4, "descriptor count exceeds response");
   std::vector<network::NodeDescriptor> out;
-  out.reserve(n);
   for (std::uint32_t i = 0; i < n; ++i) {
     const auto dlen = get_u32(in, off);
     need(off + dlen <= in.size(), "descriptor list bounds");
@@ -1295,11 +1251,6 @@ std::vector<network::NodeDescriptor> ServiceClient::authority_list_descriptors()
   }
   need(off == in.size(), "trailing descriptors");
   return out;
-}
-
-void ServiceClient::authority_revoke(const network::NodeId& id) {
-  auto r = call("POST", "/v2/directory/revoke", bytes_to_str(id));
-  need(r.status == "200", "authority_revoke failed: " + r.status + " " + r.body);
 }
 
 WitnessInfo ServiceClient::witness_info() {

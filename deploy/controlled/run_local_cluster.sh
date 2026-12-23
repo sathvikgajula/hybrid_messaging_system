@@ -2,15 +2,20 @@
 set -euo pipefail
 
 # Starts or gracefully stops a controlled local/private Sealed V3 multi-daemon cluster.
-# Default preview mode starts mailboxes (required for networked D2b). Authority starts when
-# its data dir can be created fresh. Witnesses require pre-provisioned witness.key state
-# (see services_e2e); they are skipped until that exists so mailbox messaging is not blocked.
+# The offline directory and public snapshot reader have separate lifecycles.
+# Pre-provisioned witnesses are optional and excluded from mailbox-only preview.
+mailboxes_only=0
+if [[ "${1:-}" == "--mailboxes-only" ]]; then
+  mailboxes_only=1
+  shift
+fi
 
 if [[ "${1:-}" == "--stop" ]]; then
   STATE_DIR="${2:?usage: run_local_cluster.sh --stop <cluster-state-dir>}"
   if [[ -d "$STATE_DIR/pids" ]]; then
     for pf in "$STATE_DIR/pids"/*.pid; do
       [[ -e "$pf" ]] || continue
+      if [[ "$mailboxes_only" == 1 && "${pf##*/}" != mailbox-*.pid ]]; then continue; fi
       pid="$(cat "$pf")"
       if kill -0 "$pid" 2>/dev/null; then
         kill -TERM "$pid" || true
@@ -95,27 +100,8 @@ start_daemon() {
   echo "started $name pid=$pid"
 }
 
-# Authority: Directory::create requires the data dir to not exist yet.
-if [[ -x "$BIN_DIR/sealed-authority-node" && -f "$STATE_DIR/pki/authority/node.crt" ]]; then
-  if [[ -d "$STATE_DIR/authority" && ! -f "$STATE_DIR/authority/operator.id" ]]; then
-    rmdir "$STATE_DIR/authority" 2>/dev/null || true
-  fi
-  AUTH_ID="$(ensure_node_id "$STATE_DIR/pki/authority/node.id")"
-  AUTH_H2=$BASE_PORT
-  AUTH_H3=$((BASE_PORT + 100))
-  start_daemon authority \
-    "$BIN_DIR/sealed-authority-node" \
-    --data-dir "$STATE_DIR/authority" \
-    --cert "$STATE_DIR/pki/authority/node.crt" \
-    --key "$STATE_DIR/pki/authority/node.key" \
-    --operator-hex "$AUTH_ID" \
-    --h2-port "$AUTH_H2" \
-    --h3-port "$AUTH_H3"
-  echo "  authority h2=$AUTH_H2 h3=$AUTH_H3"
-fi
-
 # Witnesses: only if already initialized (witness.key present).
-if [[ -x "$BIN_DIR/sealed-witness-node" ]]; then
+if [[ "$mailboxes_only" == 0 && -x "$BIN_DIR/sealed-witness-node" ]]; then
   for i in 1 2 3 4; do
     if [[ -f "$STATE_DIR/witness-$i/witness.key" ]]; then
       wh2=$((BASE_PORT + 10 + i))
@@ -157,6 +143,7 @@ sleep 1
 alive=0
 for pf in "$STATE_DIR/pids"/*.pid; do
   [[ -e "$pf" ]] || continue
+  if [[ "$mailboxes_only" == 1 && "${pf##*/}" != mailbox-*.pid ]]; then continue; fi
   pid="$(cat "$pf")"
   if kill -0 "$pid" 2>/dev/null; then
     alive=$((alive + 1))

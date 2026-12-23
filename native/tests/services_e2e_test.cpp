@@ -9,10 +9,15 @@
 // offline ML-DSA-65 receipts, 3-of-5 chunked shard upload/download with 2 nodes killed,
 // and both abrupt witness termination and graceful service restart.
 
+#include "sealed/http2.hpp"
+#if defined(SEALED_HAVE_NGHTTP3)
+#include "sealed/http3.hpp"
+#endif
 #include "sealed/mailbox.hpp"
 #include "sealed/network.hpp"
 #include "sealed/services.hpp"
 #include "sealed/streaming_files.hpp"
+#include "soak_workspace.hpp"
 
 #include <algorithm>
 #include <array>
@@ -87,7 +92,7 @@ struct DaemonProc {
   }
 
   void crash_and_wait() {
-    expect(pid > 0 && ::kill(pid, SIGKILL) == 0, "interrupt witness process");
+    expect(pid > 0 && ::kill(pid, SIGKILL) == 0, "interrupt service process");
     int status = 0;
     pid_t reaped;
     do {
@@ -96,7 +101,7 @@ struct DaemonProc {
     const auto expected = pid;
     pid = -1;
     expect(reaped == expected && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
-           "witness exited by SIGKILL");
+           "service exited by SIGKILL");
   }
 
   ~DaemonProc() {
@@ -152,6 +157,33 @@ DaemonProc spawn_daemon(const fs::path& exe, const std::vector<std::string>& arg
   throw std::runtime_error("timed out waiting for daemon port file: " + port_file.string());
 }
 
+template <class Client, class Response>
+void check_public_routes(std::uint16_t port, const fs::path& ca_cert,
+                         const sealed::transport::SpkiDigest& spki, bool quic,
+                         const sealed::network::DirectoryCheckpoint& checkpoint) {
+  auto ca = load_x509_pem(ca_cert);
+  auto ctx = sealed::transport::make_context({
+      .role = sealed::transport::Role::client,
+      .trust_anchor = ca.get(),
+      .expected_peer_spki_sha256 = spki,
+      .alpn = quic ? sealed::transport::http3_alpn : sealed::transport::http2_alpn,
+      .quic = quic,
+  });
+  auto client = Client::connect_loopback(ctx.get(), port);
+  expect(client.has_value(), "connected to pinned directory");
+  for (auto path : {"/v2/directory/publish", "/v2/directory/revoke", "/v2/directory/checkpoint"}) {
+    Response denied;
+    expect(client->request({"POST", path, "unused"}, &denied) && denied.status == "403" &&
+               denied.body == "read-only", "directory rejects network writes before decoding");
+  }
+  Response allowed;
+  const auto wire = sealed::network::encode_checkpoint_wire(checkpoint);
+  expect(client->request({"GET", "/v2/directory/checkpoint", ""}, &allowed) &&
+             allowed.status == "200" && allowed.body.size() == wire.size() &&
+             allowed.body == std::string(reinterpret_cast<const char*>(wire.data()), wire.size()),
+         "the pinned server still returns the exact offline checkpoint");
+}
+
 std::vector<sealed::crypto::Byte> read_file_bytes(const fs::path& p) {
   std::ifstream in(p, std::ios::binary);
   expect(static_cast<bool>(in), "open file bytes");
@@ -170,13 +202,12 @@ int run_test(int argc, char** argv) {
                  "<mailbox_bin>\n";
     return 64;
   }
-  const fs::path root = argv[1];
+  sealed::soak::Workspace workspace(argv[1]);
+  const auto& root = workspace.path();
   const fs::path authority_bin = argv[2];
   const fs::path witness_bin = argv[3];
   const fs::path mailbox_bin = argv[4];
 
-  std::error_code ec;
-  fs::remove_all(root, ec);
   fs::create_directories(root / "pki");
 
   // 1. Generate controlled-dev ML-DSA-65 CA + leaf certs for 1 authority + 4 witnesses + 5 mailboxes.
@@ -225,6 +256,7 @@ int run_test(int argc, char** argv) {
 
   std::array<sealed::mailbox::NodeId, 5> mb_ids{};
   std::vector<sealed::crypto::Byte> auth_vk;
+  sealed::network::DirectoryCheckpoint signed_first;
   {
     auto dir = sealed::network::Directory::create(root / "authority-data", op_id, quorum.digest());
     dir.set_clock(wall_seconds());
@@ -237,6 +269,8 @@ int run_test(int argc, char** argv) {
                                 86400, {});
       mb_ids[i] = desc.id;
     }
+    signed_first = dir.sign_checkpoint(300);
+    dir.export_snapshot(root / "public-1");
     for (int i = 0; i < 4; ++i) {
       (void)sealed::network::WitnessNode::create_with_key(
           root / ("witness-data-" + std::to_string(i)), std::move(wk_keys[i]), op_id, auth_vk,
@@ -245,11 +279,15 @@ int run_test(int argc, char** argv) {
   }
 
   // 3. Launch all 10 independent OS daemon processes!
-  auto auth_proc = spawn_daemon(
-      authority_bin,
-      {"--data-dir", (root / "authority-data").string(), "--cert", auth_cert.string(), "--key",
-       auth_key.string(), "--operator-hex", op_hex},
-      root / "authority.ports");
+  auto start_directory = [&](const std::string& name, const sealed::network::Digest& pin) {
+    return spawn_daemon(
+        authority_bin,
+        {"--data-dir", (root / name).string(), "--cert", auth_cert.string(), "--key",
+         auth_key.string(), "--operator-hex", op_hex, "--checkpoint-hex", to_hex(pin)},
+        root / "authority.ports");
+  };
+  const auto first_pin = sealed::network::checkpoint_digest(signed_first);
+  auto auth_proc = start_directory("public-1", first_pin);
 
   std::vector<DaemonProc> witness_procs;
   witness_procs.reserve(4);
@@ -289,8 +327,16 @@ int run_test(int argc, char** argv) {
   auto descs = auth_cli.authority_list_descriptors();
   expect(descs.size() == 5, "authority lists all 5 provisioned storage/mailbox descriptors");
 
-  auto cp1 = auth_cli.authority_sign_checkpoint(300);
-  expect(cp1.sequence == 1, "authority signed seq=1 checkpoint over H2");
+  auto cp1 = auth_cli.authority_latest_checkpoint().value();
+  expect(cp1.sequence == 1 && sealed::network::checkpoint_digest(cp1) == first_pin,
+         "authority returned the locally signed seq=1 checkpoint over H2");
+  check_public_routes<sealed::http2::Client, sealed::http2::Response>(
+      auth_proc.h2_port, ca_cert, auth_spki, false, signed_first);
+#if defined(SEALED_HAVE_NGHTTP3)
+  expect(auth_proc.h3_port != 0, "read-only authority H3 enabled");
+  check_public_routes<sealed::http3::Client, sealed::http3::Response>(
+      auth_proc.h3_port, ca_cert, auth_spki, true, signed_first);
+#endif
 
   std::vector<sealed::network::WitnessEndorsement> ends1;
   auto tracker = sealed::network::CheckpointTracker::open_or_create(
@@ -433,15 +479,10 @@ int run_test(int argc, char** argv) {
   }
 
   // 8. Real OS process restart of authority, witness-0, and mailbox-0!
-  auth_proc.stop_and_wait();
+  auth_proc.crash_and_wait();
   witness_procs[0].crash_and_wait();
   mb_procs[0].stop_and_wait();
-
-  auth_proc = spawn_daemon(
-      authority_bin,
-      {"--data-dir", (root / "authority-data").string(), "--cert", auth_cert.string(), "--key",
-       auth_key.string(), "--operator-hex", op_hex},
-      root / "authority.ports");
+  auth_proc = start_directory("public-1", first_pin);
   witness_procs[0] = spawn_daemon(
       witness_bin,
       {"--data-dir", (root / "witness-data-0").string(), "--cert", w_certs[0].string(), "--key",
@@ -466,7 +507,20 @@ int run_test(int argc, char** argv) {
       expect(retry.witness_id == ends1[0].witness_id && retry.signature == ends1[0].signature,
              "witness returns its exact durable endorsement after SIGKILL");
     }
-    auto cp2 = auth_re.authority_sign_checkpoint(300);
+    sealed::network::Digest second_pin;
+    {
+      auto signer = sealed::network::Directory::open(root / "authority-data", op_id);
+      signer.set_clock(wall_seconds());
+      signer.sign_checkpoint(300);
+      second_pin = signer.export_snapshot(root / "public-2");
+    }
+    expect(auth_re.authority_latest_checkpoint().value().sequence == 1,
+           "offline renewal has no effect on the running server");
+    auth_re.disconnect();
+    auth_proc.stop_and_wait();
+    auth_proc = start_directory("public-2", second_pin);
+    ServiceClient refreshed(Protocol::Http2, auth_proc.h2_port, ca_cert, auth_spki);
+    auto cp2 = refreshed.authority_latest_checkpoint().value();
     expect(cp2.sequence == 2 &&
                cp2.prev_checkpoint_digest == sealed::network::checkpoint_digest(cp1),
            "restarted authority chained seq=2 onto seq=1");
@@ -517,7 +571,7 @@ int run_test(int argc, char** argv) {
   for (auto& w : witness_procs) w.stop_and_wait();
   for (auto& m : mb_procs) m.stop_and_wait();
 
-  fs::remove_all(root, ec);
+  workspace.cleanup();
   std::cout << "controlled-network-services-ok\n";
   return 0;
 }
