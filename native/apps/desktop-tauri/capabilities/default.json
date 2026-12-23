@@ -1,10 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main-capability",
-  "description": "Minimal hardened capability: zero plugin permissions (no fs, shell, http, updater, or dialog plugins); narrow in-process C++23 bridge commands only.",
+  "description": "Local main window with no Tauri core or plugin permission grants.",
   "windows": ["main"],
-  "permissions": [
-    "core:window:default",
-    "core:event:default"
-  ]
+  "permissions": []
 }

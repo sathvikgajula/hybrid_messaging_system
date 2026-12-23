@@ -11,3 +11,8 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# AppKit requires a main-thread event loop. This target is never bundled.
+[[test]]
+name = "window_focus"
+harness = false

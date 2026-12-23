@@ -3,7 +3,7 @@
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};
 use std::sync::Mutex;
-use tauri::{Emitter, Manager, WindowEvent};
+use tauri::Manager;
 
 #[repr(C)]
 struct SealedDesktopBridge {
@@ -227,11 +227,6 @@ fn main() {
             sealed_invoke,
             sealed_poll_video_frame
         ])
-        .on_window_event(|window, event| {
-            if let WindowEvent::Focused(true) = event {
-                let _ = window.emit("sealed://window-focused", ());
-            }
-        })
         .setup(move |app| {
             if let Some(win) = app.get_webview_window("main") {
                 if let Some(ref vr) = vault_root {
