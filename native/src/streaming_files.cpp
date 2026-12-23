@@ -18,6 +18,13 @@
 #include <string>
 #include <vector>
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
+#include "macos_helper_spawn.hpp"
+#endif
+#endif
+
 #if defined(__unix__) || defined(__APPLE__)
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -434,6 +441,9 @@ void validate_options(const StreamOptions& options) {
            options.stripe_chunk_bytes <= kMaxStripeChunkBytes,
        "stripe_chunk_bytes out of bounds");
   if (options.backend == StreamBackend::TinkHelperProcess) {
+#if defined(__APPLE__) && !TARGET_OS_OSX
+    fail("TinkHelperProcess is unavailable on this Apple platform");
+#endif
     need(!options.tink_helper_path.empty(), "tink_helper_path required for TinkHelperProcess");
   }
 }
@@ -688,7 +698,9 @@ HelperDigestReport run_tink_helper_process(const std::filesystem::path& helper_p
                                            const std::filesystem::path& in_path,
                                            const std::filesystem::path& out_path, View object_key,
                                            View associated_data) {
-#if defined(__unix__) || defined(__APPLE__)
+#if defined(__APPLE__) && !TARGET_OS_OSX
+  fail("TinkHelperProcess is unavailable on this Apple platform");
+#elif defined(__unix__) || defined(__APPLE__)
   need(object_key.size() == 32, "object_key must be 32 bytes");
   need(associated_data.size() <= 4096, "associated_data exceeds helper bound");
   refuse_symlink_if_exists(in_path);
@@ -725,14 +737,23 @@ HelperDigestReport run_tink_helper_process(const std::filesystem::path& helper_p
   const std::string in_s = in_path.string();
   const std::string out_s = out_path.string();
 
+  char* const argv[] = {
+      const_cast<char*>(helper_s.c_str()), const_cast<char*>(mode),
+      const_cast<char*>(in_s.c_str()), const_cast<char*>(out_s.c_str()), nullptr};
+#if defined(__APPLE__)
+  pid_t pid = -1;
+  if (!detail::spawn_helper(pid, argv, in_pipe[0], out_pipe[1])) {
+#else
   pid_t pid = ::fork();
   if (pid < 0) {
+#endif
     ::close(in_pipe[0]);
     ::close(in_pipe[1]);
     ::close(out_pipe[0]);
     ::close(out_pipe[1]);
-    fail("fork() failed for Tink helper");
+    fail("failed to start Tink helper");
   }
+#if !defined(__APPLE__)
   if (pid == 0) {
     ::close(in_pipe[1]);
     ::close(out_pipe[0]);
@@ -740,16 +761,10 @@ HelperDigestReport run_tink_helper_process(const std::filesystem::path& helper_p
     if (::dup2(out_pipe[1], STDOUT_FILENO) < 0) _exit(121);
     ::close(in_pipe[0]);
     ::close(out_pipe[1]);
-    char* const argv[] = {
-        const_cast<char*>(helper_s.c_str()),
-        const_cast<char*>(mode),
-        const_cast<char*>(in_s.c_str()),
-        const_cast<char*>(out_s.c_str()),
-        nullptr,
-    };
     ::execv(helper_s.c_str(), argv);
     _exit(127);
   }
+#endif
 
   ::close(in_pipe[0]);
   ::close(out_pipe[1]);
