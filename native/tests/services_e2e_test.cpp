@@ -21,15 +21,21 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
+#include <netinet/in.h>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -83,12 +89,16 @@ struct DaemonProc {
 
   void stop_and_wait() {
     if (pid <= 0) return;
-    ::kill(pid, SIGTERM);
+    expect(::kill(pid, SIGTERM) == 0, "request daemon stop");
     int status = 0;
-    while (::waitpid(pid, &status, 0) < 0) {
-    }
+    pid_t reaped;
+    do {
+      reaped = ::waitpid(pid, &status, 0);
+    } while (reaped < 0 && errno == EINTR);
+    const auto expected = pid;
     pid = -1;
-    expect(WIFEXITED(status) && WEXITSTATUS(status) == 0, "daemon exited cleanly with code 0");
+    expect(reaped == expected && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+           "daemon exited cleanly with code 0");
   }
 
   void crash_and_wait() {
@@ -189,6 +199,84 @@ std::vector<sealed::crypto::Byte> read_file_bytes(const fs::path& p) {
   expect(static_cast<bool>(in), "open file bytes");
   return std::vector<sealed::crypto::Byte>((std::istreambuf_iterator<char>(in)),
                                            std::istreambuf_iterator<char>());
+}
+
+// Only examine the test process's own low-numbered loopback descriptors.
+// The caller checks the exact number of newly connected clients.
+std::set<int> loopback_sockets() {
+  std::set<int> descriptors;
+  for (int fd = 0; fd < 1024; ++fd) {
+    sockaddr_in addr{};
+    socklen_t size = sizeof(addr);
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &size) == 0 &&
+        addr.sin_family == AF_INET && addr.sin_addr.s_addr == htonl(INADDR_LOOPBACK)) {
+      descriptors.insert(fd);
+    }
+  }
+  return descriptors;
+}
+
+void check_client_exec(char* self, const std::set<int>& before, std::size_t clients) {
+  auto active = loopback_sockets();
+  for (const auto fd : before) active.erase(fd);
+  expect(active.size() == clients, "found each live transport socket before exec");
+  std::vector<std::string> numbers;
+  for (const auto fd : active) numbers.push_back(std::to_string(fd));
+  char mode[] = "--check-closed";
+  std::vector<char*> args{self, mode};
+  for (auto& number : numbers) args.push_back(number.data());
+  args.push_back(nullptr);
+  const auto pid = ::fork();
+  if (pid == 0) {
+    ::execv(self, args.data());
+    ::_exit(127);
+  }
+  expect(pid > 0, "fork descriptor check");
+  int status = 0;
+  pid_t result;
+  do {
+    result = ::waitpid(pid, &status, 0);
+  } while (result < 0 && errno == EINTR);
+  expect(result == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+         "exec child received no active client sockets");
+}
+
+void exercise_clients(std::vector<ServiceClient>& clients) {
+  std::vector<std::future<bool>> workers;
+  for (auto& client : clients) {
+    workers.push_back(std::async(std::launch::async, [&client] {
+      for (int i = 0; i < 16; ++i) {
+        if (!client.health()) return false;
+      }
+      return true;
+    }));
+  }
+  for (auto& worker : workers) expect(worker.get(), "16 pinned health reads");
+}
+
+// Keep separate readers busy until the old server goes away. Join them
+// before forking the replacement. The original clients stay connected.
+void stop_with_readers(DaemonProc& node, std::vector<ServiceClient> readers) {
+  std::atomic<bool> stopping{false};
+  std::vector<std::future<void>> started;
+  std::vector<std::future<bool>> workers;
+  for (auto& client : readers) {
+    std::promise<void> ready;
+    started.push_back(ready.get_future());
+    workers.push_back(std::async(std::launch::async, [&client, &stopping, r = std::move(ready)]() mutable {
+      if (!client.health()) throw std::runtime_error("rotation reader failed to start");
+      r.set_value();
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+      while (std::chrono::steady_clock::now() < deadline) {
+        if (!client.health()) return stopping.load();
+      }
+      return false;
+    }));
+  }
+  for (auto& signal : started) signal.get();
+  stopping.store(true);
+  node.stop_and_wait();
+  for (auto& worker : workers) expect(worker.get(), "busy reader observed interruption");
 }
 
 }  // namespace
@@ -566,7 +654,68 @@ int run_test(int argc, char** argv) {
            "3-of-5 multi-process network download reconstructed exact SHA-256 with 2 nodes down");
   }
 
-  // 10. Clean SIGTERM shutdown of all remaining running daemons!
+  // 10. Keep the same mailbox, issuer and ports. Replace only its TLS key
+  // and certificate. No client may learn a replacement pin from the server.
+  {
+    auto& node = mb_procs[0];
+    const auto h2 = node.h2_port, h3 = node.h3_port;
+    const auto next_cert = root / "pki" / "mailbox-0-next.crt";
+    const auto next_key = root / "pki" / "mailbox-0-next.key";
+    issue_node_cert_files(ca_cert, ca_key, next_cert, next_key, "sealed-mailbox-0", 40);
+    const auto next_pin = spki_sha256_pem(next_cert);
+    expect(next_pin != m_spkis[0], "distinct same-CA replacement key");
+    std::vector<std::pair<Protocol, std::uint16_t>> endpoints{{Protocol::Http2, h2}};
+#if defined(SEALED_HAVE_NGHTTP3)
+    expect(h3 != 0, "HTTP/3 required for dual transport rotation");
+    endpoints.emplace_back(Protocol::Http3, h3);
+#endif
+    constexpr auto timeout = std::chrono::seconds(3);
+    auto connect = [&](const sealed::transport::SpkiDigest& pin) {
+      std::vector<ServiceClient> connected;
+      for (auto [proto, port] : endpoints) {
+        auto& c = connected.emplace_back(proto, port, ca_cert, pin, timeout);
+        sealed::transport::Negotiated neg;
+        expect(c.ensure_connected(&neg) && neg.peer_spki_sha256 == pin &&
+                   sealed::transport::acceptable(neg, proto == Protocol::Http2 ? "h2" : "h3"),
+               "connected with exact pin and transport policy");
+      }
+      return connected;
+    };
+    const auto before = loopback_sockets();
+    auto old = connect(m_spkis[0]);
+    check_client_exec(argv[0], before, old.size());
+    exercise_clients(old);
+    stop_with_readers(node, connect(m_spkis[0]));
+    node = spawn_daemon(
+        mailbox_bin,
+        {"--data-dir", (root / "mailbox-data-0").string(), "--cert", next_cert.string(),
+         "--key", next_key.string(), "--node-id-hex", to_hex(mb_ids[0]), "--clock", "5150",
+         "--h2-port", std::to_string(h2), "--h3-port", std::to_string(h3)},
+        root / "mailbox-0.ports");
+    expect(node.h2_port == h2 && node.h3_port == h3, "rotation retained both ports");
+    auto current = connect(next_pin);
+    for (auto& client : old) {
+      expect(!client.health() && !client.ensure_connected(),
+             "active client refused reconnect with stale pin");
+    }
+    for (auto [proto, port] : endpoints) {
+      ServiceClient stale(proto, port, ca_cert, m_spkis[0], timeout);
+      expect(!stale.ensure_connected(), "fresh client refused stale pin");
+    }
+    exercise_clients(current);
+    // The first two reads consumed half the original four-read budget.
+    for (auto& client : current) {
+      expect(client.mailbox_info().mailbox_verify_key == mb0_vk &&
+                 sealed::crypto::ct_equal(client.mailbox_get(mb_cap, mb_oid), msg_view),
+             "rotated client verified original mailbox identity and exact durable object");
+    }
+    auto counts = current.front().mailbox_visibility();
+    expect(counts.gets_served == 2 + current.size() && counts.puts_accepted == 1,
+           "rotation preserved admission and read counts");
+    std::cout << "mailbox-rotation-ok protocols=" << current.size() << '\n';
+  }
+
+  // 11. Clean SIGTERM shutdown of all remaining running daemons!
   auth_proc.stop_and_wait();
   for (auto& w : witness_procs) w.stop_and_wait();
   for (auto& m : mb_procs) m.stop_and_wait();
@@ -578,6 +727,13 @@ int run_test(int argc, char** argv) {
 
 int main(int argc, char** argv) {
   try {
+    if (argc >= 3 && std::string_view(argv[1]) == "--check-closed") {
+      const auto sockets = loopback_sockets();
+      for (int i = 2; i < argc; ++i) {
+        if (sockets.contains(std::stoi(argv[i]))) return 1;
+      }
+      return 0;
+    }
     return run_test(argc, argv);
   } catch (const std::exception& ex) {
     std::cerr << "FATAL: " << ex.what() << '\n';

@@ -1,5 +1,7 @@
 # Migration status
 
+**22 December 2026 · #75 · Transport sockets.** POSIX HTTP/2 and HTTP/3 sockets close on exec. The macOS streaming helper only inherits its protocol pipes. The [controlled rotation test](v2/TRANSPORT_GATE.md#socket-lifetime-and-certificate-replacement) exercises live clients across an interrupted same-port restart. Independent hosts, sustained rotation under load and review remain open.
+
 **22 December 2026 · #78 · Desktop preview.** The main renderer has no Tauri window or event permissions. Native media authorization remains an explicit user action. [Preview boundaries](adr/0011-preview-boundaries.md) document both application commands and the remaining review requirements.
 
 **22 December 2026 · #72 · Public snapshots.** The [controlled directory reader](v2/IDENTITY_GATE.md#read-only-controlled-directory) accepts only verified public exports and an independently trusted checkpoint pin. A separate local operator command handles setup and explicit renewal. Restart only the reader to adopt a new snapshot. The mailbox preview has an independent lifecycle. Independent-host and credential review gates remain open.

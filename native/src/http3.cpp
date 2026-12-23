@@ -14,6 +14,7 @@
 #include <vector>
 
 #if !defined(_WIN32)
+#include "transport_socket.hpp"
 #include <arpa/inet.h>
 #include <cerrno>
 #include <fcntl.h>
@@ -652,8 +653,8 @@ bool udp_loopback_exchange(SSL_CTX* client_ctx, SSL_CTX* server_ctx,
     return false;
   }
 
-  SocketFd server_fd(::socket(AF_INET, SOCK_DGRAM, 0));
-  SocketFd client_fd(::socket(AF_INET, SOCK_DGRAM, 0));
+  SocketFd server_fd(transport::detail::ipv4_socket(SOCK_DGRAM));
+  SocketFd client_fd(transport::detail::ipv4_socket(SOCK_DGRAM));
   if (server_fd.fd < 0 || client_fd.fd < 0 || !set_nonblocking(server_fd.fd) ||
       !set_nonblocking(client_fd.fd)) {
     return false;
@@ -795,7 +796,7 @@ Server Server::bind_loopback(SSL_CTX* server_ctx, std::uint16_t port, Handler ha
   if (config.max_body == 0 || config.max_body > max_configurable_body_bytes) {
     throw std::runtime_error("http3::Server max_body out of bounds");
   }
-  SocketFd sfd(::socket(AF_INET, SOCK_DGRAM, 0));
+  SocketFd sfd(transport::detail::ipv4_socket(SOCK_DGRAM));
   if (sfd.fd < 0 || !set_nonblocking(sfd.fd)) {
     throw std::runtime_error("http3::Server UDP socket failed");
   }
@@ -993,7 +994,7 @@ std::optional<Client> Client::connect_loopback(SSL_CTX* client_ctx, std::uint16_
       config.max_body > max_configurable_body_bytes || config.connect_timeout.count() <= 0) {
     return std::nullopt;
   }
-  SocketFd cfd(::socket(AF_INET, SOCK_DGRAM, 0));
+  SocketFd cfd(transport::detail::ipv4_socket(SOCK_DGRAM));
   if (cfd.fd < 0 || !set_nonblocking(cfd.fd)) {
     return std::nullopt;
   }

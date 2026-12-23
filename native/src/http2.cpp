@@ -15,6 +15,7 @@
 #include <vector>
 
 #if !defined(_WIN32)
+#include "transport_socket.hpp"
 #include <arpa/inet.h>
 #include <cerrno>
 #include <fcntl.h>
@@ -536,7 +537,7 @@ bool tcp_loopback_exchange(SSL_CTX* client_ctx, SSL_CTX* server_ctx,
   if (!client_ctx || !server_ctx || !out || timeout.count() <= 0) {
     return false;
   }
-  SocketFd listen_fd(::socket(AF_INET, SOCK_STREAM, 0));
+  SocketFd listen_fd(transport::detail::ipv4_socket(SOCK_STREAM));
   if (listen_fd.fd < 0) {
     return false;
   }
@@ -556,7 +557,7 @@ bool tcp_loopback_exchange(SSL_CTX* client_ctx, SSL_CTX* server_ctx,
     return false;
   }
 
-  SocketFd client_fd(::socket(AF_INET, SOCK_STREAM, 0));
+  SocketFd client_fd(transport::detail::ipv4_socket(SOCK_STREAM));
   if (client_fd.fd < 0 || !set_nonblocking(client_fd.fd)) {
     return false;
   }
@@ -568,7 +569,7 @@ bool tcp_loopback_exchange(SSL_CTX* client_ctx, SSL_CTX* server_ctx,
   SocketFd server_fd;
   const auto deadline = Clock::now() + timeout;
   while (server_fd.fd < 0 && Clock::now() < deadline) {
-    int accepted = ::accept(listen_fd.fd, nullptr, nullptr);
+    int accepted = transport::detail::accept_socket(listen_fd.fd);
     if (accepted >= 0) {
       server_fd = SocketFd(accepted);
       if (!set_nonblocking(server_fd.fd)) {
@@ -710,7 +711,7 @@ Server Server::bind_loopback(SSL_CTX* server_ctx, std::uint16_t port, Handler ha
     throw std::runtime_error("http2::Server refuses non-private/public bind_host: " +
                              config.bind_host);
   }
-  SocketFd lfd(::socket(AF_INET, SOCK_STREAM, 0));
+  SocketFd lfd(transport::detail::ipv4_socket(SOCK_STREAM));
   if (lfd.fd < 0) {
     throw std::runtime_error("http2::Server socket() failed");
   }
@@ -744,7 +745,7 @@ void Server::serve_until(const std::atomic<bool>& stop_flag) {
   while (!stop_flag.load(std::memory_order_relaxed)) {
     // 1. Accept pending connections up to max_connections backpressure cap.
     while (impl_->conns.size() < impl_->config.max_connections) {
-      int afd = ::accept(impl_->listen_fd.fd, nullptr, nullptr);
+      int afd = transport::detail::accept_socket(impl_->listen_fd.fd);
       if (afd < 0) {
         break;
       }
@@ -903,7 +904,7 @@ std::optional<Client> Client::connect_loopback(SSL_CTX* client_ctx, std::uint16_
   if (!parse_loopback_or_private_ipv4(config.connect_host, connect_ip)) {
     return std::nullopt;  // Fail closed on public IPs / 0.0.0.0 / hostnames
   }
-  SocketFd cfd(::socket(AF_INET, SOCK_STREAM, 0));
+  SocketFd cfd(transport::detail::ipv4_socket(SOCK_STREAM));
   if (cfd.fd < 0 || !set_nonblocking(cfd.fd)) {
     return std::nullopt;
   }
