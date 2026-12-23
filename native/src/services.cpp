@@ -35,6 +35,13 @@ void need(bool ok, const std::string& msg) {
   if (!ok) fail(msg);
 }
 
+std::uint64_t directory_time_seconds() {
+  using namespace std::chrono;
+  const auto now = duration_cast<seconds>(system_clock::now().time_since_epoch()).count();
+  need(now > 0, "directory clock unavailable");
+  return static_cast<std::uint64_t>(now);
+}
+
 constexpr std::size_t kVerifyKeyLen = 1952;
 constexpr std::size_t kSigLen = 3309;
 constexpr std::size_t kCapWireLen = 5 + 32 + 32 + 16 + 1 + 8 + 8 + 4 + 4;      // 110
@@ -898,6 +905,7 @@ RpcHandler make_authority_handler(network::Directory& dir, std::mutex& mu) {
         std::size_t off = 0;
         const auto ttl = get_u64(in, off);
         need(off == in.size(), "trailing ttl bytes");
+        dir.set_clock(directory_time_seconds());
         auto cp = dir.sign_checkpoint(ttl);
         return {"200", bytes_to_str(network::encode_checkpoint_wire(cp))};
       }
@@ -954,11 +962,8 @@ RpcHandler make_witness_handler(network::WitnessNode& witness, std::mutex& mu) {
         return {"200", bytes_to_str(out)};
       }
       if (req.method == "POST" && req.path == "/v2/witness/endorse") {
-        View in = str_to_view(req.body);
-        std::size_t off = 0;
-        const auto now = get_u64(in, off);
-        auto cp = network::decode_checkpoint_wire(in.subspan(off));
-        auto end = witness.endorse_checkpoint(cp, now);
+        const auto cp = network::decode_checkpoint_wire(str_to_view(req.body));
+        auto end = witness.endorse_checkpoint(cp, directory_time_seconds());
         return {"200", bytes_to_str(network::encode_endorsement_wire(end))};
       }
       return {"404", "not-found"};
@@ -1315,13 +1320,8 @@ WitnessInfo ServiceClient::witness_info() {
   return info;
 }
 
-network::WitnessEndorsement ServiceClient::witness_endorse(const network::DirectoryCheckpoint& cp,
-                                                           std::uint64_t now) {
-  Bytes req;
-  put_u64(req, now);
-  auto cpw = network::encode_checkpoint_wire(cp);
-  req.insert(req.end(), cpw.begin(), cpw.end());
-  auto r = call("POST", "/v2/witness/endorse", bytes_to_str(req));
+network::WitnessEndorsement ServiceClient::witness_endorse(const network::DirectoryCheckpoint& cp) {
+  auto r = call("POST", "/v2/witness/endorse", bytes_to_str(network::encode_checkpoint_wire(cp)));
   if (r.status == "403") throw network::Denied(r.body);
   need(r.status == "200", "witness_endorse failed: " + r.status + " " + r.body);
   return network::decode_endorsement_wire(str_to_view(r.body));

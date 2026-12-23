@@ -7,7 +7,7 @@
 //   5 x sealed-mailbox-node (transactional SQLite WAL mailbox + bounded chunked encrypted shards)
 // Exercises real cross-process pure-PQ HTTP/2 and HTTP/3 with mandatory SPKI pins,
 // offline ML-DSA-65 receipts, 3-of-5 chunked shard upload/download with 2 nodes killed,
-// and graceful SIGTERM restart + durability verification.
+// and both abrupt witness termination and graceful service restart.
 
 #include "sealed/mailbox.hpp"
 #include "sealed/network.hpp"
@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
@@ -33,6 +34,11 @@ namespace fs = std::filesystem;
 using namespace sealed::services;
 
 namespace {
+
+std::uint64_t wall_seconds() {
+  using namespace std::chrono;
+  return duration_cast<seconds>(system_clock::now().time_since_epoch()).count();
+}
 
 void expect(bool ok, const char* msg) {
   if (!ok) {
@@ -78,6 +84,19 @@ struct DaemonProc {
     }
     pid = -1;
     expect(WIFEXITED(status) && WEXITSTATUS(status) == 0, "daemon exited cleanly with code 0");
+  }
+
+  void crash_and_wait() {
+    expect(pid > 0 && ::kill(pid, SIGKILL) == 0, "interrupt witness process");
+    int status = 0;
+    pid_t reaped;
+    do {
+      reaped = ::waitpid(pid, &status, 0);
+    } while (reaped < 0 && errno == EINTR);
+    const auto expected = pid;
+    pid = -1;
+    expect(reaped == expected && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
+           "witness exited by SIGKILL");
   }
 
   ~DaemonProc() {
@@ -208,7 +227,7 @@ int run_test(int argc, char** argv) {
   std::vector<sealed::crypto::Byte> auth_vk;
   {
     auto dir = sealed::network::Directory::create(root / "authority-data", op_id, quorum.digest());
-    dir.set_clock(5000);
+    dir.set_clock(wall_seconds());
     auth_vk = dir.authority_verify_key();
     for (int i = 0; i < 5; ++i) {
       auto nk = sealed::crypto::SigningKey::generate();
@@ -229,7 +248,7 @@ int run_test(int argc, char** argv) {
   auto auth_proc = spawn_daemon(
       authority_bin,
       {"--data-dir", (root / "authority-data").string(), "--cert", auth_cert.string(), "--key",
-       auth_key.string(), "--operator-hex", op_hex, "--clock", "5000"},
+       auth_key.string(), "--operator-hex", op_hex},
       root / "authority.ports");
 
   std::vector<DaemonProc> witness_procs;
@@ -270,20 +289,24 @@ int run_test(int argc, char** argv) {
   auto descs = auth_cli.authority_list_descriptors();
   expect(descs.size() == 5, "authority lists all 5 provisioned storage/mailbox descriptors");
 
-  auto cp1 = auth_cli.authority_sign_checkpoint(600);
+  auto cp1 = auth_cli.authority_sign_checkpoint(300);
   expect(cp1.sequence == 1, "authority signed seq=1 checkpoint over H2");
 
   std::vector<sealed::network::WitnessEndorsement> ends1;
+  auto tracker = sealed::network::CheckpointTracker::open_or_create(
+      root / "client-tracker.state", op_id, auth_vk, quorum);
   for (int i = 0; i < 3; ++i) {
     const auto proto = (i == 0 && witness_procs[i].h3_port != 0) ? Protocol::Http3 : Protocol::Http2;
     const auto port = (proto == Protocol::Http3) ? witness_procs[i].h3_port : witness_procs[i].h2_port;
     ServiceClient wcli(proto, port, ca_cert, w_spkis[i]);
     expect(wcli.health(), "witness health ok");
-    ends1.push_back(wcli.witness_endorse(cp1, 5050));
+    ends1.push_back(wcli.witness_endorse(cp1));
+    if (ends1.size() == 2) {
+      expect(!tracker.accept(cp1, ends1, wall_seconds()) && !tracker.latest(),
+             "two responding witnesses cannot advance the tracker");
+    }
   }
-  auto tracker = sealed::network::CheckpointTracker::open_or_create(
-      root / "client-tracker.state", op_id, auth_vk, quorum);
-  expect(tracker.accept(cp1, ends1, 5050),
+  expect(tracker.accept(cp1, ends1, wall_seconds()),
          "durable client tracker verified 3-of-4 checkpoint across witness processes");
 
   // 6. Mailbox transactional PUT + final-budget exact retry + offline ML-DSA receipt verify + GET
@@ -411,13 +434,13 @@ int run_test(int argc, char** argv) {
 
   // 8. Real OS process restart of authority, witness-0, and mailbox-0!
   auth_proc.stop_and_wait();
-  witness_procs[0].stop_and_wait();
+  witness_procs[0].crash_and_wait();
   mb_procs[0].stop_and_wait();
 
   auth_proc = spawn_daemon(
       authority_bin,
       {"--data-dir", (root / "authority-data").string(), "--cert", auth_cert.string(), "--key",
-       auth_key.string(), "--operator-hex", op_hex, "--clock", "5100"},
+       auth_key.string(), "--operator-hex", op_hex},
       root / "authority.ports");
   witness_procs[0] = spawn_daemon(
       witness_bin,
@@ -437,7 +460,13 @@ int run_test(int argc, char** argv) {
     auto latest = auth_re.authority_latest_checkpoint();
     expect(latest.has_value() && latest->sequence == 1,
            "restarted authority preserved seq=1 checkpoint");
-    auto cp2 = auth_re.authority_sign_checkpoint(600);
+    {
+      ServiceClient restarted(Protocol::Http2, witness_procs[0].h2_port, ca_cert, w_spkis[0]);
+      const auto retry = restarted.witness_endorse(cp1);
+      expect(retry.witness_id == ends1[0].witness_id && retry.signature == ends1[0].signature,
+             "witness returns its exact durable endorsement after SIGKILL");
+    }
+    auto cp2 = auth_re.authority_sign_checkpoint(300);
     expect(cp2.sequence == 2 &&
                cp2.prev_checkpoint_digest == sealed::network::checkpoint_digest(cp1),
            "restarted authority chained seq=2 onto seq=1");
@@ -445,9 +474,9 @@ int run_test(int argc, char** argv) {
     std::vector<sealed::network::WitnessEndorsement> ends2;
     for (int i = 0; i < 3; ++i) {
       ServiceClient wcli(Protocol::Http2, witness_procs[i].h2_port, ca_cert, w_spkis[i]);
-      ends2.push_back(wcli.witness_endorse(cp2, 5150));
+      ends2.push_back(wcli.witness_endorse(cp2));
     }
-    expect(tracker.accept(cp2, ends2, 5150),
+    expect(tracker.accept(cp2, ends2, wall_seconds()),
            "restarted witness-0 + peers endorsed seq=2 accepted by client tracker");
 
     ServiceClient mb0_re(Protocol::Http2, mb_procs[0].h2_port, ca_cert, m_spkis[0]);

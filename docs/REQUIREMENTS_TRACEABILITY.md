@@ -1,5 +1,7 @@
 # Requirements Traceability Ledger (Canonical Photon-to-Eye + V3 + Historical V1)
 
+**#72 · Controlled directory.** [Service time checks](../native/src/services.cpp), [checkpoint and endorsement policy](../native/src/network.cpp), [handler tests](../native/tests/directory_freshness_test.cpp), [partition and conflict tests](../native/tests/network_test.cpp), [process restart](../native/tests/services_e2e_test.cpp) and [descriptor expiry](../native/tests/recovery_test.cpp) support the [five-minute policy and measured renewal costs](v2/IDENTITY_GATE.md#controlled-directory-checkpoint-freshness). No independent-host, rollback-resistant time or physical qualification claim.
+
 **#78 · P0 history imports.** [Crash and concurrency tests](../native/tests/vault_restarts_test.cpp), [active destination tests](../native/tests/client_test.cpp), [CLI reporting](../native/tests/cli_smoke.sh) and [process measurements](../native/bench/2026-12-22/import-macos-arm64.csv) support [the recovery contract](v2/IDENTITY_GATE.md#history-import-and-local-trust). Sustained live interoperability and independent review remain open.
 
 **#77 · Interrupted transfer.** [Repair](../native/tests/files_4gib_soak.cpp), [resume accounting and receipt binding](../native/tests/network_4gib_soak.cpp), [scratch cleanup](../native/tests/soak_workspace_test.sh) and [local samples](../native/bench/2026-12-21/file-soak-macos-arm64.txt) support [V2-09](v2/FILES_GATE.md). Operational key delivery, tests across independent hosts and external review remain open.

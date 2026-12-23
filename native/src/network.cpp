@@ -227,6 +227,11 @@ Digest transition_digest(const TrustTransition& tr) {
   return crypto::sha256(buf);
 }
 
+bool current_checkpoint(const DirectoryCheckpoint& cp, std::uint64_t now) {
+  return cp.issued_at <= now && now < cp.expires_at &&
+         cp.expires_at - cp.issued_at <= kMaxCheckpointLifetimeSeconds;
+}
+
 bool verify_checkpoint_authority(const DirectoryCheckpoint& cp, View authority_verify_key) {
   try {
     if (cp.sequence == 0 || cp.epoch == 0 || cp.expires_at <= cp.issued_at) {
@@ -663,7 +668,7 @@ bool WitnessQuorum::verify_checkpoint(const DirectoryCheckpoint& cp,
   if (!eq32(cp.witness_set_digest, digest_)) {
     return false;
   }
-  if (now < cp.issued_at || now >= cp.expires_at) {
+  if (!current_checkpoint(cp, now)) {
     return false;
   }
   const auto msg = witness_checkpoint_signing_input(cp);
@@ -737,32 +742,26 @@ bool WitnessQuorum::verify_trust_transition(const TrustTransition& tr,
 
 bool WitnessQuorum::detect_equivocation(const DirectoryCheckpoint& a, const DirectoryCheckpoint& b,
                                         View authority_verify_key) {
-  if (!verify_checkpoint_authority(a, authority_verify_key) ||
-      !verify_checkpoint_authority(b, authority_verify_key)) {
-    return false;
-  }
+  // Reject compatible pairs before doing public-key work on a history scan.
+  // This predicate never grants trust. Admission verifies the checkpoint separately.
   if (!eq32(a.operator_id, b.operator_id)) {
     return false;
   }
   if (a.sequence == b.sequence) {
-    return !eq32(checkpoint_digest(a), checkpoint_digest(b));
-  }
-  if (a.sequence < b.sequence) {
-    if (b.issued_at < a.issued_at || b.epoch < a.epoch) {
-      return true;
-    }
-    if (b.sequence == a.sequence + 1 && !eq32(b.prev_checkpoint_digest, checkpoint_digest(a))) {
-      return true;
-    }
+    if (eq32(checkpoint_digest(a), checkpoint_digest(b))) return false;
   } else {
-    if (a.issued_at < b.issued_at || a.epoch < b.epoch) {
-      return true;
-    }
-    if (a.sequence == b.sequence + 1 && !eq32(a.prev_checkpoint_digest, checkpoint_digest(b))) {
-      return true;
+    const auto& earlier = a.sequence < b.sequence ? a : b;
+    const auto& later = a.sequence < b.sequence ? b : a;
+    if (later.issued_at >= earlier.issued_at && later.epoch >= earlier.epoch) {
+      if (later.sequence - earlier.sequence != 1 ||
+          eq32(later.prev_checkpoint_digest, checkpoint_digest(earlier))) {
+        return false;
+      }
     }
   }
-  return false;
+  // A mismatch alone must never establish equivocation or halt a participant.
+  return verify_checkpoint_authority(a, authority_verify_key) &&
+         verify_checkpoint_authority(b, authority_verify_key);
 }
 
 bool WitnessQuorum::verify_operator_diversity(
@@ -773,7 +772,7 @@ bool WitnessQuorum::verify_operator_diversity(
   std::set<NodeId> distinct_operators;
   for (const auto& [desc, auth_vk] : witness_descriptors_with_auth_vk) {
     if (!has_role(desc.roles, Role::witness)) continue;
-    if (now < desc.not_before || now > desc.not_after) continue;
+    if (now < desc.not_before || now >= desc.not_after) continue;
     if (!verify_descriptor_offline(desc, auth_vk, desc.operator_id)) continue;
     const auto it = std::find_if(witnesses_.begin(), witnesses_.end(), [&](const WitnessKey& wk) {
       return wk.id == desc.id && wk.verify_key == desc.verify_key;
@@ -1039,7 +1038,7 @@ WitnessEndorsement WitnessNode::endorse_checkpoint(const DirectoryCheckpoint& cp
   if (!eq32(cp.witness_set_digest, impl_->witness_set_digest)) {
     throw Denied("checkpoint witness_set_digest mismatch");
   }
-  if (now < cp.issued_at || now >= cp.expires_at) {
+  if (!current_checkpoint(cp, now)) {
     throw Denied("checkpoint outside freshness window");
   }
 
@@ -1763,7 +1762,8 @@ std::vector<NodeDescriptor> Directory::list() const {
 }
 
 DirectoryCheckpoint Directory::sign_checkpoint(std::uint64_t ttl) {
-  need(ttl > 0 && impl_->now <= UINT64_MAX - ttl, "checkpoint ttl");
+  need(ttl > 0 && ttl <= kMaxCheckpointLifetimeSeconds && impl_->now <= UINT64_MAX - ttl,
+       "checkpoint ttl");
   need(!is_zero32(impl_->witness_set_digest),
        "witness_set_digest must be pinned before signing checkpoints");
   need(impl_->now >= impl_->last_checkpoint_issued_at,

@@ -141,9 +141,39 @@ int main(int argc, char** argv) {
   // -------------------------------------------------------------------------
   // Strict wire codecs: exact length, round-trip, and trailing-byte rejection
   // -------------------------------------------------------------------------
-  auto cp1 = dir.sign_checkpoint(600);
+  auto cp1 = dir.sign_checkpoint(300);
   expect(cp1.sequence == 1 && cp1.epoch == 1 && cp1.prev_checkpoint_digest == Digest{},
          "genesis checkpoint seq=1 epoch=1 zero prev digest");
+  {
+    // Use a separate synthetic issuer so the local issuance limit cannot mask
+    // a missing check at either receiver. Both inputs have valid signatures.
+    auto issuer = sealed::crypto::SigningKey::generate();
+    const auto vk = issuer.export_public();
+    auto voter = sealed::crypto::SigningKey::generate();
+    WitnessQuorum single({make_wk(voter)}, 1);
+    const View context{reinterpret_cast<const Byte*>("sealed.v2.network.checkpoint.v3"), 31};
+    auto issue = [&](std::uint64_t lifetime) {
+      auto cp = cp1;
+      cp.authority_key_id = sealed::crypto::sha256(vk);
+      cp.witness_set_digest = single.digest();
+      cp.expires_at = cp.issued_at + lifetime;
+      cp.authority_signature = issuer.sign(encode_checkpoint_body(cp), context);
+      return cp;
+    };
+    const auto over = issue(301);
+    const auto limit = issue(300);
+    const auto over_vote = WitnessQuorum::endorse(over, voter);
+    const auto limit_vote = WitnessQuorum::endorse(limit, voter);
+    auto observer = WitnessNode::create_with_key(root / "lifetime", std::move(voter), op,
+                                                  vk, single.digest());
+    expect(!single.verify_checkpoint(over, {over_vote}, vk, 1000) &&
+               throws_denied([&] { (void)observer.endorse_checkpoint(over, 1000); }) &&
+               !observer.latest_checkpoint(),
+           "quorum verifier and witness both refuse an overlong signed checkpoint");
+    expect(single.verify_checkpoint(limit, {limit_vote}, vk, 1000) &&
+               observer.endorse_checkpoint(limit, 1000).witness_id == observer.id(),
+           "both receivers admit the signed lifetime boundary");
+  }
   {
     auto dw = encode_descriptor_wire(mb);
     auto dd = decode_descriptor_wire(dw);
@@ -186,7 +216,7 @@ int main(int argc, char** argv) {
   auto e1_3 = wn3.endorse_checkpoint(cp1, 1050);
   expect(!quorum.verify_checkpoint(cp1, {e1_1, e1_2, e1_3}, dir.authority_verify_key(), 999),
          "not-yet-valid checkpoint rejected");
-  expect(!quorum.verify_checkpoint(cp1, {e1_1, e1_2, e1_3}, dir.authority_verify_key(), 1600),
+  expect(!quorum.verify_checkpoint(cp1, {e1_1, e1_2, e1_3}, dir.authority_verify_key(), 1300),
          "expired checkpoint rejected");
   // Partition heals: 3rd honest witness responds -> 3-of-4 succeeds!
   expect(client_a.accept(cp1, {e1_1, e1_2, e1_3}, 1050), "3-of-4 checkpoint 1 accepted");
@@ -198,7 +228,7 @@ int main(int argc, char** argv) {
   // Advance to cp2, test multi-step catch-up & Scenario 5 (client restart rollback refusal)
   // -------------------------------------------------------------------------
   dir.set_clock(1100);
-  auto cp2 = dir.sign_checkpoint(600);
+  auto cp2 = dir.sign_checkpoint(300);
   expect(cp2.sequence == 2 && cp2.prev_checkpoint_digest == checkpoint_digest(cp1),
          "cp2 hash-chains onto cp1");
   auto e2_1 = wn1.endorse_checkpoint(cp2, 1150);
@@ -219,7 +249,7 @@ int main(int argc, char** argv) {
            "restarted client refuses checkpoint rollback to seq=1");
   }
 
-  // Client B catches up atomically via accept_chain([cp1, cp2]) and refuses single-step gap!
+  // Client B starts at cp1 and later needs the full chain through cp3.
   auto client_b = CheckpointTracker::open_or_create(root / "client_b.state", op,
                                                     dir.authority_verify_key(), quorum);
   expect(client_b.accept(cp1, {e1_1, e1_2, e1_3}, 1150), "client_b accepts cp1");
@@ -228,11 +258,42 @@ int main(int argc, char** argv) {
   // Scenario 6: Broken hash chain & unverified sequence gap
   // -------------------------------------------------------------------------
   dir.set_clock(1200);
-  auto cp3 = dir.sign_checkpoint(600);
+  auto cp3 = dir.sign_checkpoint(300);
   auto e3_1 = wn1.endorse_checkpoint(cp3, 1250);
   auto e3_2 = wn2.endorse_checkpoint(cp3, 1250);
   auto e3_3 = wn3.endorse_checkpoint(cp3, 1250);
   auto e3_4 = wn4.endorse_checkpoint(cp3, 1250);
+  {
+    // A partition outlasts cp1. Preserve its digest for continuity without renewing its lifetime.
+    auto open_partitioned = [&] {
+      return CheckpointTracker::open_or_create(root / "partitioned.state", op,
+                                               dir.authority_verify_key(), quorum);
+    };
+    auto offline = open_partitioned();
+    expect(offline.accept(cp1, {e1_1, e1_2, e1_3}, 1000) &&
+               offline.accept(cp1, {e1_1, e1_2, e1_3}, 1299),
+           "checkpoint valid at issue and immediately before expiry");
+    offline = open_partitioned();
+    expect(!offline.accept(cp1, {e1_1, e1_2, e1_3}, 1300) &&
+               !offline.accept(cp3, {e3_1, e3_2, e3_3}, 1300),
+           "restart cannot refresh an expired retry or authorize a gap");
+    const SignedCheckpoint second{cp2, {e2_1, e2_2, e2_3}};
+    const SignedCheckpoint third{cp3, {e3_1, e3_2, e3_3}};
+    auto at_sequence = [](const CheckpointTracker& client, std::uint64_t sequence) {
+      const auto cp = client.latest();
+      return cp && cp->sequence == sequence;
+    };
+    expect(!offline.accept_chain({second, {cp3, {e3_1, e3_2}}}, 1300) &&
+               at_sequence(offline, 1) && at_sequence(open_partitioned(), 1),
+           "insufficient final quorum leaves no partial progress in memory or on disk");
+    expect(offline.accept_chain({second, third}, 1300) && at_sequence(open_partitioned(), 3),
+           "partition heals with a complete chain of current checkpoints");
+    auto late = CheckpointTracker::open_or_create(root / "late.state", op,
+                                                 dir.authority_verify_key(), quorum);
+    expect(late.accept(cp1, {e1_1, e1_2, e1_3}, 1050) &&
+               !late.accept_chain({second, third}, 1400) && at_sequence(late, 1),
+           "fresh tip cannot compensate for an expired intermediate checkpoint");
+  }
   // client_b is at seq=1: skipping seq=2 directly to seq=3 MUST be refused!
   expect(!client_b.accept(cp3, {e3_1, e3_2, e3_3}, 1250),
          "client refuses unverified sequence gap (1 -> 3)");
@@ -271,15 +332,36 @@ int main(int argc, char** argv) {
 
     // View A (honest dir) at seq=4: no revocation.
     dir.set_clock(1300);
-    auto cp4_a = dir.sign_checkpoint(600);
+    auto cp4_a = dir.sign_checkpoint(300);
     // View B (malicious fork with same authority key) at seq=4: silently revokes relay node!
     dir_fork.set_clock(1300);
     dir_fork.revoke(rl.id);
-    auto cp4_b = dir_fork.sign_checkpoint(600);
+    auto cp4_b = dir_fork.sign_checkpoint(300);
 
     expect(cp4_a.sequence == 4 && cp4_b.sequence == 4 &&
                checkpoint_digest(cp4_a) != checkpoint_digest(cp4_b),
            "malicious authority forks seq=4 into conflicting views A and B");
+    {
+      const auto vk = dir.authority_verify_key();
+      const auto cp5_b = dir_fork.sign_checkpoint(300);
+      auto conflicting = [&](const DirectoryCheckpoint& a, const DirectoryCheckpoint& b) {
+        return WitnessQuorum::detect_equivocation(a, b, vk);
+      };
+      expect(conflicting(cp4_a, cp4_b) && conflicting(cp4_b, cp4_a) &&
+                 conflicting(cp4_a, cp5_b) && conflicting(cp5_b, cp4_a),
+             "signed same-sequence conflict and broken adjacent link detected in both orders");
+      expect(!conflicting(cp4_b, cp5_b) && !conflicting(cp5_b, cp4_b) &&
+                 !conflicting(cp3, cp5_b) && !conflicting(cp5_b, cp3) &&
+                 !conflicting(cp4_b, cp4_b),
+             "consistent neighbors, gaps and identical checkpoints alone prove no conflict");
+      auto invalid = cp4_b;
+      invalid.authority_signature[0] ^= 1;
+      auto invalid_link = cp5_b;
+      invalid_link.authority_signature[0] ^= 1;
+      expect(!conflicting(invalid, cp4_a) && !conflicting(cp4_a, invalid) &&
+                 !conflicting(cp4_a, invalid_link) && !conflicting(invalid_link, cp4_a),
+             "conflict evidence requires two valid authority signatures");
+    }
 
     // 2 honest witnesses (w1, w2) + 1 Byzantine witness (w4) endorse View A -> valid 3-of-4 quorum!
     auto w4_byz = sealed::crypto::SigningKey::import_seed(w4_byz_seed.view());
@@ -295,6 +377,8 @@ int main(int argc, char** argv) {
     // Restarted w1 allows idempotent retry of cp4_a...
     expect(wn1_restarted.endorse_checkpoint(cp4_a, 1360).signature == e4a_1.signature,
            "restarted witness allows idempotent exact retry");
+    expect(throws_denied([&] { (void)wn1_restarted.endorse_checkpoint(cp4_a, cp4_a.expires_at); }),
+           "restarted witness refuses even an exact retry at expiry");
     // ...refuses rollback to cp3...
     expect(throws_denied([&] { (void)wn1_restarted.endorse_checkpoint(cp3, 1360); }),
            "restarted witness refuses rollback checkpoint");
@@ -334,13 +418,20 @@ int main(int argc, char** argv) {
     // Scenario 4: Independent clients comparing checkpoints detect equivocation!
     auto split_client_a = CheckpointTracker::open_or_create(root / "split_a.state", op,
                                                             dir.authority_verify_key(), quorum);
+    expect(split_client_a.accept(cp1, {e1_1, e1_2, e1_3}, 1050),
+           "split client records the genesis checkpoint before it expires");
     expect(split_client_a.accept_chain(
-               {{cp1, {e1_1, e1_2, e1_3}},
-                {cp2, {e2_1, e2_2, e2_3}},
+               {{cp2, {e2_1, e2_2, e2_3}},
                 {cp3, {e3_1, e3_2, e3_3}},
                 {cp4_a, {e4a_1, e4a_2, e4a_4}}},
                1350),
            "split_client_a accepts valid 3-of-4 View A");
+    auto invalid_peer = cp4_b;
+    invalid_peer.authority_signature[0] ^= 1;
+    expect(!split_client_a.compare_checkpoint(invalid_peer) &&
+               !split_client_a.accept(invalid_peer, {e4a_1, e4a_2, e4a_4}, 1350) &&
+               !split_client_a.equivocation_detected(),
+           "unauthenticated conflict neither advances nor halts the tracker");
     auto gossip_ev = split_client_a.compare_checkpoint(cp4_b);
     expect(gossip_ev.has_value() &&
                verify_equivocation_evidence(*gossip_ev, dir.authority_verify_key()) &&
@@ -389,7 +480,7 @@ int main(int argc, char** argv) {
     auto rw4 = WitnessNode::create_with_key(rot_root / "w4", std::move(rk4), op, old_auth_vk,
                                             q_epoch1.digest());
 
-    auto rcp1 = rdir.sign_checkpoint(600);
+    auto rcp1 = rdir.sign_checkpoint(300);
     auto re1 = rw1.endorse_checkpoint(rcp1, 2050);
     auto re2 = rw2.endorse_checkpoint(rcp1, 2050);
     auto re3 = rw3.endorse_checkpoint(rcp1, 2050);
@@ -449,7 +540,7 @@ int main(int argc, char** argv) {
 
     // Sign Epoch 2 checkpoint (seq=2, chained onto Epoch 1 seq=1!).
     rdir.set_clock(2200);
-    auto rcp2 = rdir.sign_checkpoint(600);
+    auto rcp2 = rdir.sign_checkpoint(300);
     expect(rcp2.sequence == 2 && rcp2.epoch == 2 &&
                rcp2.prev_checkpoint_digest == checkpoint_digest(rcp1),
            "epoch 2 checkpoint chains continuously onto epoch 1 checkpoint");
