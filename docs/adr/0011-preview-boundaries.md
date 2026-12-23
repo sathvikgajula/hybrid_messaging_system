@@ -22,6 +22,14 @@ Only A ran here. No speed, energy, portability or safety ranking was measured fo
 - Native H.264 decoding and browser JPEG decode still reach platform decoders. A future restricted process must have no vault, keys, network, general file access or signing commands. Accept only bounded data for the current session, cap memory and time, revoke the surface on stop or profile switch, fail visibly on worker loss and test restart and hot-unplug. No claim of decoder containment yet.
 - Android JNI and iOS Swift route through the mobile ABI. Existing builds cannot establish device security. P1 is a separate Linux terminal. P2 requires evidence beyond the process, kernel, GPU, compositor, audio and display. The first missing component terminates assurance.
 
+## Unreadable desktop outbox
+
+The desktop preview uses the same locked queue reader for listing, cancellation and dispatch. It checks the complete set of records before routing the first wire. The limits remain 256 entries, 64 per peer and 16 MiB in total. A failed read, an unsafe path or a mismatch between a filename and the decoded peer and sequence pauses dispatch for all contacts. No record is automatically repaired or discarded. The preview still uses the SPWO1 corruption checksum. It cannot authenticate local edits.
+
+Settings shows **Status unavailable** when the queue cannot be loaded. It hides cancellation targets and disables manual retries in Settings and Conversations. **Reload queue** only reads current status. The next successful complete native read permits background delivery to resume. While the queue is unreadable, mailbox polling stops before consuming incoming messages that may need an acknowledgement. This can delay unrelated conversations. Once the whole queue is readable, a relay or identity error for one contact still allows other contacts to proceed.
+
+An empty queue or a local cancellation cannot establish delivery. A send can report its own relay acceptance. History shows unconfirmed delivery until a specific acknowledgement is recorded. The queue lock coordinates cooperating processes. It does not make the vault, local files and remote mailbox one transaction. Cross-store recovery remains a separate acceptance requirement.
+
 ## Dependencies and rollback
 
 The local CycloneDX 1.5 generator identified six product entries (OpenSSL 3.5.10, SQLCipher 4.21.0, nghttp2 1.69.0, nghttp3 1.15.0, optional Qt and Tink-CC 2.4.0). This list mixes optional dependencies and misses parts of the delivered desktop. The package contained libcrypto, libssl, libopus, libnghttp2 and libnghttp3. The desktop Cargo lockfile contains 378 package stanzas and the UI lockfile 303 non-root entries. Those counts include development, conditional and transitive dependencies. They do not count reachable modules. Require artifact-level SBOMs, license/patent and vulnerability checks, provenance and a verified offline update path.

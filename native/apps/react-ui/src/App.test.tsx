@@ -23,6 +23,114 @@ function connectedVideo(pollVideoFrames: NonNullable<BridgeTransport["pollVideoF
 }
 
 describe("Sealed V3 React Product UI", () => {
+  it("clears old retry targets when sending also drains the outbox", async () => {
+    const base = new SyntheticFixtureBridge({ unlocked: true });
+    const boot = await base.call<BootstrapState>("bootstrap_state", "");
+    const row = { peer_hex: boot.contacts![0].peer_hex, seq: 3, wire_bytes: 121, authenticated_mac: false };
+    let queued = true;
+    const bridge: BridgeTransport = {
+      async call<T>(cmd: string, token: string, args?: Record<string, unknown>) {
+        if (cmd === "outbox_list") return { entries: queued ? [row] : [] } as T;
+        if (cmd === "message_send") queued = false;
+        const response = await base.call<T>(cmd, token, args);
+        if (cmd === "bootstrap_state") {
+          Object.assign((response as BootstrapState).outbox, { available: true, total_entries: queued ? 1 : 0 });
+        }
+        return response;
+      },
+    };
+    render(<App bridgeOverride={bridge} />);
+    expect(await screen.findByRole("button", { name: "Retry all queued" })).toBeEnabled();
+    fireEvent.change(screen.getByLabelText("Message composer"), { target: { value: "fresh" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send encrypted message" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Retry all queued" })).toBeNull());
+    expect(queued).toBe(false);
+  });
+
+  it("blocks both retry controls after a failed read and reports partial retries and cancellation races", async () => {
+    const base = new SyntheticFixtureBridge({ unlocked: true });
+    const boot = await base.call<BootstrapState>("bootstrap_state", "");
+    const row = { peer_hex: boot.contacts![0].peer_hex, seq: 7, wire_bytes: 105, authenticated_mac: false };
+    const rows = [row, { ...row, seq: 8 }];
+    let unavailable = true;
+    const mutations: string[] = [];
+    const bridge: BridgeTransport = {
+      async call<T>(cmd: string, token: string, args?: Record<string, unknown>) {
+        if (cmd === "outbox_list") {
+          if (unavailable) throw new Error("hidden private path");
+          return { entries: [...rows] } as T;
+        }
+        if (cmd === "message_retry_outbox") {
+          mutations.push(cmd);
+          rows.shift();
+          return { flushed: 1, remaining: 1, corrupted: 0, last_error: "hidden private path" } as T;
+        }
+        if (cmd === "message_cancel_outbox") {
+          mutations.push(cmd);
+          expect(args).toEqual({ peer_hex: row.peer_hex, seq: 8 });
+          rows.pop();
+          return { cancelled: false } as T;
+        }
+        return base.call<T>(cmd, token, args);
+      },
+    };
+    render(<App bridgeOverride={bridge} />);
+    fireEvent.click(await screen.findByRole("button", { name: /^Settings \(/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Network & Outbox/i }));
+    expect(await screen.findByText("Status unavailable")).toBeInTheDocument();
+    expect(screen.queryByText(/all encrypted wires delivered/i)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Flush Queue" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Cancel" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^Conversations \(/i }));
+    expect(await screen.findByRole("button", { name: "Retry all queued" })).toBeDisabled();
+    expect(mutations).toEqual([]);
+    fireEvent.click(screen.getByRole("button", { name: /^Settings \(/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Network & Outbox/i }));
+    unavailable = false;
+    fireEvent.click(await screen.findByRole("button", { name: "Reload queue" }));
+    expect(await screen.findByText(/seq=7/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Flush Queue" }));
+    expect(await screen.findByText(/Retry incomplete.*1 remaining/)).toBeInTheDocument();
+    expect(screen.queryByText(/hidden private path|seq=7/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(await screen.findByText(/Cancellation unconfirmed/)).toBeInTheDocument();
+    expect(screen.getByText("No messages in the queue.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Flush Queue" })).toBeDisabled();
+    expect(mutations).toEqual(["message_retry_outbox", "message_cancel_outbox"]);
+  });
+
+  it("drops stale actions on invalid outbox replies and ignores a pending refresh after lock", async () => {
+    const base = new SyntheticFixtureBridge({ unlocked: true });
+    let reads = 0;
+    let resolveRead!: (data: unknown) => void;
+    const pending = new Promise(resolve => { resolveRead = resolve; });
+    const row = { peer_hex: "a".repeat(64), seq: 17, wire_bytes: 104, authenticated_mac: false };
+    const bridge: BridgeTransport = {
+      async call<T>(cmd: string, token: string, args?: Record<string, unknown>) {
+        if (cmd === "outbox_list") {
+          if (++reads === 1) return { entries: [row] } as T;
+          if (reads === 2) return { entries: [{ ...row, seq: Number.MAX_SAFE_INTEGER + 1 }] } as T;
+          return (await pending) as T;
+        }
+        if (cmd === "message_cancel_outbox") throw new Error("private detail");
+        return base.call<T>(cmd, token, args);
+      },
+    };
+    render(<App bridgeOverride={bridge} />);
+    fireEvent.click(await screen.findByRole("button", { name: /^Settings \(/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Network & Outbox/i }));
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+    expect(await screen.findByText("Status unavailable")).toBeInTheDocument();
+    expect(screen.queryByText(/seq=17|private detail/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Reload queue" }));
+    expect(screen.getByText("Loading queue…")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Flush Queue" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Lock Vault" }));
+    await waitFor(() => expect(screen.queryByText("Loading queue…")).not.toBeInTheDocument());
+    await act(async () => resolveRead({ entries: [row] }));
+    expect(screen.queryByText(/seq=17/)).not.toBeInTheDocument();
+  });
+
   it("removes the focus listener on direct unmount while unlocked", async () => {
     const fixture = new SyntheticFixtureBridge({ unlocked: true });
     const call = vi.spyOn(fixture, "call");

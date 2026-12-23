@@ -455,7 +455,12 @@ struct SealedDesktopBridge {
       sealed::preview_transport::DispatchReceipt* receipt = nullptr) {
     if (!is_unlocked() || !mailbox_endpoint().has_value()) {
       sealed::outbox::OutboxFlushResult r{};
-      r.remaining = sealed::outbox::PendingWireOutbox::pending_count(outbox_dir);
+      try {
+        r.remaining = sealed::outbox::PendingWireOutbox::list_entries(outbox_dir).size();
+      } catch (const std::exception&) {
+        r.unavailable = true;
+        r.last_error = "Outbox status unavailable";
+      }
       return r;
     }
     auto fr = sealed::preview_transport::PendingWireOutbox::flush(
@@ -582,15 +587,15 @@ struct SealedDesktopBridge {
         const auto mid_hex = hex_encode(pw.msg_id);
         if (dispatched.count(mid_hex) > 0) continue;
         const auto seq_path = vault_root / "preview-seq" / (ph + ".out");
-        const auto next_seq = sealed::outbox::PendingWireOutbox::next_seq_for(
-            outbox_dir, peer,
-#if defined(SEALED_HAVE_SERVICES)
-            sealed::preview_transport::load_seq(seq_path)
-#else
-            0
-#endif
-        );
         try {
+          const auto next_seq = sealed::outbox::PendingWireOutbox::next_seq_for(
+              outbox_dir, peer,
+#if defined(SEALED_HAVE_SERVICES)
+              sealed::preview_transport::load_seq(seq_path)
+#else
+              0
+#endif
+          );
           sealed::outbox::PendingWireOutbox::check_admission(outbox_dir, peer, next_seq,
                                                              pw.wire.size());
           sealed::outbox::PendingWireOutbox::enqueue(outbox_dir, peer, next_seq, pw.wire);
@@ -674,6 +679,9 @@ struct SealedDesktopBridge {
       connectivity_summary = "Pure-PQ HTTP/2 mailbox connected (127.0.0.1:" +
                              std::to_string(mailbox_endpoint()->h2_port) + ")";
       delivery_state = "relay_accepted";
+    } else if (fr.unavailable) {
+      connectivity_state = "offline";
+      connectivity_summary = "Outbox status unavailable";
     } else {
       connectivity_state = "offline";
       connectivity_summary = "Offline — " + std::to_string(fr.remaining) + " encrypted wire(s) queued";
@@ -1149,10 +1157,21 @@ struct SealedDesktopBridge {
     return oss.str();
   }
 
+  std::optional<sealed::outbox::OutboxUsage> outbox_usage(
+      std::optional<sealed::client::DeviceId> peer = std::nullopt) const {
+    if (!is_unlocked()) return std::nullopt;
+    try {
+      using Queue = sealed::outbox::PendingWireOutbox;
+      return Queue::summarize(Queue::list_entries(outbox_dir), peer);
+    } catch (const std::exception&) {
+      return std::nullopt;
+    }
+  }
+
   std::string build_bootstrap_json() const {
     std::ostringstream oss;
     const bool unlocked = is_unlocked();
-    const auto outbox_u = sealed::outbox::PendingWireOutbox::usage(outbox_dir);
+    const auto outbox_u = outbox_usage();
     oss << "{"
         << "\"unlocked\":" << (unlocked ? "true" : "false")
         << ",\"vault_exists\":" << (vault_exists() ? "true" : "false")
@@ -1164,8 +1183,9 @@ struct SealedDesktopBridge {
         << ",\"gate_g_production_open\":" << ((unlocked && core->can_send_group()) ? "true" : "false")
         << ",\"connectivity\":{\"state\":" << json_escape(connectivity_state)
         << ",\"summary\":" << json_escape(connectivity_summary) << "}"
-        << ",\"outbox\":{\"total_entries\":" << outbox_u.total_entries
-        << ",\"total_bytes\":" << outbox_u.total_bytes
+        << ",\"outbox\":{\"available\":" << (outbox_u ? "true" : "false")
+        << ",\"total_entries\":" << (outbox_u ? outbox_u->total_entries : 0)
+        << ",\"total_bytes\":" << (outbox_u ? outbox_u->total_bytes : 0)
         << ",\"max_entries\":" << sealed::outbox::PendingWireOutbox::kMaxEntries
         << ",\"max_per_peer\":" << sealed::outbox::PendingWireOutbox::kMaxEntriesPerPeer
         << ",\"max_total_bytes\":" << sealed::outbox::PendingWireOutbox::kMaxTotalBytes << "}"
@@ -1621,22 +1641,22 @@ struct SealedDesktopBridge {
       unread_counts[ph] = 0;
       const std::size_t lim = static_cast<std::size_t>(std::clamp<std::int64_t>(args.i64("limit", 250), 1, 2000));
       const auto msgs = core->d2b_conversation_messages(peer, lim);
-      const auto outbox_u = sealed::outbox::PendingWireOutbox::usage(outbox_dir, peer);
+      const auto outbox_u = outbox_usage(peer);
       std::ostringstream oss;
       oss << "{\"peer_hex\":" << json_escape(ph)
-          << ",\"pending_outbox_for_peer\":" << outbox_u.peer_entries
+          << ",\"outbox_available\":" << (outbox_u ? "true" : "false")
+          << ",\"pending_outbox_for_peer\":" << (outbox_u ? outbox_u->peer_entries : 0)
           << ",\"messages\":[";
       for (std::size_t i = 0; i < msgs.size(); ++i) {
         const auto& m = msgs[i];
         if (i) oss << ",";
         const auto cls = sealed::bridge_msg::classify_payload(m.body.view());
-        const char* status_s = "queued";
+        // Queue absence can mean cancellation. Only an ACK identifies this message.
+        const char* status_s = "unconfirmed";
         if (m.direction == sealed::client::DirectMessageDirection::incoming) {
           status_s = "received";
         } else if (m.status == sealed::client::DirectMessageStatus::acked) {
           status_s = "acked";
-        } else if (outbox_u.peer_entries == 0 && connectivity_state == "connected") {
-          status_s = "relay_accepted";
         }
         oss << "{\"msg_id\":" << json_escape(hex_encode(m.msg_id))
             << ",\"kind\":" << json_escape(sealed::bridge_msg::message_kind_str(cls.kind))
@@ -1706,11 +1726,12 @@ struct SealedDesktopBridge {
 #if defined(SEALED_HAVE_SERVICES)
       const auto fr = flush_outbox_locked();
       ++state_version;
+      if (fr.unavailable) throw std::runtime_error("Outbox status unavailable");
       std::ostringstream oss;
       oss << "{\"flushed\":" << fr.flushed
           << ",\"remaining\":" << fr.remaining
           << ",\"corrupted\":" << fr.corrupted
-          << ",\"last_error\":" << json_escape(fr.last_error) << "}";
+          << ",\"last_error\":" << json_escape(fr.last_error.empty() ? "" : "Retry incomplete") << "}";
       return oss.str();
 #else
       return "{\"flushed\":0,\"remaining\":0,\"corrupted\":0,\"last_error\":\"Services not enabled\"}";
@@ -1719,7 +1740,10 @@ struct SealedDesktopBridge {
 
     if (cmd == "message_cancel_outbox") {
       const auto peer = parse_hex_fixed<32>(args.str("peer_hex"));
-      const auto seq = static_cast<std::uint64_t>(args.i64("seq", 0));
+      const auto requested = args.i64("seq", -1);
+      if (requested < 0 || requested > 9007199254740991LL)
+        throw std::runtime_error("Invalid outbox sequence");
+      const auto seq = static_cast<std::uint64_t>(requested);
       const bool removed = sealed::outbox::PendingWireOutbox::cancel(outbox_dir, peer, seq);
       ++state_version;
       return std::string("{\"cancelled\":") + (removed ? "true}" : "false}");
@@ -1734,6 +1758,11 @@ struct SealedDesktopBridge {
       if (preview_mode && mailbox_endpoint().has_value()) {
         (void)recover_committed_d2b_wires_locked();
         const auto fr = flush_outbox_locked();
+        // Stop before consuming an inbound wire whose ACK could not be queued.
+        if (fr.unavailable) {
+          return "{\"new_messages\":0,\"new_call_events\":0,\"new_acks\":0,\"flushed\":0,"
+                 "\"outbox_unavailable\":true}";
+        }
         flushed = fr.flushed;
         const auto acct = core->account();
         const auto self_hex = hex_encode(acct.device);

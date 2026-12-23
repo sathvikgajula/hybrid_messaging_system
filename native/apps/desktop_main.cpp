@@ -2171,7 +2171,9 @@ int main(int argc, char** argv) {
         sealed::preview_transport::PendingWireOutbox::enqueue(outbox_dir, peer, seq, ack);
         sealed::preview_transport::store_seq(seq_path, seq + 1);
         const auto fr = flush_pending_outbox();
-        if (fr.remaining > 0) {
+        if (fr.unavailable) {
+          dm_spool_status->setText(QStringLiteral("Outbox status unavailable"));
+        } else if (fr.remaining > 0) {
           dm_spool_status->setText(
               QStringLiteral("%1 encrypted wires pending retry")
                   .arg(static_cast<qulonglong>(fr.remaining)));
@@ -2487,7 +2489,10 @@ int main(int argc, char** argv) {
         sealed::preview_transport::DispatchReceipt receipt{
             sealed::preview_transport::dm_oid(peer, account.device, seq)};
         const auto fr = flush_pending_outbox(&receipt);
-        if (receipt.accepted) {
+        if (fr.unavailable) {
+          shell->set_connectivity_state(QStringLiteral("Outbox status unavailable"),
+                                        QStringLiteral("pillWarning"));
+        } else if (receipt.accepted) {
           shell->set_connectivity_state(QStringLiteral("● Local relay connected"),
                                         QStringLiteral("pillSuccess"));
           shell->append_diagnostic_line(
@@ -2541,8 +2546,12 @@ int main(int argc, char** argv) {
 #if defined(SEALED_HAVE_SERVICES)
       if (prefer_mailbox && mailbox_endpoint().has_value()) {
         // Flush any encrypted outbound messages or ACKs queued while offline/reconnecting.
-        if (sealed::preview_transport::PendingWireOutbox::pending_count(outbox_dir) > 0) {
+        {
           const auto fr = flush_pending_outbox();
+          if (fr.unavailable) {
+            dm_spool_status->setText(QStringLiteral("Outbox status unavailable"));
+            return;
+          }
           if (fr.flushed > 0) {
             dm_spool_status->setText(
                 QStringLiteral("Flushed %1 queued encrypted wire(s) after reconnect (%2 remaining)")
@@ -2717,6 +2726,9 @@ int main(int argc, char** argv) {
         auto peer = selected_peer();
         const auto text = dm_msg_edit->toPlainText().trimmed().toStdString();
         if (text.empty()) throw std::runtime_error("Message cannot be empty");
+#if defined(SEALED_HAVE_SERVICES)
+        if (prefer_mailbox) (void)sealed::preview_transport::PendingWireOutbox::list_entries(outbox_dir);
+#endif
         ensure_peer_pinned(peer);
         std::optional<sealed::crypto::Bytes> bundle_buf;
         std::optional<sealed::crypto::View> bundle_view;
@@ -2743,6 +2755,9 @@ int main(int argc, char** argv) {
 #if defined(SEALED_HAVE_MEDIA_CALL) && defined(SEALED_HAVE_QT_MULTIMEDIA)
     auto send_call_signal = [&](const sealed::client::DeviceId& peer,
                                 const sealed::preview_call::CallSignal& sig) {
+#if defined(SEALED_HAVE_SERVICES)
+      if (prefer_mailbox) (void)sealed::preview_transport::PendingWireOutbox::list_entries(outbox_dir);
+#endif
       ensure_peer_pinned(peer);
       auto body = sealed::preview_call::encode_signal(sig);
       struct Wipe {

@@ -66,6 +66,7 @@ struct OutboxFlushResult {
   std::size_t flushed = 0;
   std::size_t remaining = 0;
   std::size_t corrupted = 0;
+  bool unavailable = false;  // No complete snapshot. No delivery was attempted.
   std::string last_error;
 };
 
@@ -352,26 +353,9 @@ class PendingWireOutbox {
       throw std::runtime_error("pending outbox sequence overflow (UINT64_MAX)");
     }
     std::uint64_t next = persisted_seq;
-    std::error_code ec;
-    if (!std::filesystem::exists(outbox_dir, ec)) return next;
-    OutboxLock::ensure_safe_directory(outbox_dir);
-    for (const auto& ent : std::filesystem::directory_iterator(outbox_dir, ec)) {
-      if (ent.is_symlink() || !ent.is_regular_file() || ent.path().extension() != ".wire") {
-        continue;
-      }
-      try {
-        const auto raw = fs_atomic::read_file_bounded_no_symlink(ent.path(), kMaxRecordBytes);
-        const auto e = mac_key.has_value() ? decode_authenticated_entry(raw, *mac_key)
-                                           : decode_entry(raw);
-        if (e.peer == peer && e.seq >= next) {
-          if (e.seq == std::numeric_limits<std::uint64_t>::max()) {
-            throw std::runtime_error("pending outbox sequence overflow");
-          }
-          next = e.seq + 1;
-        }
-      } catch (const std::runtime_error&) {
-        // Ignore corrupted/foreign files when scanning seq; flush surfaces them explicitly
-      }
+    for (const auto& e : list_entries(outbox_dir, mac_key)) {
+      // The decoder rejects UINT64_MAX before this increment.
+      if (e.peer == peer && e.seq >= next) next = e.seq + 1;
     }
     return next;
   }
@@ -393,7 +377,7 @@ class PendingWireOutbox {
     }
     OutboxLock lock(outbox_dir);
     const std::size_t overhead = kHeaderBytes + (mac_key.has_value() ? kMacBytes : kChecksumBytes);
-    const auto cur = usage(outbox_dir, peer, mac_key);
+    const auto cur = summarize(read_locked(outbox_dir, mac_key), peer);
     if (cur.total_entries >= max_entries) {
       throw std::runtime_error("pending outbox global entry quota exceeded (no FIFO eviction)");
     }
@@ -427,7 +411,7 @@ class PendingWireOutbox {
       throw std::runtime_error(
           "pending outbox conflict: refusing overwrite of existing (peer, seq) with different wire");
     }
-    const auto cur = usage(outbox_dir, peer, mac_key);
+    const auto cur = summarize(read_locked(outbox_dir, mac_key), peer);
     if (cur.total_entries >= max_entries) {
       throw std::runtime_error("pending outbox global entry quota exceeded (no FIFO eviction)");
     }
@@ -443,42 +427,37 @@ class PendingWireOutbox {
 
   // Explicit operator/user cancel for an unresolved queued wire (inherited COR-04/#37).
   static bool cancel(const std::filesystem::path& outbox_dir,
-                     const std::array<crypto::Byte, 32>& peer, std::uint64_t seq) {
+                     const std::array<crypto::Byte, 32>& peer, std::uint64_t seq,
+                     std::optional<crypto::View> mac_key = std::nullopt) {
+    if (missing(outbox_dir)) return false;
     OutboxLock lock(outbox_dir);
-    const auto dest = outbox_dir / entry_filename(peer, seq);
-    if (!std::filesystem::exists(dest)) return false;
-    // Refuse symlink deletion trick
-    if (std::filesystem::is_symlink(dest)) {
-      throw std::runtime_error("pending outbox symlink entry rejected");
+    const auto entries = read_locked(outbox_dir, mac_key);
+    for (const auto& entry : entries) {
+      if (entry.peer == peer && entry.seq == seq) {
+        return std::filesystem::remove(outbox_dir / entry_filename(peer, seq));
+      }
     }
-    std::error_code ec;
-    return std::filesystem::remove(dest, ec) && !ec;
+    return false;
   }
 
-  // List valid queued entries in deterministic sorted (peer, seq) order.
+  // Return a complete, bounded snapshot or fail. A partial list is never actionable.
   static std::vector<PendingOutboxEntry> list_entries(
       const std::filesystem::path& outbox_dir,
       std::optional<crypto::View> mac_key = std::nullopt) {
-    std::vector<PendingOutboxEntry> out;
-    std::error_code ec;
-    if (!std::filesystem::exists(outbox_dir, ec)) return out;
-    OutboxLock::ensure_safe_directory(outbox_dir);
-    std::vector<std::filesystem::path> files;
-    for (const auto& ent : std::filesystem::directory_iterator(outbox_dir, ec)) {
-      if (!ent.is_symlink() && ent.is_regular_file() && ent.path().extension() == ".wire") {
-        files.push_back(ent.path());
-      }
+    if (missing(outbox_dir)) return {};
+    OutboxLock lock(outbox_dir);
+    return read_locked(outbox_dir, mac_key);
+  }
+
+  static OutboxUsage summarize(const std::vector<PendingOutboxEntry>& entries,
+                               std::optional<std::array<crypto::Byte, 32>> peer = std::nullopt) {
+    OutboxUsage result{};
+    result.total_entries = entries.size();
+    for (const auto& e : entries) {
+      if (peer && e.peer == *peer) ++result.peer_entries;
+      result.total_bytes += e.wire.size() + kHeaderBytes + (e.authenticated_mac ? kMacBytes : kChecksumBytes);
     }
-    std::sort(files.begin(), files.end());
-    for (const auto& f : files) {
-      try {
-        const auto raw = fs_atomic::read_file_bounded_no_symlink(f, kMaxRecordBytes);
-        out.push_back(mac_key.has_value() ? decode_authenticated_entry(raw, *mac_key)
-                                          : decode_entry(raw));
-      } catch (...) {
-      }
-    }
-    return out;
+    return result;
   }
 
   // Flush queued entries in strict ascending per-peer sequence order under exclusive OS lock.
@@ -490,38 +469,22 @@ class PendingWireOutbox {
                                           OidFn&& oid_fn, PutFn&& put_fn,
                                           std::optional<crypto::View> mac_key = std::nullopt) {
     OutboxFlushResult res{};
-    std::error_code ec;
-    if (!std::filesystem::exists(outbox_dir, ec)) return res;
-    OutboxLock lock(outbox_dir);
-    std::vector<std::filesystem::path> files;
-    for (const auto& ent : std::filesystem::directory_iterator(outbox_dir, ec)) {
-      if (ent.is_symlink()) {
-        ++res.corrupted;
-        ++res.remaining;
-        res.last_error = "symlink entry rejected";
-        continue;
-      }
-      if (ent.is_regular_file() && ent.path().extension() == ".wire") {
-        files.push_back(ent.path());
-      }
+    std::optional<OutboxLock> lock;
+    std::vector<PendingOutboxEntry> entries;
+    try {
+      if (missing(outbox_dir)) return res;
+      lock.emplace(outbox_dir);
+      entries = read_locked(outbox_dir, mac_key, &res);
+    } catch (const std::exception&) {
+      res.unavailable = true;
+      res.last_error = "Outbox status unavailable";
+      return res;
     }
-    std::sort(files.begin(), files.end());
     std::vector<std::array<crypto::Byte, 32>> blocked_peers;
     auto is_blocked = [&](const std::array<crypto::Byte, 32>& p) {
       return std::find(blocked_peers.begin(), blocked_peers.end(), p) != blocked_peers.end();
     };
-    for (const auto& f : files) {
-      PendingOutboxEntry entry{};
-      try {
-        const auto raw = fs_atomic::read_file_bounded_no_symlink(f, kMaxRecordBytes);
-        entry = mac_key.has_value() ? decode_authenticated_entry(raw, *mac_key)
-                                    : decode_entry(raw);
-      } catch (const std::exception& ex) {
-        res.last_error = ex.what();
-        ++res.corrupted;
-        ++res.remaining;
-        continue;
-      }
+    for (const auto& entry : entries) {
       if (is_blocked(entry.peer)) {
         ++res.remaining;
         continue;
@@ -529,8 +492,9 @@ class PendingWireOutbox {
       try {
         const auto oid = oid_fn(entry.peer, sender_device, entry.seq);
         put_fn(oid, crypto::View{entry.wire});
-        std::error_code rm_ec;
-        std::filesystem::remove(f, rm_ec);
+        if (!std::filesystem::remove(outbox_dir / entry_filename(entry.peer, entry.seq))) {
+          throw std::runtime_error("queued entry removal unconfirmed");
+        }
         ++res.flushed;
       } catch (const std::exception& ex) {
         res.last_error = ex.what();
@@ -542,6 +506,48 @@ class PendingWireOutbox {
   }
 
  private:
+  static bool missing(const std::filesystem::path& dir) {
+    if (dir.empty()) throw std::runtime_error("outbox directory path empty");
+    return std::filesystem::symlink_status(dir).type() == std::filesystem::file_type::not_found;
+  }
+
+  // All callers hold the directory lock until they finish using this snapshot.
+  static std::vector<PendingOutboxEntry> read_locked(const std::filesystem::path& dir,
+      std::optional<crypto::View> mac_key, OutboxFlushResult* failure = nullptr) {
+    std::vector<std::filesystem::path> files;
+    for (const auto& ent : std::filesystem::directory_iterator(dir)) {
+      if (ent.is_symlink()) throw std::runtime_error("outbox symlink rejected");
+      if (ent.path().extension() != ".wire") continue;
+      if (!ent.is_regular_file() || files.size() >= kMaxEntries)
+        throw std::runtime_error("invalid outbox entry or count");
+      files.push_back(ent.path());
+    }
+    std::sort(files.begin(), files.end());
+    std::vector<PendingOutboxEntry> entries;
+    std::size_t total = 0;
+    std::size_t peer_count = 0;
+    for (const auto& f : files) {
+      try {
+        const auto raw = fs_atomic::read_file_bounded_no_symlink(f, kMaxRecordBytes);
+        total += raw.size();
+        if (total > kMaxTotalBytes) throw std::runtime_error("outbox byte quota exceeded");
+        auto entry = mac_key ? decode_authenticated_entry(raw, *mac_key) : decode_entry(raw);
+        if (f.filename() != entry_filename(entry.peer, entry.seq))
+          throw std::runtime_error("outbox record name mismatch");
+        if (entries.empty() || entries.back().peer != entry.peer) peer_count = 0;
+        if (++peer_count > kMaxEntriesPerPeer) throw std::runtime_error("outbox peer quota exceeded");
+        entries.push_back(std::move(entry));
+      } catch (const std::exception&) {
+        if (failure) {
+          failure->remaining = files.size();
+          failure->corrupted = 1;  // Stop at the first unreadable record.
+        }
+        throw std::runtime_error("Outbox status unavailable");
+      }
+    }
+    return entries;
+  }
+
   static PendingOutboxEntry parse_body(crypto::View body, bool authenticated) {
     PendingOutboxEntry e{};
     e.authenticated_mac = authenticated;
