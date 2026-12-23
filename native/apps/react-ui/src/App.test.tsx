@@ -1,3 +1,4 @@
+import { StrictMode } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { App } from "./App";
@@ -22,6 +23,57 @@ function connectedVideo(pollVideoFrames: NonNullable<BridgeTransport["pollVideoF
 }
 
 describe("Sealed V3 React Product UI", () => {
+  it("removes the focus listener on direct unmount while unlocked", async () => {
+    const fixture = new SyntheticFixtureBridge({ unlocked: true });
+    const call = vi.spyOn(fixture, "call");
+    const { unmount } = render(<App bridgeOverride={fixture} />);
+    await screen.findByText("Conversations");
+    unmount();
+    call.mockClear();
+    fireEvent.focus(window);
+    expect(call).not.toHaveBeenCalled();
+  });
+  it("refreshes only media status on window focus and stops on lock or unmount", async () => {
+    const fixture = new SyntheticFixtureBridge({ unlocked: true });
+    const call = vi.spyOn(fixture, "call");
+    const { unmount } = render(<StrictMode><App bridgeOverride={fixture} /></StrictMode>);
+    fireEvent.click(await screen.findByRole("button", { name: /^Calls \(/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /Audio & Video Settings/i }));
+    const button = await screen.findByRole("button", { name: "Request Camera" });
+    const profile = (await fixture.call<BootstrapState>("bootstrap_state", "")).profile_token;
+    // Change only the fixture's view of the OS, as if returning from System Settings.
+    await fixture.call("media_permission_request", profile, { kind: "camera" });
+    call.mockClear();
+    fireEvent.focus(button);
+    fireEvent.blur(window);
+    expect(call).not.toHaveBeenCalled();
+    fireEvent.focus(window);
+    expect(call.mock.calls).toEqual([["media_permissions_status", profile]]);
+    expect(await screen.findByText("Allowed")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Request Microphone" })).toBeInTheDocument();
+    call.mockRejectedValueOnce(new Error("media status unavailable"));
+    fireEvent.focus(window);
+    await waitFor(() => expect(screen.getAllByText("Unavailable")).toHaveLength(2));
+    expect(screen.queryByText("Allowed")).toBeNull();
+    fireEvent.focus(window);
+    expect(await screen.findByText("Allowed")).toBeInTheDocument();
+
+    let finish!: (status: BootstrapState["permissions"]) => void;
+    call.mockReturnValueOnce(new Promise<BootstrapState["permissions"]>(resolve => { finish = resolve; }));
+    fireEvent.focus(window);
+    fireEvent.click(screen.getByRole("button", { name: "Lock Vault" }));
+    await screen.findByLabelText("Vault passphrase");
+    await act(async () => {
+      finish(await fixture.call("media_permissions_status", profile));
+    });
+    expect(screen.getByLabelText("Vault passphrase")).toBeInTheDocument();
+    call.mockClear();
+    fireEvent.focus(window);
+    expect(call).not.toHaveBeenCalled();
+    unmount();
+    fireEvent.focus(window);
+    expect(call).not.toHaveBeenCalled();
+  });
   it("validates both SFRG slots before drawing a mixed JPEG/RGBA response", () => {
     const packets = new Uint8Array([
       83, 70, 82, 71, 3, 4, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 255, 216, 255, 217,

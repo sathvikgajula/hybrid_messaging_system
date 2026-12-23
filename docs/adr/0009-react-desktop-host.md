@@ -42,7 +42,7 @@ Adopt **Hardened Tauri 2 (`native/apps/desktop-tauri/`)** rendering a static off
    - Explicitly bans `data:` and `blob:` in `script-src`, bans `unsafe-eval`, and bans all network fetches (`connect-src 'none'`).
    - All fonts (`@fontsource-variable/inter`, `@fontsource-variable/jetbrains-mono`, SIL OFL 1.1) and icons (`lucide-react`, ISC) are locally bundled.
 3. **Untrusted Renderer Boundary (`sealed_desktop_bridge.h` / `sealed_desktop_bridge.cpp`):**
-   - Exactly ONE narrow Tauri command (`sealed_invoke`) routes into the C++23 allowlist (`is_allowed_command`).
+   - `sealed_invoke` routes into the C++23 allowlist (`is_allowed_command`). The separate `sealed_poll_video_frame` bridge reads binary video frames. The local main window grants no core window or event permissions. See [ADR 0011](0011-preview-boundaries.md) for the current boundaries.
    - Enforces 64 KiB payload cap, flat JSON object validation, fresh 24-byte `profile_token` binding (invalidated immediately on lock or emergency terminate), zero raw key/seed export, full 60-digit safety number comparison before trust promotion, and pre-admission `PendingWireOutbox::check_admission` BEFORE advancing the D2b ratchet.
    - Plaintext honesty: an unlocked WebView renderer necessarily sees displayed message text; it is NOT a hardware-confidential display endpoint (Module D remains hardware-pending).
 4. **Temporary Fallback Policy:**

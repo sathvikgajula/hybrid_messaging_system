@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useState } from "react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import * as Popover from "@radix-ui/react-popover";
 import * as Tooltip from "@radix-ui/react-tooltip";
-import { listen } from "@tauri-apps/api/event";
 import {
   Command,
   Lock,
@@ -19,7 +18,7 @@ import {
   Users,
   Video,
 } from "lucide-react";
-import { createDefaultBridge, isTauriRuntime, type BridgeTransport } from "./bridge/client";
+import { createDefaultBridge, type BridgeTransport } from "./bridge/client";
 import { CallsWorkspace } from "./components/CallsWorkspace";
 import { CommandPalette } from "./components/CommandPalette";
 import { ContactsWorkspace } from "./components/ContactsWorkspace";
@@ -189,19 +188,31 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
     }
   }, [state?.unlocked, selectedPeerHex, token, refreshMessages]);
 
-  // Listen for native Tauri window focus to auto-refresh AVFoundation permissions after System Settings.
+  // Refocus reads status only. A delayed reply must never replace the vault or session.
   useEffect(() => {
-    if (!isTauriRuntime()) return;
-    let unlisten: (() => void) | null = null;
-    listen("sealed://window-focused", () => {
-      refreshBootstrap();
-    }).then((fn) => {
-      unlisten = fn;
-    });
-    return () => {
-      if (unlisten) unlisten();
+    if (!state?.unlocked || !token) return;
+    let latest = 0;
+    const onFocus = async (event: FocusEvent) => {
+      if (event.target !== event.currentTarget) return;
+      const request = ++latest;
+      const status = await bridge.call<BootstrapState["permissions"]>("media_permissions_status", token)
+        .catch(() => null);
+      if (request !== latest) return;
+      setState(current => {
+        if (!current?.unlocked || current.profile_token !== token) return current;
+        const unavailable = { code: "unavailable" as const, label: "Unavailable", has_hardware: false };
+        return { ...current, permissions: status ?? {
+          microphone: unavailable, camera: unavailable, can_fallback_audio_only: false,
+          bundle_identity: current.permissions.bundle_identity,
+        } };
+      });
     };
-  }, [refreshBootstrap]);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      ++latest;
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [bridge, state?.unlocked, token]);
 
   const pollCallMedia = useCallback(
     () => bridge.call<CallMediaTelemetry>("call_poll_media", token, { include_frames: false }),

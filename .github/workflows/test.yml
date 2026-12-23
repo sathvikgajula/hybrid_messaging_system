@@ -361,6 +361,7 @@ jobs:
         export SEALED_NATIVE_LIB_DIR="$PWD/build/native"
         export SEALED_OPENSSL_LIB_DIR="$PWD/build/provider/lib"
         (cd native/apps/desktop-tauri && cargo build --release --locked)
+        (cd native/apps/desktop-tauri && cargo test --release --locked --test window_focus)
         native/apps/desktop-tauri/target/release/sealed-desktop-tauri --smoke "$PWD/build/tauri-smoke-run"
         rm -rf "$PWD/build/tauri-smoke-run"
     - name: Stage platform build artifacts with SHA-256 checksums
