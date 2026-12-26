@@ -1951,6 +1951,11 @@ std::vector<DirectPendingWire> Core::d2b_pending_outgoing_wires(const DeviceId& 
   return out;
 }
 
+std::vector<Id> Core::d2b_acknowledged_ids(const std::vector<Id>& candidates) const {
+  impl_->require_activated();
+  return impl_->vault->acknowledged_d2b_ids(candidates);
+}
+
 std::vector<DirectSessionInfo> Core::d2b_sessions() const {
   impl_->require_activated();
   auto rows = impl_->vault->list_d2b_sessions();

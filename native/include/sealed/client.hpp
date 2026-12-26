@@ -425,6 +425,7 @@ public:
   std::vector<DirectPendingWire> d2b_pending_outgoing_wires(const DeviceId& peer_device_id,
                                                             std::size_t limit = 200) const;
   std::vector<DirectSessionInfo> d2b_sessions() const;
+  std::vector<Id> d2b_acknowledged_ids(const std::vector<Id>& candidates) const;
 
   // Production messaging paths remain false while independent Gate D/G reviews remain open.
   bool can_send_direct() const noexcept;

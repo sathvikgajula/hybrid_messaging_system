@@ -411,18 +411,48 @@ class PendingWireOutbox {
       throw std::runtime_error(
           "pending outbox conflict: refusing overwrite of existing (peer, seq) with different wire");
     }
-    const auto cur = summarize(read_locked(outbox_dir, mac_key), peer);
-    if (cur.total_entries >= max_entries) {
-      throw std::runtime_error("pending outbox global entry quota exceeded (no FIFO eviction)");
-    }
-    if (cur.peer_entries >= max_per_peer) {
-      throw std::runtime_error("pending outbox per-peer entry quota exceeded (no FIFO eviction)");
-    }
-    if (cur.total_bytes + encoded.size() > max_total_bytes) {
-      throw std::runtime_error("pending outbox total byte quota exceeded (no FIFO eviction)");
-    }
-    fs_atomic::write_file_atomic(dest, encoded, 0600U, kMaxRecordBytes);
+    append_locked(dest, encoded, summarize(read_locked(outbox_dir, mac_key), peer),
+                  max_entries, max_per_peer, max_total_bytes);
     return dest;
+  }
+
+  struct Full : std::runtime_error { using std::runtime_error::runtime_error; };
+
+  // Recover a committed wire after a crash on either side of enqueue. Read
+  // the dispatch record and publish the repaired cursor under the same lock
+  // as the complete queue scan. Neither callback may re-enter the queue.
+  template <class LoadCursor, class Record>
+  static bool recover_committed(const std::filesystem::path& outbox_dir,
+                                const std::array<crypto::Byte, 32>& peer, crypto::View wire,
+                                LoadCursor&& load_cursor, Record&& record,
+                                std::optional<crypto::View> mac_key = std::nullopt) {
+    OutboxLock lock(outbox_dir);
+    const auto entries = read_locked(outbox_dir, mac_key);
+    std::uint64_t next = 0;
+    std::optional<std::uint64_t> match;
+    for (const auto& entry : entries) {
+      if (entry.peer != peer) continue;
+      next = std::max(next, entry.seq + 1);
+      if (entry.wire.size() == wire.size() && crypto::ct_equal(entry.wire, wire)) {
+        if (match) throw std::runtime_error("ambiguous duplicate outbox records");
+        match = entry.seq;
+      }
+    }
+    const std::optional<std::uint64_t> persisted = load_cursor(match.has_value());
+    if (!persisted) return false;  // A concurrent recovery already recorded this ID.
+    next = std::max(next, *persisted);
+    constexpr auto limit = std::numeric_limits<std::uint64_t>::max();
+    if (next == limit || (!match && next == limit - 1))
+      throw std::runtime_error("pending outbox sequence exhausted");
+    if (!match) {
+      const auto encoded = mac_key ? encode_authenticated_entry(peer, next, wire, *mac_key)
+                                   : encode_entry(peer, next, wire);
+      append_locked(outbox_dir / entry_filename(peer, next), encoded, summarize(entries, peer),
+                    kMaxEntries, kMaxEntriesPerPeer, kMaxTotalBytes);
+      match = next++;
+    }
+    record(*match, next);
+    return true;
   }
 
   // Explicit operator/user cancel for an unresolved queued wire (inherited COR-04/#37).
@@ -506,6 +536,21 @@ class PendingWireOutbox {
   }
 
  private:
+  static void append_locked(const std::filesystem::path& dest, crypto::View encoded,
+                            const OutboxUsage& cur, std::size_t max_entries,
+                            std::size_t max_per_peer, std::size_t max_total_bytes) {
+    if (cur.total_entries >= max_entries) {
+      throw Full("pending outbox global entry quota exceeded (no FIFO eviction)");
+    }
+    if (cur.peer_entries >= max_per_peer) {
+      throw Full("pending outbox per-peer entry quota exceeded (no FIFO eviction)");
+    }
+    if (cur.total_bytes + encoded.size() > max_total_bytes) {
+      throw Full("pending outbox total byte quota exceeded (no FIFO eviction)");
+    }
+    fs_atomic::write_file_atomic(dest, encoded, 0600U, kMaxRecordBytes);
+  }
+
   static bool missing(const std::filesystem::path& dir) {
     if (dir.empty()) throw std::runtime_error("outbox directory path empty");
     return std::filesystem::symlink_status(dir).type() == std::filesystem::file_type::not_found;

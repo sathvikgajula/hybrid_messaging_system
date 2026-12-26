@@ -532,6 +532,37 @@ int main() {
       require(PendingWireOutbox::pending_count(dir) == 3,
               "refused admissions must NOT FIFO-evict existing 3 entries");
 
+      {
+        using Queue = PendingWireOutbox;
+        const auto q = dir / "recovery";
+        Queue::enqueue(q, peer, 3, wire_conflict, mac_key.view());
+        Queue::enqueue(q, peer2, 12, wire, mac_key.view());
+        std::uint64_t selected = 0, cursor = 0;
+        auto recover = [&] {
+          return Queue::recover_committed(q, peer, wire, [&](bool) { return cursor; },
+              [&](auto seq, auto next) { selected = seq; cursor = next; }, mac_key.view());
+        };
+        require(recover() && selected == 4 && cursor == 5 && Queue::pending_count(q) == 3,
+                "different peer or different ciphertext cannot supply the recovered sequence");
+        Queue::enqueue(q, peer, 7, wire_conflict, mac_key.view());
+        cursor = 0;
+        require(recover() && selected == 4 && cursor == 8, "recover cursor past later entries");
+        cursor = 11;
+        require(recover() && selected == 4 && cursor == 11 && Queue::pending_count(q) == 4,
+                "reuse exact peer and wire without rewinding the cursor");
+        bool recorded = false;
+        auto repair = [&] {
+          Queue::recover_committed(q, peer, wire, [](bool) { return 0; },
+              [&](auto, auto) { recorded = true; }, mac_key.view());
+        };
+        Queue::enqueue(q, peer, 9, wire, mac_key.view());
+        expect_throws(repair, "multiple exact matches require review");
+        require(!recorded && Queue::cancel(q, peer, 9, mac_key.view()), "no ambiguous repair");
+        sealed::fs_atomic::write_file_atomic(q / "unreadable.wire", Bytes{1}, 0600U);
+        expect_throws(repair, "incomplete snapshot blocks recovery even after an exact match");
+        require(!recorded && Queue::pending_count(q) == 5, "failed repair leaves the queue intact");
+      }
+
       // (f) Explicit list_entries & cancel semantics (inherited COR-04/#37)
       require(PendingWireOutbox::list_entries(dir, mac_key.view()).size() == 3,
               "list_entries returns all 3 authenticated entries");
