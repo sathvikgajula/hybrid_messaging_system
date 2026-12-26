@@ -28,6 +28,19 @@ int main() {
   check(requests == 5120 && offsets.size() == 64 && *offsets.rbegin() == 64);
   std::cout << requests << " idle lookups over 4096 polls\n";
 
+  for (unsigned start = 0; start < 496; ++start) {
+    bool one = false, two = false;
+    for (unsigned round = start; round < start + 16; ++round) {
+      InboxPoll poll({249, {}}, round, 8);
+      check(poll.take() == 249);
+      poll.missing(249);
+      const auto next = poll.take();
+      one |= next == 250;
+      two |= next == 251;
+    }
+    check(one && two);
+  }
+
   InboxProgress progress{300, {}};
   for (unsigned i = 0; i < InboxProgress::max_gaps; ++i) progress.gaps.push_back(i);
   std::set<std::uint64_t> revisited;

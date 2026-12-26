@@ -1900,9 +1900,9 @@ bool Vault::mark_d2b_message_acked(const std::array<crypto::Byte, 32>& peer_devi
     Tx tx(db_->active.get());
     if (slot) accept_inbox_slot(db_->active.get(), peer_device_id, *slot);
     Query retire(db_->active.get(),
-                 "UPDATE d2b_dispatch SET state=2 WHERE state IN(0,1) AND session_id=?4 AND message_seq IN "
+                 "UPDATE d2b_dispatch SET state=2 WHERE state IN(0,1) AND message_seq IN "
                  "(SELECT seq FROM d2b_messages WHERE peer_device_id=? AND direction=0 "
-                 "AND epoch=? AND msg_index=? AND status=0)");
+                 "AND epoch=? AND msg_index=? AND status=0) AND session_id=?");
     retire.blob(1, peer_device_id);
     retire.integer(2, static_cast<std::int64_t>(epoch));
     retire.integer(3, static_cast<std::int64_t>(msg_index));

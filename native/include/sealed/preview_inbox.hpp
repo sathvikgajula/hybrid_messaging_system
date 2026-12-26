@@ -55,8 +55,13 @@ class InboxPoll {
             throw std::runtime_error("invalid mailbox progress");
         if (round % 4 == 2 && !progress.gaps.empty())
             revisit_ = progress.gaps[(round / 4) % progress.gaps.size()];
-        if (round % 4 == 0)
-            ahead_ = round % 8 == 0 ? 1 : 2 + (round / 8) % (Progress::max_probe - 1);
+        if (round % 4 == 0) {
+            // Give the nearest two slots a turn every 16 polls regardless
+            // of when a busy inbox first encountered a gap. Rotate the rest.
+            const auto turn = (round / 4) % 4;
+            ahead_ = turn < 2 ? turn + 1
+                              : 3 + (2 * (round / 16) + turn - 2) % (Progress::max_probe - 2);
+        }
     }
 
     std::optional<std::uint64_t> take() {
