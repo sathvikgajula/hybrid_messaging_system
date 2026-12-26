@@ -335,37 +335,44 @@ int run_blackout_suite(const fs::path& root, const fs::path& mailbox_bin) {
     auto send1 = alice.d2b_send_message(b_dev, as_view(secret_m1),
                                         sealed::crypto::View{fetched_pk.bytes});
     PendingWireOutbox::stage(alice_outbox, alice_out_seq, alice, b_dev, send1.wire);
+    // The vault retains sequence reservations after a queue drains. Use a
+    // separate synthetic sender so routing probes cannot consume Alice's slots.
+    const auto probe_root = root / "dispatch-probe";
+    auto probe = sealed::client::Core::create_with_passphrase(probe_root, as_view(alice_pass), "probe");
+    const auto probe_id = probe.account().device;
+    probe.pin_peer_identity(b_dev, b_vk, "@bob");
+    bob.pin_peer_identity(probe_id, probe.export_root_verify_key(), "@probe");
     try {
-      alice.pin_peer_identity(b_dev, a_vk, "conflict");
+      probe.pin_peer_identity(b_dev, a_vk, "conflict");
     } catch (const std::runtime_error&) {
       // Check the committed state and absence of mailbox puts below.
     }
-    // A local synthetic queue checks routing independently of the live mailbox below.
-    const auto probe_dir = root / "dispatch-probe";
-    // Synthetic receipt markers use separate slots from the live test queue.
-    const auto probe_cursor = root / "probe-seq" / "recipient";
-    std::filesystem::create_directory(probe_cursor.parent_path());
-    store_seq(probe_cursor, 10000);
-    PendingWireOutbox::stage(probe_dir, probe_cursor, alice, b_dev, as_view("SLD2Afirst"));
-    PendingWireOutbox::stage(probe_dir, probe_cursor, alice, b_dev, as_view("SLD2Asecond"));
-    PendingWireOutbox::stage(probe_dir, root / "probe-seq" / "other", alice, bob_dev, as_view("SLD2Aother"));
-    alice.lock();
-    alice = sealed::client::Core::open_with_passphrase(root / "alice-clean", as_view(alice_pass));
-    DispatchReceipt receipt{dm_oid(bob_dev, a_dev, 0)};
+    const auto probe_dir = probe_root / "preview-outbox";
+    const auto probe_cursor = probe_root / "preview-seq" / "recipient";
+    PendingWireOutbox::stage(probe_dir, probe_cursor, probe, b_dev, as_view("SLD2Afirst"));
+    PendingWireOutbox::stage(probe_dir, probe_cursor, probe, b_dev, as_view("SLD2Asecond"));
+    PendingWireOutbox::stage(probe_dir, probe_root / "preview-seq" / "other", probe, bob_dev, as_view("SLD2Aother"));
+    probe.lock();
+    probe = sealed::client::Core::open_with_passphrase(probe_root, as_view(alice_pass));
+    DispatchReceipt receipt{dm_oid(bob_dev, probe_id, 0)};
     std::vector<std::string> submitted;
     auto collect = [&](const auto&, auto wire) {
       submitted.emplace_back(reinterpret_cast<const char*>(wire.data()), wire.size());
     };
-    auto held = PendingWireOutbox::flush(probe_dir, alice, collect, std::nullopt, &receipt);
-    expect(alice.peer_key_changed(b_dev) && held.remaining == 2 && held.flushed == 1 &&
+    auto held = PendingWireOutbox::flush(probe_dir, probe, collect, std::nullopt, &receipt);
+    expect(probe.peer_key_changed(b_dev) && held.remaining == 2 && held.flushed == 1 &&
                receipt.accepted && submitted == std::vector<std::string>{"SLD2Aother"},
            "reopened outbox holds conflicting peer and reports other submission correctly");
-    alice.confirm_peer_safety_number(b_dev, bob.compute_peer_safety_number(a_dev), true);
-    auto resumed = PendingWireOutbox::flush(probe_dir, alice, collect);
-    auto drained = PendingWireOutbox::flush(probe_dir, alice, collect);
+    probe.confirm_peer_safety_number(b_dev, bob.compute_peer_safety_number(probe_id), true);
+    auto resumed = PendingWireOutbox::flush(probe_dir, probe, collect);
+    auto drained = PendingWireOutbox::flush(probe_dir, probe, collect);
     expect(resumed.flushed == 2 && drained.flushed == 0 && drained.remaining == 0 &&
                submitted == std::vector<std::string>{"SLD2Aother", "SLD2Afirst", "SLD2Asecond"},
            "held bytes drain in order once after comparison");
+    probe.lock();
+    alice.lock();
+    alice = sealed::client::Core::open_with_passphrase(root / "alice-clean", as_view(alice_pass));
+    expect(alice.next_outbox_seq(b_dev) == 1, "routing probes left the real next slot intact");
     auto fl1 = PendingWireOutbox::flush(alice_outbox, alice,
                                         [&](const auto& oid, auto w) { mailbox_put_bytes(cli, oid, w); });
     expect(fl1.flushed == 1 && fl1.remaining == 0, "M1 flushed through PendingWireOutbox");
