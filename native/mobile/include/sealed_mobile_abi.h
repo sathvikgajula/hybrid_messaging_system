@@ -53,7 +53,7 @@ int sealed_mobile_wakeup_decode(const uint8_t* bytes, size_t len, sealed_mobile_
 
 int sealed_mobile_assert_history_backup_only(const char* backup_root_utf8);
 
-/* --- Full encrypted-vault mobile client API (backed by sealed-client + SQLCipher schema 9) --- */
+/* --- Full encrypted-vault mobile client API (backed by sealed-client + SQLCipher schema 10) --- */
 
 /* Frees any heap string returned by *_json APIs (cleanses memory before free). */
 void sealed_mobile_free_string(char* str);

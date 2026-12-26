@@ -1,6 +1,6 @@
 # Migration status
 
-**26 December 2026 · #78 · P0 offline retry.** The [desktop bridge](adr/0011-preview-boundaries.md#offline-retry-across-clients) reconciles a committed wire with an existing queue entry when the peer and all ciphertext bytes match. Two subprocess tests cover CLI send, interrupted desktop handoff, one durable mailbox write, mobile replay rejection and an idempotent ACK. The transport callback is local. Sustained histories, independent hosts, physical devices and cross-store review remain open.
+**26 December 2026 · #78 · P0 offline retry.** [Schema 10 and shared desktop recovery](adr/0011-preview-boundaries.md#offline-retry-across-clients) track pending sends and receipts independently of the 250-row history view. Local subprocess tests cover 252 messages in four batches, durable cancellation, exact receipt recovery, one durable mailbox write, mobile replay rejection and an idempotent ACK. Older messages without dispatch evidence stay in history. Independent hosts, physical devices, delivery across sequence gaps and cross-store review remain open.
 
 **25 December 2026 · #76 · P0 mailbox lifetime.** [New preview stores](v2/MAILBOX_HARNESS.md#preview-expiry-and-deletion) use Unix time. The desktop preview requests 60-second grants and gives each RPC a shared 10-second deadline. Failed file removal keeps the slot and bytes reserved. Legacy roots require review before reuse. Multi-host crash and capacity testing, cross-store consistency review and independent review remain open.
 

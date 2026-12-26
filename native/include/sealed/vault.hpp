@@ -162,6 +162,15 @@ struct D2bMessageRecord {
     std::int64_t timestamp_s = 0;
     crypto::Secret body{0};
     crypto::Bytes wire_blob;     // exact outbox wire for idempotent retry (cleared on ack)
+    bool recover_to_outbox = false;  // explicitly owned by the preview mailbox
+    crypto::Bytes pending_receipt;
+};
+
+enum class OutboxState { held, queued, retired };
+
+struct D2bHandoff {
+    Id msg_id{};
+    crypto::Bytes wire;
 };
 
 struct D2bRevocationRecord {
@@ -295,8 +304,16 @@ public:
     std::optional<D2bSessionRecord> load_d2b_session_by_id(const std::array<crypto::Byte, 32>& session_id);
     std::vector<D2bSessionRecord> list_d2b_sessions();
     bool mark_d2b_message_acked(const std::array<crypto::Byte, 32>& peer_device_id,
+                                const std::array<crypto::Byte, 32>& session_id,
                                 std::uint64_t epoch, std::uint64_t msg_index);
     std::vector<Id> acknowledged_d2b_ids(const std::vector<Id>& candidates);
+    using DispatchPeer = std::array<crypto::Byte, 32>;
+    std::uint64_t next_outbox_seq(const DispatchPeer& peer);
+    std::vector<D2bHandoff> pending_handoffs(const DispatchPeer& peer);
+    std::optional<Id> pending_handoff_id(const DispatchPeer& peer, View wire);
+    void bind_outbox(const DispatchPeer& peer, std::uint64_t seq, View wire, bool auxiliary);
+    OutboxState outbox_state(const DispatchPeer& peer, std::uint64_t seq, View wire);
+    void retire_outbox(const DispatchPeer& peer, View wire, bool cancelled);
     std::vector<D2bMessageRecord> list_d2b_messages(const std::array<crypto::Byte, 32>& peer_device_id,
                                                     std::size_t limit = 200);
     void store_d2b_peer_revocation(const D2bRevocationRecord& rec);

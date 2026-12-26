@@ -831,7 +831,7 @@ int sealed_mobile_vault_dm_send(sealed_mobile_vault* vault, const char* peer_dev
     }
     const auto res = vault->core->d2b_send_message(
         parse_hex32(peer_dev_hex64), sealed::crypto::View{plaintext, plaintext_len}, bundle_view,
-        0, {wire_cap});
+        0, {wire_cap}, sealed::client::DirectDelivery::external);
     std::memcpy(wire_out, res.wire.data(), res.wire.size());
     *wire_len_out = res.wire.size();
     return SEALED_MOBILE_OK;

@@ -287,6 +287,7 @@ export interface OutboxEntryItem {
   seq: number;
   wire_bytes: number;
   authenticated_mac: boolean;
+  held_for_review: boolean;
 }
 
 export interface BridgeEnvelope<T> {

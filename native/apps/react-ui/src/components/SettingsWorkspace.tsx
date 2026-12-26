@@ -886,7 +886,7 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
                   </div>
                   <button
                     type="button"
-                    disabled={phase !== "ready" || !outboxEntries.length}
+                    disabled={phase !== "ready" || !outboxEntries.some(o => !o.held_for_review)}
                     onClick={outbox.retry}
                     className="rounded-md border px-2.5 py-1 text-xs font-medium disabled:opacity-50"
                     style={{ borderColor: "var(--border-strong)" }}
@@ -918,6 +918,7 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
                       >
                         <span className="font-mono-code text-[11px]">
                           seq={o.seq} · {o.peer_hex.slice(0, 12)}… · {o.wire_bytes} B
+                          {o.held_for_review && " · Delivery paused for review"}
                         </span>
                         <button
                           type="button"
@@ -955,7 +956,7 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
                   React 19.3 + TypeScript + Tailwind CSS v4 + Radix UI inside hardened Tauri 2
                   (native OS WKWebView / WebKitGTK / WebView2, zero optional plugins, strict CSP)
                   calling the authoritative in-process C++23 core (`libsealed-desktop-bridge.a`) +
-                  OpenSSL 3.5+ + SQLCipher schema 9.
+                  OpenSSL 3.5+ + SQLCipher schema 10.
                 </p>
                 <div className="font-mono-code mt-2 text-[11px]" style={{ color: "var(--ink-muted)" }}>
                   App bundle identity: {state.permissions.bundle_identity}

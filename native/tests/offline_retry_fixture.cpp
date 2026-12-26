@@ -130,6 +130,127 @@ void desktop(const fs::path& root, const std::string& pass, const std::string& b
   }
 }
 
+void receipt_retry(const fs::path& root, const std::string& pass, std::string_view phase) {
+  const auto dir = root / "bob";
+  const auto queue = dir / "preview-outbox";
+  if (phase == "receipt-stage") {
+    auto core = client::Core::open_with_passphrase(dir, bytes(pass));
+    const auto rx = core.d2b_receive_wire(fs_atomic::read_file_bounded_no_symlink(root / "cli.wire"),
+                                          0, {}, client::DirectDelivery::preview_mailbox);
+    const auto pending = core.pending_handoffs(rx.peer_device);
+    require(pending.size() == 1 && pending.front().wire == rx.ack_wire, "missing receipt intent");
+    Queue::enqueue(queue, rx.peer_device, 7, rx.ack_wire);
+    fs_atomic::write_file_atomic(root / "receipt", rx.ack_wire);
+    return;
+  }
+  {
+    std::unique_ptr<SealedDesktopBridge, decltype(&sealed_bridge_destroy)> bridge(
+        sealed_bridge_create(dir.c_str(), nullptr, (root / "preview").c_str()), sealed_bridge_destroy);
+    require(bridge != nullptr, "open receipt bridge");
+    invoke(bridge.get(), "vault_unlock", "", "{\"passphrase\":\"" + pass + "\"}");
+  }
+  const auto entries = Queue::list_entries(queue);
+  if (phase == "receipt-drained") {
+    require(entries.empty(), "receipt requeued after restart");
+    return;
+  }
+  auto core = client::Core::open_with_passphrase(dir, bytes(pass));
+  require(entries.size() == 1 && entries.front().seq == 7 &&
+              core.pending_handoffs(entries.front().peer).empty(), "receipt handoff incomplete");
+  const auto expected = fs_atomic::read_file_bounded_no_symlink(root / "receipt");
+  const auto result = Queue::flush(queue, core, [&](const auto& target, View wire) {
+    require(target == preview_transport::dm_oid(entries.front().peer, core.account().device, 7) &&
+            crypto::ct_equal(wire, expected), "receipt changed");
+    fs_atomic::write_file_atomic(root / "ack", wire);
+  });
+  require(result.flushed == 1 && !result.remaining && !result.unavailable, "receipt flush");
+}
+
+void backlog(const fs::path& root, const std::string& pass, const std::string& bob,
+             const std::string& phase) {
+  const auto dir = root / "alice";
+  const auto queue = dir / "preview-outbox";
+  const auto recipient = services::from_hex(bob);
+  client::DeviceId peer{};
+  require(recipient.size() == peer.size(), "recipient length");
+  std::copy_n(recipient.begin(), peer.size(), peer.begin());
+  if (phase == "seed") {
+    auto core = client::Core::open_with_passphrase(dir, bytes(pass));
+    for (int i = 1; i < 252; ++i)
+      core.d2b_send_message(peer, bytes("backlog-" + std::to_string(i)));
+    return;
+  }
+  const auto start = phase == "drained" ? 252u : static_cast<unsigned>(std::stoul(phase.substr(6)));
+  const auto end = std::min(start + 64, 252u);
+  {
+    std::unique_ptr<SealedDesktopBridge, decltype(&sealed_bridge_destroy)> bridge(
+        sealed_bridge_create(dir.c_str(), nullptr, (root / "preview").c_str()), sealed_bridge_destroy);
+    require(bridge != nullptr, "create backlog bridge");
+    const auto boot = invoke(bridge.get(), "vault_unlock", "", "{\"passphrase\":\"" + pass + "\"}");
+    const auto entries = Queue::list_entries(queue);
+    if (entries.size() != end - start)
+      throw std::runtime_error("expected " + std::to_string(end - start) +
+                               " recovered entries, got " + std::to_string(entries.size()));
+    if (start == 192) {
+      const auto token = field(boot, "profile_token");
+      const auto args = "{\"peer_hex\":\"" + bob + "\",\"seq\":250}";
+      for (auto expected : {"\"cancelled\":true", "\"cancelled\":false"})
+        require(invoke(bridge.get(), "message_cancel_outbox", token, args).find(expected)
+                    != std::string::npos, "cancel outcome");
+      // Recreate a file left behind by an interrupted unlink after cancellation.
+      Queue::enqueue(queue, peer, 250, entries.at(250 - start).wire);
+    }
+  }
+  auto core = client::Core::open_with_passphrase(dir, bytes(pass));
+  const auto original = core.d2b_pending_outgoing_wires(peer, 300);
+  require(original.size() == 252, "all original wires present");
+  if (start == 252) {
+    // Restore stale files under different slots after deleting the ledger.
+    Queue::enqueue(queue, peer, 700, original.at(250).wire);
+    Queue::enqueue(queue, peer, 701, original.at(251).wire);
+    int puts = 0;
+    const auto stale = Queue::flush(queue, core, [&](const auto&, View) { ++puts; });
+    require(puts == 0 && stale.flushed == 0 && !stale.unavailable &&
+            Queue::list_entries(queue).empty(), "terminal record sent again");
+    // An untracked file later in the snapshot holds even earlier entries
+    // for this peer. An unrelated, bound receipt can still drain.
+    client::DeviceId other{9};
+    const auto cursor = dir / "preview-seq";
+    require(Queue::stage(queue, cursor / "held.out", core, peer, bytes("SLD2A-held")) == 252,
+            "missing cursor reused a retired slot");
+    Queue::enqueue(queue, peer, 703, bytes("old-file"));
+    Queue::stage(queue, cursor / "other.out", core, other, bytes("SLD2A-other"));
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      const auto mixed = Queue::flush(queue, core, [&](const auto& oid, View wire) {
+        ++puts;
+        require(oid == preview_transport::dm_oid(other, core.account().device, 0) &&
+                crypto::ct_equal(wire, bytes("SLD2A-other")), "held recipient dispatched");
+      });
+      require(puts == 1 && !mixed.unavailable && mixed.remaining == 2 &&
+              mixed.flushed == (attempt == 0 ? 1u : 0u), "incorrect recipient hold");
+    }
+    return;
+  }
+  if (start == 192) {
+    Queue::enqueue(queue, peer, 999, original.at(251).wire);
+    int puts = 0;
+    const auto conflict = Queue::flush(queue, core, [&](const auto&, View) { ++puts; });
+    require(conflict.unavailable && !puts && Queue::list_entries(queue).size() == 61,
+            "duplicate sequence did not pause the complete queue");
+    require(Queue::cancel(queue, peer, 999), "remove synthetic duplicate");
+  }
+  auto next = start;
+  const auto result = Queue::flush(queue, core, [&](const auto& target, View wire) {
+    if (next == 250) ++next;
+    require(next < end && target == preview_transport::dm_oid(peer, core.account().device, next)
+                && crypto::ct_equal(wire, original.at(next).wire), "unexpected delivery");
+    ++next;
+  });
+  require(next == end && !result.unavailable && result.remaining == 0 &&
+              result.flushed == end - start - (start == 192 ? 1 : 0) && Queue::list_entries(queue).empty(),
+          "lost, duplicated or cancelled delivery");
+}
+
 void dispatch(const fs::path& root, const std::string& pass, const std::string& alice,
               const std::string& bob, bool crash) {
   auto core = client::Core::open_with_passphrase(root / "alice", bytes(pass));
@@ -214,7 +335,11 @@ int main(int argc, char** argv) {
     std::string pass;
     require(static_cast<bool>(std::getline(std::cin, pass)), "missing fixture passphrase");
     const fs::path root = argv[2];
-    if (phase == "stage") {
+    if (phase.starts_with("receipt-")) {
+      receipt_retry(root, pass, phase);
+    } else if (phase == "seed" || phase.starts_with("batch-") || phase == "drained") {
+      backlog(root, pass, argv[4], phase);
+    } else if (phase == "stage") {
       const auto sender = client::Core::open_with_passphrase(root / "alice", bytes(pass));
       const auto recipient = services::from_hex(argv[4]);
       client::DeviceId peer{};

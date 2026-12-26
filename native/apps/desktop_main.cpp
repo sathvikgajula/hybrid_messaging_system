@@ -833,7 +833,7 @@ int main(int argc, char** argv) {
       if (shell->profile_qr_btn) shell->profile_qr_btn->setEnabled(true);
       if (shell->top_lock_btn) shell->top_lock_btn->setText(QStringLiteral("Lock"));
       lock_btn->setText(QStringLiteral("Lock vault"));
-      lock_state->setText(QStringLiteral("State: UNLOCKED (SLWK v2 Argon2id + SQLCipher schema 9)"));
+      lock_state->setText(QStringLiteral("State: UNLOCKED (SLWK v2 Argon2id + SQLCipher schema 10)"));
 
       contacts_list->clear();
       cached_contacts = core->contacts();
@@ -2164,12 +2164,7 @@ int main(int argc, char** argv) {
 #if defined(SEALED_HAVE_SERVICES)
       if (prefer_mailbox) {
         const auto seq_path = root / "preview-seq" / (device_hex64(peer) + ".out");
-        const auto seq = sealed::preview_transport::PendingWireOutbox::next_seq_for(
-            outbox_dir, peer, sealed::preview_transport::load_seq(seq_path));
-        // Write-ahead: persist encrypted ACK ciphertext + advance seq BEFORE network put
-        // so a transient mailbox drop never loses the ACK or stalls receiver seq progression.
-        sealed::preview_transport::PendingWireOutbox::enqueue(outbox_dir, peer, seq, ack);
-        sealed::preview_transport::store_seq(seq_path, seq + 1);
+        sealed::preview_transport::PendingWireOutbox::stage(outbox_dir, seq_path, *core, peer, ack);
         const auto fr = flush_pending_outbox();
         if (fr.unavailable) {
           dm_spool_status->setText(QStringLiteral("Outbox status unavailable"));
@@ -2340,8 +2335,8 @@ int main(int argc, char** argv) {
 #endif
     };
 
-    auto process_received_wire = [&](sealed::crypto::Bytes wire) {
-      auto res = core->d2b_receive_wire(wire);
+    auto process_received_wire = [&](sealed::crypto::Bytes wire, sealed::client::DirectDelivery receipts) {
+      auto res = core->d2b_receive_wire(wire, 0, {}, receipts);
       deliver_ack(res.peer_device, res.ack_wire);
       bool was_call_signal = false;
       if (!res.plaintext.view().empty()) {
@@ -2476,16 +2471,14 @@ int main(int argc, char** argv) {
           "Peer prekey unavailable. Peer must be signed in on the mailbox.");
     };
 
-    auto deliver_outbound_wire = [&](const sealed::client::DeviceId& peer, sealed::crypto::View wire) {
+    auto send_outbound = [&](const sealed::client::DeviceId& peer, sealed::crypto::View payload,
+                             std::optional<sealed::crypto::View> bundle) {
 #if defined(SEALED_HAVE_SERVICES)
       if (prefer_mailbox) {
-        const auto seq_path = root / "preview-seq" / (device_hex64(peer) + ".out");
-        const auto seq = sealed::preview_transport::PendingWireOutbox::next_seq_for(
-            outbox_dir, peer, sealed::preview_transport::load_seq(seq_path));
-        // Write-ahead: durably enqueue encrypted wire BEFORE network put so an offline
-        // mailbox never silently discards an already-ratcheted D2b ciphertext.
-        sealed::preview_transport::PendingWireOutbox::enqueue(outbox_dir, peer, seq, wire);
-        sealed::preview_transport::store_seq(seq_path, seq + 1);
+        sealed::preview_transport::DesktopDispatch dispatch(*core, root);
+        dispatch.recover();
+        bool blocked = false;
+        const auto [sent, seq] = dispatch.send(peer, payload, bundle, blocked);
         sealed::preview_transport::DispatchReceipt receipt{
             sealed::preview_transport::dm_oid(peer, account.device, seq)};
         const auto fr = flush_pending_outbox(&receipt);
@@ -2498,7 +2491,7 @@ int main(int argc, char** argv) {
           shell->append_diagnostic_line(
               QStringLiteral("Submitted encrypted wire via PQ H2 mailbox (seq %1, %2 bytes)")
                   .arg(static_cast<qulonglong>(seq))
-                  .arg(static_cast<qulonglong>(wire.size())));
+                  .arg(static_cast<qulonglong>(sent.wire.size())));
         } else {
           shell->set_connectivity_state(
               QStringLiteral("● Offline (%1 queued)").arg(static_cast<qulonglong>(fr.remaining)),
@@ -2513,6 +2506,8 @@ int main(int argc, char** argv) {
       if (!allow_spool) {
         throw std::runtime_error("Spool disabled (SEALED_PREVIEW_ALLOW_SPOOL=0); configure mailbox");
       }
+      auto sent = core->d2b_send_message(peer, payload, bundle, 0, {}, sealed::client::DirectDelivery::external);
+      const auto& wire = sent.wire;
       const auto peer_hex = device_hex64(peer);
       const auto wire_name =
           "dm-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
@@ -2545,6 +2540,12 @@ int main(int argc, char** argv) {
 
 #if defined(SEALED_HAVE_SERVICES)
       if (prefer_mailbox && mailbox_endpoint().has_value()) {
+        try {
+          sealed::preview_transport::DesktopDispatch(*core, root).recover();
+        } catch (const std::exception&) {
+          dm_spool_status->setText(QStringLiteral("Outbox status unavailable"));
+          return;
+        }
         // Flush any encrypted outbound messages or ACKs queued while offline/reconnecting.
         {
           const auto fr = flush_pending_outbox();
@@ -2615,7 +2616,7 @@ int main(int argc, char** argv) {
                   break;
                 }
                 ensure_peer_pinned(pp.peer, pp.label);
-                auto res = process_received_wire(std::move(fetched.bytes));
+                auto res = process_received_wire(std::move(fetched.bytes), sealed::client::DirectDelivery::preview_mailbox);
                 sealed::preview_transport::store_seq(seq_path, try_seq + 1);
                 shell->set_connectivity_state(QStringLiteral("● Local relay connected"),
                                               QStringLiteral("pillSuccess"));
@@ -2651,7 +2652,7 @@ int main(int argc, char** argv) {
         const auto path = entry.path();
         try {
           auto wire = read_entire_file(path);
-          auto res = process_received_wire(std::move(wire));
+          auto res = process_received_wire(std::move(wire), sealed::client::DirectDelivery::external);
           std::filesystem::create_directories(processed);
           std::filesystem::rename(path, processed / path.filename());
           dm_spool_status->setText(
@@ -2740,10 +2741,8 @@ int main(int argc, char** argv) {
           bundle_buf = load_peer_prekey(peer);
           bundle_view = *bundle_buf;
         }
-        auto res = core->d2b_send_message(
-            peer, {reinterpret_cast<const sealed::crypto::Byte*>(text.data()), text.size()},
-            bundle_view);
-        deliver_outbound_wire(peer, res.wire);
+        send_outbound(peer, {reinterpret_cast<const sealed::crypto::Byte*>(text.data()), text.size()},
+                      bundle_view);
         dm_msg_edit->clear();
         refresh_dm_timeline(peer);
       } catch (const std::exception& ex) {
@@ -2774,8 +2773,7 @@ int main(int argc, char** argv) {
         bundle_buf = load_peer_prekey(peer);
         bundle_view = *bundle_buf;
       }
-      auto res = core->d2b_send_message(peer, body, bundle_view);
-      deliver_outbound_wire(peer, res.wire);
+      send_outbound(peer, body, bundle_view);
     };
 
     auto show_active_call_view = [&](const QString& name, bool video) {

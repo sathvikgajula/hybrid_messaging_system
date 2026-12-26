@@ -42,6 +42,27 @@ sent="$(cli_as alice dm-send "$bob" "$root/cli.wire" offline-retry "$root/prekey
 size="$(wc -c <"$root/cli.wire" | tr -d '[:space:]')"
 test "$sent" = "dm-sent epoch=0 index=0 init=yes bytes=$size"
 test ! -e "$root/alice/preview-outbox"
+if [[ "${3:-}" == "--receipt" ]]; then
+  phase receipt-stage
+  phase receipt-recover
+  phase receipt-drained
+  test "$(cat "$root/bob/preview-seq/$alice.out")" = 8
+  test ! -e "$root/bob/preview-seq/dispatched_msg_ids.txt"
+  expect_line "dm-ack peer=${bob:0:8}... epoch=0 index=0" alice dm-recv "$root/ack"
+  expect_line 'out [acked] e=0 i=0 offline-retry' alice dm-history "$bob"
+  exit 0
+fi
+if [[ "${3:-}" == "--backlog" ]]; then
+  phase seed
+  for start in 0 64 128 192; do
+    phase "batch-$start"
+  done
+  test "$(cat "$root/alice/preview-seq/$bob.out")" = 252
+  rm "$root/alice/preview-seq/dispatched_msg_ids.txt"
+  phase drained
+  test "$(cat "$root/alice/preview-seq/$bob.out")" = 252
+  exit 0
+fi
 if [[ "${3:-}" == "--staged" ]]; then
   # Reproduce the durable state between enqueue and the sequence/dispatch writes.
   phase stage

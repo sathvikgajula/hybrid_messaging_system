@@ -23,10 +23,36 @@ function connectedVideo(pollVideoFrames: NonNullable<BridgeTransport["pollVideoF
 }
 
 describe("Sealed V3 React Product UI", () => {
+  it("explains the recipient hold and keeps cancellation available", async () => {
+    const base = new SyntheticFixtureBridge({ unlocked: true });
+    const boot = await base.call<BootstrapState>("bootstrap_state", "");
+    const row = { peer_hex: boot.contacts![0].peer_hex, seq: 6, wire_bytes: 88,
+      authenticated_mac: false, held_for_review: true };
+    const bridge: BridgeTransport = {
+      async call<T>(cmd: string, token: string, args?: Record<string, unknown>) {
+        if (cmd === "outbox_list") return { entries: [row] } as T;
+        if (cmd === "bootstrap_state") {
+          const state = await base.call<BootstrapState>(cmd, token, args);
+          Object.assign(state.outbox, { available: true, total_entries: 1 });
+          return state as T;
+        }
+        return base.call<T>(cmd, token, args);
+      },
+    };
+    render(<App bridgeOverride={bridge} />);
+    expect(await screen.findByText(/Delivery paused for this contact/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Retry all queued" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: /^Settings \(/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Network & Outbox/i }));
+    expect(await screen.findByText(/Delivery paused for review/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Flush Queue" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled();
+  });
+
   it("clears old retry targets when sending also drains the outbox", async () => {
     const base = new SyntheticFixtureBridge({ unlocked: true });
     const boot = await base.call<BootstrapState>("bootstrap_state", "");
-    const row = { peer_hex: boot.contacts![0].peer_hex, seq: 3, wire_bytes: 121, authenticated_mac: false };
+    const row = { peer_hex: boot.contacts![0].peer_hex, seq: 3, wire_bytes: 121, authenticated_mac: false, held_for_review: false };
     let queued = true;
     const bridge: BridgeTransport = {
       async call<T>(cmd: string, token: string, args?: Record<string, unknown>) {
@@ -50,7 +76,7 @@ describe("Sealed V3 React Product UI", () => {
   it("blocks both retry controls after a failed read and reports partial retries and cancellation races", async () => {
     const base = new SyntheticFixtureBridge({ unlocked: true });
     const boot = await base.call<BootstrapState>("bootstrap_state", "");
-    const row = { peer_hex: boot.contacts![0].peer_hex, seq: 7, wire_bytes: 105, authenticated_mac: false };
+    const row = { peer_hex: boot.contacts![0].peer_hex, seq: 7, wire_bytes: 105, authenticated_mac: false, held_for_review: false };
     const rows = [row, { ...row, seq: 8 }];
     let unavailable = true;
     const mutations: string[] = [];
@@ -104,7 +130,7 @@ describe("Sealed V3 React Product UI", () => {
     let reads = 0;
     let resolveRead!: (data: unknown) => void;
     const pending = new Promise(resolve => { resolveRead = resolve; });
-    const row = { peer_hex: "a".repeat(64), seq: 17, wire_bytes: 104, authenticated_mac: false };
+    const row = { peer_hex: "a".repeat(64), seq: 17, wire_bytes: 104, authenticated_mac: false, held_for_review: false };
     const bridge: BridgeTransport = {
       async call<T>(cmd: string, token: string, args?: Record<string, unknown>) {
         if (cmd === "outbox_list") {
