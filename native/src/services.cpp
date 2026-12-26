@@ -1215,6 +1215,13 @@ RpcResponse ServiceClient::call(const std::string& method, const std::string& pa
     return budget;
   };
   for (int attempt = 0; attempt < 2; ++attempt) {
+#if defined(SEALED_HAVE_NGHTTP3)
+    // A silent, previously established QUIC connection can consume the whole
+    // deadline. Reserve one reconnect for read-only GETs on a reused connection.
+    const bool reserve_reconnect = attempt == 0 && method == "GET" &&
+                                   impl_->proto == Protocol::Http3 &&
+                                   impl_->h3 && impl_->h3->is_open();
+#endif
     if (!connect_with_budget(remaining(), nullptr)) {
       fail("failed connecting to pure-PQ controlled service on 127.0.0.1:" +
            std::to_string(impl_->port));
@@ -1231,7 +1238,8 @@ RpcResponse ServiceClient::call(const std::string& method, const std::string& pa
     } else {
 #if defined(SEALED_HAVE_NGHTTP3)
       http3::BatchResult br;
-      const auto budget = remaining();
+      auto budget = remaining();
+      if (reserve_reconnect && budget.count() > 1) budget /= 2;
       if (impl_->h3->exchange({{.method = method, .path = path, .body = body}}, &br, budget) &&
           br.responses.size() == 1 && Clock::now() - start <= impl_->timeout) {
         impl_->bytes_sent += br.client_bytes_written;
