@@ -34,6 +34,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -458,16 +459,29 @@ class PendingWireOutbox {
   // Explicit operator/user cancel for an unresolved queued wire (inherited COR-04/#37).
   static bool cancel(const std::filesystem::path& outbox_dir,
                      const std::array<crypto::Byte, 32>& peer, std::uint64_t seq,
-                     std::optional<crypto::View> mac_key = std::nullopt) {
+                     std::optional<crypto::View> mac_key = std::nullopt,
+                     const std::function<void(crypto::View)>& before_remove = {},
+                     const std::function<void(const PendingOutboxEntry&)>& validate = {}) {
     if (missing(outbox_dir)) return false;
     OutboxLock lock(outbox_dir);
     const auto entries = read_locked(outbox_dir, mac_key);
+    if (validate) for (const auto& entry : entries) validate(entry);
     for (const auto& entry : entries) {
       if (entry.peer == peer && entry.seq == seq) {
+        if (before_remove) before_remove(entry.wire);
         return std::filesystem::remove(outbox_dir / entry_filename(peer, seq));
       }
     }
     return false;
+  }
+
+  // Also finish interrupted removals while offline, before reserving new slots.
+  static void remove_retired(const std::filesystem::path& dir,
+                             const std::function<bool(const PendingOutboxEntry&)>& ready) {
+    if (missing(dir)) return;
+    OutboxLock lock(dir);
+    auto entries = read_locked(dir, std::nullopt);
+    remove_retired_locked(dir, entries, ready);
   }
 
   // Return a complete, bounded snapshot or fail. A partial list is never actionable.
@@ -497,7 +511,9 @@ class PendingWireOutbox {
   static OutboxFlushResult flush_with_oid(const std::filesystem::path& outbox_dir,
                                           const std::array<crypto::Byte, 32>& sender_device,
                                           OidFn&& oid_fn, PutFn&& put_fn,
-                                          std::optional<crypto::View> mac_key = std::nullopt) {
+                                          std::optional<crypto::View> mac_key = std::nullopt,
+                                          const std::function<bool(const PendingOutboxEntry&)>& ready = {},
+                                          const std::function<void(const PendingOutboxEntry&)>& accepted = {}) {
     OutboxFlushResult res{};
     std::optional<OutboxLock> lock;
     std::vector<PendingOutboxEntry> entries;
@@ -505,6 +521,7 @@ class PendingWireOutbox {
       if (missing(outbox_dir)) return res;
       lock.emplace(outbox_dir);
       entries = read_locked(outbox_dir, mac_key, &res);
+      remove_retired_locked(outbox_dir, entries, ready);
     } catch (const std::exception&) {
       res.unavailable = true;
       res.last_error = "Outbox status unavailable";
@@ -522,6 +539,7 @@ class PendingWireOutbox {
       try {
         const auto oid = oid_fn(entry.peer, sender_device, entry.seq);
         put_fn(oid, crypto::View{entry.wire});
+        if (accepted) accepted(entry);
         if (!std::filesystem::remove(outbox_dir / entry_filename(entry.peer, entry.seq))) {
           throw std::runtime_error("queued entry removal unconfirmed");
         }
@@ -536,6 +554,24 @@ class PendingWireOutbox {
   }
 
  private:
+  static void remove_retired_locked(const std::filesystem::path& outbox_dir,
+                                    std::vector<PendingOutboxEntry>& entries,
+                                    const std::function<bool(const PendingOutboxEntry&)>& ready) {
+    // Check the entire snapshot before any PUT or removal. A false result
+    // means a durable terminal decision. Conflicting evidence throws.
+    if (ready) {
+      std::vector<bool> dispatch;
+      for (const auto& entry : entries) dispatch.push_back(ready(entry));
+      for (std::size_t i = entries.size(); i-- > 0;) {
+        if (dispatch[i]) continue;
+        const auto& e = entries[i];
+        if (!std::filesystem::remove(outbox_dir / entry_filename(e.peer, e.seq)))
+          throw std::runtime_error("terminal entry removal unconfirmed");
+        entries.erase(entries.begin() + static_cast<std::ptrdiff_t>(i));
+      }
+    }
+  }
+
   static void append_locked(const std::filesystem::path& dest, crypto::View encoded,
                             const OutboxUsage& cur, std::size_t max_entries,
                             std::size_t max_per_peer, std::size_t max_total_bytes) {

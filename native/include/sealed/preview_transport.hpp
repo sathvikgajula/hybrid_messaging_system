@@ -17,7 +17,7 @@
 #include "sealed/crypto.hpp"
 #include "sealed/fs_atomic.hpp"
 #include "sealed/mailbox.hpp"
-#include "sealed/outbox_codec.hpp"
+#include "sealed/preview_dispatch.hpp"
 #include "sealed/services.hpp"
 #include "sealed/transport.hpp"
 
@@ -29,6 +29,7 @@
 #include <filesystem>
 #include <fstream>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -72,38 +73,6 @@ inline mailbox::ObjectId prekey_oid(const std::array<crypto::Byte, 32>& device,
 
 inline mailbox::ObjectId vk_oid(const std::array<crypto::Byte, 32>& device) {
   return oid16(kVkTag, device);
-}
-
-inline std::uint64_t load_seq(const std::filesystem::path& path) {
-  std::error_code ec;
-  if (!std::filesystem::exists(path, ec)) {
-    return 0;
-  }
-  const auto raw = fs_atomic::read_file_bounded_no_symlink(path, 64);
-  std::string s(reinterpret_cast<const char*>(raw.data()), raw.size());
-  while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) {
-    s.pop_back();
-  }
-  if (s.empty()) return 0;
-  std::size_t pos = 0;
-  const auto v = std::stoull(s, &pos, 10);
-  if (pos != s.size()) {
-    throw std::runtime_error("corrupt sequence counter file");
-  }
-  return static_cast<std::uint64_t>(v);
-}
-
-inline void store_seq(const std::filesystem::path& path, std::uint64_t v) {
-  if (v == std::numeric_limits<std::uint64_t>::max()) {
-    throw std::runtime_error("sequence counter overflow (UINT64_MAX refused)");
-  }
-  if (path.has_parent_path()) {
-    std::filesystem::create_directories(path.parent_path());
-  }
-  const std::string s = std::to_string(v) + "\n";
-  fs_atomic::write_file_atomic(
-      path,
-      {reinterpret_cast<const crypto::Byte*>(s.data()), s.size()}, 0600U, 64);
 }
 
 inline services::ServiceClient make_mailbox_client(const client::NetworkEndpoint& ep) {
@@ -186,16 +155,37 @@ struct DispatchReceipt {
 
 class PendingWireOutbox : public outbox::PendingWireOutbox {
  public:
+  // Qt mailbox sends and desktop receipt ACKs share the same lock order as
+  // bridge recovery. Publish the sequence before permitting a network PUT.
+  static std::uint64_t stage(const std::filesystem::path& dir, const std::filesystem::path& cursor,
+                             client::Core& core, const client::DeviceId& peer, crypto::View wire) {
+    outbox::OutboxLock dispatch(cursor.parent_path());
+    std::uint64_t selected = 0;
+    recover_committed(dir, peer, wire, [&](bool) {
+      if (direct::inspect_wire_kind(wire) != direct::WireKind::delivery_ack &&
+          !core.pending_handoff_id(peer, wire))
+        throw std::runtime_error("outbox handoff no longer pending");
+      return std::max(load_seq(cursor), core.next_outbox_seq(peer));
+    }, [&](std::uint64_t seq, std::uint64_t next) {
+      store_seq(cursor, next);
+      core.bind_outbox(peer, seq, wire);
+      selected = seq;
+    });
+    return selected;
+  }
+
   template <class PutFn>
   static OutboxFlushResult flush(const std::filesystem::path& outbox_dir,
-                                 const client::Core& core,
+                                 client::Core& core,
                                  PutFn&& put_fn,
                                  std::optional<crypto::View> mac_key = std::nullopt,
                                  DispatchReceipt* receipt = nullptr) {
     if (receipt) receipt->accepted = false;
+    std::set<client::DeviceId> held;
     return outbox::PendingWireOutbox::flush_with_oid(
         outbox_dir, core.account().device,
-        [&core](const auto& peer, const auto& sender, std::uint64_t seq) {
+        [&](const auto& peer, const auto& sender, std::uint64_t seq) {
+          if (held.contains(peer)) throw std::runtime_error("recipient held for outbox review");
           // The outbox retains this peer's sequence and continues with other peers on error.
           if (core.peer_key_changed(peer)) throw std::runtime_error("peer key changed, dispatch held");
           return dm_oid(peer, sender, seq);
@@ -203,7 +193,13 @@ class PendingWireOutbox : public outbox::PendingWireOutbox {
         [&](const auto& oid, crypto::View wire) {
           put_fn(oid, wire);
           if (receipt && receipt->oid == oid) receipt->accepted = true;
-        }, mac_key);
+        }, mac_key,
+        [&](const auto& entry) {
+          const auto state = core.outbox_state(entry.peer, entry.seq, entry.wire);
+          if (state == storage::OutboxState::held) held.insert(entry.peer);
+          return state != storage::OutboxState::retired;
+        },
+        [&](const auto& entry) { core.retire_outbox(entry.peer, entry.wire, false); });
   }
 };
 

@@ -1626,7 +1626,8 @@ Bytes Core::d2b_export_prekey_bundle(std::size_t replenish_batch, std::int64_t t
 
 DirectSendResult Core::d2b_send_message(const DeviceId& peer_device_id, View plaintext,
                                         std::optional<View> peer_bundle_wire,
-                                        std::int64_t now_s_override, DirectOutputLimits output) {
+                                        std::int64_t now_s_override, DirectOutputLimits output,
+                                        DirectDelivery delivery) {
   impl_->require_activated();
   const auto acct = account();
   auto keys = impl_->vault->identity_keys();
@@ -1678,6 +1679,7 @@ DirectSendResult Core::d2b_send_message(const DeviceId& peer_device_id, View pla
     mrec.timestamp_s = now_s;
     mrec.body = preview_call::history_body(plaintext);
     mrec.wire_blob = wire;
+    mrec.recover_to_outbox = delivery == DirectDelivery::preview_mailbox;
 
     impl_->vault->store_d2b_session_atomic(srec, &mrec);
     return DirectSendResult{
@@ -1716,6 +1718,7 @@ DirectSendResult Core::d2b_send_message(const DeviceId& peer_device_id, View pla
   mrec.timestamp_s = now_s;
   mrec.body = preview_call::history_body(plaintext);
   mrec.wire_blob = init_res.init_wire;
+  mrec.recover_to_outbox = delivery == DirectDelivery::preview_mailbox;
 
   impl_->vault->store_d2b_session_atomic(srec, &mrec);
   return DirectSendResult{
@@ -1729,7 +1732,7 @@ DirectSendResult Core::d2b_send_message(const DeviceId& peer_device_id, View pla
 }
 
 DirectReceiveResult Core::d2b_receive_wire(View wire, std::int64_t now_s_override,
-                                          DirectOutputLimits output) {
+                                           DirectOutputLimits output, DirectDelivery receipts) {
   impl_->require_activated();
   const auto kind = direct::inspect_wire_kind(wire);
   const std::int64_t now_s = current_unix_s(now_s_override);
@@ -1792,6 +1795,7 @@ DirectReceiveResult Core::d2b_receive_wire(View wire, std::int64_t now_s_overrid
     mrec.status = 2;  // received
     mrec.timestamp_s = now_s;
     mrec.body = preview_call::history_body(acc.dm0_plaintext.view());
+    if (receipts == DirectDelivery::preview_mailbox) mrec.pending_receipt = acc.ack_wire;
 
     impl_->vault->store_d2b_session_atomic(srec, &mrec, updated_ks.view());
     return DirectReceiveResult{
@@ -1846,6 +1850,7 @@ DirectReceiveResult Core::d2b_receive_wire(View wire, std::int64_t now_s_overrid
     mrec.status = 2;  // received
     mrec.timestamp_s = now_s;
     mrec.body = preview_call::history_body(dec.plaintext.view());
+    if (receipts == DirectDelivery::preview_mailbox) mrec.pending_receipt = dec.ack_wire;
 
     impl_->vault->store_d2b_session_atomic(updated, &mrec);
     return DirectReceiveResult{
@@ -1869,8 +1874,9 @@ DirectReceiveResult Core::d2b_receive_wire(View wire, std::int64_t now_s_overrid
     need(srec_opt.has_value(), "SLD2A for unknown session_id");
     auto sess = direct::DirectSession::deserialize(srec_opt->state_blob.view());
     auto ack = sess.verify_ack(wire);
-    (void)impl_->vault->mark_d2b_message_acked(srec_opt->peer_device_id, ack.acked_epoch,
-                                               ack.acked_index);
+    need(ack.acked_dir == (sess.is_initiator() ? 0 : 1), "wrong ACK direction");
+    (void)impl_->vault->mark_d2b_message_acked(srec_opt->peer_device_id, ack.session_id,
+                                               ack.acked_epoch, ack.acked_index);
     return DirectReceiveResult{
         .kind = DirectWireEvent::received_ack,
         .peer_device = srec_opt->peer_device_id,
@@ -1949,6 +1955,37 @@ std::vector<DirectPendingWire> Core::d2b_pending_outgoing_wires(const DeviceId& 
     }
   }
   return out;
+}
+
+std::uint64_t Core::next_outbox_seq(const DeviceId& peer) const {
+  impl_->require_activated();
+  return impl_->vault->next_outbox_seq(peer);
+}
+
+std::vector<storage::D2bHandoff> Core::pending_handoffs(const DeviceId& peer) const {
+  impl_->require_activated();
+  return impl_->vault->pending_handoffs(peer);
+}
+
+std::optional<Id> Core::pending_handoff_id(const DeviceId& peer, View wire) const {
+  impl_->require_activated();
+  return impl_->vault->pending_handoff_id(peer, wire);
+}
+
+void Core::bind_outbox(const DeviceId& peer, std::uint64_t seq, View wire) {
+  impl_->require_activated();
+  const auto kind = direct::inspect_wire_kind(wire);
+  impl_->vault->bind_outbox(peer, seq, wire, kind == direct::WireKind::delivery_ack);
+}
+
+storage::OutboxState Core::outbox_state(const DeviceId& peer, std::uint64_t seq, View wire) const {
+  impl_->require_activated();
+  return impl_->vault->outbox_state(peer, seq, wire);
+}
+
+void Core::retire_outbox(const DeviceId& peer, View wire, bool cancelled) {
+  impl_->require_activated();
+  impl_->vault->retire_outbox(peer, wire, cancelled);
 }
 
 std::vector<Id> Core::d2b_acknowledged_ids(const std::vector<Id>& candidates) const {

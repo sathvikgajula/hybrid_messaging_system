@@ -62,7 +62,7 @@ struct ProtocolStatus {
   std::string network_reason =
       "durable 3-of-4 Byzantine witness directory & loopback daemons; permissionless blocked";
   std::string platform_reason =
-      "SLWK v2 Argon2id wrap + encrypted SQLCipher schema 9 metadata; mobile hardware verification open";
+      "SLWK v2 Argon2id wrap + encrypted SQLCipher schema 10 metadata; mobile hardware verification open";
 };
 
 enum class Trust : std::uint8_t { unverified = 0, locally_marked = 1 };
@@ -239,6 +239,7 @@ struct DirectReceiveResult {
 
 enum class DirectMessageDirection : std::uint8_t { outgoing = 0, incoming = 1 };
 enum class DirectMessageStatus : std::uint8_t { queued = 0, acked = 1, received = 2 };
+enum class DirectDelivery { preview_mailbox, external };
 
 struct DirectMessage {
   Id msg_id{};
@@ -416,9 +417,11 @@ public:
                                  std::int64_t now_s_override = 0, DirectOutputLimits output = {});
   DirectSendResult d2b_send_message(const DeviceId& peer_device_id, View plaintext,
                                     std::optional<View> peer_bundle_wire = std::nullopt,
-                                    std::int64_t now_s_override = 0, DirectOutputLimits output = {});
+                                    std::int64_t now_s_override = 0, DirectOutputLimits output = {},
+                                    DirectDelivery delivery = DirectDelivery::preview_mailbox);
   DirectReceiveResult d2b_receive_wire(View wire, std::int64_t now_s_override = 0,
-                                       DirectOutputLimits output = {});
+                                       DirectOutputLimits output = {},
+                                       DirectDelivery receipts = DirectDelivery::external);
   void d2b_import_peer_revocation(const DeviceId& peer_device_id, View slrv1_wire);
   std::vector<DirectMessage> d2b_conversation_messages(const DeviceId& peer_device_id,
                                                        std::size_t limit = 200) const;
@@ -426,6 +429,12 @@ public:
                                                             std::size_t limit = 200) const;
   std::vector<DirectSessionInfo> d2b_sessions() const;
   std::vector<Id> d2b_acknowledged_ids(const std::vector<Id>& candidates) const;
+  std::vector<storage::D2bHandoff> pending_handoffs(const DeviceId& peer) const;
+  std::uint64_t next_outbox_seq(const DeviceId& peer) const;
+  std::optional<Id> pending_handoff_id(const DeviceId& peer, View wire) const;
+  void bind_outbox(const DeviceId& peer, std::uint64_t seq, View wire);
+  storage::OutboxState outbox_state(const DeviceId& peer, std::uint64_t seq, View wire) const;
+  void retire_outbox(const DeviceId& peer, View wire, bool cancelled);
 
   // Production messaging paths remain false while independent Gate D/G reviews remain open.
   bool can_send_direct() const noexcept;

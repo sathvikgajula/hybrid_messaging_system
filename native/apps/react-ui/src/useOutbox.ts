@@ -15,7 +15,8 @@ const count = (n: number) => Number.isSafeInteger(n) && n >= 0;
 function validEntry(entry: OutboxEntryItem) {
   return !!entry && typeof entry.peer_hex === "string" && /^[0-9a-f]{64}$/i.test(entry.peer_hex) &&
     count(entry.seq) && count(entry.wire_bytes) && entry.wire_bytes > 0 &&
-    entry.wire_bytes <= 1024 * 1024 && typeof entry.authenticated_mac === "boolean";
+    entry.wire_bytes <= 1024 * 1024 && typeof entry.authenticated_mac === "boolean" &&
+    typeof entry.held_for_review === "boolean";
 }
 
 // Share one set of controls across Settings and Conversations. Never reuse

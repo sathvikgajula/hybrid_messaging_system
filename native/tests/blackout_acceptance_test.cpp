@@ -4,7 +4,7 @@
 // zero-Python pure-PQ messenger stack with ZERO public internet, ZERO public DNS,
 // ZERO third-party STUN/TURN/push/IdP services, and explicit private SPKI pins:
 //   1. Independent local pure-PQ ML-DSA-65 CA + `sealed-mailbox-node` daemon on 127.0.0.1.
-//   2. Clean Alice & Bob account init (`Core::create_with_passphrase`, SQLCipher schema 9),
+//   2. Clean Alice & Bob account init (`Core::create_with_passphrase`, SQLCipher schema 10),
 //      in-person identity pinning, 60-digit safety number agreement, prekey publish/fetch,
 //      and verification that production Gates D & G remain closed (`can_send_direct/group=false`).
 //   3. Direct messaging over pure-PQ HTTP/2 mailbox (`preview_transport` + `PendingWireOutbox`),
@@ -334,9 +334,7 @@ int run_blackout_suite(const fs::path& root, const fs::path& mailbox_bin) {
     const std::string secret_m1 = "BLACKOUT_SECRET_MSG_ONE_948172";
     auto send1 = alice.d2b_send_message(b_dev, as_view(secret_m1),
                                         sealed::crypto::View{fetched_pk.bytes});
-    const auto seq0 = PendingWireOutbox::next_seq_for(alice_outbox, b_dev, load_seq(alice_out_seq));
-    PendingWireOutbox::enqueue(alice_outbox, b_dev, seq0, send1.wire);
-    store_seq(alice_out_seq, seq0 + 1);
+    PendingWireOutbox::stage(alice_outbox, alice_out_seq, alice, b_dev, send1.wire);
     try {
       alice.pin_peer_identity(b_dev, a_vk, "conflict");
     } catch (const std::runtime_error&) {
@@ -344,9 +342,13 @@ int run_blackout_suite(const fs::path& root, const fs::path& mailbox_bin) {
     }
     // A local synthetic queue checks routing independently of the live mailbox below.
     const auto probe_dir = root / "dispatch-probe";
-    PendingWireOutbox::enqueue(probe_dir, b_dev, 0, as_view("first"));
-    PendingWireOutbox::enqueue(probe_dir, b_dev, 1, as_view("second"));
-    PendingWireOutbox::enqueue(probe_dir, bob_dev, 0, as_view("other"));
+    // Synthetic receipt markers use separate slots from the live test queue.
+    const auto probe_cursor = root / "probe-seq" / "recipient";
+    std::filesystem::create_directory(probe_cursor.parent_path());
+    store_seq(probe_cursor, 10000);
+    PendingWireOutbox::stage(probe_dir, probe_cursor, alice, b_dev, as_view("SLD2Afirst"));
+    PendingWireOutbox::stage(probe_dir, probe_cursor, alice, b_dev, as_view("SLD2Asecond"));
+    PendingWireOutbox::stage(probe_dir, root / "probe-seq" / "other", alice, bob_dev, as_view("SLD2Aother"));
     alice.lock();
     alice = sealed::client::Core::open_with_passphrase(root / "alice-clean", as_view(alice_pass));
     DispatchReceipt receipt{dm_oid(bob_dev, a_dev, 0)};
@@ -356,13 +358,13 @@ int run_blackout_suite(const fs::path& root, const fs::path& mailbox_bin) {
     };
     auto held = PendingWireOutbox::flush(probe_dir, alice, collect, std::nullopt, &receipt);
     expect(alice.peer_key_changed(b_dev) && held.remaining == 2 && held.flushed == 1 &&
-               receipt.accepted && submitted == std::vector<std::string>{"other"},
+               receipt.accepted && submitted == std::vector<std::string>{"SLD2Aother"},
            "reopened outbox holds conflicting peer and reports other submission correctly");
     alice.confirm_peer_safety_number(b_dev, bob.compute_peer_safety_number(a_dev), true);
     auto resumed = PendingWireOutbox::flush(probe_dir, alice, collect);
     auto drained = PendingWireOutbox::flush(probe_dir, alice, collect);
     expect(resumed.flushed == 2 && drained.flushed == 0 && drained.remaining == 0 &&
-               submitted == std::vector<std::string>{"other", "first", "second"},
+               submitted == std::vector<std::string>{"SLD2Aother", "SLD2Afirst", "SLD2Asecond"},
            "held bytes drain in order once after comparison");
     auto fl1 = PendingWireOutbox::flush(alice_outbox, alice,
                                         [&](const auto& oid, auto w) { mailbox_put_bytes(cli, oid, w); });
@@ -376,9 +378,7 @@ int run_blackout_suite(const fs::path& root, const fs::path& mailbox_bin) {
                to_str(recv1.plaintext.view()) == secret_m1 && !recv1.ack_wire.empty(),
            "Bob decrypted M1 and minted authenticated SLD2A ACK");
     store_seq(bob_in_seq, load_seq(bob_in_seq) + 1);
-    const auto bseq0 = PendingWireOutbox::next_seq_for(bob_outbox, a_dev, load_seq(bob_out_seq));
-    PendingWireOutbox::enqueue(bob_outbox, a_dev, bseq0, recv1.ack_wire);
-    store_seq(bob_out_seq, bseq0 + 1);
+    PendingWireOutbox::stage(bob_outbox, bob_out_seq, bob, a_dev, recv1.ack_wire);
     auto fl_ack1 = PendingWireOutbox::flush(bob_outbox, bob,
                                             [&](const auto& oid, auto w) { mailbox_put_bytes(cli, oid, w); });
     expect(fl_ack1.flushed == 1 && fl_ack1.remaining == 0, "Bob ACK1 flushed");
@@ -394,9 +394,7 @@ int run_blackout_suite(const fs::path& root, const fs::path& mailbox_bin) {
     // Bob sends bidirectional reply -> triggers D2b responder key confirmation + ML-KEM PCS ratchet!
     const std::string secret_b1 = "BLACKOUT_BOB_REPLY_CONFIRMS_D2B_8812";
     auto b_reply = bob.d2b_send_message(a_dev, as_view(secret_b1));
-    const auto bseq_r = PendingWireOutbox::next_seq_for(bob_outbox, a_dev, load_seq(bob_out_seq));
-    PendingWireOutbox::enqueue(bob_outbox, a_dev, bseq_r, b_reply.wire);
-    store_seq(bob_out_seq, bseq_r + 1);
+    PendingWireOutbox::stage(bob_outbox, bob_out_seq, bob, a_dev, b_reply.wire);
     auto fl_br = PendingWireOutbox::flush(bob_outbox, bob,
                                           [&](const auto& oid, auto w) { mailbox_put_bytes(cli, oid, w); });
     expect(fl_br.flushed == 1 && fl_br.remaining == 0, "Bob reply flushed");
@@ -460,14 +458,10 @@ int run_blackout_suite(const fs::path& root, const fs::path& mailbox_bin) {
   mb.kill_hard();  // Hard SIGKILL crash of the mailbox server!
   {
     auto send2 = alice.d2b_send_message(b_dev, as_view(secret_m2));
-    const auto s1 = PendingWireOutbox::next_seq_for(alice_outbox, b_dev, load_seq(alice_out_seq));
-    PendingWireOutbox::enqueue(alice_outbox, b_dev, s1, send2.wire);
-    store_seq(alice_out_seq, s1 + 1);
+    PendingWireOutbox::stage(alice_outbox, alice_out_seq, alice, b_dev, send2.wire);
 
     auto send3 = alice.d2b_send_message(b_dev, as_view(secret_m3));
-    const auto s2 = PendingWireOutbox::next_seq_for(alice_outbox, b_dev, load_seq(alice_out_seq));
-    PendingWireOutbox::enqueue(alice_outbox, b_dev, s2, send3.wire);
-    store_seq(alice_out_seq, s2 + 1);
+    PendingWireOutbox::stage(alice_outbox, alice_out_seq, alice, b_dev, send3.wire);
 
     // Flushing while mailbox is down MUST fail cleanly without dropping queued wires!
     auto fl_down = PendingWireOutbox::flush(alice_outbox, alice, [&](const auto&, auto) {
@@ -502,9 +496,7 @@ int run_blackout_suite(const fs::path& root, const fs::path& mailbox_bin) {
     auto recv3 = bob.d2b_receive_wire(got3.bytes);
     expect(to_str(recv3.plaintext.view()) == secret_m3, "Bob decrypted M3 intact");
     // Write-ahead ACK enqueue + in_seq advance MUST succeed even while mailbox is dead!
-    const auto bseq1 = PendingWireOutbox::next_seq_for(bob_outbox, a_dev, load_seq(bob_out_seq));
-    PendingWireOutbox::enqueue(bob_outbox, a_dev, bseq1, recv3.ack_wire);
-    store_seq(bob_out_seq, bseq1 + 1);
+    PendingWireOutbox::stage(bob_outbox, bob_out_seq, bob, a_dev, recv3.ack_wire);
     store_seq(bob_in_seq, load_seq(bob_in_seq) + 1);
     expect(PendingWireOutbox::pending_count(bob_outbox) == 1 && load_seq(bob_in_seq) == 3,
            "ACK durably queued during outage AND Bob in_seq advanced (no permanent replay stall)");

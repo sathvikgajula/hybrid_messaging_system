@@ -1,0 +1,222 @@
+#pragma once
+
+// Shared by both desktop frontends. Acquire preview-seq before the outbox
+// lock, release both before transport and never attempt to regenerate a wire.
+#include "sealed/client.hpp"
+#include "sealed/fs_atomic.hpp"
+#include "sealed/outbox_codec.hpp"
+
+#include <algorithm>
+#include <filesystem>
+#include <limits>
+#include <optional>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace sealed::preview_transport {
+inline std::uint64_t load_seq(const std::filesystem::path& path) {
+  std::error_code ec;
+  if (!std::filesystem::exists(path, ec)) {
+    return 0;
+  }
+  const auto raw = fs_atomic::read_file_bounded_no_symlink(path, 64);
+  std::string s(reinterpret_cast<const char*>(raw.data()), raw.size());
+  while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) {
+    s.pop_back();
+  }
+  if (s.empty()) return 0;
+  std::size_t pos = 0;
+  const auto v = std::stoull(s, &pos, 10);
+  if (pos != s.size()) {
+    throw std::runtime_error("corrupt sequence counter file");
+  }
+  return static_cast<std::uint64_t>(v);
+}
+
+inline void store_seq(const std::filesystem::path& path, std::uint64_t v) {
+  if (v == std::numeric_limits<std::uint64_t>::max()) {
+    throw std::runtime_error("sequence counter overflow (UINT64_MAX refused)");
+  }
+  if (path.has_parent_path()) {
+    std::filesystem::create_directories(path.parent_path());
+  }
+  const std::string s = std::to_string(v) + "\n";
+  fs_atomic::write_file_atomic(
+      path,
+      {reinterpret_cast<const crypto::Byte*>(s.data()), s.size()}, 0600U, 64);
+}
+
+inline std::string hex_encode(sealed::crypto::View v) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(v.size() * 2);
+  for (auto b : v) {
+    out.push_back(kHex[b >> 4]);
+    out.push_back(kHex[b & 0x0f]);
+  }
+  return out;
+}
+
+template <std::size_t N>
+std::array<sealed::crypto::Byte, N> parse_hex_fixed(std::string_view hex) {
+  if (hex.size() != N * 2) {
+    throw std::runtime_error("invalid hex identifier length");
+  }
+  auto nib = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    throw std::runtime_error("invalid hex character");
+  };
+  std::array<sealed::crypto::Byte, N> out{};
+  for (std::size_t i = 0; i < N; ++i) {
+    out[i] = static_cast<sealed::crypto::Byte>((nib(hex[2 * i]) << 4) | nib(hex[2 * i + 1]));
+  }
+  return out;
+}
+
+class DesktopDispatch {
+  using Queue = outbox::PendingWireOutbox;
+  client::Core& core;
+  std::filesystem::path vault_root, outbox_dir;
+
+  std::set<std::string> load_dispatched_msg_ids_locked() const {
+    std::set<std::string> ids;
+    const auto p = vault_root / "preview-seq" / "dispatched_msg_ids.txt";
+    const auto type = std::filesystem::symlink_status(p).type();
+    if (type == std::filesystem::file_type::not_found) return ids;
+    if (type != std::filesystem::file_type::regular)
+      throw std::runtime_error("Unsafe dispatch record");
+    const auto raw = sealed::fs_atomic::read_file_bounded_no_symlink(p, kDispatchLimit * 33);
+    if (raw.empty() || raw.size() % 33 != 0)
+      throw std::runtime_error("Incomplete dispatch record");
+    for (std::size_t i = 0; i < raw.size(); i += 33) {
+      const std::string id(reinterpret_cast<const char*>(raw.data() + i), 32);
+      if (raw[i + 32] != '\n' || id.find_first_not_of("0123456789abcdef") != std::string::npos ||
+          !ids.insert(id).second)
+        throw std::runtime_error("Invalid dispatch record");
+    }
+    return ids;
+  }
+
+  static constexpr std::size_t kDispatchLimit = 2048;
+
+  // Keep unknown, cancelled and unacknowledged IDs. The vault only returns
+  // positive matches from outgoing rows with a verified delivery ACK.
+  bool make_dispatch_space_locked(std::set<std::string>& ids) const {
+    if (ids.size() < kDispatchLimit) return true;
+    std::vector<sealed::client::Id> candidates;
+    candidates.reserve(ids.size());
+    for (const auto& id : ids) candidates.push_back(parse_hex_fixed<16>(id));
+    for (const auto& id : core.d2b_acknowledged_ids(candidates)) ids.erase(hex_encode(id));
+    return ids.size() < kDispatchLimit;
+  }
+
+  // Called with the dispatch lock held. The queue lock protects selection
+  // through both metadata writes, including after a partial previous attempt.
+  std::optional<std::uint64_t> queue_committed_wire_locked(
+      const sealed::client::DeviceId& peer, const std::string& mid, sealed::crypto::View wire,
+      std::set<std::string>& ids) {
+    const auto seq_path = vault_root / "preview-seq" / (hex_encode(peer) + ".out");
+    const bool receipt = sealed::direct::inspect_wire_kind(wire) == sealed::direct::WireKind::delivery_ack;
+    std::optional<std::uint64_t> selected;
+    Queue::recover_committed(
+        outbox_dir, peer, wire,
+        [&](bool queued) -> std::optional<std::uint64_t> {
+          // A page read outside the queue lock may have been cancelled or ACKed.
+          const auto pending = core.pending_handoff_id(peer, wire);
+          if (!pending) return std::nullopt;
+          if (hex_encode(*pending) != mid) throw std::runtime_error("Dispatch ID mismatch");
+          if (!receipt && ids.contains(mid) && !queued) {
+            // Dispatch was recorded but the original file is gone. Never
+            // assign a second sequence to an uncertain earlier submission.
+            core.retire_outbox(peer, wire, false);
+            return std::nullopt;
+          }
+          if (!receipt && !ids.contains(mid) && !make_dispatch_space_locked(ids)) {
+            // A vault-only send can wait while the existing queue drains.
+            // A queued wire without a dispatch record must stay put.
+            if (queued) throw std::runtime_error("Dispatch record full");
+            throw Queue::Full("Dispatch record full");
+          }
+          return std::max(core.next_outbox_seq(peer), sealed::preview_transport::load_seq(seq_path));
+        },
+        [&](std::uint64_t seq, std::uint64_t next) {
+          sealed::preview_transport::store_seq(seq_path, next);
+          if (!receipt) {
+            ids.insert(mid);
+            std::ostringstream oss;
+            for (const auto& id : ids) oss << id << "\n";
+            const auto str = oss.str();
+            sealed::fs_atomic::write_file_atomic(
+                vault_root / "preview-seq" / "dispatched_msg_ids.txt",
+                {reinterpret_cast<const sealed::crypto::Byte*>(str.data()), str.size()}, 0600);
+          }
+          core.bind_outbox(peer, seq, wire);
+          selected = seq;
+        });
+    return selected;
+  }
+
+ public:
+  DesktopDispatch(client::Core& client, const std::filesystem::path& root)
+      : core(client), vault_root(root), outbox_dir(root / "preview-outbox") {}
+
+  std::size_t recover() {
+    std::size_t recovered = 0;
+    sealed::outbox::OutboxLock dispatch(vault_root / "preview-seq");
+    auto ids = load_dispatched_msg_ids_locked();
+    // Repair already staged files first, even behind a full per-peer queue
+    // or a backlog of vault-only sends. Only an exact match may be adopted.
+    for (const auto& entry : Queue::list_entries(outbox_dir)) {
+      const auto mid = core.pending_handoff_id(entry.peer, entry.wire);
+      if (mid && queue_committed_wire_locked(entry.peer, hex_encode(*mid), entry.wire, ids))
+        ++recovered;
+    }
+    Queue::remove_retired(outbox_dir, [&](const auto& entry) {
+      return core.outbox_state(entry.peer, entry.seq, entry.wire) != sealed::storage::OutboxState::retired;
+    });
+    for (const auto& session : core.d2b_sessions()) {
+      const auto& peer = session.peer_device;
+      try {
+        for (;;) {
+          const auto batch = core.pending_handoffs(peer);
+          if (batch.empty()) break;
+          for (const auto& item : batch) {
+            if (queue_committed_wire_locked(peer, hex_encode(item.msg_id), item.wire, ids))
+              ++recovered;
+          }
+        }
+      } catch (const Queue::Full&) {
+        // Leave the rest indexed for a later drain. Other peers may have room.
+        continue;
+      }
+    }
+    return recovered;
+  }
+
+  std::pair<client::DirectSendResult, std::uint64_t> send(
+      const client::DeviceId& peer, crypto::View payload, std::optional<crypto::View> bundle,
+      bool& recovery_blocked) {
+    outbox::OutboxLock dispatch(vault_root / "preview-seq");
+    auto ids = load_dispatched_msg_ids_locked();
+    if (!make_dispatch_space_locked(ids)) throw std::runtime_error("Dispatch record full");
+    if (!core.pending_handoffs(peer).empty())
+      throw std::runtime_error("Earlier messages are waiting for outbox space");
+    const auto cursor = vault_root / "preview-seq" / (hex_encode(peer) + ".out");
+    const auto next = Queue::next_seq_for(outbox_dir, peer, std::max(core.next_outbox_seq(peer), load_seq(cursor)));
+    Queue::check_admission(outbox_dir, peer, next, payload.size() + 16384);
+    auto sent = core.d2b_send_message(peer, payload, bundle);
+    recovery_blocked = true;
+    const auto selected = queue_committed_wire_locked(peer, hex_encode(sent.msg_id), sent.wire, ids);
+    if (!selected) throw std::runtime_error("Dispatch ID already present");
+    recovery_blocked = false;
+    return {std::move(sent), *selected};
+  }
+};
+}  // namespace sealed::preview_transport

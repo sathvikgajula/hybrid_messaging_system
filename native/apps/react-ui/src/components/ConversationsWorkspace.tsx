@@ -526,6 +526,8 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
                 <span className="flex items-center gap-1.5">
                   <Clock size={13} style={{ color: "var(--warn)" }} />
                   {outbox.phase === "unavailable" ? "Status unavailable" :
+                    outbox.entries.some(o => o.peer_hex === selectedPeerHex && o.held_for_review)
+                      ? "Delivery paused for this contact. Review the queue in Settings." :
                     outbox.phase === "ready" ? `${pendingOutboxForPeer} queued for this contact.` : "Checking queue…"}
                 </span>
                 {outbox.phase === "unavailable" && (
@@ -533,7 +535,7 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
                 )}
                 <button
                   type="button"
-                  disabled={outbox.phase !== "ready" || !outbox.entries.length}
+                  disabled={outbox.phase !== "ready" || !outbox.entries.some(o => !o.held_for_review)}
                   onClick={outbox.retry}
                   className="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium disabled:opacity-50"
                   style={{ borderColor: "var(--border-strong)", color: "var(--ink-primary)" }}

@@ -452,7 +452,14 @@ if(SEALED_SQLCIPHER_DIR)
       add_test(NAME cross-client-staged-retry COMMAND bash
                "${CMAKE_CURRENT_SOURCE_DIR}/tests/offline_retry.sh"
                "$<TARGET_FILE:sealed-cli>" "$<TARGET_FILE:sealed-offline-retry-fixture>" --staged)
-      set_tests_properties(cross-client-offline-retry cross-client-staged-retry PROPERTIES TIMEOUT 120)
+      add_test(NAME cross-client-backlog-retry COMMAND bash
+               "${CMAKE_CURRENT_SOURCE_DIR}/tests/offline_retry.sh"
+               "$<TARGET_FILE:sealed-cli>" "$<TARGET_FILE:sealed-offline-retry-fixture>" --backlog)
+      add_test(NAME cross-client-receipt-retry COMMAND bash
+               "${CMAKE_CURRENT_SOURCE_DIR}/tests/offline_retry.sh"
+               "$<TARGET_FILE:sealed-cli>" "$<TARGET_FILE:sealed-offline-retry-fixture>" --receipt)
+      set_tests_properties(cross-client-offline-retry cross-client-staged-retry cross-client-receipt-retry
+                           cross-client-backlog-retry PROPERTIES TIMEOUT 120)
       add_executable(sealed-services-e2e-test tests/services_e2e_test.cpp)
       target_link_libraries(sealed-services-e2e-test PRIVATE sealed-services sealed-streaming-files sealed-client)
       add_test(NAME controlled-network-services COMMAND sealed-services-e2e-test

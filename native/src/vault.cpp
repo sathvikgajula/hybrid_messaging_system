@@ -331,7 +331,29 @@ void migrate(sqlite3* db, int role) {
         exec(db, "PRAGMA user_version=9");
         version = 9;
     }
-    need(version == 9, "unsupported vault schema");
+    if (version == 9) {
+        // No backfill. A retained unconfirmed wire alone cannot distinguish a
+        // lost handoff from an earlier cancellation, export or successful PUT.
+        if (role == active_role) {
+            exec(db, "CREATE TABLE d2b_dispatch("
+                     " wire_hash BLOB PRIMARY KEY CHECK(length(wire_hash)=48),"
+                     " peer BLOB NOT NULL CHECK(length(peer)=32),"
+                     " message_seq INTEGER UNIQUE REFERENCES d2b_messages(seq),"
+                     " session_id BLOB CHECK(length(session_id)=32),"
+                     " receipt BLOB CHECK(receipt IS NULL OR state=0),"
+                     " queue_seq INTEGER CHECK(queue_seq>=0),"
+                     // 0 pending handoff, 1 queued, 2 retired, 3 cancelled.
+                     " state INTEGER NOT NULL CHECK(state IN(0,1,2,3)),"
+                     " CHECK(state!=0 OR (message_seq IS NOT NULL AND queue_seq IS NULL)),"
+                     " CHECK(state!=1 OR queue_seq IS NOT NULL),"
+                     " UNIQUE(peer,queue_seq)) WITHOUT ROWID;"
+                     "CREATE INDEX d2b_pending ON d2b_dispatch(peer,message_seq) WHERE state=0;");
+            fault("dispatch-before-upgrade-commit");
+        }
+        exec(db, "PRAGMA user_version=10");
+        version = 10;
+    }
+    need(version == 10, "unsupported vault schema");
     tx.commit();
 }
 crypto::Bytes pair_id(sqlite3* db) {
@@ -438,6 +460,11 @@ struct Vault::Impl {
             initialize(active.get(), active_role, pair.view()); initialize(history.get(), history_role, pair.view());
         }
         need(pair_id(active.get()) == pair_id(history.get()), "mismatched vaults");
+        // Reject a future schema in either store before upgrading the other.
+        for (auto* db : {active.get(), history.get()}) {
+            const int version = setting(db, "PRAGMA user_version");
+            need(version >= 1 && version <= 10, "unsupported vault schema");
+        }
         migrate(active.get(), active_role); migrate(history.get(), history_role);
     }
 };
@@ -1694,6 +1721,24 @@ void Vault::store_d2b_session_atomic(const D2bSessionRecord& session,
         mq.blob(8, msg->body.view());
         mq.blob(9, msg->wire_blob);
         mq.done();
+        if (msg->direction == 0 || !msg->pending_receipt.empty()) {
+            const bool receipt = msg->direction == 1;
+            const auto& wire = receipt ? msg->pending_receipt : msg->wire_blob;
+            need((receipt ? msg->status == 2 : msg->status == 0) && !wire.empty(),
+                 "invalid outbox handoff");
+            // Externally delivered messages retain their ACK identity but are
+            // never candidates for mailbox recovery.
+            Query handoff(db_->active.get(),
+                          "INSERT INTO d2b_dispatch(wire_hash,peer,message_seq,session_id,state,receipt) "
+                          "VALUES(?,?,last_insert_rowid(),?,?,?)");
+            handoff.blob(1, crypto::sha384(wire));
+            handoff.blob(2, msg->peer_device_id);
+            handoff.blob(3, session.session_id);
+            handoff.integer(4, receipt || msg->recover_to_outbox ? 0 : 2);
+            if (receipt) handoff.blob(5, wire);
+            handoff.done();
+            fault("dispatch-before-send-commit");
+        }
     }
     tx.commit();
 }
@@ -1755,19 +1800,129 @@ std::vector<D2bSessionRecord> Vault::list_d2b_sessions() {
 }
 
 bool Vault::mark_d2b_message_acked(const std::array<crypto::Byte, 32>& peer_device_id,
+                                   const std::array<crypto::Byte, 32>& session_id,
                                    std::uint64_t epoch, std::uint64_t msg_index) {
     std::lock_guard lock(db_->mutex);
     Tx tx(db_->active.get());
+    Query retire(db_->active.get(),
+                 "UPDATE d2b_dispatch SET state=2 WHERE state IN(0,1) AND session_id=?4 AND message_seq IN "
+                 "(SELECT seq FROM d2b_messages WHERE peer_device_id=? AND direction=0 "
+                 "AND epoch=? AND msg_index=? AND status=0)");
+    retire.blob(1, peer_device_id);
+    retire.integer(2, static_cast<std::int64_t>(epoch));
+    retire.integer(3, static_cast<std::int64_t>(msg_index));
+    retire.blob(4, session_id);
+    retire.done();
     Query q(db_->active.get(),
             "UPDATE d2b_messages SET status=1, wire_blob=X'' "
-            "WHERE peer_device_id=? AND direction=0 AND epoch=? AND msg_index=? AND status=0");
+            "WHERE peer_device_id=? AND direction=0 AND epoch=? AND msg_index=? AND status=0 "
+            "AND EXISTS(SELECT 1 FROM d2b_dispatch WHERE message_seq=seq AND session_id=?)");
     q.blob(1, peer_device_id);
+    q.blob(4, session_id);
     q.integer(2, static_cast<std::int64_t>(epoch));
     q.integer(3, static_cast<std::int64_t>(msg_index));
     q.done();
     const bool updated = sqlite3_changes(db_->active.get()) > 0;
     tx.commit();
     return updated;
+}
+
+std::uint64_t Vault::next_outbox_seq(const DispatchPeer& peer) {
+    std::lock_guard lock(db_->mutex);
+    Query q(db_->active.get(), "SELECT IFNULL(MAX(queue_seq),-1) FROM d2b_dispatch WHERE peer=?");
+    q.blob(1, peer);
+    need(q.row() && q.number() < std::numeric_limits<std::int64_t>::max(), "outbox sequence exhausted");
+    return static_cast<std::uint64_t>(q.number() + 1);
+}
+
+std::vector<D2bHandoff> Vault::pending_handoffs(const DispatchPeer& peer) {
+    std::lock_guard lock(db_->mutex);
+    // Successful handoffs leave the partial index. Never page through history
+    // bodies or skip an unprocessed row when a queue fills mid-batch.
+    Query q(db_->active.get(),
+            "SELECT m.msg_id,COALESCE(d.receipt,m.wire_blob) FROM d2b_dispatch d JOIN d2b_messages m "
+            "ON m.seq=d.message_seq WHERE d.peer=? AND d.state=0 AND m.peer_device_id=d.peer "
+            "ORDER BY d.message_seq LIMIT 8");
+    q.blob(1, peer);
+    std::vector<D2bHandoff> out;
+    while (q.row()) {
+        auto& item = out.emplace_back();
+        const auto id = q.bytes(0), wire = q.bytes(1);
+        need(id.size() == item.msg_id.size() && !wire.empty(), "invalid handoff");
+        std::ranges::copy(id, item.msg_id.begin());
+        item.wire.assign(wire.begin(), wire.end());
+    }
+    return out;
+}
+
+std::optional<Id> Vault::pending_handoff_id(const DispatchPeer& peer, View wire) {
+    std::lock_guard lock(db_->mutex);
+    Query q(db_->active.get(),
+            "SELECT m.msg_id,COALESCE(d.receipt,m.wire_blob) FROM d2b_dispatch d JOIN d2b_messages m "
+            "ON m.seq=d.message_seq WHERE d.wire_hash=? AND d.peer=? AND d.state=0 "
+            "AND m.peer_device_id=d.peer");
+    q.blob(1, crypto::sha384(wire));
+    q.blob(2, peer);
+    if (!q.row()) return std::nullopt;
+    Id id{};
+    need(q.bytes(0).size() == id.size() && crypto::ct_equal(q.bytes(1), wire), "handoff mismatch");
+    std::ranges::copy(q.bytes(0), id.begin());
+    return id;
+}
+
+void Vault::bind_outbox(const DispatchPeer& peer, std::uint64_t seq, View wire, bool auxiliary) {
+    need(seq <= std::numeric_limits<std::int64_t>::max(), "outbox sequence exhausted");
+    std::lock_guard lock(db_->mutex);
+    Tx tx(db_->active.get());
+    // Desktop receipts are linked to the incoming conversation row. A
+    // directly supplied receipt can only obtain a fresh, unused binding.
+    Query q(db_->active.get(),
+            "UPDATE d2b_dispatch SET queue_seq=?,state=1,receipt=NULL WHERE wire_hash=? AND peer=? "
+            "AND state=0 AND EXISTS(SELECT 1 FROM d2b_messages WHERE seq=message_seq AND peer_device_id=peer "
+            "AND COALESCE(receipt,wire_blob)=? AND ((direction=0 AND status=0) OR (direction=1 AND status=2)))");
+    q.integer(1, static_cast<std::int64_t>(seq));
+    q.blob(2, crypto::sha384(wire));
+    q.blob(3, peer);
+    q.blob(4, wire);
+    q.done();
+    if (auxiliary && sqlite3_changes(db_->active.get()) == 0) {
+        Query ack(db_->active.get(), "INSERT INTO d2b_dispatch(queue_seq,wire_hash,peer,state) VALUES(?,?,?,1)");
+        ack.integer(1, static_cast<std::int64_t>(seq));
+        ack.blob(2, crypto::sha384(wire));
+        ack.blob(3, peer);
+        ack.done();
+    }
+    need(sqlite3_changes(db_->active.get()) == 1, "outbox handoff unavailable");
+    tx.commit();
+}
+
+OutboxState Vault::outbox_state(const DispatchPeer& peer, std::uint64_t seq, View wire) {
+    std::lock_guard lock(db_->mutex);
+    Query q(db_->active.get(), "SELECT state,queue_seq,peer FROM d2b_dispatch WHERE wire_hash=?");
+    q.blob(1, crypto::sha384(wire));
+    if (!q.row()) return OutboxState::held;
+    need(crypto::ct_equal(q.bytes(2), peer), "conflicting outbox peer");
+    if (q.number(0) == 2 || q.number(0) == 3) return OutboxState::retired;
+    need(q.number(0) == 1 && static_cast<std::uint64_t>(q.number(1)) == seq,
+         "incomplete or conflicting outbox handoff");
+    return OutboxState::queued;
+}
+
+void Vault::retire_outbox(const DispatchPeer& peer, View wire, bool cancelled) {
+    std::lock_guard lock(db_->mutex);
+    Tx tx(db_->active.get());
+    // Persist before unlink. Keep the terminal decision even after an ACK
+    // erases the conversation's wire, or the local dispatch file disappears.
+    Query q(db_->active.get(), cancelled
+        ? "INSERT INTO d2b_dispatch(wire_hash,peer,state) VALUES(?,?,3) "
+          "ON CONFLICT(wire_hash) DO UPDATE SET state=3,receipt=NULL WHERE peer=excluded.peer"
+        : "UPDATE d2b_dispatch SET state=2,receipt=NULL WHERE wire_hash=? AND peer=? AND state!=3");
+    q.blob(1, crypto::sha384(wire));
+    q.blob(2, peer);
+    q.done();
+    need(sqlite3_changes(db_->active.get()) == 1, "outbox retirement conflict");
+    tx.commit();
+    if (cancelled) fault("dispatch-after-cancel-commit");
 }
 
 std::vector<Id> Vault::acknowledged_d2b_ids(const std::vector<Id>& candidates) {

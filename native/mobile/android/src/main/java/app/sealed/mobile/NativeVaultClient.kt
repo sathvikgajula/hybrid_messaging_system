@@ -1,7 +1,7 @@
 package app.sealed.mobile
 
 /**
- * Full encrypted SQLCipher schema 9 + ML-DSA-65 device-linking + streaming-files JNI client.
+ * Full encrypted SQLCipher schema 10 + ML-DSA-65 device-linking + streaming-files JNI client.
  * Raw vault keys and ML-DSA-65 private keys remain strictly inside native C++.
  */
 class NativeVaultClient private constructor(private var handle: Long) : AutoCloseable {

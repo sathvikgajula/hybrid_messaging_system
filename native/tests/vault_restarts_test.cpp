@@ -301,6 +301,23 @@ int main(int argc, char** argv) {
       std::cout << "ok test_migration_and_unsupported_schema\n";
     }
 
+    {
+      const auto root = fresh_root(work, "dispatch");
+      run_op(fixture, "init", root);
+      run_op(fixture, "peer-send", root, 71, "dispatch-before-send-commit");
+      run_op(fixture, "dispatch-empty", root);
+      run_op(fixture, "peer-send", root);
+      run_op(fixture, "dispatch-bind", root);
+      run_op(fixture, "dispatch-cancel", root, 71, "dispatch-after-cancel-commit");
+      run_op(fixture, "dispatch-cancelled", root);
+      run_op(fixture, "v9-fixture", root);
+      run_op(fixture, "dispatch-legacy", root, 71, "dispatch-before-upgrade-commit");
+      run_op(fixture, "check-v9", root);
+      run_op(fixture, "dispatch-legacy", root);
+      run_op(fixture, "dispatch-legacy", root);
+      std::cout << "ok dispatch commit, cancellation and interrupted v9 upgrade\n";
+    }
+
     // 5. Tampered page & symlink refusal
     {
       const auto root = fresh_root(work, "t5");
