@@ -68,6 +68,7 @@ for need in sealed-cli sealed-mailbox-node; do
   [[ -x "$BIN/$need" ]] || { echo "FAIL: missing $BIN/$need" >&2; exit 1; }
 done
 
+bash "$ROOT/deploy/controlled/check_mailbox_roots.sh" "$CLUSTER"
 mkdir -p "$PREVIEW_HOME/app-pids" "$PREVIEW_HOME/username-index"
 
 if [[ ! -f "$CLUSTER/pki/ca.crt" ]]; then
@@ -95,6 +96,7 @@ if ! cluster_healthy; then
   fi
 fi
 
+bash "$ROOT/deploy/controlled/check_mailbox_roots.sh" "$CLUSTER" --require-ready
 MB_PIN="$(tr -d '\n' <"$CLUSTER/pki/mailbox-1/spki.pin")"
 CA="$CLUSTER/pki/ca.crt"
 

@@ -345,6 +345,64 @@ int main(int argc, char** argv) {
            "expired objects reclaimed from store");
   }
 
+  // A directory at the object path makes unlink fail even under a privileged CI user.
+  // Keep the bytes inside it so that failure is real and reversible.
+  for (bool expiry : {false, true}) {
+    for (bool slots : {false, true}) {
+      const auto dir = root / (std::string(expiry ? "expire" : "remove") + (slots ? "-slots" : "-bytes"));
+      Limits lim{.max_object_bytes = wire.size(),
+                 .max_store_bytes = slots ? wire.size() * 2 : wire.size(),
+                 .max_objects = slots ? 1u : 2u, .default_ttl_seconds = 10};
+      const auto path = dir / "objects" / object_hex(object);
+      auto denied = [](auto op) {
+        try { op(); } catch (const Denied&) { return true; }
+        return false;
+      };
+      auto assert_reserved = [&](Node& node, const Capability& candidate) {
+        expect(denied([&] { node.put(candidate, other, wire); }),
+               slots ? "pending deletion holds slot" : "pending deletion holds bytes");
+        expect(!fs::exists(dir / "objects" / object_hex(other)), "denied put wrote nothing");
+      };
+      Capability candidate{};
+      {
+        auto node = Node::provision(dir, alice_id, lim);
+        node.set_clock(100);
+        auto cap = node.issue(object, 15, 100, wire.size(), 1, 2);
+        candidate = node.issue(other, static_cast<uint8_t>(Scope::put), 100, wire.size(), 1, 0);
+        node.put(cap, object, wire);
+        fs::rename(path, dir / "saved");
+        fs::create_directory(path);
+        fs::rename(dir / "saved", path / "bytes");
+        if (expiry) {
+          node.set_clock(110);
+          expect(node.gc_expired() == 0, "failed expiry cleanup counted nothing");
+        } else {
+          bool failed = false;
+          try { node.remove(cap, object); } catch (const std::runtime_error&) { failed = true; }
+          expect(failed, "failed deletion reported");
+        }
+        expect(node.visibility().objects == 0 && node.visibility().stored_bytes == 0 &&
+                   !node.receipt(cap, object) && denied([&] { node.get(cap, object); }),
+               "pending deletion immediately hides object and receipt");
+        assert_reserved(node, candidate);
+        auto second = Node::reopen(dir, alice_id, lim);
+        second.set_clock(110);
+        assert_reserved(second, candidate);
+      }
+      auto reopened = Node::reopen(dir, alice_id, lim);
+      reopened.set_clock(111);
+      assert_reserved(reopened, candidate);
+      fs::rename(path / "bytes", dir / "saved");
+      fs::remove(path);
+      fs::rename(dir / "saved", path);
+      expect(reopened.gc_expired() == 1 && !fs::exists(path) && reopened.gc_expired() == 0,
+             "pending deletion reclaimed exactly once after repair");
+      reopened.put(candidate, other, wire);
+      auto third = reopened.issue(object, static_cast<uint8_t>(Scope::put), 100, wire.size(), 1, 0);
+      expect(denied([&] { reopened.put(third, object, wire); }), "cleanup did not double credit quota");
+    }
+  }
+
   // Unpublished orphan object on disk is reclaimed on exclusive reopen.
   {
     auto oid = object_id(13);

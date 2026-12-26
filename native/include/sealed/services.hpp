@@ -239,6 +239,7 @@ public:
                         std::uint64_t* total_size_out = nullptr);
 
 private:
+  bool connect_with_budget(std::chrono::milliseconds budget, transport::Negotiated* negotiated_out);
   RpcResponse call(const std::string& method, const std::string& path, const std::string& body);
   struct Impl;
   std::unique_ptr<Impl> impl_;

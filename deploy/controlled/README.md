@@ -12,6 +12,12 @@
 
 ## Quickstart (Controlled Local/Private Cluster)
 
+Use a **fresh cluster path** and unused ports for the Unix-time preview. Provision once. On later starts, skip provisioning and use the same three directories and node IDs. Stop old processes separately and preserve older data for review. Never add a marker to an existing store by hand. A partially initialized cluster also requires review.
+
+For a standalone node, create the parent directory only. The daemon creates the absent `--data-dir` and writes its format marker after initializing both stores. Keep the original 64-hex-digit `--node-id-hex` for restarts. The fixed `--clock` option has been removed.
+
+The example systemd unit uses a new state directory and creates its store at `/var/lib/sealed-mailbox-unix/store`. It skips startup if `/var/lib/sealed-mailbox` exists. Provision the certificate and key separately. Put `SEALED_MAILBOX_NODE_ID=<64 hex digits>` in `/etc/sealed-mailbox/node.env`, replacing the placeholder with the persistent node ID.
+
 ```bash
 # 1. Provision pure-PQ ML-DSA-65 CA, per-node certs, and mandatory SHA-256 SPKI pins
 bash deploy/controlled/provision_cluster.sh ./cluster-state

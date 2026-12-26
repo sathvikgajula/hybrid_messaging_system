@@ -225,9 +225,11 @@ case "$MODE" in
     show_status
     ;;
   interop)
+    bash "$ROOT/deploy/controlled/check_mailbox_roots.sh" "$CLUSTER"
     run_interop
     ;;
   restart)
+    bash "$ROOT/deploy/controlled/check_mailbox_roots.sh" "$CLUSTER"
     bash "$0" --stop
     sleep 0.5
     if [[ "$WITH_SWIFTUI" -eq 1 ]]; then

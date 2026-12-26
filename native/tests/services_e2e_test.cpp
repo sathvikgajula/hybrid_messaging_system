@@ -393,12 +393,42 @@ int run_test(int argc, char** argv) {
     mb_procs.push_back(spawn_daemon(
         mailbox_bin,
         {"--data-dir", (root / ("mailbox-data-" + std::to_string(i))).string(), "--cert",
-         m_certs[i].string(), "--key", m_keys[i].string(), "--node-id-hex", to_hex(mb_ids[i]),
-         "--clock", "5050"},
+         m_certs[i].string(), "--key", m_keys[i].string(), "--node-id-hex", to_hex(mb_ids[i])},
         root / ("mailbox-" + std::to_string(i) + ".ports")));
   }
   expect(auth_proc.h2_port != 0 && witness_procs.size() == 4 && mb_procs.size() == 5,
          "all 10 controlled-network daemon processes started on 127.0.0.1");
+
+  // Hold one fixture after the handshake. An exchange that spends the budget
+  // must fail at the deadline instead of taking another full connect timeout.
+  {
+    auto& fixture = mb_procs[4];
+    ServiceClient client(Protocol::Http2, fixture.h2_port, ca_cert, m_spkis[4],
+                         std::chrono::milliseconds(750));
+    expect(client.mailbox_info().node_id == mb_ids[4], "deadline fixture connected");
+    {
+      if (fixture.pid <= 0 || ::kill(fixture.pid, SIGSTOP) != 0)
+        throw std::runtime_error("cannot pause mailbox fixture");
+      struct Resume {
+        pid_t pid;
+        ~Resume() { (void)::kill(pid, SIGCONT); }
+      } resume{fixture.pid};
+      int status = 0;
+      pid_t paused;
+      do {
+        paused = ::waitpid(fixture.pid, &status, WUNTRACED);
+      } while (paused < 0 && errno == EINTR);
+      expect(paused == fixture.pid && WIFSTOPPED(status), "paused mailbox fixture");
+      bool expired = false;
+      try {
+        (void)client.mailbox_info();
+      } catch (const std::runtime_error& ex) {
+        expired = std::string_view(ex.what()) == "RPC deadline exceeded on path /v2/mailbox/info";
+      }
+      expect(expired, "stalled request cannot reset its deadline on reconnect");
+    }
+    expect(client.mailbox_info().node_id == mb_ids[4], "fresh request reconnects after timeout");
+  }
 
   // 4. Verify wrong SPKI pin is rejected (fail closed!).
   {
@@ -566,6 +596,42 @@ int run_test(int argc, char** argv) {
            "shard HEAD confirms committed digest");
   }
 
+  // The same issuer serves both transports. Use real receipt and shard records
+  // so an absent object cannot masquerade as an expired grant.
+  sealed::mailbox::Capability short_mail{};
+  sealed::mailbox::CapToken short_shard{};
+  auto denied = [](auto operation) {
+    try { operation(); } catch (const sealed::mailbox::Denied&) { return true; }
+    return false;
+  };
+  auto expired = [&](ServiceClient& client) {
+    expect(denied([&] { client.mailbox_receipt(short_mail, mb_oid); }) &&
+               denied([&] { client.shard_head(short_shard, file_oid, 0); }),
+           "expired grants denied for retained mailbox and shard");
+  };
+  {
+    std::vector<ServiceClient> clients;
+    clients.emplace_back(Protocol::Http2, mb_procs[0].h2_port, ca_cert, m_spkis[0]);
+#if defined(SEALED_HAVE_NGHTTP3)
+    clients.emplace_back(Protocol::Http3, mb_procs[0].h3_port, ca_cert, m_spkis[0]);
+#endif
+    for (auto& c : clients) expect(c.health(), "connected before lifetime measurement");
+    const auto start = wall_seconds();
+    short_mail = clients.front().mailbox_issue(
+        mb_oid, static_cast<std::uint8_t>(sealed::mailbox::Scope::receipt), 4, 1, 0, 0);
+    short_shard = clients.back().shard_issue(
+        file_oid, static_cast<std::uint8_t>(sealed::mailbox::Scope::get), 4, 1024);
+    expect(short_mail.expires_at >= start + 4 && short_mail.expires_at <= wall_seconds() + 4,
+           "daemon issues Unix-time capabilities");
+    for (auto& c : clients) {
+      expect(c.mailbox_receipt(short_mail, mb_oid).has_value() &&
+                 c.shard_head(short_shard, file_oid, 0).exists,
+             "short grants valid before expiry");
+    }
+    std::this_thread::sleep_for(std::chrono::seconds(4));
+    for (auto& c : clients) expired(c);
+  }
+
   // 8. Real OS process restart of authority, witness-0, and mailbox-0!
   auth_proc.crash_and_wait();
   witness_procs[0].crash_and_wait();
@@ -579,7 +645,7 @@ int run_test(int argc, char** argv) {
   mb_procs[0] = spawn_daemon(
       mailbox_bin,
       {"--data-dir", (root / "mailbox-data-0").string(), "--cert", m_certs[0].string(), "--key",
-       m_keys[0].string(), "--node-id-hex", to_hex(mb_ids[0]), "--clock", "5100"},
+       m_keys[0].string(), "--node-id-hex", to_hex(mb_ids[0])},
       root / "mailbox-0.ports");
 
   // Verify restarted authority chains seq=2 onto seq=1, restarted witness-0 endorses seq=2,
@@ -622,6 +688,9 @@ int run_test(int argc, char** argv) {
            "restarted witness-0 + peers endorsed seq=2 accepted by client tracker");
 
     ServiceClient mb0_re(Protocol::Http2, mb_procs[0].h2_port, ca_cert, m_spkis[0]);
+    expired(mb0_re);
+    expect(mb0_re.shard_head(shard_tokens[0], file_oid, 0).exists,
+           "longer shard grant still valid after restart");
     auto got = mb0_re.mailbox_get(mb_cap, mb_oid);
     expect(std::string(reinterpret_cast<const char*>(got.data()), got.size()) == opaque_msg,
            "restarted mailbox-0 still serves persisted SQLite WAL object");
@@ -689,7 +758,7 @@ int run_test(int argc, char** argv) {
     node = spawn_daemon(
         mailbox_bin,
         {"--data-dir", (root / "mailbox-data-0").string(), "--cert", next_cert.string(),
-         "--key", next_key.string(), "--node-id-hex", to_hex(mb_ids[0]), "--clock", "5150",
+         "--key", next_key.string(), "--node-id-hex", to_hex(mb_ids[0]),
          "--h2-port", std::to_string(h2), "--h3-port", std::to_string(h3)},
         root / "mailbox-0.ports");
     expect(node.h2_port == h2 && node.h3_port == h3, "rotation retained both ports");

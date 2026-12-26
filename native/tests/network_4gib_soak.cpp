@@ -148,8 +148,6 @@ DaemonProc spawn_mailbox_daemon(const fs::path& bin, const fs::path& data_dir,
       port_file.string(),
       "--node-id-hex",
       hex_of(id),
-      "--clock",
-      "1000",
       "--max-shard-bytes",
       std::to_string(max_shard_bytes),
   };
@@ -540,7 +538,7 @@ int main(int argc, char** argv) {
         ServiceClient cli(Protocol::Http2, nodes[0].h2_port, ca_cert, nodes[0].spki);
         const Bytes msg(1024, 0xAB);
         std::uint32_t seq = 0;
-        // The fixture clock is fixed. Each fresh put consumes one of 1,024 slots
+        // Retention exceeds the run. Each fresh put consumes one of 1,024 slots
         // until shutdown. Spread new objects over more than the 20-minute CI budget.
         constexpr std::array<int, 4> pause_ticks{1, 5, 20, 100};
         constexpr auto slots = sealed::mailbox::Limits{}.max_objects;

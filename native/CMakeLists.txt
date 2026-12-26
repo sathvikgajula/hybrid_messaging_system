@@ -435,6 +435,14 @@ if(SEALED_SQLCIPHER_DIR)
                "$<TARGET_FILE:sealed-directory-local>" "$<TARGET_FILE:sealed-authority-node>")
       add_test(NAME controlled-directory-freshness COMMAND sealed-directory-freshness-test
                "${CMAKE_BINARY_DIR}/directory-freshness-run")
+      add_executable(sealed-mailbox-lifetime-test tests/mailbox_lifetime_test.cpp)
+      target_link_libraries(sealed-mailbox-lifetime-test PRIVATE sealed-services)
+      add_test(NAME controlled-mailbox-lifetime COMMAND sealed-mailbox-lifetime-test
+               "${CMAKE_BINARY_DIR}/mailbox-lifetime-run")
+      set_tests_properties(controlled-mailbox-lifetime PROPERTIES TIMEOUT 30)
+      add_test(NAME controlled-mailbox-startup COMMAND bash
+               "${CMAKE_CURRENT_SOURCE_DIR}/tests/mailbox_startup_test.sh"
+               "$<TARGET_FILE:sealed-mailbox-node>")
       add_executable(sealed-services-e2e-test tests/services_e2e_test.cpp)
       target_link_libraries(sealed-services-e2e-test PRIVATE sealed-services sealed-streaming-files sealed-client)
       add_test(NAME controlled-network-services COMMAND sealed-services-e2e-test

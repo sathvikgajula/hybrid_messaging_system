@@ -2,14 +2,17 @@
 Description=Sealed V3 Controlled Pure-PQ Mailbox & Shard Storage Node
 After=network-online.target
 Wants=network-online.target
+ConditionPathExists=!/var/lib/sealed-mailbox
 
 [Service]
 Type=simple
 DynamicUser=yes
-StateDirectory=sealed-mailbox
+StateDirectory=sealed-mailbox-unix
 ConfigurationDirectory=sealed-mailbox
+EnvironmentFile=/etc/sealed-mailbox/node.env
 ExecStart=/usr/local/bin/sealed-mailbox-node \
-  --data-dir /var/lib/sealed-mailbox \
+  --data-dir /var/lib/sealed-mailbox-unix/store \
+  --node-id-hex ${SEALED_MAILBOX_NODE_ID} \
   --cert /etc/sealed-mailbox/node.crt \
   --key /etc/sealed-mailbox/node.key \
   --h2-port 18443

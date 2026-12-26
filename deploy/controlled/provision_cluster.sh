@@ -11,6 +11,7 @@ if [[ "${1:-}" == "--mailboxes-only" ]]; then
   shift
 fi
 OUT_DIR="${1:?usage: provision_cluster.sh [--mailboxes-only] <cluster-state-dir> [openssl-bin]}"
+bash "$(dirname "$0")/check_mailbox_roots.sh" "$OUT_DIR" --fresh
 # Prefer Homebrew OpenSSL 3.5+ (Apple /usr/bin/openssl is LibreSSL and lacks ML-DSA).
 if [[ -n "${2:-}" ]]; then
   OPENSSL_BIN="$2"

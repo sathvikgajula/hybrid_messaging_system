@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -34,6 +35,9 @@
 #include <vector>
 
 namespace sealed::preview_transport {
+
+inline constexpr std::uint64_t kOperationTtlSeconds = 60;
+inline constexpr auto kRequestTimeout = std::chrono::seconds(10);
 
 inline constexpr std::string_view kDmTag = "sealed.v3.preview.dm.v1";
 inline constexpr std::string_view kPrekeyTag = "sealed.v3.preview.prekey.v2";
@@ -118,15 +122,14 @@ inline services::ServiceClient make_mailbox_client(const client::NetworkEndpoint
     spki[i] = static_cast<std::uint8_t>((hex(ep.spki_pin_hex[2 * i]) << 4) |
                                         hex(ep.spki_pin_hex[2 * i + 1]));
   }
-  return services::ServiceClient(services::Protocol::Http2, ep.h2_port, ep.ca_cert_path, spki);
+  return services::ServiceClient(services::Protocol::Http2, ep.h2_port, ep.ca_cert_path, spki,
+                                 kRequestTimeout);
 }
 
 inline void mailbox_put_bytes(services::ServiceClient& cli, const mailbox::ObjectId& oid,
                               crypto::View wire) {
-  const auto scopes = static_cast<std::uint8_t>(mailbox::Scope::put) |
-                      static_cast<std::uint8_t>(mailbox::Scope::get) |
-                      static_cast<std::uint8_t>(mailbox::Scope::receipt);
-  auto cap = cli.mailbox_issue(oid, scopes, 3600, wire.size(), 1, 4);
+  auto cap = cli.mailbox_issue(oid, static_cast<std::uint8_t>(mailbox::Scope::put),
+                               kOperationTtlSeconds, wire.size(), 1, 0);
   (void)cli.mailbox_put(cap, oid, wire);
 }
 
@@ -140,9 +143,8 @@ struct FetchResult {
 
 inline FetchResult mailbox_fetch(services::ServiceClient& cli, const mailbox::ObjectId& oid) {
   try {
-    const auto scopes = static_cast<std::uint8_t>(mailbox::Scope::get) |
-                        static_cast<std::uint8_t>(mailbox::Scope::receipt);
-    auto cap = cli.mailbox_issue(oid, scopes, 3600, 1024 * 1024, 0, 1);
+    auto cap = cli.mailbox_issue(oid, static_cast<std::uint8_t>(mailbox::Scope::get),
+                                 kOperationTtlSeconds, 1024 * 1024, 0, 1);
     return FetchResult{FetchStatus::ok, cli.mailbox_get(cap, oid), {}};
   } catch (const mailbox::Denied& ex) {
     const std::string msg = ex.what();
