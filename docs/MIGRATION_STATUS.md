@@ -1,5 +1,7 @@
 # Migration status
 
+**26 December 2026 · #78 · P0 offline retry.** The [desktop bridge](adr/0011-preview-boundaries.md#offline-retry-across-clients) reconciles a committed wire with an existing queue entry when the peer and all ciphertext bytes match. Two subprocess tests cover CLI send, interrupted desktop handoff, one durable mailbox write, mobile replay rejection and an idempotent ACK. The transport callback is local. Sustained histories, independent hosts, physical devices and cross-store review remain open.
+
 **25 December 2026 · #76 · P0 mailbox lifetime.** [New preview stores](v2/MAILBOX_HARNESS.md#preview-expiry-and-deletion) use Unix time. The desktop preview requests 60-second grants and gives each RPC a shared 10-second deadline. Failed file removal keeps the slot and bytes reserved. Legacy roots require review before reuse. Multi-host crash and capacity testing, cross-store consistency review and independent review remain open.
 
 **25 December 2026 · #79 · Mobile buffers.** The P0 [mobile API](../native/mobile/include/sealed_mobile_abi.h) checks output capacity before committing prekeys, messages or session changes. A short receive reports both required sizes and returns no plaintext or acknowledgement bytes. Retrying the same wire after reopening the vault is covered in native tests. Physical device and background behavior remain open.

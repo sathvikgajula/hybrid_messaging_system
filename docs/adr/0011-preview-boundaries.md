@@ -30,6 +30,16 @@ Settings shows **Status unavailable** when the queue cannot be loaded. It hides 
 
 An empty queue or a local cancellation cannot establish delivery. A send can report its own relay acceptance. History shows unconfirmed delivery until a specific acknowledgement is recorded. The queue lock coordinates cooperating processes. It does not make the vault, local files and remote mailbox one transaction. Cross-store recovery remains a separate acceptance requirement.
 
+## Offline retry across clients
+
+During preview recovery the bridge checks the full outbox under its writer lock. It keeps an existing sequence only for one exact match of peer and encrypted bytes. The next sequence stays at least as high as its saved value and above every queued sequence for the peer. Recovery updates the sequence and dispatch ID before releasing the lock. Multiple matches, an incomplete dispatch record or a failed metadata repair pause delivery. Preserve ambiguous state for review. Recovery runs again at unlock and on mailbox polls.
+
+The desktop keeps up to 2,048 dispatch IDs. When full, it checks the IDs against outgoing vault rows with verified acknowledgements and cleared wire bytes. Only those IDs can be removed. Unknown IDs and unacknowledged messages, including local cancellations, retain their slots. If no slot is available, a new desktop send stops before advancing the session. Queued messages with dispatch records can still drain. The capacity test fills the record with one pending ID and 2,047 unknown IDs, verifies admission refusal, then acknowledges the pending message and checks that only its slot is reused.
+
+`cross-client-offline-retry` starts with a mobile prekey and one CLI send. `cross-client-staged-retry` also covers the gap after writing the queue file but before writing the sequence and dispatch ID. Both exit the sender process after a real SQLite mailbox commit and before removing the queued file. A fresh process retries the original bytes at the same object ID. The relay records one acceptance and one retry. History remains unconfirmed until the mobile ACK arrives. Replaying the delivery after mobile restart yields no output, and processing the same ACK twice leaves one acknowledged message.
+
+The tests run the native desktop bridge and mobile C API on one host, with a local mailbox callback and a file-based return path for the ACK. They do not establish UI or hardware behavior, recovery from a lost ACK, or sustained recovery beyond the current 250-row desktop history scan. Production gates remain closed.
+
 ## Dependencies and rollback
 
 The local CycloneDX 1.5 generator identified six product entries (OpenSSL 3.5.10, SQLCipher 4.21.0, nghttp2 1.69.0, nghttp3 1.15.0, optional Qt and Tink-CC 2.4.0). This list mixes optional dependencies and misses parts of the delivered desktop. The package contained libcrypto, libssl, libopus, libnghttp2 and libnghttp3. The desktop Cargo lockfile contains 378 package stanzas and the UI lockfile 303 non-root entries. Those counts include development, conditional and transitive dependencies. They do not count reachable modules. Require artifact-level SBOMs, license/patent and vulnerability checks, provenance and a verified offline update path.

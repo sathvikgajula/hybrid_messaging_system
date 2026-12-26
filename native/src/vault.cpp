@@ -1770,6 +1770,24 @@ bool Vault::mark_d2b_message_acked(const std::array<crypto::Byte, 32>& peer_devi
     return updated;
 }
 
+std::vector<Id> Vault::acknowledged_d2b_ids(const std::vector<Id>& candidates) {
+    std::lock_guard lock(db_->mutex);
+    Tx tx(db_->active.get(), false);
+    // Indexed lookups in one snapshot, independent of history display limits.
+    // Only verified outgoing ACKs clear the saved wire and set status to 1.
+    Query q(db_->active.get(),
+            "SELECT 1 FROM d2b_messages WHERE msg_id=? AND direction=0 "
+            "AND status=1 AND length(wire_blob)=0");
+    std::vector<Id> confirmed;
+    for (const auto& id : candidates) {
+        q.blob(1, id);
+        if (q.row()) confirmed.push_back(id);
+        ok(sqlite3_reset(q.stmt.get()));
+    }
+    tx.commit();
+    return confirmed;
+}
+
 std::vector<D2bMessageRecord> Vault::list_d2b_messages(const std::array<crypto::Byte, 32>& peer_device_id,
                                                        std::size_t limit) {
     std::lock_guard lock(db_->mutex);

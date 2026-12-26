@@ -443,6 +443,16 @@ if(SEALED_SQLCIPHER_DIR)
       add_test(NAME controlled-mailbox-startup COMMAND bash
                "${CMAKE_CURRENT_SOURCE_DIR}/tests/mailbox_startup_test.sh"
                "$<TARGET_FILE:sealed-mailbox-node>")
+      add_executable(sealed-offline-retry-fixture tests/offline_retry_fixture.cpp)
+      target_link_libraries(sealed-offline-retry-fixture PRIVATE sealed-desktop-bridge sealed-mobile)
+      add_dependencies(sealed-offline-retry-fixture sealed-cli)
+      add_test(NAME cross-client-offline-retry COMMAND bash
+               "${CMAKE_CURRENT_SOURCE_DIR}/tests/offline_retry.sh"
+               "$<TARGET_FILE:sealed-cli>" "$<TARGET_FILE:sealed-offline-retry-fixture>")
+      add_test(NAME cross-client-staged-retry COMMAND bash
+               "${CMAKE_CURRENT_SOURCE_DIR}/tests/offline_retry.sh"
+               "$<TARGET_FILE:sealed-cli>" "$<TARGET_FILE:sealed-offline-retry-fixture>" --staged)
+      set_tests_properties(cross-client-offline-retry cross-client-staged-retry PROPERTIES TIMEOUT 120)
       add_executable(sealed-services-e2e-test tests/services_e2e_test.cpp)
       target_link_libraries(sealed-services-e2e-test PRIVATE sealed-services sealed-streaming-files sealed-client)
       add_test(NAME controlled-network-services COMMAND sealed-services-e2e-test

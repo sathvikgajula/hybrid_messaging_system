@@ -296,6 +296,7 @@ public:
     std::vector<D2bSessionRecord> list_d2b_sessions();
     bool mark_d2b_message_acked(const std::array<crypto::Byte, 32>& peer_device_id,
                                 std::uint64_t epoch, std::uint64_t msg_index);
+    std::vector<Id> acknowledged_d2b_ids(const std::vector<Id>& candidates);
     std::vector<D2bMessageRecord> list_d2b_messages(const std::array<crypto::Byte, 32>& peer_device_id,
                                                     std::size_t limit = 200);
     void store_d2b_peer_revocation(const D2bRevocationRecord& rec);

@@ -357,6 +357,7 @@ struct SealedDesktopBridge {
   std::filesystem::path outbox_dir;
   bool preview_mode = false;
   bool allow_spool = false;
+  bool outbox_recovery_blocked = false;
 
   std::unique_ptr<sealed::client::Core> core;
   std::string profile_token;
@@ -453,6 +454,12 @@ struct SealedDesktopBridge {
 
   sealed::outbox::OutboxFlushResult flush_outbox_locked(
       sealed::preview_transport::DispatchReceipt* receipt = nullptr) {
+    if (outbox_recovery_blocked) {
+      sealed::outbox::OutboxFlushResult r{};
+      r.unavailable = true;
+      r.last_error = "Outbox status unavailable";
+      return r;
+    }
     if (!is_unlocked() || !mailbox_endpoint().has_value()) {
       sealed::outbox::OutboxFlushResult r{};
       try {
@@ -532,35 +539,75 @@ struct SealedDesktopBridge {
   std::set<std::string> load_dispatched_msg_ids_locked() const {
     std::set<std::string> ids;
     const auto p = vault_root / "preview-seq" / "dispatched_msg_ids.txt";
-    std::error_code ec;
-    if (!std::filesystem::exists(p, ec)) return ids;
-    std::ifstream in(p);
-    std::string line;
-    while (std::getline(in, line)) {
-      if (line.size() == 32) ids.insert(line);
+    const auto type = std::filesystem::symlink_status(p).type();
+    if (type == std::filesystem::file_type::not_found) return ids;
+    if (type != std::filesystem::file_type::regular)
+      throw std::runtime_error("Unsafe dispatch record");
+    const auto raw = sealed::fs_atomic::read_file_bounded_no_symlink(p, kDispatchLimit * 33);
+    if (raw.empty() || raw.size() % 33 != 0)
+      throw std::runtime_error("Incomplete dispatch record");
+    for (std::size_t i = 0; i < raw.size(); i += 33) {
+      const std::string id(reinterpret_cast<const char*>(raw.data() + i), 32);
+      if (raw[i + 32] != '\n' || id.find_first_not_of("0123456789abcdef") != std::string::npos ||
+          !ids.insert(id).second)
+        throw std::runtime_error("Invalid dispatch record");
     }
     return ids;
   }
 
-  void record_dispatched_msg_id_locked(const std::string& msg_id_hex) {
-    auto ids = load_dispatched_msg_ids_locked();
-    if (!ids.insert(msg_id_hex).second) return;
-    // Cap persisted ledger cleanly to recent 2048 IDs (older rows are already ACKed/cleared in SQLCipher)
-    std::ostringstream oss;
-    std::size_t skip = (ids.size() > 2048) ? (ids.size() - 2048) : 0;
-    for (const auto& id : ids) {
-      if (skip > 0) {
-        --skip;
-        continue;
-      }
-      oss << id << "\n";
-    }
-    const auto str = oss.str();
-    const auto p = vault_root / "preview-seq" / "dispatched_msg_ids.txt";
-    std::error_code ec;
-    std::filesystem::create_directories(p.parent_path(), ec);
-    sealed::fs_atomic::write_file_atomic(
-        p, {reinterpret_cast<const sealed::crypto::Byte*>(str.data()), str.size()}, 0600);
+  static constexpr std::size_t kDispatchLimit = 2048;
+
+  // Keep unknown, cancelled and unacknowledged IDs. The vault only returns
+  // positive matches from outgoing rows with a verified delivery ACK.
+  bool make_dispatch_space_locked(std::set<std::string>& ids) const {
+    if (ids.size() < kDispatchLimit) return true;
+    std::vector<sealed::client::Id> candidates;
+    candidates.reserve(ids.size());
+    for (const auto& id : ids) candidates.push_back(parse_hex_fixed<16>(id));
+    for (const auto& id : core->d2b_acknowledged_ids(candidates)) ids.erase(hex_encode(id));
+    return ids.size() < kDispatchLimit;
+  }
+
+  // Called with the dispatch lock held. The queue lock protects selection
+  // through both metadata writes, including after a partial previous attempt.
+  std::optional<std::uint64_t> queue_committed_wire_locked(
+      const sealed::client::DeviceId& peer, const std::string& mid, sealed::crypto::View wire,
+      std::set<std::string> ids) {
+    using Queue = sealed::outbox::PendingWireOutbox;
+    const auto seq_path = vault_root / "preview-seq" / (hex_encode(peer) + ".out");
+    std::optional<std::uint64_t> selected;
+    Queue::recover_committed(
+        outbox_dir, peer, wire,
+        [&](bool queued) -> std::optional<std::uint64_t> {
+          if (ids.contains(mid)) return std::nullopt;
+          if (!make_dispatch_space_locked(ids)) {
+            // A vault-only send can wait while the existing queue drains.
+            // A queued wire without a dispatch record must stay put.
+            if (queued) throw std::runtime_error("Dispatch record full");
+            throw Queue::Full("Dispatch record full");
+          }
+#if defined(SEALED_HAVE_SERVICES)
+          return sealed::preview_transport::load_seq(seq_path);
+#else
+          return 0;
+#endif
+        },
+        [&](std::uint64_t seq, std::uint64_t next) {
+#if defined(SEALED_HAVE_SERVICES)
+          sealed::preview_transport::store_seq(seq_path, next);
+#else
+          (void)next;
+#endif
+          ids.insert(mid);
+          std::ostringstream oss;
+          for (const auto& id : ids) oss << id << "\n";
+          const auto str = oss.str();
+          sealed::fs_atomic::write_file_atomic(
+              vault_root / "preview-seq" / "dispatched_msg_ids.txt",
+              {reinterpret_cast<const sealed::crypto::Byte*>(str.data()), str.size()}, 0600);
+          selected = seq;
+        });
+    return selected;
   }
 
   // Reconciles any outbound D2b wire atomically committed inside SQLCipher (d2b_messages.wire_blob)
@@ -568,7 +615,14 @@ struct SealedDesktopBridge {
   // Never re-encrypts, never reuses nonces, and never rolls back an advanced ratchet.
   std::size_t recover_committed_d2b_wires_locked() {
     if (!is_unlocked() || !preview_mode) return 0;
-    auto dispatched = load_dispatched_msg_ids_locked();
+    outbox_recovery_blocked = true;
+    std::set<std::string> dispatched;
+    try {
+      dispatched = load_dispatched_msg_ids_locked();
+    } catch (const std::exception&) {
+      log_diag("Dispatch record unavailable. Outbox paused.");
+      return 0;
+    }
     std::set<std::string> seen_peers;
     std::vector<sealed::client::DeviceId> peers;
     for (const auto& s : core->d2b_sessions()) {
@@ -581,37 +635,27 @@ struct SealedDesktopBridge {
     }
     std::size_t recovered = 0;
     for (const auto& peer : peers) {
-      const auto ph = hex_encode(peer);
       const auto pending = core->d2b_pending_outgoing_wires(peer, 250);
       for (const auto& pw : pending) {
         const auto mid_hex = hex_encode(pw.msg_id);
         if (dispatched.count(mid_hex) > 0) continue;
-        const auto seq_path = vault_root / "preview-seq" / (ph + ".out");
         try {
-          const auto next_seq = sealed::outbox::PendingWireOutbox::next_seq_for(
-              outbox_dir, peer,
-#if defined(SEALED_HAVE_SERVICES)
-              sealed::preview_transport::load_seq(seq_path)
-#else
-              0
-#endif
-          );
-          sealed::outbox::PendingWireOutbox::check_admission(outbox_dir, peer, next_seq,
-                                                             pw.wire.size());
-          sealed::outbox::PendingWireOutbox::enqueue(outbox_dir, peer, next_seq, pw.wire);
-#if defined(SEALED_HAVE_SERVICES)
-          sealed::preview_transport::store_seq(seq_path, next_seq + 1);
-#endif
-          record_dispatched_msg_id_locked(mid_hex);
+          sealed::outbox::OutboxLock dispatch(vault_root / "preview-seq");
+          if (!queue_committed_wire_locked(peer, mid_hex, pw.wire,
+                                           load_dispatched_msg_ids_locked())) continue;
           dispatched.insert(mid_hex);
           ++recovered;
-          log_diag("Crash-recovered committed D2b wire " + mid_hex.substr(0, 12) +
-                   "... from SQLCipher into durable outbox (zero ratchet desync)");
+          log_diag("Reconciled committed wire with the durable outbox");
+        } catch (const sealed::outbox::PendingWireOutbox::Full&) {
+          // A full queue must be able to drain. Still reconcile any exact matches.
+          log_diag("Deferred wire admission until outbox space is available");
         } catch (const std::exception& ex) {
           log_diag(std::string("Deferred SQLCipher wire recovery: ") + ex.what());
+          return recovered;
         }
       }
     }
+    outbox_recovery_blocked = false;
 #if defined(SEALED_HAVE_SERVICES)
     if (recovered > 0) (void)flush_outbox_locked();
 #endif
@@ -620,9 +664,10 @@ struct SealedDesktopBridge {
 
   D2bSendOutcome send_d2b_payload_locked(const sealed::client::DeviceId& peer,
                                          sealed::crypto::View payload_view) {
+    if (outbox_recovery_blocked) throw std::runtime_error("Outbox status unavailable");
     const auto ph = hex_encode(peer);
     const auto seq_path = vault_root / "preview-seq" / (ph + ".out");
-    const auto next_seq = sealed::outbox::PendingWireOutbox::next_seq_for(
+    const auto candidate_seq = sealed::outbox::PendingWireOutbox::next_seq_for(
         outbox_dir, peer,
 #if defined(SEALED_HAVE_SERVICES)
         sealed::preview_transport::load_seq(seq_path)
@@ -631,7 +676,7 @@ struct SealedDesktopBridge {
 #endif
     );
     sealed::outbox::PendingWireOutbox::check_admission(
-        outbox_dir, peer, next_seq, payload_view.size() + 16384);
+        outbox_dir, peer, candidate_seq, payload_view.size() + 16384);
 
     std::optional<sealed::crypto::Bytes> peer_bundle;
     bool have_session = false;
@@ -663,14 +708,24 @@ struct SealedDesktopBridge {
       peer_bundle = fetch_peer_prekey_locked(peer);
     }
 #endif
+    // Serialize the capacity decision with other desktop senders and repair.
+    // Do not hold a filesystem lock while contacting the mailbox.
+    std::optional<sealed::outbox::OutboxLock> dispatch;
+    dispatch.emplace(vault_root / "preview-seq");
+    auto ids = load_dispatched_msg_ids_locked();
+    if (!make_dispatch_space_locked(ids)) throw std::runtime_error("Dispatch record full");
     auto sent = core->d2b_send_message(
         peer, payload_view,
         peer_bundle.has_value() ? std::optional<sealed::crypto::View>(*peer_bundle) : std::nullopt);
-    sealed::outbox::PendingWireOutbox::enqueue(outbox_dir, peer, next_seq, sent.wire);
+    outbox_recovery_blocked = true;
+    const auto selected = queue_committed_wire_locked(peer, hex_encode(sent.msg_id), sent.wire,
+                                                       std::move(ids));
+    if (!selected) throw std::runtime_error("Dispatch ID already present");
+    const auto next_seq = *selected;
+    outbox_recovery_blocked = false;
+    dispatch.reset();
     std::string delivery_state = "queued";
 #if defined(SEALED_HAVE_SERVICES)
-    sealed::preview_transport::store_seq(seq_path, next_seq + 1);
-    record_dispatched_msg_id_locked(hex_encode(sent.msg_id));
     sealed::preview_transport::DispatchReceipt receipt{
         sealed::preview_transport::dm_oid(peer, core->account().device, next_seq)};
     const auto fr = flush_outbox_locked(&receipt);
@@ -1159,7 +1214,7 @@ struct SealedDesktopBridge {
 
   std::optional<sealed::outbox::OutboxUsage> outbox_usage(
       std::optional<sealed::client::DeviceId> peer = std::nullopt) const {
-    if (!is_unlocked()) return std::nullopt;
+    if (!is_unlocked() || outbox_recovery_blocked) return std::nullopt;
     try {
       using Queue = sealed::outbox::PendingWireOutbox;
       return Queue::summarize(Queue::list_entries(outbox_dir), peer);
@@ -1707,6 +1762,10 @@ struct SealedDesktopBridge {
       return oss.str();
     }
 
+    if (outbox_recovery_blocked &&
+        (cmd == "outbox_list" || cmd == "message_retry_outbox" || cmd == "message_cancel_outbox")) {
+      throw std::runtime_error("Outbox status unavailable");
+    }
     if (cmd == "outbox_list") {
       const auto entries = sealed::outbox::PendingWireOutbox::list_entries(outbox_dir);
       std::ostringstream oss;
@@ -1734,7 +1793,9 @@ struct SealedDesktopBridge {
           << ",\"last_error\":" << json_escape(fr.last_error.empty() ? "" : "Retry incomplete") << "}";
       return oss.str();
 #else
-      return "{\"flushed\":0,\"remaining\":0,\"corrupted\":0,\"last_error\":\"Services not enabled\"}";
+      const auto remaining = sealed::outbox::PendingWireOutbox::list_entries(outbox_dir).size();
+      return "{\"flushed\":0,\"remaining\":" + std::to_string(remaining) +
+             ",\"corrupted\":0,\"last_error\":\"Services not enabled\"}";
 #endif
     }
 
@@ -1755,6 +1816,8 @@ struct SealedDesktopBridge {
       std::size_t new_acks = 0;
       std::size_t flushed = 0;
 #if defined(SEALED_HAVE_SERVICES)
+      if (preview_mode && !mailbox_endpoint().has_value() && outbox_recovery_blocked)
+        (void)recover_committed_d2b_wires_locked();
       if (preview_mode && mailbox_endpoint().has_value()) {
         (void)recover_committed_d2b_wires_locked();
         const auto fr = flush_outbox_locked();

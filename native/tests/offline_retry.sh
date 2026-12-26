@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Each client invocation is a fresh process. No network endpoint or user profile.
+set -euo pipefail
+umask 077
+cli="$1"
+fixture="$2"
+root="$(mktemp -d "${TMPDIR:-/tmp}/sealed-retry.XXXXXXXX")"
+root="$(cd "$root" && pwd -P)"
+trap 'rm -rf "$root"' EXIT
+unset SEALED_PREVIEW_HOME SEALED_PREVIEW_MODE SEALED_LAN_IP SEALED_TEST_CRASH_AT
+mkdir "$root/preview"
+pass='synthetic-offline-retry-only'
+cli_as() {
+  local who="$1"
+  shift
+  printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/$who" "$@"
+}
+device() {
+  cli_as "$1" identity-export "$root/$1.vk" | sed -n 's/.*device=\([0-9a-f]\{64\}\).*/\1/p'
+}
+phase() {
+  printf '%s\n' "$pass" | "$fixture" "$1" "$root" "$alice" "$bob"
+}
+expect_line() {
+  local expected="$1" actual
+  shift
+  actual="$(cli_as "$@")"
+  if [[ "$actual" != "$expected" ]]; then
+    echo "Unexpected $2 result for $1" >&2
+    exit 1
+  fi
+}
+cli_as alice create Alice >/dev/null
+cli_as bob create Bob >/dev/null
+alice="$(device alice)"
+bob="$(device bob)"
+[[ ${#alice} == 64 && ${#bob} == 64 && "$alice" != "$bob" ]] || exit 1
+cli_as alice peer-pin "$bob" "$root/bob.vk" Bob >/dev/null
+cli_as bob peer-pin "$alice" "$root/alice.vk" Alice >/dev/null
+phase bundle
+sent="$(cli_as alice dm-send "$bob" "$root/cli.wire" offline-retry "$root/prekey")"
+size="$(wc -c <"$root/cli.wire" | tr -d '[:space:]')"
+test "$sent" = "dm-sent epoch=0 index=0 init=yes bytes=$size"
+test ! -e "$root/alice/preview-outbox"
+if [[ "${3:-}" == "--staged" ]]; then
+  # Reproduce the durable state between enqueue and the sequence/dispatch writes.
+  phase stage
+  mkdir -p "$root/alice/preview-seq"
+  record="$root/alice/preview-seq/dispatched_msg_ids.txt"
+  printf 'partial' >"$record"
+  phase damaged
+  test "$(cat "$record")" = partial
+  rm "$record"
+fi
+# A committed CLI send becomes the desktop queue's only message. The sender
+# exits inside the put callback after the mailbox commits, before local removal.
+code=0
+phase crash || code=$?
+test "$code" -eq 73
+test "$(cat "$root/alice/preview-seq/$bob.out")" = 1
+phase retry
+phase unconfirmed
+if [[ "${3:-}" == "--staged" ]]; then
+  # One real unresolved ID and 2,047 unknown IDs. None has evidence of an ACK.
+  printf '%032x\n' {1..2047} >>"$record"
+  phase full
+fi
+expect_line 'out [queued] e=0 i=0 offline-retry' alice dm-history "$bob"
+phase receive
+phase replay
+expect_line 'in [received] e=0 i=0 offline-retry' bob dm-history "$alice"
+for attempt in 1 2; do
+  expect_line "dm-ack peer=${bob:0:8}... epoch=0 index=0" alice dm-recv "$root/ack"
+  expect_line 'out [acked] e=0 i=0 offline-retry' alice dm-history "$bob"
+done
+phase confirmed
+test "$(cat "$root/alice/preview-seq/$bob.out")" = 1
+if [[ "${3:-}" == "--staged" ]]; then
+  # Only the first message now has evidence of an ACK. Reuse its slot.
+  phase space
+  test "$(cat "$root/alice/preview-seq/$bob.out")" = 2
+fi
+echo 'ok CLI, desktop bridge and mobile API agree after retry and duplicate ACK'
