@@ -12,6 +12,8 @@
 
 #include <array>
 #include <cstdint>
+#include <exception>
+#include <limits>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -187,6 +189,26 @@ VerifiedDeviceCredential verify_device_credential(View wire, std::int64_t now_s 
                                                   std::optional<AccountId> expected_account = std::nullopt);
 VerifiedDeviceRevocation verify_device_revocation(View wire,
                                                   std::optional<AccountId> expected_account = std::nullopt);
+
+// Fixed-buffer callers must be able to take the entire result before the
+// corresponding vault update. Native callers that own the result need no limit.
+struct DirectOutputTooSmall final : std::exception {
+  DirectOutputTooSmall(std::size_t bytes, std::size_t ack_bytes) noexcept
+      : required(bytes), ack_required(ack_bytes) {}
+  const char* what() const noexcept override { return "direct output buffer too small"; }
+  const std::size_t required;
+  const std::size_t ack_required;
+};
+
+struct DirectOutputLimits {
+  std::size_t capacity = std::numeric_limits<std::size_t>::max();
+  std::size_t ack_capacity = std::numeric_limits<std::size_t>::max();
+
+  void require(std::size_t bytes, std::size_t ack_bytes = 0) const {
+    if (bytes > capacity || ack_bytes > ack_capacity)
+      throw DirectOutputTooSmall(bytes, ack_bytes);
+  }
+};
 
 struct DirectSendResult {
   Id msg_id{};
@@ -387,13 +409,16 @@ public:
   void confirm_peer_safety_number(const DeviceId& peer_device_id, std::string_view compared,
                                   bool saw_conflict = false);
   std::string compute_peer_safety_number(const DeviceId& peer_device_id) const;
-  Bytes d2b_export_prekey_bundle(std::size_t replenish_batch = 16,
-                                 std::int64_t ttl_seconds = 7 * 86400,
-                                 std::int64_t now_s_override = 0);
+  static constexpr std::size_t default_prekey_batch = 16;
+  static constexpr std::int64_t default_prekey_ttl = 7 * 86400;
+  Bytes d2b_export_prekey_bundle(std::size_t replenish_batch = default_prekey_batch,
+                                 std::int64_t ttl_seconds = default_prekey_ttl,
+                                 std::int64_t now_s_override = 0, DirectOutputLimits output = {});
   DirectSendResult d2b_send_message(const DeviceId& peer_device_id, View plaintext,
                                     std::optional<View> peer_bundle_wire = std::nullopt,
-                                    std::int64_t now_s_override = 0);
-  DirectReceiveResult d2b_receive_wire(View wire, std::int64_t now_s_override = 0);
+                                    std::int64_t now_s_override = 0, DirectOutputLimits output = {});
+  DirectReceiveResult d2b_receive_wire(View wire, std::int64_t now_s_override = 0,
+                                       DirectOutputLimits output = {});
   void d2b_import_peer_revocation(const DeviceId& peer_device_id, View slrv1_wire);
   std::vector<DirectMessage> d2b_conversation_messages(const DeviceId& peer_device_id,
                                                        std::size_t limit = 200) const;

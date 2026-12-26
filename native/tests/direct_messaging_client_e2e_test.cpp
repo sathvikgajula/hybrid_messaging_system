@@ -2,6 +2,7 @@
 #include "sealed/client.hpp"
 #include "sealed_mobile_abi.h"
 
+#include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -147,7 +148,18 @@ int main(int argc, char** argv) {
             "Alice DM0 marked acked in SQLCipher");
 
       // 5. Bob replies (PCS Epoch 1 + key confirmation, ZERO public signatures!)
-      auto send_r1 = bob.d2b_send_message(alice_dev, as_view(secret_reply));
+      size_t reply_size = 0;
+      try {
+        (void)bob.d2b_send_message(alice_dev, as_view(secret_reply), std::nullopt, 0, {1});
+        check(false, "short first reply must fail");
+      } catch (const sealed::client::DirectOutputTooSmall& ex) {
+        reply_size = ex.required;
+      }
+      check(reply_size > 1 && bob.d2b_pending_outgoing_wires(alice_dev).empty(),
+            "rejected first reply left no wire");
+      auto send_r1 = bob.d2b_send_message(alice_dev, as_view(secret_reply), std::nullopt, 0,
+                                          {reply_size});
+      check(send_r1.wire.size() == reply_size, "first reply length includes key confirmation");
       check(!send_r1.initiated_new_session && send_r1.epoch == 1, "Bob PCS Epoch 1 reply");
       check(sealed::direct::verify_sld2m_has_no_public_signature(send_r1.wire),
             "Bob reply has ZERO public signature");
@@ -337,42 +349,105 @@ int main(int argc, char** argv) {
             "mobile verifies original key after warning");
       sealed_mobile_free_string(peer_number);
 
-      std::vector<uint8_t> bundle(32768);
+      // A rejected output buffer must leave a retry possible after closing the vault.
+      auto reopen = [](sealed_mobile_vault*& v, const fs::path& dir, View pass) {
+        sealed_mobile_vault_destroy(v);
+        v = nullptr;
+        check(sealed_mobile_vault_open(dir.c_str(), pass.data(), pass.size(), &v) == SEALED_MOBILE_OK,
+              "mobile vault reopen");
+      };
+      auto history = [](sealed_mobile_vault* v, const std::string& peer) {
+        char* json = nullptr;
+        check(sealed_mobile_vault_dm_history_json(v, peer.c_str(), &json) == SEALED_MOBILE_OK && json,
+              "mobile history read");
+        std::string result(json);
+        sealed_mobile_free_string(json);
+        return result;
+      };
+      constexpr uint8_t sentinel = 0xa5;
+      auto untouched = [](const auto& buf) {
+        return std::all_of(buf.begin(), buf.end(), [](uint8_t b) { return b == sentinel; });
+      };
+      std::vector<uint8_t> bundle(32768, sentinel);
       size_t bundle_len = 0;
-      check(sealed_mobile_vault_export_prekey_bundle(mv_b, bundle.data(), bundle.size(),
-                                                     &bundle_len) == SEALED_MOBILE_OK,
-            "mobile export SLPK1");
+      check(sealed_mobile_vault_export_prekey_bundle(mv_b, bundle.data(), 1, &bundle_len) ==
+                SEALED_MOBILE_ERR_ARGS && bundle_len > 1 && bundle_len <= bundle.size() &&
+                untouched(bundle), "short bundle reports required size only");
+      sealed_mobile_vault_lock(mv_b);
+      {
+        sealed::platform::WrappedKeys wrapped;
+        wrapped.blob = sealed::platform::read_private_file_bounded(mb_dir / "keys/wrapped.bin", 4096);
+        sealed::crypto::Secret active(32), hist(32);
+        sealed::platform::unwrap_with_passphrase(pass_b, wrapped, active, hist);
+        auto saved = sealed::storage::Vault::reopen(mb_dir / "vault", active.view(), hist.view());
+        check(!saved.load_d2b_prekeys(), "short bundle must not persist prekeys");
+      }
+      reopen(mv_b, mb_dir, pass_b);
+      const auto bundle_cap = bundle_len;
+      check(sealed_mobile_vault_export_prekey_bundle(mv_b, bundle.data(), bundle_cap,
+                                                     &bundle_len) == SEALED_MOBILE_OK &&
+                bundle_len == bundle_cap, "mobile export SLPK1 with exact capacity");
 
-      const std::string msg = "Hello via zero-key-export Mobile C ABI!";
-      std::vector<uint8_t> wire(65536);
-      size_t wire_len = 0;
-      check(sealed_mobile_vault_dm_send(mv_a, dev_b_hex.c_str(),
-                                        reinterpret_cast<const uint8_t*>(msg.data()), msg.size(),
-                                        bundle.data(), bundle_len, wire.data(), wire.size(),
-                                        &wire_len) == SEALED_MOBILE_OK,
-            "mobile dm send");
+      // Exercise both the first send (with a prekey) and an established session.
+      for (bool first : {true, false}) {
+        const std::string msg = first ? "Mobile initial message" : "Mobile follow-up";
+        const auto before_a = history(mv_a, dev_b_hex);
+        const auto before_b = history(mv_b, dev_a_hex);
+        std::vector<uint8_t> wire(65536, sentinel);
+        size_t wire_len = 0;
+        auto send = [&](size_t cap) {
+          return sealed_mobile_vault_dm_send(mv_a, dev_b_hex.c_str(), as_view(msg).data(), msg.size(),
+              first ? bundle.data() : nullptr, first ? bundle_len : 0, wire.data(), cap, &wire_len);
+        };
+        check(send(1) == SEALED_MOBILE_ERR_ARGS && wire_len > 1 && wire_len <= wire.size() &&
+                  untouched(wire), "short wire reports required size only");
+        reopen(mv_a, ma_dir, pass_a);
+        check(history(mv_a, dev_b_hex) == before_a, "short wire left no queued message");
+        const auto wire_cap = wire_len;
+        check(send(wire_cap) == SEALED_MOBILE_OK && wire_len == wire_cap, "exact wire retry");
 
-      std::vector<uint8_t> pt(1024), ack(256);
-      size_t pt_len = 0, ack_len = 0;
-      check(sealed_mobile_vault_dm_recv(mv_b, wire.data(), wire_len, pt.data(), pt.size(), &pt_len,
-                                        ack.data(), ack.size(), &ack_len) == SEALED_MOBILE_OK,
-            "mobile dm recv");
-      check(std::string(reinterpret_cast<const char*>(pt.data()), pt_len) == msg,
-            "mobile dm plaintext match");
-
-      char* hist_json = nullptr;
-      check(sealed_mobile_vault_dm_history_json(mv_b, dev_a_hex.c_str(), &hist_json) ==
-                SEALED_MOBILE_OK &&
-                hist_json != nullptr,
-            "mobile dm history json");
-      check(std::string(hist_json).find(msg) != std::string::npos, "mobile history contains msg");
-      sealed_mobile_free_string(hist_json);
+        std::vector<uint8_t> pt(msg.size(), sentinel), ack(256, sentinel);
+        size_t pt_len = 0, ack_len = 0;
+        auto receive = [&](uint8_t* body, size_t body_cap, uint8_t* reply, size_t reply_cap) {
+          return sealed_mobile_vault_dm_recv(mv_b, wire.data(), wire_len, body, body_cap, &pt_len,
+                                              reply, reply_cap, &ack_len);
+        };
+        check(receive(pt.data(), pt.size(), ack.data(), 1) == SEALED_MOBILE_ERR_ARGS &&
+                  pt_len == msg.size() && ack_len > 1 && ack_len <= ack.size() &&
+                  untouched(pt) && untouched(ack), "short ACK must not release plaintext");
+        const auto ack_cap = ack_len;
+        check(receive(pt.data(), pt.size() - 1, ack.data(), ack_cap) == SEALED_MOBILE_ERR_ARGS &&
+                  pt_len == msg.size() && ack_len == ack_cap && untouched(pt) && untouched(ack),
+              "short plaintext reports both lengths without writing either output");
+        check(receive(nullptr, pt.size(), ack.data(), ack_cap) == SEALED_MOBILE_ERR_ARGS &&
+                  receive(pt.data(), pt.size(), nullptr, ack_cap) == SEALED_MOBILE_ERR_ARGS &&
+                  untouched(pt) && untouched(ack), "null outputs cannot consume a message");
+        reopen(mv_b, mb_dir, pass_b);
+        check(history(mv_b, dev_a_hex) == before_b, "short receive left no incoming message");
+        check(receive(pt.data(), pt.size(), ack.data(), ack_cap) == SEALED_MOBILE_OK &&
+                  pt_len == msg.size() && ack_len == ack_cap && as_str(pt) == msg,
+              "same wire accepted once with exact output capacities after reopen");
+        const auto received = history(mv_b, dev_a_hex);
+        check(received.find(msg) != std::string::npos && received.find(msg) == received.rfind(msg),
+              "mobile history contains exactly one received message");
+        check(receive(pt.data(), pt.size(), ack.data(), ack_cap) != SEALED_MOBILE_OK &&
+                  !pt_len && !ack_len && history(mv_b, dev_a_hex) == received,
+              "replay after success refused with zero lengths");
+        check(sealed_mobile_vault_dm_recv(mv_a, ack.data(), ack_cap, nullptr, 0, &pt_len,
+                                          nullptr, 0, &ack_len) == SEALED_MOBILE_OK &&
+                  !pt_len && !ack_len, "ACK-only wire needs no output buffers");
+        const auto sent = history(mv_a, dev_b_hex);
+        check(sent.find(msg) != std::string::npos && sent.find(msg) == sent.rfind(msg) &&
+                  sent.find("\"status\":\"queued\"") == std::string::npos &&
+                  sent.find("\"status\":\"acked\"") != std::string::npos,
+              "mobile retry sends once and receives acknowledgement");
+      }
 
       sealed_mobile_vault_destroy(mv_a);
       sealed_mobile_vault_destroy(mv_b);
     }
 
-    std::cout << "ALL INTEGRATED CLIENT + SQLCIPHER SCHEMA 8 + RESTART + REVOCATION + MOBILE C ABI D2b TESTS PASSED.\n";
+    std::cout << "ALL INTEGRATED CLIENT + SQLCIPHER SCHEMA 9 + RESTART + REVOCATION + MOBILE C ABI D2b TESTS PASSED.\n";
     return 0;
   } catch (const std::exception& e) {
     std::cerr << e.what() << "\n";

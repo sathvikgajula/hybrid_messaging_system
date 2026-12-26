@@ -986,11 +986,18 @@ DirectSession::AcceptResult DirectSession::accept(const DeviceId& local_device_i
   }
 }
 
-Bytes DirectSession::encrypt_message(View plaintext) {
+std::size_t DirectSession::encrypted_message_size(std::size_t plaintext_size) const {
   if (terminated_) throw Error("session is terminated");
-  if (plaintext.size() > kMaxPlaintextBytes) {
+  if (plaintext_size > kMaxPlaintextBytes) {
     throw Error("plaintext exceeds 1 MiB DM bound");
   }
+  const auto ratchet_bytes = needs_kem_ratchet_
+      ? kMlKemCtBytes + kMlKemPkBytes + (kc_pending_send_ ? 48 : 0) : 0;
+  return 5 + 1 + 2 + 1 + 32 + 1 + 24 + ratchet_bytes + 4 + plaintext_size + 16;
+}
+
+Bytes DirectSession::encrypt_message(View plaintext) {
+  const auto wire_size = encrypted_message_size(plaintext.size());
 
   // Operate on a staged copy for strong exception safety.
   DirectSession next = *this;
@@ -1047,9 +1054,7 @@ Bytes DirectSession::encrypt_message(View plaintext) {
   next.send_msg_index_ = msg_idx + 1;
 
   Bytes wire;
-  wire.reserve(5 + 1 + 2 + 1 + 32 + 1 + 24 +
-               ((flags & kFlagKemRatchet) ? (kMlKemCtBytes + kMlKemPkBytes) : 0) +
-               ((flags & kFlagKeyConfirm) ? 48 : 0) + 4 + plaintext.size() + 16);
+  wire.reserve(wire_size);
   wire.insert(wire.end(), std::begin(kSld2mMagic), std::end(kSld2mMagic));
   wire.push_back(kWireVersion);
   put_u16(wire, kSuiteIdD2b);
