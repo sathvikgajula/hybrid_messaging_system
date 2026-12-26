@@ -139,6 +139,11 @@ int sealed_mobile_vault_peer_number(const sealed_mobile_vault* vault, const char
 int sealed_mobile_vault_confirm_peer(sealed_mobile_vault* vault, const char* peer_dev_hex64,
                                      const char* compared, int saw_key_change);
 
+/* For bundle export, send and receive, use separate writable buffers and length
+ * fields. If capacity is insufficient, ERR_ARGS reports the required lengths,
+ * writes no payload or ACK bytes, and leaves vault state unchanged for retry.
+ * Other errors zero supplied lengths. On receive a null buffer has zero
+ * capacity. Processing an ACK needs both lengths but no output buffers. */
 int sealed_mobile_vault_export_prekey_bundle(sealed_mobile_vault* vault, uint8_t* out_buf,
                                              size_t out_cap, size_t* out_len);
 

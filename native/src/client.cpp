@@ -1585,7 +1585,7 @@ std::string Core::compute_peer_safety_number(const DeviceId& peer_device_id) con
 }
 
 Bytes Core::d2b_export_prekey_bundle(std::size_t replenish_batch, std::int64_t ttl_seconds,
-                                     std::int64_t now_s_override) {
+                                     std::int64_t now_s_override, DirectOutputLimits output) {
   impl_->require_activated();
   need(replenish_batch >= 1 && replenish_batch <= 256, "invalid OPK replenish batch size");
   need(ttl_seconds > 0 && ttl_seconds <= 30 * 86400, "invalid prekey bundle TTL");
@@ -1618,6 +1618,7 @@ Bytes Core::d2b_export_prekey_bundle(std::size_t replenish_batch, std::int64_t t
   auto bundle = ks.export_bundle(acct.device, cred->credential_blob, dev_sk, opk_id,
                                  static_cast<std::uint64_t>(now_s - 60),
                                  static_cast<std::uint64_t>(now_s + ttl_seconds));
+  output.require(bundle.size());
   auto ks_blob = ks.serialize();
   impl_->vault->store_d2b_prekeys(ks_blob.view());
   return bundle;
@@ -1625,7 +1626,7 @@ Bytes Core::d2b_export_prekey_bundle(std::size_t replenish_batch, std::int64_t t
 
 DirectSendResult Core::d2b_send_message(const DeviceId& peer_device_id, View plaintext,
                                         std::optional<View> peer_bundle_wire,
-                                        std::int64_t now_s_override) {
+                                        std::int64_t now_s_override, DirectOutputLimits output) {
   impl_->require_activated();
   const auto acct = account();
   auto keys = impl_->vault->identity_keys();
@@ -1653,11 +1654,13 @@ DirectSendResult Core::d2b_send_message(const DeviceId& peer_device_id, View pla
   if (existing.has_value()) {
     auto sess = direct::DirectSession::deserialize(existing->state_blob.view());
     need(!sess.is_terminated(), "direct session with peer was terminated");
-    const std::uint64_t prev_epoch = sess.send_epoch();
+    // A caller retrying with a larger buffer must not have sealed a discarded
+    // message at the same persisted session index.
+    output.require(sess.encrypted_message_size(plaintext.size()));
     auto wire = sess.encrypt_message(plaintext);
+    output.require(wire.size());
     const std::uint64_t epoch = sess.send_epoch();
     const std::uint64_t idx = sess.send_msg_index() - 1;
-    (void)prev_epoch;
 
     storage::D2bSessionRecord srec{};
     srec.peer_device_id = peer_device_id;
@@ -1695,6 +1698,7 @@ DirectSendResult Core::d2b_send_message(const DeviceId& peer_device_id, View pla
                                                   plaintext, now_s);
   need(init_res.session.peer_device_id() == peer_device_id,
        "SLPK1 bundle belongs to a different peer device");
+  output.require(init_res.init_wire.size());
 
   storage::D2bSessionRecord srec{};
   srec.peer_device_id = peer_device_id;
@@ -1724,7 +1728,8 @@ DirectSendResult Core::d2b_send_message(const DeviceId& peer_device_id, View pla
   };
 }
 
-DirectReceiveResult Core::d2b_receive_wire(View wire, std::int64_t now_s_override) {
+DirectReceiveResult Core::d2b_receive_wire(View wire, std::int64_t now_s_override,
+                                          DirectOutputLimits output) {
   impl_->require_activated();
   const auto kind = direct::inspect_wire_kind(wire);
   const std::int64_t now_s = current_unix_s(now_s_override);
@@ -1753,6 +1758,7 @@ DirectReceiveResult Core::d2b_receive_wire(View wire, std::int64_t now_s_overrid
 
     auto acc = direct::DirectSession::accept(acct.device, cred->credential_blob, ks, wire,
                                              peer_root->root_vk, revs, now_s);
+    output.require(acc.dm0_plaintext.view().size(), acc.ack_wire.size());
     auto updated_ks = ks.serialize();
 
     // Check simultaneous offline initiation: resolve canonically if outbound session exists!
@@ -1823,6 +1829,7 @@ DirectReceiveResult Core::d2b_receive_wire(View wire, std::int64_t now_s_overrid
 
     auto sess = direct::DirectSession::deserialize(srec_opt->state_blob.view());
     auto dec = sess.decrypt_message(wire);
+    output.require(dec.plaintext.view().size(), dec.ack_wire.size());
 
     storage::D2bSessionRecord updated{};
     updated.peer_device_id = srec_opt->peer_device_id;

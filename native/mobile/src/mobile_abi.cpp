@@ -792,15 +792,20 @@ int sealed_mobile_vault_confirm_peer(sealed_mobile_vault* vault, const char* pee
 
 int sealed_mobile_vault_export_prekey_bundle(sealed_mobile_vault* vault, uint8_t* out_buf,
                                              size_t out_cap, size_t* out_len) {
+  if (out_len) *out_len = 0;
   if (!vault || !out_buf || !out_len) return SEALED_MOBILE_ERR_ARGS;
   try {
     std::lock_guard<std::mutex> lock(vault->mu);
     if (!vault->core) return SEALED_MOBILE_ERR_INTERNAL;
-    const auto bundle = vault->core->d2b_export_prekey_bundle();
-    *out_len = bundle.size();
-    if (bundle.size() > out_cap) return SEALED_MOBILE_ERR_ARGS;
+    using sealed::client::Core;
+    const auto bundle = vault->core->d2b_export_prekey_bundle(
+        Core::default_prekey_batch, Core::default_prekey_ttl, 0, {out_cap});
     std::memcpy(out_buf, bundle.data(), bundle.size());
+    *out_len = bundle.size();
     return SEALED_MOBILE_OK;
+  } catch (const sealed::client::DirectOutputTooSmall& ex) {
+    *out_len = ex.required;
+    return SEALED_MOBILE_ERR_ARGS;
   } catch (const std::exception& ex) {
     return map_exception(ex);
   } catch (...) {
@@ -812,6 +817,7 @@ int sealed_mobile_vault_dm_send(sealed_mobile_vault* vault, const char* peer_dev
                                 const uint8_t* plaintext, size_t plaintext_len,
                                 const uint8_t* optional_bundle, size_t optional_bundle_len,
                                 uint8_t* wire_out, size_t wire_cap, size_t* wire_len_out) {
+  if (wire_len_out) *wire_len_out = 0;
   if (!vault || !peer_dev_hex64 || !wire_out || !wire_len_out ||
       (plaintext_len > 0 && !plaintext) || (optional_bundle_len > 0 && !optional_bundle)) {
     return SEALED_MOBILE_ERR_ARGS;
@@ -824,11 +830,14 @@ int sealed_mobile_vault_dm_send(sealed_mobile_vault* vault, const char* peer_dev
       bundle_view = sealed::crypto::View{optional_bundle, optional_bundle_len};
     }
     const auto res = vault->core->d2b_send_message(
-        parse_hex32(peer_dev_hex64), sealed::crypto::View{plaintext, plaintext_len}, bundle_view);
-    *wire_len_out = res.wire.size();
-    if (res.wire.size() > wire_cap) return SEALED_MOBILE_ERR_ARGS;
+        parse_hex32(peer_dev_hex64), sealed::crypto::View{plaintext, plaintext_len}, bundle_view,
+        0, {wire_cap});
     std::memcpy(wire_out, res.wire.data(), res.wire.size());
+    *wire_len_out = res.wire.size();
     return SEALED_MOBILE_OK;
+  } catch (const sealed::client::DirectOutputTooSmall& ex) {
+    *wire_len_out = ex.required;
+    return SEALED_MOBILE_ERR_ARGS;
   } catch (const std::exception& ex) {
     return map_exception(ex);
   } catch (...) {
@@ -840,24 +849,28 @@ int sealed_mobile_vault_dm_recv(sealed_mobile_vault* vault, const uint8_t* wire,
                                 uint8_t* plaintext_out, size_t plaintext_cap,
                                 size_t* plaintext_len_out, uint8_t* ack_out, size_t ack_cap,
                                 size_t* ack_len_out) {
-  if (!vault || !wire || wire_len == 0 || !plaintext_len_out || !ack_len_out) {
+  if (plaintext_len_out) *plaintext_len_out = 0;
+  if (ack_len_out) *ack_len_out = 0;
+  if (!vault || !wire || wire_len == 0 || !plaintext_len_out || !ack_len_out ||
+      plaintext_len_out == ack_len_out) {
     return SEALED_MOBILE_ERR_ARGS;
   }
   try {
     std::lock_guard<std::mutex> lock(vault->mu);
     if (!vault->core) return SEALED_MOBILE_ERR_INTERNAL;
-    const auto res = vault->core->d2b_receive_wire(sealed::crypto::View{wire, wire_len});
-    *plaintext_len_out = res.plaintext.view().size();
-    if (*plaintext_len_out > 0) {
-      if (!plaintext_out || *plaintext_len_out > plaintext_cap) return SEALED_MOBILE_ERR_ARGS;
-      std::memcpy(plaintext_out, res.plaintext.view().data(), *plaintext_len_out);
-    }
+    const auto res = vault->core->d2b_receive_wire(
+        sealed::crypto::View{wire, wire_len}, 0,
+        {plaintext_out ? plaintext_cap : 0, ack_out ? ack_cap : 0});
+    const auto body = res.plaintext.view();
+    if (!body.empty()) std::memcpy(plaintext_out, body.data(), body.size());
+    if (!res.ack_wire.empty()) std::memcpy(ack_out, res.ack_wire.data(), res.ack_wire.size());
+    *plaintext_len_out = body.size();
     *ack_len_out = res.ack_wire.size();
-    if (*ack_len_out > 0) {
-      if (!ack_out || *ack_len_out > ack_cap) return SEALED_MOBILE_ERR_ARGS;
-      std::memcpy(ack_out, res.ack_wire.data(), *ack_len_out);
-    }
     return SEALED_MOBILE_OK;
+  } catch (const sealed::client::DirectOutputTooSmall& ex) {
+    *plaintext_len_out = ex.required;
+    *ack_len_out = ex.ack_required;
+    return SEALED_MOBILE_ERR_ARGS;
   } catch (const std::exception& ex) {
     return map_exception(ex);
   } catch (...) {

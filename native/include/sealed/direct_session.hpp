@@ -254,6 +254,9 @@ class DirectSession {
                              PrekeyStore& prekey_store, View init_wire, View pinned_peer_root_vk,
                              const RevocationList& peer_revocations, std::int64_t now_s);
 
+  // Exact size of the next SLD2M, without deriving a message key or advancing state.
+  std::size_t encrypted_message_size(std::size_t plaintext_size) const;
+
   // Encrypts an ordinary DM (SLD2M) with ZERO public signatures. Automatically attaches a fresh
   // ML-KEM-768 PCS ratchet step on every directional turn (and kc_mac on responder's first reply).
   Bytes encrypt_message(View plaintext);

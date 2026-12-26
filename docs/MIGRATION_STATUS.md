@@ -1,5 +1,7 @@
 # Migration status
 
+**25 December 2026 · #79 · Mobile buffers.** The P0 [mobile API](../native/mobile/include/sealed_mobile_abi.h) checks output capacity before committing prekeys, messages or session changes. A short receive reports both required sizes and returns no plaintext or acknowledgement bytes. Retrying the same wire after reopening the vault is covered in native tests. Physical device and background behavior remain open.
+
 **22 December 2026 · #78 · Desktop outbox.** An incomplete queue read pauses automatic delivery and disables retry and cancellation until a complete read succeeds. [Preview behavior](adr/0011-preview-boundaries.md#unreadable-desktop-outbox) distinguishes queue state from acknowledgement. Cross-store recovery and sustained client parity remain open.
 
 **22 December 2026 · #75 · Transport sockets.** POSIX HTTP/2 and HTTP/3 sockets close on exec. The macOS streaming helper only inherits its protocol pipes. The [controlled rotation test](v2/TRANSPORT_GATE.md#socket-lifetime-and-certificate-replacement) exercises live clients across an interrupted same-port restart. Independent hosts, sustained rotation under load and review remain open.
