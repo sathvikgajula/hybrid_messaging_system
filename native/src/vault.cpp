@@ -353,7 +353,20 @@ void migrate(sqlite3* db, int role) {
         exec(db, "PRAGMA user_version=10");
         version = 10;
     }
-    need(version == 10, "unsupported vault schema");
+    if (version == 10) {
+        if (role == active_role) {
+            exec(db, "CREATE TABLE d2b_inbox("
+                     " peer BLOB PRIMARY KEY CHECK(length(peer)=32),"
+                     " next_seq INTEGER NOT NULL CHECK(next_seq>=0)) WITHOUT ROWID;"
+                     "CREATE TABLE d2b_inbox_gaps("
+                     " peer BLOB NOT NULL REFERENCES d2b_inbox(peer),"
+                     " seq INTEGER NOT NULL CHECK(seq>=0), PRIMARY KEY(peer,seq)) WITHOUT ROWID;");
+            fault("inbox-before-upgrade-commit");
+        }
+        exec(db, "PRAGMA user_version=11");
+        version = 11;
+    }
+    need(version == 11, "unsupported vault schema");
     tx.commit();
 }
 crypto::Bytes pair_id(sqlite3* db) {
@@ -463,7 +476,7 @@ struct Vault::Impl {
         // Reject a future schema in either store before upgrading the other.
         for (auto* db : {active.get(), history.get()}) {
             const int version = setting(db, "PRAGMA user_version");
-            need(version >= 1 && version <= 10, "unsupported vault schema");
+            need(version >= 1 && version <= 11, "unsupported vault schema");
         }
         migrate(active.get(), active_role); migrate(history.get(), history_role);
     }
@@ -1552,10 +1565,17 @@ std::vector<NetworkEndpointRecord> Vault::network_endpoints() {
     return out;
 }
 
-void Vault::store_d2b_prekeys(View slks1_blob) {
+static void check_previous_prekeys(sqlite3* db, std::optional<View> previous) {
+    Query q(db, "SELECT store_blob FROM d2b_prekeys WHERE singleton=1");
+    need(q.row() == previous.has_value() && (!previous || crypto::ct_equal(q.bytes(), *previous)),
+         "stale prekey store");
+}
+
+void Vault::store_d2b_prekeys(View slks1_blob, std::optional<View> previous) {
     bounded(slks1_blob);
     std::lock_guard lock(db_->mutex);
     Tx tx(db_->active.get());
+    check_previous_prekeys(db_->active.get(), previous);
     Query q(db_->active.get(),
             "INSERT INTO d2b_prekeys(singleton,store_blob) VALUES(1,?) "
             "ON CONFLICT(singleton) DO UPDATE SET store_blob=excluded.store_blob");
@@ -1674,13 +1694,85 @@ std::vector<D2bPeerRootRecord> Vault::d2b_peer_roots() {
     return out;
 }
 
+std::optional<InboxProgress> Vault::inbox_progress(const DispatchPeer& peer) {
+    std::lock_guard lock(db_->mutex);
+    Tx tx(db_->active.get(), false);
+    Query q(db_->active.get(), "SELECT next_seq FROM d2b_inbox WHERE peer=?");
+    q.blob(1, peer);
+    if (!q.row()) return std::nullopt;
+    need(q.number() >= 0, "invalid mailbox cursor");
+    InboxProgress result{};
+    result.next = static_cast<std::uint64_t>(q.number());
+    Query gaps(db_->active.get(), "SELECT seq FROM d2b_inbox_gaps WHERE peer=? ORDER BY seq");
+    gaps.blob(1, peer);
+    while (gaps.row()) {
+        need(result.gaps.size() < InboxProgress::max_gaps && gaps.number() >= 0 &&
+             static_cast<std::uint64_t>(gaps.number()) < result.next, "invalid mailbox gap");
+        result.gaps.push_back(static_cast<std::uint64_t>(gaps.number()));
+    }
+    tx.commit();
+    return result;
+}
+
+// Only called inside the verified message or ACK's write transaction.
+// A second poller with a stale cursor must reload before it can commit.
+static void accept_inbox_slot(sqlite3* db, const Vault::DispatchPeer& peer, const InboxSlot& slot) {
+    need(peer == slot.peer && slot.next <= InboxProgress::limit && slot.seq < InboxProgress::limit,
+         "invalid mailbox slot");
+    Query cursor(db, "SELECT next_seq FROM d2b_inbox WHERE peer=?");
+    cursor.blob(1, peer);
+    const bool known = cursor.row();
+    need(!known || cursor.number() == static_cast<std::int64_t>(slot.next), "stale mailbox cursor");
+    if (slot.seq < slot.next) {
+        need(known, "unknown mailbox gap");
+        Query consume(db, "DELETE FROM d2b_inbox_gaps WHERE peer=? AND seq=?");
+        consume.blob(1, peer);
+        consume.integer(2, static_cast<std::int64_t>(slot.seq));
+        consume.done();
+        need(sqlite3_changes(db) == 1, "mailbox slot already processed");
+        return;
+    }
+    const auto skipped = slot.seq - slot.next;
+    need(skipped <= InboxProgress::max_probe, "mailbox probe too far ahead");
+    if (skipped) {
+        Query count(db, "SELECT count(*) FROM d2b_inbox_gaps WHERE peer=?");
+        count.blob(1, peer);
+        need(count.row() && count.number() <= static_cast<std::int64_t>(InboxProgress::max_gaps - skipped),
+             "too many pending mailbox gaps");
+    }
+    Query save(db, "INSERT INTO d2b_inbox(peer,next_seq) VALUES(?,?) "
+                   "ON CONFLICT(peer) DO UPDATE SET next_seq=excluded.next_seq");
+    save.blob(1, peer);
+    save.integer(2, static_cast<std::int64_t>(slot.seq + 1));
+    save.done();
+    for (auto seq = slot.next; seq < slot.seq; ++seq) {
+        Query gap(db, "INSERT INTO d2b_inbox_gaps(peer,seq) VALUES(?,?)");
+        gap.blob(1, peer);
+        gap.integer(2, static_cast<std::int64_t>(seq));
+        gap.done();
+    }
+}
+
 void Vault::store_d2b_session_atomic(const D2bSessionRecord& session,
                                      const D2bMessageRecord* msg,
-                                     std::optional<View> updated_prekeys_blob) {
+                                     std::optional<View> updated_prekeys_blob,
+                                     std::optional<InboxSlot> slot,
+                                     std::optional<View> previous_prekeys) {
     bounded(session.state_blob.view());
     need(session.revision >= 1, "session revision must be >= 1");
     std::lock_guard lock(db_->mutex);
     Tx tx(db_->active.get());
+    // A competing send or receive must not overwrite a newer session while
+    // leaving its committed inbox cursor or retained receipt behind.
+    {
+        Query revision(db_->active.get(), "SELECT revision FROM d2b_sessions WHERE peer_device_id=?");
+        revision.blob(1, session.peer_device_id);
+        need((revision.row() ? revision.number() : 0) == session.revision - 1, "stale direct session");
+    }
+    if (slot) {
+        need(msg && msg->direction == 1 && msg->status == 2, "invalid mailbox receive");
+        accept_inbox_slot(db_->active.get(), session.peer_device_id, *slot);
+    }
     if (msg) {
         need(msg->peer_device_id == session.peer_device_id, "message peer differs from session peer");
         if (msg->direction == 0) {
@@ -1689,6 +1781,7 @@ void Vault::store_d2b_session_atomic(const D2bSessionRecord& session,
         }
     }
     if (updated_prekeys_blob.has_value()) {
+        check_previous_prekeys(db_->active.get(), previous_prekeys);
         bounded(*updated_prekeys_blob);
         Query pq(db_->active.get(),
                  "INSERT INTO d2b_prekeys(singleton,store_blob) VALUES(1,?) "
@@ -1801,13 +1894,15 @@ std::vector<D2bSessionRecord> Vault::list_d2b_sessions() {
 
 bool Vault::mark_d2b_message_acked(const std::array<crypto::Byte, 32>& peer_device_id,
                                    const std::array<crypto::Byte, 32>& session_id,
-                                   std::uint64_t epoch, std::uint64_t msg_index) {
+                                   std::uint64_t epoch, std::uint64_t msg_index,
+                                   std::optional<InboxSlot> slot) {
     std::lock_guard lock(db_->mutex);
     Tx tx(db_->active.get());
+    if (slot) accept_inbox_slot(db_->active.get(), peer_device_id, *slot);
     Query retire(db_->active.get(),
-                 "UPDATE d2b_dispatch SET state=2 WHERE state IN(0,1) AND session_id=?4 AND message_seq IN "
+                 "UPDATE d2b_dispatch SET state=2 WHERE state IN(0,1) AND message_seq IN "
                  "(SELECT seq FROM d2b_messages WHERE peer_device_id=? AND direction=0 "
-                 "AND epoch=? AND msg_index=? AND status=0)");
+                 "AND epoch=? AND msg_index=? AND status=0) AND session_id=?");
     retire.blob(1, peer_device_id);
     retire.integer(2, static_cast<std::int64_t>(epoch));
     retire.integer(3, static_cast<std::int64_t>(msg_index));
@@ -1823,6 +1918,10 @@ bool Vault::mark_d2b_message_acked(const std::array<crypto::Byte, 32>& peer_devi
     q.integer(3, static_cast<std::int64_t>(msg_index));
     q.done();
     const bool updated = sqlite3_changes(db_->active.get()) > 0;
+    if (slot) {
+        need(updated, "unmatched or repeated mailbox receipt");
+        fault("inbox-before-ack-commit");
+    }
     tx.commit();
     return updated;
 }

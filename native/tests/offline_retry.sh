@@ -61,6 +61,10 @@ if [[ "${3:-}" == "--backlog" ]]; then
   rm "$root/alice/preview-seq/dispatched_msg_ids.txt"
   phase drained
   test "$(cat "$root/alice/preview-seq/$bob.out")" = 252
+  test ! -e "$root/delivered-250"
+  phase inbox-ahead
+  phase inbox-late
+  phase inbox-reopened
   exit 0
 fi
 if [[ "${3:-}" == "--staged" ]]; then

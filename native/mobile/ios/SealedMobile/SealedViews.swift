@@ -432,7 +432,7 @@ public struct SealedRootView: View {
                     Text("Sealed")
                         .font(.largeTitle.bold())
 
-                    Text("Post-quantum encrypted workspace · SLWK v2 Argon2id + SQLCipher schema 10 · Automatic background lock")
+                    Text("Post-quantum encrypted workspace · SLWK v2 Argon2id + SQLCipher schema 11 · Automatic background lock")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)

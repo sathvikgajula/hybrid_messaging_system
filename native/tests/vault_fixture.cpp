@@ -40,13 +40,13 @@ int run(std::string_view action,const fs::path& dir) {
     if(action=="v1-fixture" || action=="future-fixture") {
         Inspector i(dir/"active.db",1);
         check(sqlite3_exec(i.db,action=="future-fixture"?"PRAGMA user_version=999":
-              "BEGIN; DROP TABLE d2b_dispatch; DROP INDEX handoffs; DROP TABLE delivered; PRAGMA user_version=1; COMMIT;",nullptr,nullptr,nullptr)==SQLITE_OK);
+              "BEGIN; DROP TABLE d2b_inbox_gaps; DROP TABLE d2b_inbox; DROP TABLE d2b_dispatch; DROP INDEX handoffs; DROP TABLE delivered; PRAGMA user_version=1; COMMIT;",nullptr,nullptr,nullptr)==SQLITE_OK);
         return 0;
     }
     if(action=="v7-fixture") {
         Inspector i(dir/"active.db",1);
         check(i.number("SELECT count(*) FROM contacts WHERE trust=1")==1);
-        check(sqlite3_exec(i.db,"BEGIN; DROP TABLE d2b_dispatch; DROP TABLE d2b_peer_conflicts; PRAGMA user_version=7; COMMIT;",
+        check(sqlite3_exec(i.db,"BEGIN; DROP TABLE d2b_inbox_gaps; DROP TABLE d2b_inbox; DROP TABLE d2b_dispatch; DROP TABLE d2b_peer_conflicts; PRAGMA user_version=7; COMMIT;",
                            nullptr,nullptr,nullptr)==SQLITE_OK);
         return 0;
     }
@@ -54,18 +54,30 @@ int run(std::string_view action,const fs::path& dir) {
         Inspector active(dir/"active.db",1), history(dir/"history.db",2);
         check(sqlite3_exec(history.db,"BEGIN; DROP TABLE history_import_receipts; PRAGMA user_version=8; COMMIT;",
                            nullptr,nullptr,nullptr)==SQLITE_OK);
-        check(sqlite3_exec(active.db,"DROP TABLE d2b_dispatch; PRAGMA user_version=8",nullptr,nullptr,nullptr)==SQLITE_OK);
+        check(sqlite3_exec(active.db,"DROP TABLE d2b_inbox_gaps; DROP TABLE d2b_inbox; DROP TABLE d2b_dispatch; PRAGMA user_version=8",nullptr,nullptr,nullptr)==SQLITE_OK);
         return 0;
     }
     if(action=="v9-fixture" || action=="check-v9") {
         Inspector active(dir/"active.db",1), history(dir/"history.db",2);
         if(action=="v9-fixture") {
-            check(sqlite3_exec(active.db,"DROP TABLE d2b_dispatch; PRAGMA user_version=9",nullptr,nullptr,nullptr)==SQLITE_OK);
+            check(sqlite3_exec(active.db,"DROP TABLE d2b_inbox_gaps; DROP TABLE d2b_inbox; DROP TABLE d2b_dispatch; PRAGMA user_version=9",nullptr,nullptr,nullptr)==SQLITE_OK);
             check(sqlite3_exec(history.db,"PRAGMA user_version=9",nullptr,nullptr,nullptr)==SQLITE_OK);
         }
         check(active.number("PRAGMA user_version")==9 && history.number("PRAGMA user_version")==9);
         check(active.number("SELECT count(*) FROM sqlite_schema WHERE name='d2b_dispatch'")==0);
         check(active.number("SELECT count(*) FROM d2b_messages WHERE status=0")==1);
+        return 0;
+    }
+    if(action=="v10-fixture" || action=="check-v10") {
+        Inspector active(dir/"active.db",1), history(dir/"history.db",2);
+        if(action=="v10-fixture") {
+            check(sqlite3_exec(active.db,"DROP TABLE d2b_inbox_gaps; DROP TABLE d2b_inbox; PRAGMA user_version=10",
+                               nullptr,nullptr,nullptr)==SQLITE_OK);
+            check(sqlite3_exec(history.db,"PRAGMA user_version=10",nullptr,nullptr,nullptr)==SQLITE_OK);
+        }
+        check(active.number("PRAGMA user_version")==10 && history.number("PRAGMA user_version")==10);
+        check(active.number("SELECT count(*) FROM sqlite_schema WHERE name='d2b_inbox'")==0);
+        check(active.number("SELECT count(*) FROM d2b_dispatch WHERE state=0")==1);
         return 0;
     }
     if(action=="future-backup" || action=="invalid-history") {
@@ -84,7 +96,7 @@ int run(std::string_view action,const fs::path& dir) {
         Inspector i(dir/"history-backup.db",3);
         check(i.number("PRAGMA application_id")==0x53564231 && i.number("SELECT version FROM snapshot_complete")==1);
         check(i.number("SELECT count(*) FROM history WHERE payload=CAST('synthetic-local-history-never-on-disk-in-clear' AS BLOB)")==1);
-        check(i.number("SELECT count(*) FROM sqlite_schema WHERE name IN ('received','streams','outbox','delivered','history_import_receipts','d2b_messages','d2b_sessions','d2b_dispatch','import_journal')")==0);
+        check(i.number("SELECT count(*) FROM sqlite_schema WHERE name IN ('received','streams','outbox','delivered','history_import_receipts','d2b_messages','d2b_sessions','d2b_dispatch','d2b_inbox','d2b_inbox_gaps','import_journal')")==0);
         return 0;
     }
     const bool slot_test=action=="claim-a" || action=="claim-b";
@@ -138,6 +150,49 @@ int run(std::string_view action,const fs::path& dir) {
         message.recover_to_outbox=true;
         v.store_d2b_session_atomic(session, &message);
     }
+    else if(action.starts_with("inbox-")) {
+        Vault::DispatchPeer peer{}, sid{};
+        peer.fill(0x77);
+        sid.fill(0x55);
+        const auto progress=v.inbox_progress(peer);
+        if(action=="inbox-empty") {
+            check(!progress && v.pending_handoffs(peer).size()==1);
+        } else if(action=="inbox-ack") {
+            check(v.mark_d2b_message_acked(peer,sid,0,0,InboxSlot{peer,248,251}));
+        } else if(action=="inbox-check") {
+            check(progress && progress->next==252 && progress->gaps==std::vector<std::uint64_t>{248,249,250});
+            check(v.pending_handoffs(peer).empty() && v.list_d2b_messages(peer).front().status==1);
+        } else if(action=="inbox-repeat") {
+            (void)v.mark_d2b_message_acked(peer,sid,0,0,InboxSlot{peer,252,252});
+        } else if(action=="inbox-oversize") {
+            (void)v.mark_d2b_message_acked(peer,sid,0,0,InboxSlot{peer,0,65});
+        } else if(action=="inbox-older") {
+            auto session=v.load_d2b_session(peer);
+            check(session.has_value());
+            ++session->revision;
+            D2bMessageRecord message{};
+            message.peer_device_id=peer;
+            message.msg_id.fill(0x45);
+            message.direction=1;
+            message.status=2;
+            message.body=Secret(12);
+            message.pending_receipt=Bytes(103,0x45);
+            v.store_d2b_session_atomic(*session,&message,std::nullopt,InboxSlot{peer,252,249});
+        } else if(action=="inbox-final") {
+            check(progress && progress->next==252 && progress->gaps==std::vector<std::uint64_t>{248,250});
+            check(v.pending_handoffs(peer).size()==1 && v.list_d2b_messages(peer).size()==2);
+            check(v.load_d2b_session(peer)->revision==2);
+        } else if(action=="inbox-stale") {
+            auto session=v.load_d2b_session(peer);
+            v.store_d2b_session_atomic(*session,nullptr);
+        } else if(action=="inbox-prekeys") {
+            v.store_d2b_prekeys(wire);
+            v.store_d2b_prekeys(record,wire);
+            bool refused=false;
+            try { v.store_d2b_prekeys(state_marker,wire); } catch (const std::runtime_error&) { refused=true; }
+            check(refused && ct_equal(v.load_d2b_prekeys()->view(),record));
+        } else check(false);
+    }
     else if(action.starts_with("dispatch-")) {
         std::array<Byte,32> peer{};
         peer.fill(0x77);
@@ -150,7 +205,7 @@ int run(std::string_view action,const fs::path& dir) {
         check(history.size()==1 && history.front().wire_blob==original);
         if(action=="dispatch-legacy") {
             Inspector active(dir/"active.db",1), archive(dir/"history.db",2);
-            check(active.number("PRAGMA user_version")==10 && archive.number("PRAGMA user_version")==10);
+            check(active.number("PRAGMA user_version")==11 && archive.number("PRAGMA user_version")==11);
             check(!v.pending_handoff_id(peer,original) && v.pending_handoffs(peer).empty());
             check(v.outbox_state(peer,0,original)==OutboxState::held);
         } else if(action=="dispatch-bind") {

@@ -62,7 +62,7 @@ struct ProtocolStatus {
   std::string network_reason =
       "durable 3-of-4 Byzantine witness directory & loopback daemons; permissionless blocked";
   std::string platform_reason =
-      "SLWK v2 Argon2id wrap + encrypted SQLCipher schema 10 metadata; mobile hardware verification open";
+      "SLWK v2 Argon2id wrap + encrypted SQLCipher schema 11 metadata; mobile hardware verification open";
 };
 
 enum class Trust : std::uint8_t { unverified = 0, locally_marked = 1 };
@@ -421,7 +421,9 @@ public:
                                     DirectDelivery delivery = DirectDelivery::preview_mailbox);
   DirectReceiveResult d2b_receive_wire(View wire, std::int64_t now_s_override = 0,
                                        DirectOutputLimits output = {},
-                                       DirectDelivery receipts = DirectDelivery::external);
+                                       DirectDelivery receipts = DirectDelivery::external,
+                                       std::optional<storage::InboxSlot> slot = std::nullopt);
+  std::optional<storage::InboxProgress> inbox_progress(const DeviceId& peer) const;
   void d2b_import_peer_revocation(const DeviceId& peer_device_id, View slrv1_wire);
   std::vector<DirectMessage> d2b_conversation_messages(const DeviceId& peer_device_id,
                                                        std::size_t limit = 200) const;

@@ -38,6 +38,28 @@ inline std::uint64_t load_seq(const std::filesystem::path& path) {
   return static_cast<std::uint64_t>(v);
 }
 
+inline InboxPoll inbox_poll(const client::Core& core, const client::DeviceId& peer,
+                            const std::filesystem::path& legacy_cursor, std::uint64_t round,
+                            unsigned budget) {
+  auto progress = core.inbox_progress(peer);
+  if (!progress) {
+    // Only the first confirmed receive migrates the previous file cursor.
+    const auto type = std::filesystem::symlink_status(legacy_cursor).type();
+    std::uint64_t start = 0;
+    if (type != std::filesystem::file_type::not_found) {
+      if (type != std::filesystem::file_type::regular) throw std::runtime_error("unsafe inbox cursor");
+      const auto raw = fs_atomic::read_file_bounded_no_symlink(legacy_cursor, 64);
+      std::string digits(raw.begin(), raw.end());
+      if (digits.ends_with('\n')) digits.pop_back();
+      if (digits.empty() || digits.find_first_not_of("0123456789") != std::string::npos)
+        throw std::runtime_error("invalid inbox cursor");
+      start = std::stoull(digits);
+    }
+    progress = storage::InboxProgress{start, {}};
+  }
+  return InboxPoll(*progress, round, budget);
+}
+
 inline void store_seq(const std::filesystem::path& path, std::uint64_t v) {
   if (v == std::numeric_limits<std::uint64_t>::max()) {
     throw std::runtime_error("sequence counter overflow (UINT64_MAX refused)");

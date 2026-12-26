@@ -32,7 +32,7 @@ An empty queue or a local cancellation cannot establish delivery. A send can rep
 
 ## Offline retry across clients
 
-Opening an older preview vault upgrades the two local stores to schema 10. Use the updated client thereafter. The history-only backup format stays at version 1. The upgrade preserves older messages without inferring pending work from an unconfirmed status. A readable queue file without a matching encrypted record holds that recipient for review. Other verified queues can drain. A malformed queue or conflicting binding still pauses the entire queue.
+Opening an older preview vault upgrades the two local stores to schema 11. Use the updated client thereafter. The history-only backup format stays at version 1. The upgrade preserves older messages without inferring pending work from an unconfirmed status. A readable queue file without a matching encrypted record holds that recipient for review. Other verified queues can drain. A malformed queue or conflicting binding still pauses the entire queue.
 
 The active SQLCipher vault records new mailbox handoffs in the same transaction as the message and session. Desktop mailbox receives retain the exact pending ACK until the queue takes custody. Mobile exports and the explicit Qt spool stay outside automatic mailbox recovery. The CLI file handoff remains eligible. An index selects batches of eight pending rows per peer independently of display history. A full queue leaves the remaining rows pending. A fresh desktop send cannot overtake them.
 
@@ -46,7 +46,13 @@ The desktop keeps up to 2,048 dispatch IDs. When full, it checks the IDs against
 
 `cross-client-backlog-retry` stages 252 real encrypted messages across four process restarts, cancels sequence 250, restores stale files and checks the other 251 submissions by sequence and bytes. It also tests a duplicate binding, a missing cursor, dispatch ledger loss and a recipient hold. `cross-client-receipt-retry` interrupts ACK staging, recovers the original bytes and slot, restarts and checks the sender's acknowledgement.
 
-These tests use one host and local transport callbacks. A receiver still stops at the first absent mailbox sequence. Submitting a later object after cancellation does not prove receipt beyond the gap. The tests establish neither recovery of a permanently lost receipt nor independent device behavior. Production gates remain closed.
+### Receiving across a missing mailbox slot
+
+Both clients start with the prior per-peer input cursor until the first verified mailbox receive commits. The encrypted vault then owns progress. A missing object may be delayed, cancelled or expired. Absence alone never changes the durable cursor. When a later wire verifies for the expected peer, the vault commits its slot, any missing earlier slots and the session, message or acknowledgement changes together. A stale writer aborts. A late delivery removes only its own gap. Older call offers and acceptances cannot start a live call.
+
+The bridge allows at most 16 object fetches per peer per poll and Qt allows eight. An idle peer without gaps gets one extra lookup every four polls. With gaps, the receiver also revisits one older slot every four polls. Probe distances rotate up to 64 slots. At 256 outstanding gaps the receiver stops opening new gaps while still checking recorded gaps and the next sequential slot. The limits on skipped message keys remain unchanged. A missing initial session or required key transition can still prevent delivery.
+
+The backlog test withholds slot 249, omits cancelled slot 250 and receives slot 251. After restart the receiver accepts 249 once, retains 250 as missing and ignores a stale file cursor. These tests use one host and local callbacks. Independent device behavior and recovery of permanently lost data remain outside the evidence. Production gates remain closed.
 
 ## Dependencies and rollback
 

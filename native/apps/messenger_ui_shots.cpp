@@ -94,7 +94,7 @@ int main(int argc, char** argv) {
   shell->rail->set_user_avatar(QStringLiteral("Alice"));
   shell->profile_avatar->setPixmap(sealed::messenger::make_avatar(QStringLiteral("Alice"), 64));
   shell->profile_label->setText(QStringLiteral("@alice"));
-  shell->profile_meta->setText(QStringLiteral("Protected on this device · Argon2id SLWK v2 + SQLCipher schema 10"));
+  shell->profile_meta->setText(QStringLiteral("Protected on this device · Argon2id SLWK v2 + SQLCipher schema 11"));
   shell->profile_ids_label->setText(QStringLiteral(
       "Account Root ID: dff5aa84b06ef1c265158828ebf000fbfba73969155ee75d8929f2136f7d6819\n"
       "Device ID:       237db31f7bc36b44fa28b2cfa588112aae69f234a046a7a60797f9156b1757f1"));
