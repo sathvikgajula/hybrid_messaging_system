@@ -113,7 +113,7 @@ int main(int argc, char** argv) {
              SEALED_MOBILE_OK,
          "active db refused");
 
-  // Full encrypted SQLCipher schema 10 mobile vault + streaming file C ABI verification.
+  // Full encrypted SQLCipher schema 11 mobile vault + streaming file C ABI verification.
   sealed_mobile_vault* vault = nullptr;
   expect(sealed_mobile_vault_create((root / "mvault").string().c_str(),
                                     reinterpret_cast<const uint8_t*>(pass.data()), pass.size(),

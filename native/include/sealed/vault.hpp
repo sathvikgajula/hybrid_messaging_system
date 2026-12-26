@@ -1,5 +1,6 @@
 #pragma once
 #include "sealed/crypto.hpp"
+#include "sealed/preview_inbox.hpp"
 #include <array>
 #include <cstdint>
 #include <filesystem>
@@ -290,7 +291,7 @@ public:
     std::vector<NetworkEndpointRecord> network_endpoints();
 
     // Schema v8 encrypted D2b direct-session persistence (strictly inside active.db).
-    void store_d2b_prekeys(View slks1_blob);
+    void store_d2b_prekeys(View slks1_blob, std::optional<View> previous = std::nullopt);
     std::optional<crypto::Secret> load_d2b_prekeys();
     void pin_d2b_peer_root(const D2bPeerRootRecord& rec, std::string_view label);
     bool peer_key_changed(const std::array<crypto::Byte, 32>& peer);
@@ -299,15 +300,19 @@ public:
     std::vector<D2bPeerRootRecord> d2b_peer_roots();
     void store_d2b_session_atomic(const D2bSessionRecord& session,
                                   const D2bMessageRecord* msg,
-                                  std::optional<View> updated_prekeys_blob = std::nullopt);
+                                  std::optional<View> updated_prekeys_blob = std::nullopt,
+                                  std::optional<InboxSlot> slot = std::nullopt,
+                                  std::optional<View> previous_prekeys = std::nullopt);
     std::optional<D2bSessionRecord> load_d2b_session(const std::array<crypto::Byte, 32>& peer_device_id);
     std::optional<D2bSessionRecord> load_d2b_session_by_id(const std::array<crypto::Byte, 32>& session_id);
     std::vector<D2bSessionRecord> list_d2b_sessions();
     bool mark_d2b_message_acked(const std::array<crypto::Byte, 32>& peer_device_id,
                                 const std::array<crypto::Byte, 32>& session_id,
-                                std::uint64_t epoch, std::uint64_t msg_index);
+                                std::uint64_t epoch, std::uint64_t msg_index,
+                                std::optional<InboxSlot> slot = std::nullopt);
     std::vector<Id> acknowledged_d2b_ids(const std::vector<Id>& candidates);
     using DispatchPeer = std::array<crypto::Byte, 32>;
+    std::optional<InboxProgress> inbox_progress(const DispatchPeer& peer);
     std::uint64_t next_outbox_seq(const DispatchPeer& peer);
     std::vector<D2bHandoff> pending_handoffs(const DispatchPeer& peer);
     std::optional<Id> pending_handoff_id(const DispatchPeer& peer, View wire);

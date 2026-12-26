@@ -318,6 +318,30 @@ int main(int argc, char** argv) {
       std::cout << "ok dispatch commit, cancellation and interrupted v9 upgrade\n";
     }
 
+    {
+      const auto root = fresh_root(work, "inbox");
+      run_op(fixture, "init", root);
+      run_op(fixture, "peer-send", root);
+      run_op(fixture, "v10-fixture", root);
+      run_op(fixture, "inbox-empty", root, 71, "inbox-before-upgrade-commit");
+      run_op(fixture, "check-v10", root);
+      run_op(fixture, "inbox-empty", root);
+      run_op(fixture, "inbox-oversize", root, 1);
+      run_op(fixture, "inbox-ack", root, 71, "inbox-before-ack-commit");
+      run_op(fixture, "inbox-empty", root);
+      run_op(fixture, "inbox-ack", root);
+      run_op(fixture, "inbox-repeat", root, 1);
+      run_op(fixture, "inbox-check", root);
+      run_op(fixture, "inbox-older", root, 71, "dispatch-before-send-commit");
+      run_op(fixture, "inbox-check", root);
+      run_op(fixture, "inbox-older", root);
+      run_op(fixture, "inbox-older", root, 1);
+      run_op(fixture, "inbox-stale", root, 1);
+      run_op(fixture, "inbox-final", root);
+      run_op(fixture, "inbox-prekeys", root);
+      std::cout << "ok inbox migration, rollback, receipt and late-slot replay checks\n";
+    }
+
     // 5. Tampered page & symlink refusal
     {
       const auto root = fresh_root(work, "t5");

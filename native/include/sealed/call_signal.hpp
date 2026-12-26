@@ -15,6 +15,11 @@ inline constexpr std::size_t kMaxPcmBufferSamples = 48000;  // 1 second bounded 
 
 enum class SignalKind : std::uint8_t { offer = 1, accept = 2, reject = 3, end = 4 };
 
+// A later slot may already have ended the call. Late setup is history only.
+inline bool allow_live_signal(SignalKind kind, bool late) {
+  return !late || kind == SignalKind::end || kind == SignalKind::reject;
+}
+
 struct CallSignal {
   SignalKind kind = SignalKind::offer;
   std::array<std::uint8_t, 16> call_id{};

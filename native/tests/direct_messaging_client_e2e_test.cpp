@@ -79,7 +79,7 @@ int main(int argc, char** argv) {
     const fs::path alice_dir = root / "alice";
     const fs::path bob_dir = root / "bob";
 
-    // 1. Provision Alice & Bob SQLCipher schema 10 vaults + pin peer root keys + verify 60-digit safety numbers
+    // 1. Provision Alice & Bob SQLCipher schema 11 vaults + pin peer root keys + verify 60-digit safety numbers
     sealed::client::DeviceId alice_dev{};
     sealed::client::DeviceId bob_dev{};
     Bytes bob_bundle;
@@ -447,7 +447,7 @@ int main(int argc, char** argv) {
       sealed_mobile_vault_destroy(mv_b);
     }
 
-    std::cout << "ALL INTEGRATED CLIENT + SQLCIPHER SCHEMA 10 + RESTART + REVOCATION + MOBILE C ABI D2b TESTS PASSED.\n";
+    std::cout << "ALL INTEGRATED CLIENT + SQLCIPHER SCHEMA 11 + RESTART + REVOCATION + MOBILE C ABI D2b TESTS PASSED.\n";
     return 0;
   } catch (const std::exception& e) {
     std::cerr << e.what() << "\n";

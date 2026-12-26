@@ -1,4 +1,5 @@
 #include "sealed/client.hpp"
+#include "sealed/call_signal.hpp"
 #include "sealed/platform.hpp"
 #include "sealed/recovery.hpp"
 #include "sealed/security_status.hpp"
@@ -725,6 +726,7 @@ int main(int argc, char** argv) {
     QTimer* dm_poll_timer = nullptr;
     const auto outbox_dir = root / "preview-outbox";
 #if defined(SEALED_HAVE_SERVICES)
+    std::uint64_t inbox_round = sealed::preview_transport::first_inbox_round();
     std::unique_ptr<sealed::services::ServiceClient> cached_mb_cli;
     std::uint16_t cached_mb_port = 0;
     std::string cached_mb_pin;
@@ -833,7 +835,7 @@ int main(int argc, char** argv) {
       if (shell->profile_qr_btn) shell->profile_qr_btn->setEnabled(true);
       if (shell->top_lock_btn) shell->top_lock_btn->setText(QStringLiteral("Lock"));
       lock_btn->setText(QStringLiteral("Lock vault"));
-      lock_state->setText(QStringLiteral("State: UNLOCKED (SLWK v2 Argon2id + SQLCipher schema 10)"));
+      lock_state->setText(QStringLiteral("State: UNLOCKED (SLWK v2 Argon2id + SQLCipher schema 11)"));
 
       contacts_list->clear();
       cached_contacts = core->contacts();
@@ -2202,9 +2204,10 @@ int main(int argc, char** argv) {
     };
 
     auto handle_inbound_plaintext = [&](const sealed::client::DeviceId& peer,
-                                        sealed::crypto::View body) -> bool {
-#if defined(SEALED_HAVE_MEDIA_CALL) && defined(SEALED_HAVE_QT_MULTIMEDIA)
+                                        sealed::crypto::View body, bool late) -> bool {
       if (auto sig = sealed::preview_call::decode_signal(body)) {
+        if (!sealed::preview_call::allow_live_signal(sig->kind, late)) return true;
+#if defined(SEALED_HAVE_MEDIA_CALL) && defined(SEALED_HAVE_QT_MULTIMEDIA)
         QString label = selected_peer_label;
         if (label.isEmpty()) label = QString::fromStdString(short_hex(peer));
         for (const auto& c : cached_contacts) {
@@ -2274,13 +2277,11 @@ int main(int argc, char** argv) {
           close_call_ui();
           dm_spool_status->setText(QStringLiteral("Call ended"));
         }
+#else
+        (void)peer;
+#endif
         return true;
       }
-#else
-      (void)peer;
-      (void)body;
-
-#endif
       return false;
     };
 
@@ -2335,13 +2336,14 @@ int main(int argc, char** argv) {
 #endif
     };
 
-    auto process_received_wire = [&](sealed::crypto::Bytes wire, sealed::client::DirectDelivery receipts) {
-      auto res = core->d2b_receive_wire(wire, 0, {}, receipts);
+    auto process_received_wire = [&](sealed::crypto::Bytes wire, sealed::client::DirectDelivery receipts,
+                                     std::optional<sealed::storage::InboxSlot> slot = std::nullopt) {
+      auto res = core->d2b_receive_wire(wire, 0, {}, receipts, slot);
       deliver_ack(res.peer_device, res.ack_wire);
       bool was_call_signal = false;
       if (!res.plaintext.view().empty()) {
         was_call_signal =
-            handle_inbound_plaintext(res.peer_device, res.plaintext.view());
+            handle_inbound_plaintext(res.peer_device, res.plaintext.view(), slot && slot->seq < slot->next);
       }
       // After accepting a session init, OPK is consumed — publish a fresh prekey generation.
       if (res.kind == sealed::client::DirectWireEvent::received_init) {
@@ -2596,16 +2598,18 @@ int main(int argc, char** argv) {
 
         try {
           // Reacquire the client for each fetch; nested operations may reset the cache.
+          const auto round = inbox_round++;
           for (const auto& pp : poll_peers) {
             try {
               const auto phex = device_hex64(pp.peer);
               const auto seq_path = root / "preview-seq" / (phex + ".in");
-              auto seq = sealed::preview_transport::load_seq(seq_path);
-              for (std::uint64_t try_seq = seq; try_seq < seq + 8; ++try_seq) {
-                auto oid = sealed::preview_transport::dm_oid(account.device, pp.peer, try_seq);
+              auto poll = sealed::preview_transport::inbox_poll(*core, pp.peer, seq_path, round, 8);
+              while (const auto slot = poll.take()) {
+                auto oid = sealed::preview_transport::dm_oid(account.device, pp.peer, *slot);
                 auto fetched = sealed::preview_transport::mailbox_fetch(mailbox_client(), oid);
                 if (fetched.status == sealed::preview_transport::FetchStatus::not_found) {
-                  break;
+                  poll.missing(*slot);
+                  continue;
                 }
                 if (fetched.status == sealed::preview_transport::FetchStatus::transport_error) {
                   cached_mb_cli.reset();
@@ -2616,8 +2620,9 @@ int main(int argc, char** argv) {
                   break;
                 }
                 ensure_peer_pinned(pp.peer, pp.label);
-                auto res = process_received_wire(std::move(fetched.bytes), sealed::client::DirectDelivery::preview_mailbox);
-                sealed::preview_transport::store_seq(seq_path, try_seq + 1);
+                auto res = process_received_wire(std::move(fetched.bytes), sealed::client::DirectDelivery::preview_mailbox,
+                                                 sealed::storage::InboxSlot{pp.peer, poll.next(), *slot});
+                poll.accepted(*slot);
                 shell->set_connectivity_state(QStringLiteral("● Local relay connected"),
                                               QStringLiteral("pillSuccess"));
                 shell->append_diagnostic_line(

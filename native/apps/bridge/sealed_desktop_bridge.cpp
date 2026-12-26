@@ -333,6 +333,7 @@ struct SealedDesktopBridge {
   bool preview_mode = false;
   bool allow_spool = false;
   bool outbox_recovery_blocked = false;
+  std::uint64_t inbox_round = sealed::preview_transport::first_inbox_round();
 
   std::unique_ptr<sealed::client::Core> core;
   std::string profile_token;
@@ -1327,7 +1328,7 @@ struct SealedDesktopBridge {
       ++state_version;
       hydrate_call_history_locked();
       (void)recover_committed_d2b_wires_locked();
-      log_diag("Vault unlocked cleanly (SQLCipher schema 10 / SLWK v2 Argon2id)");
+      log_diag("Vault unlocked cleanly (SQLCipher schema 11 / SLWK v2 Argon2id)");
 #if defined(SEALED_HAVE_SERVICES)
       if (preview_mode) publish_self_prekey_and_vk_locked();
 #endif
@@ -1711,14 +1712,25 @@ struct SealedDesktopBridge {
           }
         }
         bool any_transport_err = false;
+        const auto round = inbox_round++;
         for (const auto& [peer, label] : peers) {
           const auto ph = hex_encode(peer);
           const auto in_seq_path = vault_root / "preview-seq" / (ph + ".in");
-          std::uint64_t seq = sealed::preview_transport::load_seq(in_seq_path);
-          for (int step = 0; step < 16; ++step) {
+          std::optional<sealed::preview_transport::InboxPoll> plan;
+          try {
+            plan = sealed::preview_transport::inbox_poll(*core, peer, in_seq_path, round, 16);
+          } catch (const std::exception&) {
+            log_diag("Inbox progress unavailable for " + ph.substr(0, 12));
+            continue;
+          }
+          auto& poll = *plan;
+          while (const auto slot = poll.take()) {
             auto res = sealed::preview_transport::mailbox_fetch(
-                mailbox_client(), sealed::preview_transport::dm_oid(acct.device, peer, seq));
-            if (res.status == sealed::preview_transport::FetchStatus::not_found) break;
+                mailbox_client(), sealed::preview_transport::dm_oid(acct.device, peer, *slot));
+            if (res.status == sealed::preview_transport::FetchStatus::not_found) {
+              poll.missing(*slot);
+              continue;
+            }
             if (res.status == sealed::preview_transport::FetchStatus::transport_error) {
               any_transport_err = true;
               cached_mb_cli.reset();
@@ -1735,10 +1747,11 @@ struct SealedDesktopBridge {
               }
             }
             try {
+              const bool late = *slot < poll.next();
               const auto rx = core->d2b_receive_wire(
-                  res.bytes, 0, {}, sealed::client::DirectDelivery::preview_mailbox);
-              sealed::preview_transport::store_seq(in_seq_path, seq + 1);
-              ++seq;
+                  res.bytes, 0, {}, sealed::client::DirectDelivery::preview_mailbox,
+                  sealed::storage::InboxSlot{peer, poll.next(), *slot});
+              poll.accepted(*slot);
               if (rx.kind == sealed::client::DirectWireEvent::received_ack) {
                 ++new_acks;
               } else {
@@ -1752,7 +1765,8 @@ struct SealedDesktopBridge {
                 // Dispatch authentic binary SCALL1 control frames BEFORE chat unread logic
                 if (auto sig = sealed::preview_call::decode_signal(rx.plaintext.view())) {
                   ++new_call_events;
-                  handle_incoming_call_signal_locked(peer, label, *sig);
+                  if (sealed::preview_call::allow_live_signal(sig->kind, late))
+                    handle_incoming_call_signal_locked(peer, label, *sig);
                   sig->cleanse();
                 } else {
                   ++new_messages;

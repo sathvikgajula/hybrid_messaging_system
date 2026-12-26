@@ -244,11 +244,67 @@ void backlog(const fs::path& root, const std::string& pass, const std::string& b
     if (next == 250) ++next;
     require(next < end && target == preview_transport::dm_oid(peer, core.account().device, next)
                 && crypto::ct_equal(wire, original.at(next).wire), "unexpected delivery");
+    fs_atomic::write_file_atomic(root / ("delivered-" + std::to_string(next)), wire);
     ++next;
   });
   require(next == end && !result.unavailable && result.remaining == 0 &&
               result.flushed == end - start - (start == 192 ? 1 : 0) && Queue::list_entries(queue).empty(),
           "lost, duplicated or cancelled delivery");
+}
+
+void receive_backlog(const fs::path& root, const std::string& pass, const std::string& alice,
+                     const std::string& phase) {
+  auto core = client::Core::open_with_passphrase(root / "bob", bytes(pass));
+  client::DeviceId peer{};
+  const auto sender = services::from_hex(alice);
+  require(sender.size() == peer.size(), "sender length");
+  std::copy_n(sender.begin(), peer.size(), peer.begin());
+  const auto legacy = root / "bob/preview-seq" / (alice + ".in");
+  const bool delayed = phase == "inbox-ahead";
+  const auto before = core.inbox_progress(peer);
+  if (delayed) {
+    require(!before, "unexpected initial inbox state");
+  } else {
+    require(before && before->next == 252, "forgot progress after restart");
+    // A stale file can no longer move a migrated cursor.
+    preview_transport::store_seq(legacy, 0);
+  }
+  unsigned accepted = 0;
+  for (unsigned round = 0; round < 40; ++round) {
+    auto poll = preview_transport::inbox_poll(core, peer, legacy, round, 8);
+    while (const auto slot = poll.take()) {
+      const auto seq = *slot;
+      const auto file = root / ("delivered-" + std::to_string(seq));
+      if (seq == 250 || (delayed && seq == 249) || !fs::exists(file)) {
+        poll.missing(seq);
+        continue;
+      }
+      const auto wire = fs_atomic::read_file_bounded_no_symlink(file);
+      const auto receive = [&](const auto& from) {
+        return core.d2b_receive_wire(wire, 0, {}, client::DirectDelivery::preview_mailbox,
+                                     storage::InboxSlot{from, poll.next(), seq});
+      };
+      if (seq == 0 || seq == 251) {
+        auto wrong = peer;
+        wrong.front() ^= 1;
+        bool refused = false;
+        try { (void)receive(wrong); } catch (const std::exception&) { refused = true; }
+        require(refused && !core.inbox_progress(wrong), "mailbox peer mismatch changed progress");
+      }
+      auto rx = receive(peer);
+      const auto body = seq == 0 ? std::string("offline-retry") : "backlog-" + std::to_string(seq);
+      require(crypto::ct_equal(rx.plaintext.view(), bytes(body)), "received wrong plaintext");
+      poll.accepted(seq);
+      ++accepted;
+    }
+  }
+  const auto after = core.inbox_progress(peer);
+  const std::vector<std::uint64_t> gaps = delayed ? std::vector<std::uint64_t>{249, 250}
+                                                  : std::vector<std::uint64_t>{250};
+  require(after && after->next == 252 && after->gaps == gaps, "missing or consumed the wrong gap");
+  require(accepted == (delayed ? 250u : phase == "inbox-late" ? 1u : 0u), "wrong delivery count");
+  require(core.d2b_conversation_messages(peer, 300).size() == (delayed ? 250u : 251u),
+          "duplicate history after restart");
 }
 
 void dispatch(const fs::path& root, const std::string& pass, const std::string& alice,
@@ -335,7 +391,9 @@ int main(int argc, char** argv) {
     std::string pass;
     require(static_cast<bool>(std::getline(std::cin, pass)), "missing fixture passphrase");
     const fs::path root = argv[2];
-    if (phase.starts_with("receipt-")) {
+    if (phase.starts_with("inbox-")) {
+      receive_backlog(root, pass, argv[3], phase);
+    } else if (phase.starts_with("receipt-")) {
       receipt_retry(root, pass, phase);
     } else if (phase == "seed" || phase.starts_with("batch-") || phase == "drained") {
       backlog(root, pass, argv[4], phase);

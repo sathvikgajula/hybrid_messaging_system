@@ -1596,7 +1596,8 @@ Bytes Core::d2b_export_prekey_bundle(std::size_t replenish_batch, std::int64_t t
   need(cred.has_value(), "missing local SLCR1 device credential");
 
   direct::PrekeyStore ks;
-  if (auto blob = impl_->vault->load_d2b_prekeys(); blob.has_value()) {
+  auto blob = impl_->vault->load_d2b_prekeys();
+  if (blob.has_value()) {
     ks = direct::PrekeyStore::deserialize(blob->view());
   }
   if (!ks.active_spk_id().has_value()) {
@@ -1620,7 +1621,7 @@ Bytes Core::d2b_export_prekey_bundle(std::size_t replenish_batch, std::int64_t t
                                  static_cast<std::uint64_t>(now_s + ttl_seconds));
   output.require(bundle.size());
   auto ks_blob = ks.serialize();
-  impl_->vault->store_d2b_prekeys(ks_blob.view());
+  impl_->vault->store_d2b_prekeys(ks_blob.view(), blob ? std::optional<View>{blob->view()} : std::nullopt);
   return bundle;
 }
 
@@ -1731,9 +1732,16 @@ DirectSendResult Core::d2b_send_message(const DeviceId& peer_device_id, View pla
   };
 }
 
-DirectReceiveResult Core::d2b_receive_wire(View wire, std::int64_t now_s_override,
-                                           DirectOutputLimits output, DirectDelivery receipts) {
+std::optional<storage::InboxProgress> Core::inbox_progress(const DeviceId& peer) const {
   impl_->require_activated();
+  return impl_->vault->inbox_progress(peer);
+}
+
+DirectReceiveResult Core::d2b_receive_wire(View wire, std::int64_t now_s_override,
+                                           DirectOutputLimits output, DirectDelivery receipts,
+                                           std::optional<storage::InboxSlot> slot) {
+  impl_->require_activated();
+  need(!slot || receipts == DirectDelivery::preview_mailbox, "unexpected mailbox slot");
   const auto kind = direct::inspect_wire_kind(wire);
   const std::int64_t now_s = current_unix_s(now_s_override);
 
@@ -1741,6 +1749,7 @@ DirectReceiveResult Core::d2b_receive_wire(View wire, std::int64_t now_s_overrid
     need(wire.size() >= 5 + 1 + 2 + 32, "truncated SLD2I");
     DeviceId peer_dev{};
     std::copy_n(wire.begin() + 8, 32, peer_dev.begin());
+    need(!slot || slot->peer == peer_dev, "mailbox sender mismatch");
     auto peer_root = impl_->vault->d2b_peer_root(peer_dev);
     need(peer_root.has_value(), "SLD2I from unpinned peer device refused");
 
@@ -1766,6 +1775,7 @@ DirectReceiveResult Core::d2b_receive_wire(View wire, std::int64_t now_s_overrid
 
     // Check simultaneous offline initiation: resolve canonically if outbound session exists!
     auto existing = impl_->vault->load_d2b_session(peer_dev);
+    need(!slot || slot->seq >= slot->next || !existing, "late setup cannot replace a session");
     direct::DirectSession stored_sess = acc.session;
     std::int64_t next_rev = 1;
     if (existing.has_value()) {
@@ -1797,7 +1807,7 @@ DirectReceiveResult Core::d2b_receive_wire(View wire, std::int64_t now_s_overrid
     mrec.body = preview_call::history_body(acc.dm0_plaintext.view());
     if (receipts == DirectDelivery::preview_mailbox) mrec.pending_receipt = acc.ack_wire;
 
-    impl_->vault->store_d2b_session_atomic(srec, &mrec, updated_ks.view());
+    impl_->vault->store_d2b_session_atomic(srec, &mrec, updated_ks.view(), slot, ks_blob->view());
     return DirectReceiveResult{
         .kind = DirectWireEvent::received_init,
         .peer_device = peer_dev,
@@ -1817,6 +1827,7 @@ DirectReceiveResult Core::d2b_receive_wire(View wire, std::int64_t now_s_overrid
     std::copy_n(wire.begin() + 9, 32, sid.begin());
     auto srec_opt = impl_->vault->load_d2b_session_by_id(sid);
     need(srec_opt.has_value(), "SLD2M for unknown session_id");
+    need(!slot || slot->peer == srec_opt->peer_device_id, "mailbox sender mismatch");
 
     // Verify peer has not been revoked since session establishment.
     auto peer_root = impl_->vault->d2b_peer_root(srec_opt->peer_device_id);
@@ -1852,7 +1863,7 @@ DirectReceiveResult Core::d2b_receive_wire(View wire, std::int64_t now_s_overrid
     mrec.body = preview_call::history_body(dec.plaintext.view());
     if (receipts == DirectDelivery::preview_mailbox) mrec.pending_receipt = dec.ack_wire;
 
-    impl_->vault->store_d2b_session_atomic(updated, &mrec);
+    impl_->vault->store_d2b_session_atomic(updated, &mrec, std::nullopt, slot);
     return DirectReceiveResult{
         .kind = DirectWireEvent::received_message,
         .peer_device = srec_opt->peer_device_id,
@@ -1872,11 +1883,12 @@ DirectReceiveResult Core::d2b_receive_wire(View wire, std::int64_t now_s_overrid
     std::copy_n(wire.begin() + 6, 32, sid.begin());
     auto srec_opt = impl_->vault->load_d2b_session_by_id(sid);
     need(srec_opt.has_value(), "SLD2A for unknown session_id");
+    need(!slot || slot->peer == srec_opt->peer_device_id, "mailbox sender mismatch");
     auto sess = direct::DirectSession::deserialize(srec_opt->state_blob.view());
     auto ack = sess.verify_ack(wire);
     need(ack.acked_dir == (sess.is_initiator() ? 0 : 1), "wrong ACK direction");
     (void)impl_->vault->mark_d2b_message_acked(srec_opt->peer_device_id, ack.session_id,
-                                               ack.acked_epoch, ack.acked_index);
+                                               ack.acked_epoch, ack.acked_index, slot);
     return DirectReceiveResult{
         .kind = DirectWireEvent::received_ack,
         .peer_device = srec_opt->peer_device_id,
