@@ -38,6 +38,7 @@ for bin in sealed-mailbox-node; do
   fi
 done
 
+bash "$(dirname "$0")/check_mailbox_roots.sh" "$STATE_DIR"
 mkdir -p "$STATE_DIR/logs" "$STATE_DIR/pids"
 
 ensure_node_id() {
@@ -51,8 +52,8 @@ ensure_node_id() {
     "$RAND_BIN" rand -hex 32 >"$path"
   fi
   local id
-  id="$(tr -d '\n' <"$path")"
-  if [[ ${#id} -ne 64 ]]; then
+  id="$(tr -d '\r\n' <"$path")"
+  if [[ ! "$id" =~ ^[a-fA-F0-9]{64}$ ]]; then
     echo "FAIL: node id in $path must be 64 hex chars" >&2
     exit 1
   fi
@@ -124,10 +125,6 @@ for i in 1 2 3; do
   port=$((BASE_PORT + i - 1 + 20))
   h3=$((BASE_PORT + i - 1 + 120))
   mid="$(ensure_node_id "$STATE_DIR/pki/mailbox-$i/node.id")"
-  # Mailbox Node::provision also needs a fresh root on first boot.
-  if [[ -d "$STATE_DIR/mailbox-$i" && ! -f "$STATE_DIR/mailbox-$i/mailbox.db" ]]; then
-    rmdir "$STATE_DIR/mailbox-$i" 2>/dev/null || true
-  fi
   start_daemon "mailbox-$i" \
     "$BIN_DIR/sealed-mailbox-node" \
     --data-dir "$STATE_DIR/mailbox-$i" \
@@ -140,6 +137,7 @@ for i in 1 2 3; do
 done
 
 sleep 1
+bash "$(dirname "$0")/check_mailbox_roots.sh" "$STATE_DIR" --require-ready
 alive=0
 for pf in "$STATE_DIR/pids"/*.pid; do
   [[ -e "$pf" ]] || continue
@@ -151,8 +149,4 @@ for pf in "$STATE_DIR/pids"/*.pid; do
     echo "WARN: process for $pf exited early; see $STATE_DIR/logs/" >&2
   fi
 done
-if [[ "$alive" -lt 1 ]]; then
-  echo "FAIL: no cluster processes remained alive" >&2
-  exit 1
-fi
 echo "Controlled cluster started ($alive processes alive; pids in $STATE_DIR/pids; stop with --stop $STATE_DIR)."

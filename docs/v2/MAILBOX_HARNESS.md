@@ -1,5 +1,17 @@
 # Development transactional mailbox node (V2-08)
 
+## Preview expiry and deletion
+
+The controlled P0 daemon creates a new private data directory and publishes a node-bound `unix-time-v1` marker after both stores exist. An existing directory must have that marker, the original node ID and the required mailbox and shard files. Older fixture-clock stores and incomplete initializations require operator review. The marker assumes trusted local storage. See the [setup instructions](../../deploy/controlled/README.md#quickstart-controlled-localprivate-cluster).
+
+The daemon samples Unix time for each request under the shared HTTP/2 and HTTP/3 lock. A backward step blocks requests until time catches up within that process. Restarts rely on the host clock. Mailbox and shard grants last at most 30 days. Desktop preview puts and fetches request a 60-second token apiece. Each RPC has a 10-second budget shared by connection, exchange and reconnect. Mailbox objects retain their own 14-day default lifetime.
+
+Access checks enforce expiry even when the node is idle between requests. Mailbox grant issuance triggers a sweep at most once per Unix second. Shard issuance prunes expired shard grants. There is no background erasure deadline. A committed removal hides the object and its receipt immediately. The slot and bytes stay charged until unlink or confirmed absence, directory sync and the accounting transaction succeed. Later sweeps and exclusive restart retry pending deletions. Incomplete writes keep their reservation until exclusive recovery can clean them up. Operator object and byte totals describe committed records only.
+
+`controlled-mailbox-startup` and `controlled-mailbox-lifetime` cover legacy refusal, identity, limits, time and slot reuse. `mailbox-harness` and `mailbox-restarts` exercise blocked deletion, concurrent handles and subprocess crashes. `controlled-network-services` exercises stalled RPCs and expiry across live connections and restart. These synthetic checks leave multi-host soak, cross-store consistency and independent review open.
+
+## Storage model
+
 Development-only opaque mailboxes with **explicitly provisioned** ML-DSA-65 node identities, **transactional SQLite WAL** metadata (`mailbox.db`), and **resource-scoped** expiring capabilities. This is not anonymous permissionless admission, Outfox/OHTTP privacy routing, key transparency, or a public network.
 
 **Authorization & non-secret verifiers.** Each capability binds to exactly one `ResourceId` (object namespace) with independent `put`, `get`, `remove`, and `receipt` scopes. `Node::issue` returns the 256-bit bearer token once and stores **only its SHA-256 commitment** in `mailbox.db` — raw bearer tokens are never persisted in SQLite, WAL, filenames, receipts, or logs. Capabilities can be revoked immediately by commitment (`Node::revoke`). Foreign-node capabilities, revoked/expired tokens, and wrong-scope operations fail closed.

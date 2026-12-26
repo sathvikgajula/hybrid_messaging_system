@@ -153,7 +153,7 @@ ip netns exec "$NS_B" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PR
   --data-dir "$CROSS_MB_DATA" \
   --cert "$CROSS_PKI/mailbox.crt" --key "$CROSS_PKI/mailbox.key" \
   --node-id-hex "$CROSS_NODE_ID" \
-  --bind 10.200.0.2 --h2-port 18443 --port-file "$CROSS_PORTS" --clock 10000 \
+  --bind 10.200.0.2 --h2-port 18443 --port-file "$CROSS_PORTS" \
   >"$WORK_DIR/cross-ns-mb.log" 2>&1 &
 MB_VETH_PID=$!
 

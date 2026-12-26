@@ -164,6 +164,41 @@ int main(int argc, char** argv) {
       std::cout << "ok test_crash_boundaries_and_final_budget_retry\n";
     }
 
+    // Interrupt both sides of publication. Block cleanup during exclusive
+    // recovery and ensure a different object cannot use the single slot.
+    for (const bool published : {false, true}) {
+      const auto root = fresh_root(work, published ? "blocked-object" : "blocked-stage");
+      run_op(fixture, "provision-race-objects", root);
+      run_op(fixture, "put-i", root, 71,
+             published ? "mailbox-after-publish-file" : "mailbox-after-stage-file", {"1"});
+      const auto dir = root / (published ? "objects" : "staging");
+      const auto it = fs::directory_iterator(dir);
+      expect(it != fs::directory_iterator{}, "interrupted put left a file");
+      const auto path = it->path();
+      const auto saved = root.parent_path() / "held";
+      fs::rename(path, saved);
+      fs::create_directory(path);
+      run_op(fixture, "put-i", root, 1, std::nullopt, {"2"});
+      expect(fs::is_directory(path), "blocked cleanup preserved for later recovery");
+      fs::remove(path);
+      fs::rename(saved, path);
+      run_op(fixture, "put-i", root, 0, std::nullopt, {"1"});
+      expect(run_op(fixture, "status", root) == "1,40,1,0,0", "recovered staged slot and budget");
+    }
+
+    // Crash after unlink while the quota change is still uncommitted.
+    {
+      const auto root = fresh_root(work, "unlink-before-commit");
+      run_op(fixture, "provision", root);
+      run_op(fixture, "put", root);
+      run_op(fixture, "remove", root, 71, "mailbox-after-delete-unlink");
+      expect(run_op(fixture, "status", root) == "0,0,1,0,0", "cleanup after unlink crash");
+      run_op(fixture, "get", root, 1);
+      expect(run_op(fixture, "status", root) == "0,0,1,0,0", "repeat recovery after unlink");
+      run_op(fixture, "fresh-put", root);
+      expect(run_op(fixture, "status", root) == "1,40,2,0,0", "same slot reusable after recovery");
+    }
+
     // 2. 4-process concurrent GET budget no-double-spend
     {
       const auto root = fresh_root(work, "t2");

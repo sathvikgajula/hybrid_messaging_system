@@ -142,13 +142,13 @@ struct MailboxProc {
 
 MailboxProc spawn_mailbox(const fs::path& exe, const fs::path& data_dir, const fs::path& cert,
                           const fs::path& key, const std::string& node_id_hex,
-                          const fs::path& port_file, std::uint64_t clock_s) {
+                          const fs::path& port_file) {
   std::error_code ec;
   fs::remove(port_file, ec);
   std::vector<std::string> args = {
       exe.string(),      "--data-dir",    data_dir.string(), "--cert",
       cert.string(),     "--key",         key.string(),      "--node-id-hex",
-      node_id_hex,       "--clock",       std::to_string(clock_s),
+      node_id_hex,
       "--port-file",     port_file.string(),
   };
   std::vector<char*> argv;
@@ -229,7 +229,7 @@ int run_blackout_suite(const fs::path& root, const fs::path& mailbox_bin) {
   mb_id.fill(0x5A);
   const auto mb_data = root / "mailbox-data";
   const auto mb_ports = root / "mailbox.ports";
-  auto mb = spawn_mailbox(mailbox_bin, mb_data, mb_cert, mb_key, to_hex(mb_id), mb_ports, 10000);
+  auto mb = spawn_mailbox(mailbox_bin, mb_data, mb_cert, mb_key, to_hex(mb_id), mb_ports);
 
   auto make_client = [&]() {
     return ServiceClient(Protocol::Http2, mb.h2_port, ca_cert, mb_spki);
@@ -479,7 +479,7 @@ int run_blackout_suite(const fs::path& root, const fs::path& mailbox_bin) {
   }
 
   // Restart mailbox daemon on the SAME SQLite WAL data directory!
-  mb = spawn_mailbox(mailbox_bin, mb_data, mb_cert, mb_key, to_hex(mb_id), mb_ports, 10060);
+  mb = spawn_mailbox(mailbox_bin, mb_data, mb_cert, mb_key, to_hex(mb_id), mb_ports);
   {
     auto cli = make_client();
     auto fl_up = PendingWireOutbox::flush(alice_outbox, alice,
@@ -511,7 +511,7 @@ int run_blackout_suite(const fs::path& root, const fs::path& mailbox_bin) {
   }
 
   // Restart mailbox -> Bob's queued ACK3 flushes -> Alice receives ACK3!
-  mb = spawn_mailbox(mailbox_bin, mb_data, mb_cert, mb_key, to_hex(mb_id), mb_ports, 10120);
+  mb = spawn_mailbox(mailbox_bin, mb_data, mb_cert, mb_key, to_hex(mb_id), mb_ports);
   {
     auto cli = make_client();
     auto fl_ack3 = PendingWireOutbox::flush(bob_outbox, bob,

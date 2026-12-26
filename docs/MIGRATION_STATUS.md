@@ -1,5 +1,7 @@
 # Migration status
 
+**25 December 2026 · #76 · P0 mailbox lifetime.** [New preview stores](v2/MAILBOX_HARNESS.md#preview-expiry-and-deletion) use Unix time. The desktop preview requests 60-second grants and gives each RPC a shared 10-second deadline. Failed file removal keeps the slot and bytes reserved. Legacy roots require review before reuse. Multi-host crash and capacity testing, cross-store consistency review and independent review remain open.
+
 **25 December 2026 · #79 · Mobile buffers.** The P0 [mobile API](../native/mobile/include/sealed_mobile_abi.h) checks output capacity before committing prekeys, messages or session changes. A short receive reports both required sizes and returns no plaintext or acknowledgement bytes. Retrying the same wire after reopening the vault is covered in native tests. Physical device and background behavior remain open.
 
 **22 December 2026 · #78 · Desktop outbox.** An incomplete queue read pauses automatic delivery and disables retry and cancellation until a complete read succeeds. [Preview behavior](adr/0011-preview-boundaries.md#unreadable-desktop-outbox) distinguishes queue state from acknowledgement. Cross-store recovery and sustained client parity remain open.

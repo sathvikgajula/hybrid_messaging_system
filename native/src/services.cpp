@@ -35,10 +35,10 @@ void need(bool ok, const std::string& msg) {
   if (!ok) fail(msg);
 }
 
-std::uint64_t directory_time_seconds() {
+std::uint64_t service_time_seconds() {
   using namespace std::chrono;
   const auto now = duration_cast<seconds>(system_clock::now().time_since_epoch()).count();
-  need(now > 0, "directory clock unavailable");
+  need(now > 0, "service clock unavailable");
   return static_cast<std::uint64_t>(now);
 }
 
@@ -645,9 +645,17 @@ std::uint64_t ShardStore::stored_bytes() const noexcept { return impl_->stored_b
 mailbox::CapToken ShardStore::issue_capability(const mailbox::ObjectId& object_id,
                                                std::uint8_t scopes, std::uint64_t ttl,
                                                std::uint64_t byte_budget) {
-  need(scopes != 0 && ttl > 0 && byte_budget > 0 && byte_budget <= kMaxShardTotalBytes,
+  need(scopes != 0 && ttl > 0 && ttl <= mailbox::kMaxRetentionTtlSeconds &&
+           byte_budget > 0 && byte_budget <= kMaxShardTotalBytes,
        "invalid shard capability parameters");
   need(impl_->now <= UINT64_MAX - ttl, "shard capability ttl overflow");
+  // Persist the remaining live records together with the new commitment.
+  std::erase_if(impl_->caps, [&](const auto& entry) {
+    return entry.second.expires_at <= impl_->now;
+  });
+  // Keep the encoded table within the bound used on reopen (9-byte header).
+  constexpr std::size_t record_bytes = 32 + 16 + 1 + 8 + 8 + 1;
+  need(impl_->caps.size() < (16 * 1024 * 1024 - 9) / record_bytes, "shard capability quota");
   auto sec = crypto::random_secret(32);
   mailbox::CapToken tok{};
   std::copy_n(sec.view().begin(), 32, tok.begin());
@@ -893,7 +901,7 @@ RpcHandler make_authority_handler(const network::DirectorySnapshot& snapshot) {
     list.insert(list.end(), wire.begin(), wire.end());
   }
   need(list.size() <= LoopbackServiceConfig{}.max_body, "directory exceeds service response limit");
-  need(snapshot.current(directory_time_seconds()), "stale directory snapshot");
+  need(snapshot.current(service_time_seconds()), "stale directory snapshot");
   return [info = bytes_to_str(info), checkpoint = bytes_to_str(network::encode_checkpoint_wire(cp)),
           descriptors = bytes_to_str(list), start = cp.issued_at, end = cp.expires_at](
              const RpcRequest& req) -> RpcResponse {
@@ -901,7 +909,7 @@ RpcHandler make_authority_handler(const network::DirectorySnapshot& snapshot) {
     if (req.path == "/v2/health") return {"200", "ok"};
     // The server can stay up past expiry. A restart with new pinned state is required.
     try {
-      const auto now = directory_time_seconds();
+      const auto now = service_time_seconds();
       if (now < start || now >= end) return {"503", "snapshot-unavailable"};
     } catch (const std::exception&) {
       return {"503", "snapshot-unavailable"};
@@ -934,7 +942,7 @@ RpcHandler make_witness_handler(network::WitnessNode& witness, std::mutex& mu) {
       }
       if (req.method == "POST" && req.path == "/v2/witness/endorse") {
         const auto cp = network::decode_checkpoint_wire(str_to_view(req.body));
-        auto end = witness.endorse_checkpoint(cp, directory_time_seconds());
+        auto end = witness.endorse_checkpoint(cp, service_time_seconds());
         return {"200", bytes_to_str(network::encode_endorsement_wire(end))};
       }
       return {"404", "not-found"};
@@ -947,9 +955,21 @@ RpcHandler make_witness_handler(network::WitnessNode& witness, std::mutex& mu) {
 }
 
 RpcHandler make_mailbox_handler(mailbox::Node& mb, ShardStore& shards, std::mutex& mu) {
-  return [&mb, &shards, &mu](const RpcRequest& req) -> RpcResponse {
+  // H2 and H3 can copy the handler. Serialize the time sample, sweep and
+  // operation under the same lock, including on long-lived connections.
+  struct ClockState {
+    std::uint64_t last_seen = 0;
+    std::uint64_t last_sweep = 0;
+  };
+  return [&mb, &shards, &mu, clock = std::make_shared<ClockState>()](
+             const RpcRequest& req) -> RpcResponse {
     try {
       std::lock_guard<std::mutex> lk(mu);
+      const auto now = service_time_seconds();
+      if (now < clock->last_seen) return {"503", "clock-unavailable"};
+      clock->last_seen = now;
+      mb.set_clock(now);
+      shards.set_clock(now);
       if (req.method == "GET" && req.path == "/v2/health") {
         return {"200", "ok"};
       }
@@ -977,6 +997,12 @@ RpcHandler make_mailbox_handler(mailbox::Node& mb, ShardStore& shards, std::mute
         const auto put_budget = get_u32(in, off);
         const auto get_budget = get_u32(in, off);
         need(off == in.size(), "trailing issue bytes");
+        // Expired access tokens must not permanently consume the polling quota.
+        // File cleanup also retries previously interrupted deletions.
+        if (clock->last_sweep != now) {
+          mb.gc_expired();
+          clock->last_sweep = now;
+        }
         auto cap = mb.issue(oid, scopes, ttl, byte_budget, put_budget, get_budget);
         return {"200", bytes_to_str(encode_capability_wire(cap))};
       }
@@ -1135,12 +1161,17 @@ ServiceClient::ServiceClient(ServiceClient&&) noexcept = default;
 ServiceClient& ServiceClient::operator=(ServiceClient&&) noexcept = default;
 
 bool ServiceClient::ensure_connected(transport::Negotiated* negotiated_out) {
+  return connect_with_budget(impl_->timeout, negotiated_out);
+}
+
+bool ServiceClient::connect_with_budget(std::chrono::milliseconds budget,
+                                        transport::Negotiated* negotiated_out) {
   if (impl_->proto == Protocol::Http2) {
     if (impl_->h2 && impl_->h2->is_open()) return true;
     impl_->h2 = http2::Client::connect_loopback(
         impl_->ctx.get(), impl_->port,
         {.max_body = kMaxShardChunkBytes + 4096U,
-         .connect_timeout = impl_->timeout,
+         .connect_timeout = budget,
          .connect_host = impl_->host},
         negotiated_out);
     return impl_->h2.has_value();
@@ -1152,7 +1183,7 @@ bool ServiceClient::ensure_connected(transport::Negotiated* negotiated_out) {
   if (impl_->h3 && impl_->h3->is_open()) return true;
   impl_->h3 = http3::Client::connect_loopback(
       impl_->ctx.get(), impl_->port,
-      {.max_body = kMaxShardChunkBytes + 4096U, .connect_timeout = impl_->timeout}, negotiated_out);
+      {.max_body = kMaxShardChunkBytes + 4096U, .connect_timeout = budget}, negotiated_out);
   return impl_->h3.has_value();
 #else
   (void)negotiated_out;
@@ -1171,16 +1202,28 @@ std::uint64_t ServiceClient::total_client_bytes_sent() const noexcept { return i
 
 RpcResponse ServiceClient::call(const std::string& method, const std::string& path,
                                 const std::string& body) {
+  // Connection, exchange and at most one reconnect share a single RPC budget.
+  using Clock = std::chrono::steady_clock;
+  const auto start = Clock::now();
+  const auto remaining = [&] {
+    auto budget = impl_->timeout -
+                  std::chrono::ceil<std::chrono::milliseconds>(Clock::now() - start);
+    if (budget.count() <= 0) {
+      disconnect();
+      fail("RPC deadline exceeded on path " + path);
+    }
+    return budget;
+  };
   for (int attempt = 0; attempt < 2; ++attempt) {
-    if (!ensure_connected()) {
+    if (!connect_with_budget(remaining(), nullptr)) {
       fail("failed connecting to pure-PQ controlled service on 127.0.0.1:" +
            std::to_string(impl_->port));
     }
     if (impl_->proto == Protocol::Http2) {
       http2::BatchResult br;
-      if (impl_->h2->exchange({{.method = method, .path = path, .body = body}}, &br,
-                              impl_->timeout) &&
-          br.responses.size() == 1) {
+      const auto budget = remaining();
+      if (impl_->h2->exchange({{.method = method, .path = path, .body = body}}, &br, budget) &&
+          br.responses.size() == 1 && Clock::now() - start <= impl_->timeout) {
         impl_->bytes_sent += br.client_bytes_written;
         return {std::move(br.responses[0].status), std::move(br.responses[0].body)};
       }
@@ -1188,9 +1231,9 @@ RpcResponse ServiceClient::call(const std::string& method, const std::string& pa
     } else {
 #if defined(SEALED_HAVE_NGHTTP3)
       http3::BatchResult br;
-      if (impl_->h3->exchange({{.method = method, .path = path, .body = body}}, &br,
-                              impl_->timeout) &&
-          br.responses.size() == 1) {
+      const auto budget = remaining();
+      if (impl_->h3->exchange({{.method = method, .path = path, .body = body}}, &br, budget) &&
+          br.responses.size() == 1 && Clock::now() - start <= impl_->timeout) {
         impl_->bytes_sent += br.client_bytes_written;
         return {std::move(br.responses[0].status), std::move(br.responses[0].body)};
       }

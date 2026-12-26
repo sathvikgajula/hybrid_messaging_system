@@ -4,6 +4,7 @@
 
 #include "sealed/mailbox.hpp"
 #include "sealed/services.hpp"
+#include "mailbox_storage.hpp"
 
 #include <openssl/ssl.h>
 
@@ -33,7 +34,6 @@ int main(int argc, char** argv) {
   cfg.service_name = "sealed-mailbox-node";
   cfg.max_body = sealed::services::kMaxShardChunkBytes + 4096U;
   std::string node_id_hex;
-  std::uint64_t clock_s = 1000;
   std::uint64_t max_shard_bytes = 8ULL * 1024ULL * 1024ULL * 1024ULL;
 
   for (int i = 1; i < argc; ++i) {
@@ -46,12 +46,11 @@ int main(int argc, char** argv) {
     else if (a == "--h3-port" && i + 1 < argc) cfg.h3_port = static_cast<std::uint16_t>(std::stoul(argv[++i]));
     else if (a == "--bind" && i + 1 < argc) cfg.bind_host = argv[++i];
     else if (a == "--port-file" && i + 1 < argc) cfg.port_file = argv[++i];
-    else if (a == "--clock" && i + 1 < argc) clock_s = std::stoull(argv[++i]);
     else if (a == "--max-shard-bytes" && i + 1 < argc) max_shard_bytes = std::stoull(argv[++i]);
     else {
       std::cerr << "usage: sealed-mailbox-node --data-dir <dir> --cert <pem> --key <pem> "
                    "--node-id-hex <64hex> [--bind <127.0.0.1|rfc1918>] [--h2-port <p>] "
-                   "[--h3-port <p>] [--port-file <p>] [--clock <s>] [--max-shard-bytes <n>]\n";
+                   "[--h3-port <p>] [--port-file <p>] [--max-shard-bytes <n>]\n";
       return 64;
     }
   }
@@ -65,16 +64,7 @@ int main(int argc, char** argv) {
     sealed::mailbox::NodeId node_id{};
     std::copy_n(id_bytes.begin(), 32, node_id.begin());
 
-    std::filesystem::create_directories(data_dir);
-    auto mb_dir = data_dir / "mailbox";
-    auto mb = std::filesystem::exists(mb_dir / "mailbox.db")
-                  ? sealed::mailbox::Node::reopen(mb_dir, node_id)
-                  : sealed::mailbox::Node::provision(mb_dir, node_id);
-    mb.set_clock(clock_s);
-
-    auto shards = sealed::services::ShardStore::open_or_create(data_dir / "shardstore", node_id,
-                                                               max_shard_bytes);
-    shards.set_clock(clock_s);
+    auto [mb, shards] = sealed::preview::open_mailbox_stores(data_dir, node_id, max_shard_bytes);
 
     std::mutex mu;
     sealed::services::serve_loopback_rpc(

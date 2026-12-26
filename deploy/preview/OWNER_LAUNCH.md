@@ -7,6 +7,8 @@ Production Gate D / Gate G / public deployment remain closed. Ad-hoc signed only
 
 ## 1. Open Sealed (Personal Username-Only Account)
 
+**Upgrading from the fixed-clock preview** requires a fresh home and unused ports. Preserve the old cluster and account for review. Stop its processes separately. For a new synthetic run, unset `SEALED_PREVIEW_CLUSTER` and `SEALED_PERSONAL_ACCOUNT`, then set `SEALED_PREVIEW_HOME` to a new path and `SEALED_PREVIEW_BASE_PORT` to an unused port range before launching from the shell. Keep those settings for subsequent starts and stops. [Storage and restart rules](../controlled/README.md#quickstart-controlled-localprivate-cluster) apply to all three mailbox nodes.
+
 Double-click **`Open-Sealed-Preview.command`** in `build/preview-package/`, or run:
 
 ```bash

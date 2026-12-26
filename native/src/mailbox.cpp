@@ -37,6 +37,14 @@ void need(bool ok, const char* why) {
   }
 }
 
+void validate_limits(const Limits& limits) {
+  need(limits.max_object_bytes > 0 && limits.max_store_bytes >= limits.max_object_bytes &&
+           limits.max_objects > 0 && limits.max_capabilities > 0 &&
+           limits.default_ttl_seconds > 0 && limits.max_ttl_seconds >= limits.default_ttl_seconds &&
+           limits.max_ttl_seconds <= kMaxRetentionTtlSeconds,
+       "invalid mailbox limits");
+}
+
 void fault([[maybe_unused]] const char* point) {
 #ifdef SEALED_MAILBOX_TEST_FAULTS
   const char* at = std::getenv("SEALED_MAILBOX_CRASH_AT");
@@ -198,10 +206,12 @@ void reject_symlink(const std::filesystem::path& path) {
 }
 
 void fsync_dir(const std::filesystem::path& dir) {
-  FdCloser fd(::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW));
-  if (fd.fd >= 0) {
-    ::fsync(fd.fd);
-  }
+  FdCloser fd(::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+  need(fd.fd >= 0 && ::fsync(fd.fd) == 0, "sync mailbox directory");
+}
+
+bool unlink_or_absent(const std::filesystem::path& path) {
+  return ::unlink(path.c_str()) == 0 || errno == ENOENT;
 }
 
 void write_exclusive_file(const std::filesystem::path& path, View bytes) {
@@ -405,7 +415,8 @@ void init_schema(sqlite3* db, const NodeId& id, View verify_key) {
            " stage_name TEXT NOT NULL,"
            " auth_tag BLOB,"
            " node_signature BLOB) WITHOUT ROWID;"
-           "CREATE INDEX objs_exp ON objects(expires_at) WHERE state=1;");
+           "CREATE INDEX objs_exp ON objects(expires_at) WHERE state=1;"
+           "CREATE INDEX objs_deleting ON objects(object_id) WHERE state=2;");
   Query ins(db, "INSERT INTO node_meta(singleton,node_id,verify_key) VALUES(1,?,?)");
   ins.blob(1, id);
   ins.blob(2, verify_key);
@@ -418,8 +429,8 @@ void reconcile_meta_counters_in_tx(sqlite3* db) {
   exec_sql(
       db,
       "UPDATE node_meta SET "
-      " active_objects = (SELECT count(*) FROM objects WHERE state IN (0, 1)),"
-      " active_bytes = (SELECT coalesce(sum(size), 0) FROM objects WHERE state IN (0, 1)),"
+      " active_objects = (SELECT count(*) FROM objects),"
+      " active_bytes = (SELECT coalesce(sum(size), 0) FROM objects),"
       " committed_objects = (SELECT count(*) FROM objects WHERE state = 1),"
       " committed_bytes = (SELECT coalesce(sum(size), 0) FROM objects WHERE state = 1),"
       " capability_count = (SELECT count(*) FROM capabilities) "
@@ -598,6 +609,52 @@ struct Node::Impl {
     return r;
   }
 
+  // The caller holds the SQLite writer lock from selection through unlink,
+  // directory sync and quota release. A competing cleanup cannot unlink a
+  // newly admitted object that happens to reuse the same identifier.
+  std::uint32_t finish_deletions_in_tx(const ObjectId* only = nullptr) {
+    std::vector<ObjectId> pending;
+    {
+      Query q(db.get(), only ? "SELECT object_id FROM objects WHERE state=2 AND object_id=?"
+                             : "SELECT object_id FROM objects WHERE state=2");
+      if (only) q.blob(1, *only);
+      while (q.row()) {
+        ObjectId oid{};
+        auto bytes = q.bytes(0);
+        need(bytes.size() == oid.size(), "invalid pending object id");
+        std::copy(bytes.begin(), bytes.end(), oid.begin());
+        pending.push_back(oid);
+      }
+    }
+    if (pending.empty()) return 0;
+    FdCloser dir(::open(objects_dir().c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    need(dir.fd >= 0, "open mailbox objects for deletion");
+    std::uint32_t removed = 0;
+    for (const auto& oid : pending) {
+      if (::unlinkat(dir.fd, hex(oid).c_str(), 0) != 0 && errno != ENOENT) {
+        if (only) fail("delete mailbox object file failed");
+        continue;  // Retain both the row and its reservation for the next sweep.
+      }
+      fault("mailbox-after-delete-unlink");
+      Query del(db.get(), "DELETE FROM objects WHERE state=2 AND object_id=? RETURNING size");
+      del.blob(1, oid);
+      need(del.row(), "missing pending object");
+      const auto size = del.number(0);
+      del.done();
+      Query release(db.get(),
+                    "UPDATE node_meta SET active_objects=active_objects-1, active_bytes=active_bytes-? "
+                    "WHERE singleton=1 AND active_objects>0 AND active_bytes>=?");
+      release.integer(1, size);
+      release.integer(2, size);
+      release.done();
+      need(sqlite3_changes(db.get()) == 1, "mailbox deletion reservation mismatch");
+      ++removed;
+    }
+    // Even ENOENT can follow a crash between the previous unlink and fsync.
+    if (removed) need(::fsync(dir.fd) == 0, "sync mailbox object deletion");
+    return removed;
+  }
+
   // Exclusive-lock crash reconciliation. Only runs when LOCK_EX|LOCK_NB succeeds at startup,
   // guaranteeing we never touch another live writer's in-flight staged files.
   void recover_exclusive() {
@@ -629,10 +686,16 @@ struct Node::Impl {
         }
       }
       for (const auto& s : staged) {
-        if (!s.stage_name.empty()) {
-          std::filesystem::remove(staging_dir() / s.stage_name, ec);
+        const auto prefix = hex(s.object) + "-";
+        need(s.stage_name.size() == prefix.size() + 16 + 4 && s.stage_name.starts_with(prefix) &&
+                 s.stage_name.ends_with(".obj") &&
+                 s.stage_name.substr(prefix.size(), 16).find_first_not_of("0123456789abcdef") ==
+                     std::string::npos,
+             "invalid mailbox stage name");
+        if (!unlink_or_absent(staging_dir() / s.stage_name) ||
+            !unlink_or_absent(object_path(s.object))) {
+          continue;  // Keep the reservation and retry on the next exclusive reopen.
         }
-        std::filesystem::remove(object_path(s.object), ec);
         Query refund(db.get(),
                      "UPDATE capabilities SET put_budget = put_budget + 1, "
                      "byte_budget = byte_budget + ? WHERE commitment = ?");
@@ -644,38 +707,25 @@ struct Node::Impl {
         del.done();
       }
 
-      std::vector<ObjectId> deleting;
-      {
-        Query q(db.get(), "SELECT object_id FROM objects WHERE state=2");
-        while (q.row()) {
-          ObjectId oid{};
-          auto ob = q.bytes(0);
-          if (ob.size() == 16) {
-            std::copy_n(ob.begin(), 16, oid.begin());
-            deleting.push_back(oid);
-          }
-        }
-      }
-      for (const auto& oid : deleting) {
-        const auto path = object_path(oid);
-        if (::unlink(path.c_str()) == 0 || errno == ENOENT) {
-          Query del(db.get(), "DELETE FROM objects WHERE object_id=? AND state=2");
-          del.blob(1, oid);
-          del.done();
-        }
+      if (!staged.empty()) {
+        fsync_dir(staging_dir());
+        fsync_dir(objects_dir());
       }
       reconcile_meta_counters_in_tx(db.get());
+      finish_deletions_in_tx();
       tx.commit();
     }
 
     // 2. Sweep any remaining orphan files in staging/.
     if (std::filesystem::exists(staging_dir(), ec)) {
       for (const auto& entry : std::filesystem::directory_iterator(staging_dir(), ec)) {
-        std::filesystem::remove_all(entry.path(), ec);
+        Query q(db.get(), "SELECT 1 FROM objects WHERE state=0 AND stage_name=?");
+        q.text_arg(1, entry.path().filename().string());
+        if (!q.row()) (void)unlink_or_absent(entry.path());
       }
     }
 
-    // 3. Sweep orphan files in objects/ that do not have a committed DB row.
+    // 3. Only sweep untracked files. Deleting rows still own their reservations.
     if (std::filesystem::exists(objects_dir(), ec)) {
       for (const auto& entry : std::filesystem::directory_iterator(objects_dir(), ec)) {
         if (!entry.is_regular_file(ec)) {
@@ -688,7 +738,7 @@ struct Node::Impl {
         }
         Query q(db.get(), "SELECT state FROM objects WHERE object_id=?");
         q.blob(1, oid);
-        if (!q.row() || q.number(0) != kStateCommitted) {
+        if (!q.row()) {
           std::filesystem::remove(entry.path(), ec);
         }
       }
@@ -704,11 +754,7 @@ Node& Node::operator=(Node&&) noexcept = default;
 
 Node Node::provision(const std::filesystem::path& root, NodeId id, Limits limits) {
   need(!root.empty(), "mailbox root required");
-  need(limits.max_object_bytes > 0 && limits.max_store_bytes >= limits.max_object_bytes &&
-           limits.max_objects > 0 && limits.max_capabilities > 0 &&
-           limits.default_ttl_seconds > 0 && limits.max_ttl_seconds >= limits.default_ttl_seconds &&
-           limits.max_ttl_seconds <= kMaxRetentionTtlSeconds,
-       "invalid mailbox limits");
+  validate_limits(limits);
   reject_symlink(root);
   need(::mkdir(root.c_str(), 0700) == 0, "mailbox root already exists or cannot be created");
   need(::mkdir((root / "objects").c_str(), 0700) == 0, "create objects dir");
@@ -743,6 +789,7 @@ Node Node::provision(const std::filesystem::path& root, NodeId id, Limits limits
 }
 
 Node Node::reopen(const std::filesystem::path& root, NodeId id, Limits limits) {
+  validate_limits(limits);
   need(!root.empty(), "mailbox root required");
   reject_symlink(root);
   reject_symlink(root / "objects");
@@ -975,13 +1022,17 @@ Receipt Node::put(const Capability& cap, const ObjectId& object, View wire) {
   // Phase 2: Durable exclusive staging + immutable object publication on disk.
   const auto staged_path = impl_->staging_dir() / stage_name;
   const auto final_path = impl_->object_path(object);
+  bool published = false;
   try {
     write_exclusive_file(staged_path, wire);
     fault("mailbox-after-stage-file");
     need(::rename(staged_path.c_str(), final_path.c_str()) == 0, "publish mailbox object");
+    published = true;
     fsync_dir(impl_->objects_dir());
   } catch (...) {
-    ::unlink(staged_path.c_str());
+    // Leave the staged row charged if cleanup or publication durability is uncertain.
+    if (published || !unlink_or_absent(staged_path)) throw;
+    fsync_dir(impl_->staging_dir());
     try {
       Tx rtx(impl_->db.get());
       Query del(impl_->db.get(), "DELETE FROM objects WHERE object_id=? AND state=0");
@@ -1134,32 +1185,17 @@ void Node::remove(const Capability& cap, const ObjectId& object) {
       impl_->deny_in_tx(tx, "missing object");
     }
     Query dec(impl_->db.get(),
-              "UPDATE node_meta SET active_objects = active_objects - 1, "
-              "active_bytes = active_bytes - ?, committed_objects = committed_objects - 1, "
+              "UPDATE node_meta SET committed_objects = committed_objects - 1, "
               "committed_bytes = committed_bytes - ? WHERE singleton=1");
     dec.integer(1, obj_size);
-    dec.integer(2, obj_size);
     dec.done();
     tx.commit();
   }
   fault("mailbox-after-delete-mark");
 
-  // Phase 2: Unlink immutable ciphertext file. If unlink fails (not ENOENT), do NOT
-  // delete the DB row or decrement quotas — recovery will finish deletion cleanly.
-  const auto path = impl_->object_path(object);
-  if (::unlink(path.c_str()) != 0 && errno != ENOENT) {
-    fail("delete mailbox object file failed");
-  }
-  fsync_dir(impl_->objects_dir());
-
-  // Phase 3: Remove DB row cleanly.
-  {
-    Tx tx(impl_->db.get());
-    Query del(impl_->db.get(), "DELETE FROM objects WHERE object_id=? AND state=2");
-    del.blob(1, object);
-    del.done();
-    tx.commit();
-  }
+  Tx tx(impl_->db.get());
+  impl_->finish_deletions_in_tx(&object);
+  tx.commit();
 }
 
 std::optional<Receipt> Node::receipt(const Capability& cap, const ObjectId& object) {
@@ -1196,7 +1232,7 @@ std::optional<Receipt> Node::receipt(const Capability& cap, const ObjectId& obje
 
 std::uint32_t Node::gc_expired() {
   std::uint32_t removed = 0;
-  std::vector<ObjectId> expired_objs;
+
 
   // Phase 1: Drop expired capabilities and mark expired committed objects as deleting.
   {
@@ -1213,65 +1249,34 @@ std::uint32_t Node::gc_expired() {
       dc.done();
     }
 
-    Query find_objs(impl_->db.get(),
-                    "SELECT object_id, size FROM objects WHERE state=1 AND expires_at <= ?");
-    find_objs.integer(1, static_cast<std::int64_t>(impl_->now));
-    std::int64_t exp_count = 0;
-    std::int64_t exp_bytes = 0;
-    while (find_objs.row()) {
-      ObjectId oid{};
-      auto ob = find_objs.bytes(0);
-      if (ob.size() == 16) {
-        std::copy_n(ob.begin(), 16, oid.begin());
-        expired_objs.push_back(oid);
-        exp_bytes += find_objs.number(1);
-      }
+    Query mark(impl_->db.get(),
+               "UPDATE objects SET state=2 WHERE state=1 AND expires_at<=? RETURNING size");
+    mark.integer(1, static_cast<std::int64_t>(impl_->now));
+    std::int64_t count = 0, bytes = 0;
+    while (mark.row()) {
+      ++count;
+      bytes += mark.number(0);
     }
-    for (const auto& oid : expired_objs) {
-      Query mark(impl_->db.get(), "UPDATE objects SET state=2 WHERE object_id=? AND state=1");
-      mark.blob(1, oid);
-      mark.done();
-      exp_count += sqlite3_changes(impl_->db.get());
-    }
-    if (exp_count > 0) {
+    if (count) {
       Query dec(impl_->db.get(),
-                "UPDATE node_meta SET active_objects = active_objects - ?, "
-                "active_bytes = active_bytes - ?, committed_objects = committed_objects - ?, "
-                "committed_bytes = committed_bytes - ? WHERE singleton=1");
-      dec.integer(1, exp_count);
-      dec.integer(2, exp_bytes);
-      dec.integer(3, exp_count);
-      dec.integer(4, exp_bytes);
+                "UPDATE node_meta SET committed_objects=committed_objects-?, "
+                "committed_bytes=committed_bytes-? WHERE singleton=1");
+      dec.integer(1, count);
+      dec.integer(2, bytes);
       dec.done();
     }
     tx.commit();
   }
 
-  // Phase 2: Unlink expired object files and delete their rows only when unlink succeeds.
-  std::uint32_t objs_removed = 0;
-  if (!expired_objs.empty()) {
-    Tx tx(impl_->db.get());
-    for (const auto& oid : expired_objs) {
-      const auto path = impl_->object_path(oid);
-      if (::unlink(path.c_str()) == 0 || errno == ENOENT) {
-        Query del(impl_->db.get(), "DELETE FROM objects WHERE object_id=? AND state=2");
-        del.blob(1, oid);
-        del.done();
-        objs_removed += static_cast<std::uint32_t>(sqlite3_changes(impl_->db.get()));
-      }
-    }
-    fsync_dir(impl_->objects_dir());
-    tx.commit();
-  }
-
-  removed += objs_removed;
-  if (removed > 0) {
-    Tx tx(impl_->db.get());
-    Query bump(impl_->db.get(), "UPDATE node_meta SET gc_removed = gc_removed + ? WHERE singleton=1");
+  // Include failed or interrupted deletions from earlier passes.
+  Tx tx(impl_->db.get());
+  removed += impl_->finish_deletions_in_tx();
+  if (removed) {
+    Query bump(impl_->db.get(), "UPDATE node_meta SET gc_removed=gc_removed+? WHERE singleton=1");
     bump.integer(1, removed);
     bump.done();
-    tx.commit();
   }
+  tx.commit();
   return removed;
 }
 

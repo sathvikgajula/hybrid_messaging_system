@@ -86,8 +86,10 @@ int main(int argc, char** argv) {
     auto node = Node::reopen(root, nid, limits);
     node.set_clock(1050);
 
-    if (op == "put") {
-      auto cap = read_cap_file(root.parent_path() / "cap.bin");
+    if (op == "put" || op == "fresh-put") {
+      auto cap = op == "fresh-put"
+          ? node.issue(oid, static_cast<std::uint8_t>(Scope::put), 1000, wire.size(), 1, 0)
+          : read_cap_file(root.parent_path() / "cap.bin");
       auto r = node.put(cap, oid, wire);
       if (!verify_receipt(r, node.verify_key())) {
         return 3;
