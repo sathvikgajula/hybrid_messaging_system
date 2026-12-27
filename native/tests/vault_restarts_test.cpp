@@ -484,6 +484,90 @@ int main(int argc, char** argv) {
       run_op(fixture, "damage-receipt", mismatch);
       run_op(fixture, "import-fresh", mismatch, 1);
       expect(run_op(fixture, "import-status", mismatch) == "0,0,1,1,1", "t8 receipt conflict stays pending");
+
+      // Restore just the closed history store from before import. The active
+      // journal, subsequent verification and pending message stay in place.
+      const auto rollback = root / "history-rollback";
+      prepare(rollback);
+      fs::copy_file(rollback / "history.db", rollback / "before.db");
+      run_op(fixture, "import-fresh", rollback);
+      run_op(fixture, "peer-pin", rollback);
+      run_op(fixture, "peer-verify", rollback);
+      run_op(fixture, "peer-send", rollback);
+      expect(!fs::exists(rollback / "history.db-wal"), "t8 history closed before rollback");
+      fs::rename(rollback / "history.db", rollback / "complete.db");
+      fs::rename(rollback / "before.db", rollback / "history.db");
+      run_op(fixture, "import-report", rollback, 1);
+      expect(run_op(fixture, "import-status", rollback) == "1,1,0,1,0", "t8 no implicit restore");
+      expect(run_op(fixture, "peer-status", rollback) == "1,1,1,0,1", "t8 pin and session survive");
+      expect(run_op(fixture, "import-count", rollback) == "1", "t8 preserved original journal");
+      fs::rename(rollback / "history.db", rollback / "rolled-back.db");
+      fs::rename(rollback / "complete.db", rollback / "history.db");
+      expect(run_op(fixture, "import-report", rollback) == "0,1", "t8 matching history restored");
+      run_op(fixture, "dispatch-bind", rollback);
+
+      for (const auto* damage : {"damage-receipt", "damage-receipt-count", "change-history"}) {
+        const auto target = root / damage;
+        prepare(target);
+        run_op(fixture, "import-fresh", target);
+        run_op(fixture, "seed-contact", target);
+        run_op(fixture, damage, target);
+        for (int i = 0; i < 2; ++i) run_op(fixture, "import-report", target, 1);
+        expect(run_op(fixture, "import-status", target) == "1,1,0,1,1", "t8 mismatch preserves trust");
+        expect(run_op(fixture, "import-count", target) == "1", "t8 mismatch preserves count");
+      }
+
+      const auto old = root / "completed-before-receipts";
+      prepare(old);
+      run_op(fixture, "import-fresh", old);
+      run_op(fixture, "v8-fixture", old);
+      run_op(fixture, "seed-contact", old);
+      expect(run_op(fixture, "import-report", old) == "0,1", "t8 receipt-free completed replay");
+      expect(run_op(fixture, "import-status", old) == "1,1,0,1,1", "t8 receipt-free trust");
+      run_op(fixture, "check-no-receipt", old);
+      run_op(fixture, "damage-import-count", old);
+      run_op(fixture, "import-report", old, 1);
+      run_op(fixture, "check-no-receipt", old);
+
+      // A completed import can legitimately have inserted fewer rows than
+      // the archive contains. Other local history can also arrive later.
+      const auto overlap = root / "overlap";
+      prepare(overlap);
+      run_op(fixture, "receive", overlap);
+      run_op(fixture, "finish", overlap);
+      expect(run_op(fixture, "import-report", overlap) == "0,0", "t8 pre-existing history");
+      expect(run_op(fixture, "import-report", overlap) == "0,1", "t8 zero inserted with overlap");
+      run_op(fixture, "remove-history", overlap);
+      run_op(fixture, "import-report", overlap, 1);
+      expect(run_op(fixture, "import-status", overlap) == "0,0,0,1,0", "t8 zero receipt cannot replace rows");
+      const auto extra = root / "extra";
+      run_op(fixture, "init", extra);
+      run_op(fixture, "backup", extra);
+      run_op(fixture, "import-fresh", extra);
+      run_op(fixture, "receive", extra);
+      run_op(fixture, "finish", extra);
+      expect(run_op(fixture, "import-report", extra) == "0,1", "t8 unrelated local history");
+      expect(run_op(fixture, "import-status", extra) == "0,0,0,1,1", "t8 unrelated row retained");
+
+      // Completed replay checks the entire archive, including the last
+      // operation of a receipt-free import beyond the display limit.
+      const auto many = root / "many", replay = root / "replay-many";
+      run_op(fixture, "init", many);
+      run_op(fixture, "seed-many-history", many);
+      run_op(fixture, "backup", many);
+      run_op(fixture, "init", replay);
+      fs::rename(many / "snapshot", replay / "snapshot");
+      expect(run_op(fixture, "import-report", replay) == "252,0", "t8 long import");
+      expect(run_op(fixture, "import-report", replay) == "0,1", "t8 long replay");
+      run_op(fixture, "v8-fixture", replay);
+      run_op(fixture, "seed-contact", replay);
+      expect(run_op(fixture, "import-report", replay) == "0,1", "t8 long legacy replay");
+      run_op(fixture, "change-history", replay);
+      run_op(fixture, "import-report", replay, 1);
+      expect(run_op(fixture, "import-count", replay) == "252", "t8 long replay keeps count");
+      expect(run_op(fixture, "import-status", replay) == "1,1,0,1,0", "t8 long replay keeps trust");
+      run_op(fixture, "check-no-receipt", replay);
+      std::cout << "ok test_completed_import_verifies_history_without_writes\n";
       std::cout << "ok test_import_fresh_trust_crash_boundaries\n";
     }
 

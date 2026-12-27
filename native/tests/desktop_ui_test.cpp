@@ -194,6 +194,19 @@ void test_command_palette_and_shell_accessibility() {
   check(pal.trigger_first() && ran, "command palette executes matched action");
 
   MainShell shell;
+  const auto peer = QStringLiteral("@test-peer");
+  shell.set_conversation_trust(peer, true, false);
+  check(shell.header_trust_pill->objectName() == QStringLiteral("pillSuccess") &&
+            shell.insp_revoke_trust_btn->isEnabled(), "verified peer shows a trusted header");
+  shell.set_conversation_trust(peer, false, false);
+  check(shell.header_trust_pill->objectName() == QStringLiteral("pillWarning") &&
+            shell.header_username->text().contains(QStringLiteral("Unverified")) &&
+            shell.insp_trust_pill->text().contains(QStringLiteral("Unverified")) &&
+            !shell.insp_revoke_trust_btn->isEnabled(), "trust reset clears both conversation badges");
+  shell.set_conversation_trust(peer, true, true);
+  check(shell.header_username->text().contains(QStringLiteral("Key changed")) &&
+            shell.insp_trust_pill->text().contains(QStringLiteral("Key changed")) &&
+            !shell.insp_revoke_trust_btn->isEnabled(), "key conflict overrides prior trust");
   shell.apply_theme_icons(false, ThemePreference::Dark);
   shell.apply_theme_icons(true, ThemePreference::Light);
   check(!shell.rail->chats->accessibleName().isEmpty(), "nav chats has accessible name");

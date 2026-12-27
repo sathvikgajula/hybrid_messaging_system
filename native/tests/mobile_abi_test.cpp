@@ -121,6 +121,19 @@ int main(int argc, char** argv) {
              vault != nullptr,
          "mobile vault create");
   expect(sealed_mobile_vault_unlocked(vault) == 1, "mobile vault unlocked");
+  const auto archive = (root / "mobile-archive").string();
+  const auto* password = reinterpret_cast<const uint8_t*>(pass.data());
+  expect(sealed_mobile_vault_backup_export(vault, archive.c_str(), password, pass.size()) == SEALED_MOBILE_OK,
+         "mobile history export");
+  for (int i = 0; i < 2; ++i) {
+    uint32_t rows = 77;
+    expect(sealed_mobile_vault_backup_import(vault, archive.c_str(), password, pass.size(), &rows)
+               == SEALED_MOBILE_OK && rows == 0, "mobile empty import and completed replay");
+  }
+  uint32_t stale_rows = 77;
+  expect(sealed_mobile_vault_backup_import(vault, archive.c_str(),
+             reinterpret_cast<const uint8_t*>(wrong.data()), wrong.size(), &stale_rows)
+             != SEALED_MOBILE_OK && stale_rows == 0, "failed mobile import clears stale row count");
   char* status_json = nullptr;
   expect(sealed_mobile_vault_status_json(vault, &status_json) == SEALED_MOBILE_OK &&
              status_json != nullptr &&

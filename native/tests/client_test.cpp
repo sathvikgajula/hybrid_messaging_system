@@ -310,6 +310,11 @@ int main(int argc, char** argv) {
       expect(target.list_history().size() == 1 && target.history(incoming).has_value(),
              "portable history imported once");
     };
+    // Save a closed copy from this exact destination, before the import.
+    const auto history_db = dest_path / "vault" / "history.db";
+    dest.lock();
+    fs::copy_file(history_db, root / "before-history.db");
+    dest = Core::open_with_passphrase(dest_path, pass);
     const auto report = dest.import_offline_history_report(archive, backup_pass);
     expect(!report.already_complete && report.rows_added == 1, "first import report");
     check_destination(dest, false);
@@ -317,6 +322,19 @@ int main(int argc, char** argv) {
     auto reopened = Core::open_with_passphrase(dest_path, pass);
     check_destination(reopened, false);
     reopened.confirm_peer_safety_number(from, number);
+    reopened.lock();
+    fs::rename(history_db, root / "complete-history.db");
+    fs::rename(root / "before-history.db", history_db);
+    reopened = Core::open_with_passphrase(dest_path, pass);
+    expect(throws_any([&] { (void)reopened.import_offline_history_report(archive, backup_pass); }),
+           "authenticated archive cannot mask a rolled-back destination");
+    expect(!reopened.history(incoming) && reopened.contacts().at(0).verified() &&
+               reopened.pending_handoffs(from).at(0).wire == sent.wire,
+           "failed replay cannot restore history, reset verification or replace a pending send");
+    reopened.lock();
+    fs::rename(history_db, root / "rolled-back-history.db");
+    fs::rename(root / "complete-history.db", history_db);
+    reopened = Core::open_with_passphrase(dest_path, pass);
     const auto replay = reopened.import_offline_history_report(archive, backup_pass);
     expect(replay.already_complete && replay.rows_added == 0, "replay distinguished from empty import");
     check_destination(reopened, true);
