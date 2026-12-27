@@ -302,6 +302,21 @@ class MainShell : public QWidget {
     }
   }
 
+  void set_conversation_trust(const QString& label, bool verified, bool changed) {
+    verified = verified && !changed;
+    const auto prefix = label.startsWith(QLatin1Char('@')) ? label + QStringLiteral(" · ") : QString();
+    const auto state = changed ? QStringLiteral("Key changed")
+                               : verified ? QStringLiteral("Verified locally") : QStringLiteral("Unverified");
+    set_header(label, prefix + QStringLiteral("PQ encrypted · ") + state, verified);
+    if (insp_trust_pill) {
+      insp_trust_pill->setText((verified ? QStringLiteral("✓ ") : QStringLiteral("⚠ ")) + state);
+      insp_trust_pill->setObjectName(verified ? QStringLiteral("pillSuccess") : QStringLiteral("pillWarning"));
+      insp_trust_pill->style()->unpolish(insp_trust_pill);
+      insp_trust_pill->style()->polish(insp_trust_pill);
+    }
+    if (insp_revoke_trust_btn) insp_revoke_trust_btn->setEnabled(verified);
+  }
+
   void populate_security_dashboard(const std::vector<sealed::security::CapabilityEntry>& entries,
                                    const QString& raw_text) {
     if (security_caps_list_lay) {

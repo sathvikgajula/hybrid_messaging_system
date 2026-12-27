@@ -99,6 +99,8 @@ int sealed_mobile_vault_set_privacy(sealed_mobile_vault* vault, uint32_t retenti
 
 int sealed_mobile_vault_backup_export(sealed_mobile_vault* vault, const char* dest_utf8,
                                       const uint8_t* backup_pass, size_t backup_pass_len);
+/* Optional out_rows is zero on failure and on a verified completed replay.
+   Check the return code to distinguish these outcomes. */
 int sealed_mobile_vault_backup_import(sealed_mobile_vault* vault, const char* src_utf8,
                                       const uint8_t* backup_pass, size_t backup_pass_len,
                                       uint32_t* out_rows);

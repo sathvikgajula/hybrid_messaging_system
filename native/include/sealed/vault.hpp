@@ -280,6 +280,7 @@ public:
     // Phase 1 (active.db): journal pending import + reset all contacts to trust=0.
     // Phase 2 (history.db): idempotently import history rows (fail closed on conflict).
     // Phase 3 (active.db): mark import committed with row count and provenance digest.
+    // Completed replay checks history and any receipt without resetting trust or restoring rows.
     std::uint32_t import_history_with_fresh_trust(const std::filesystem::path& backup_directory,
                                                   View backup_key,
                                                   const std::array<crypto::Byte, 16>& import_id,

@@ -595,6 +595,7 @@ int sealed_mobile_vault_backup_export(sealed_mobile_vault* vault, const char* de
 int sealed_mobile_vault_backup_import(sealed_mobile_vault* vault, const char* src_utf8,
                                       const uint8_t* backup_pass, size_t backup_pass_len,
                                       uint32_t* out_rows) {
+  if (out_rows) *out_rows = 0;
   if (!vault || !src_utf8 || !backup_pass || backup_pass_len == 0) {
     return SEALED_MOBILE_ERR_ARGS;
   }

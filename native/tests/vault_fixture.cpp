@@ -92,9 +92,35 @@ int run(std::string_view action,const fs::path& dir) {
                            "UPDATE history SET wire_hash=zeroblob(47)",nullptr,nullptr,nullptr)==SQLITE_OK);
         return 0;
     }
-    if(action=="damage-receipt") {
+    if(action=="damage-import-count") {
+        Inspector active(dir/"active.db",1);
+        check(sqlite3_exec(active.db,"UPDATE import_journal SET imported_rows=2",
+                           nullptr,nullptr,nullptr)==SQLITE_OK && sqlite3_changes(active.db)==1);
+        return 0;
+    }
+    if(action=="seed-many-history") {
         Inspector history(dir/"history.db",2);
-        check(sqlite3_exec(history.db,"UPDATE history_import_receipts SET source_sha256=zeroblob(32)",
+        check(sqlite3_exec(history.db,
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<252)"
+            " INSERT INTO history(op,stream,wire_hash,payload)"
+            " SELECT CAST(printf('%016d',i) AS BLOB),zeroblob(16),zeroblob(48),"
+            " CAST(printf('record-%d',i) AS BLOB) FROM n",nullptr,nullptr,nullptr)==SQLITE_OK &&
+            sqlite3_changes(history.db)==252);
+        return 0;
+    }
+    if(action=="check-no-receipt") {
+        Inspector history(dir/"history.db",2);
+        check(history.number("SELECT count(*) FROM history_import_receipts")==0);
+        return 0;
+    }
+    if(action=="damage-receipt" || action=="damage-receipt-count" || action=="change-history" ||
+       action=="remove-history") {
+        Inspector history(dir/"history.db",2);
+        const char* sql = action=="damage-receipt" ? "UPDATE history_import_receipts SET source_sha256=zeroblob(32)" :
+                          action=="damage-receipt-count" ? "UPDATE history_import_receipts SET imported_rows=0" :
+                          action=="remove-history" ? "DELETE FROM history" :
+                          "UPDATE history SET payload=zeroblob(length(payload)) WHERE op=(SELECT max(op) FROM history)";
+        check(sqlite3_exec(history.db,sql,
                            nullptr,nullptr,nullptr)==SQLITE_OK && sqlite3_changes(history.db)==1);
         return 0;
     }

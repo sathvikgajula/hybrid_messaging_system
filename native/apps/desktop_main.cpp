@@ -776,6 +776,13 @@ int main(int argc, char** argv) {
       }
     };
 
+    auto refresh_conversation_trust = [&](const sealed::client::DeviceId& peer, const QString& label) {
+      const auto it = std::find_if(cached_contacts.begin(), cached_contacts.end(),
+                                   [&](const auto& c) { return c.peer == peer; });
+      shell->set_conversation_trust(label, it != cached_contacts.end() && it->verified(),
+                                   it != cached_contacts.end() && it->key_changed);
+    };
+
     auto refresh = [&]() {
       cached_contacts.clear();
       cached_devices.clear();
@@ -839,6 +846,10 @@ int main(int argc, char** argv) {
 
       contacts_list->clear();
       cached_contacts = core->contacts();
+      // Imports can clear verification without a conversation click. Refresh
+      // both visible badges without marking any unread messages as read.
+      if (selected_peer_hex.size() == 64)
+        refresh_conversation_trust(parse_hex32(selected_peer_hex.toStdString()), selected_peer_label);
       const QString prev_peer = selected_peer_hex;
       shell->conversation_list->clear();
 
@@ -2044,44 +2055,11 @@ int main(int argc, char** argv) {
       dm_timeline->scroll_to_bottom();
     };
 
-    auto peer_trust_subtitle = [&](const sealed::client::DeviceId& peer,
-                                   const QString& label) -> QString {
-      QString sub;
-      if (label.startsWith(QLatin1Char('@'))) {
-        sub = label + QStringLiteral(" · ");
-      }
-      bool verified = false;
-      for (const auto& c : cached_contacts) {
-        if (c.peer == peer && c.verified()) {
-          verified = true;
-          break;
-        }
-      }
-      sub += verified ? QStringLiteral("PQ encrypted · Verified locally")
-                      : QStringLiteral("PQ encrypted · Unverified");
-      return sub;
-    };
-
     auto refresh_peer_inspector = [&](const sealed::client::DeviceId& peer, const QString& label) {
+      refresh_conversation_trust(peer, label);
       if (!shell->peer_inspector) return;
-      bool verified = false;
-      bool changed = false;
-      for (const auto& c : cached_contacts) {
-        if (c.peer == peer) {
-          changed = c.key_changed;
-          verified = (c.verified());
-          break;
-        }
-      }
       shell->insp_avatar->setPixmap(sealed::messenger::make_avatar(label, 56));
       shell->insp_name->setText(label);
-      shell->insp_trust_pill->setText(changed ? QStringLiteral("⚠ Key changed")
-                                               : verified ? QStringLiteral("✓ Verified locally")
-                                               : QStringLiteral("⚠ Unverified"));
-      shell->insp_trust_pill->setObjectName(verified ? QStringLiteral("pillSuccess")
-                                                     : QStringLiteral("pillWarning"));
-      shell->insp_trust_pill->style()->unpolish(shell->insp_trust_pill);
-      shell->insp_trust_pill->style()->polish(shell->insp_trust_pill);
       shell->insp_device_id->setText(
           QStringLiteral("Device ID:\n%1").arg(QString::fromStdString(device_hex64(peer))));
       try {
@@ -2090,7 +2068,6 @@ int main(int argc, char** argv) {
       } catch (...) {
         shell->insp_safety_num->setText(QStringLiteral("(Pin identity to view safety number)"));
       }
-      if (shell->insp_revoke_trust_btn) shell->insp_revoke_trust_btn->setEnabled(verified);
     };
 
     auto select_conversation = [&](const QString& hex, const QString& label) {
@@ -2100,20 +2077,12 @@ int main(int argc, char** argv) {
       unread_counts[hex.toStdString()] = 0;
       try {
         const auto peer = parse_hex32(hex.toStdString());
-        bool verified = false;
-        for (const auto& c : cached_contacts) {
-          if (c.peer == peer && c.verified()) {
-            verified = true;
-            break;
-          }
-        }
-        shell->set_header(label, peer_trust_subtitle(peer, label), verified);
         refresh_peer_inspector(peer, label);
         shell->show_conversation(true);
         refresh_dm_timeline(peer, true);
         if (had_unread) refresh();
       } catch (...) {
-        shell->set_header(label, label.startsWith(QLatin1Char('@')) ? label : QString(), false);
+        shell->set_conversation_trust(label, false, false);
         shell->show_conversation(true);
       }
     };
