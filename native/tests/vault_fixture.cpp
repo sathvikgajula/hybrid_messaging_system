@@ -37,6 +37,12 @@ int run(std::string_view action,const fs::path& dir) {
     if(action=="init"){ Vault::create(dir,a,h); return 0; }
     if(action=="same-key"){ Vault::create(dir,a,a); return 0; }
     if(action=="wrong-key") { Vault::reopen(dir,b,h); return 0; }
+    if(action=="v11-without-queue-index") {
+        Inspector active(dir/"active.db",1);
+        check(active.number("PRAGMA user_version")==11);
+        check(sqlite3_exec(active.db,"DROP INDEX d2b_queued",nullptr,nullptr,nullptr)==SQLITE_OK);
+        return 0;
+    }
     if(action=="v1-fixture" || action=="future-fixture") {
         Inspector i(dir/"active.db",1);
         check(sqlite3_exec(i.db,action=="future-fixture"?"PRAGMA user_version=999":
@@ -214,8 +220,13 @@ int run(std::string_view action,const fs::path& dir) {
             v.bind_outbox(peer,17,original,false);
         } else if(action=="dispatch-cancel") {
             check(v.outbox_state(peer,17,original)==OutboxState::queued);
+            v.require_outbox_files({{peer,17,original}});
+            bool refused=false;
+            try { v.require_outbox_files({}); } catch (const std::runtime_error&) { refused=true; }
+            check(refused);
             v.retire_outbox(peer,original,true);
         } else if(action=="dispatch-cancelled") {
+            v.require_outbox_files({});
             check(v.outbox_state(peer,17,original)==OutboxState::retired &&
                   v.outbox_state(peer,18,original)==OutboxState::retired);
             check(v.next_outbox_seq(peer)==18);

@@ -1056,12 +1056,18 @@ struct SealedDesktopBridge {
 
   std::vector<sealed::outbox::PendingOutboxEntry> validated_outbox(
       std::set<sealed::client::DeviceId>* held = nullptr) const {
-    auto entries = sealed::outbox::PendingWireOutbox::list_entries(outbox_dir);
-    std::erase_if(entries, [&](const auto& entry) {
-      const auto state = core->outbox_state(entry.peer, entry.seq, entry.wire);
-      if (held && state == sealed::storage::OutboxState::held) held->insert(entry.peer);
-      return state == sealed::storage::OutboxState::retired;
-    });
+    std::vector<bool> retired;
+    auto entries = sealed::outbox::PendingWireOutbox::list_entries(
+        outbox_dir, std::nullopt, [&](const auto& snapshot) {
+          sealed::preview_transport::check_bound_files(*core, snapshot);
+          for (const auto& entry : snapshot) {
+            const auto state = core->outbox_state(entry.peer, entry.seq, entry.wire);
+            if (held && state == sealed::storage::OutboxState::held) held->insert(entry.peer);
+            retired.push_back(state == sealed::storage::OutboxState::retired);
+          }
+        });
+    for (std::size_t i = entries.size(); i-- > 0;)
+      if (retired[i]) entries.erase(entries.begin() + static_cast<std::ptrdiff_t>(i));
     return entries;
   }
 
@@ -1664,7 +1670,10 @@ struct SealedDesktopBridge {
       const bool removed = sealed::outbox::PendingWireOutbox::cancel(
           outbox_dir, peer, seq, std::nullopt,
           [&](sealed::crypto::View wire) { core->retire_outbox(peer, wire, true); },
-          [&](const auto& entry) { (void)core->outbox_state(entry.peer, entry.seq, entry.wire); });
+          [&](const auto& entries) {
+            sealed::preview_transport::check_bound_files(*core, entries);
+            for (const auto& entry : entries) (void)core->outbox_state(entry.peer, entry.seq, entry.wire);
+          });
       ++state_version;
       return std::string("{\"cancelled\":") + (removed ? "true}" : "false}");
     }

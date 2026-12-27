@@ -367,6 +367,9 @@ void migrate(sqlite3* db, int role) {
         version = 11;
     }
     need(version == 11, "unsupported vault schema");
+    // Also install on existing v11 stores. Polling must not scan retired history.
+    if (role == active_role)
+        exec(db, "CREATE INDEX IF NOT EXISTS d2b_queued ON d2b_dispatch(peer,queue_seq) WHERE state=1");
     tx.commit();
 }
 crypto::Bytes pair_id(sqlite3* db) {
@@ -1993,6 +1996,35 @@ void Vault::bind_outbox(const DispatchPeer& peer, std::uint64_t seq, View wire, 
     }
     need(sqlite3_changes(db_->active.get()) == 1, "outbox handoff unavailable");
     tx.commit();
+}
+
+void Vault::require_outbox_files(const std::vector<OutboxFile>& files) {
+    std::lock_guard lock(db_->mutex);
+    // Queue filenames sort by peer then zero-padded sequence. Walk the two
+    // ordered sets once. Extra files may await handoff repair or local review.
+    Query q(db_->active.get(),
+            "SELECT peer,queue_seq,wire_hash FROM d2b_dispatch INDEXED BY d2b_queued "
+            "WHERE state=1 ORDER BY peer,queue_seq");
+    auto file = files.begin();
+    while (q.row()) {
+        const auto peer = q.bytes(0);
+        const auto seq = static_cast<std::uint64_t>(q.number(1));
+        while (file != files.end() && (file->seq != seq || !crypto::ct_equal(file->peer, peer))) ++file;
+        need(file != files.end() && crypto::ct_equal(crypto::sha384(file->wire), q.bytes(2)),
+             "Outbox status unavailable");
+        ++file;
+    }
+}
+
+std::optional<std::uint64_t> Vault::recorded_outbox_seq(const DispatchPeer& peer, View wire) {
+    std::lock_guard lock(db_->mutex);
+    Query q(db_->active.get(), "SELECT peer,state,queue_seq FROM d2b_dispatch WHERE wire_hash=?");
+    q.blob(1, crypto::sha384(wire));
+    if (!q.row()) return std::nullopt;
+    need(crypto::ct_equal(q.bytes(0), peer), "conflicting outbox peer");
+    if (q.number(1) == 0) return std::nullopt;
+    // Terminal decisions without an original sequence cannot be staged.
+    return static_cast<std::uint64_t>(q.number(2));
 }
 
 OutboxState Vault::outbox_state(const DispatchPeer& peer, std::uint64_t seq, View wire) {

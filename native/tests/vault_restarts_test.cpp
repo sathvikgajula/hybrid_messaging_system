@@ -308,6 +308,7 @@ int main(int argc, char** argv) {
       run_op(fixture, "dispatch-empty", root);
       run_op(fixture, "peer-send", root);
       run_op(fixture, "dispatch-bind", root);
+      run_op(fixture, "v11-without-queue-index", root);
       run_op(fixture, "dispatch-cancel", root, 71, "dispatch-after-cancel-commit");
       run_op(fixture, "dispatch-cancelled", root);
       run_op(fixture, "v9-fixture", root);

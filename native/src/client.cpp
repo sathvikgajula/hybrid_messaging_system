@@ -1990,6 +1990,16 @@ void Core::bind_outbox(const DeviceId& peer, std::uint64_t seq, View wire) {
   impl_->vault->bind_outbox(peer, seq, wire, kind == direct::WireKind::delivery_ack);
 }
 
+void Core::require_outbox_files(const std::vector<storage::OutboxFile>& files) const {
+  impl_->require_activated();
+  impl_->vault->require_outbox_files(files);
+}
+
+std::optional<std::uint64_t> Core::recorded_outbox_seq(const DeviceId& peer, View wire) const {
+  impl_->require_activated();
+  return impl_->vault->recorded_outbox_seq(peer, wire);
+}
+
 storage::OutboxState Core::outbox_state(const DeviceId& peer, std::uint64_t seq, View wire) const {
   impl_->require_activated();
   return impl_->vault->outbox_state(peer, seq, wire);

@@ -435,6 +435,8 @@ public:
   std::uint64_t next_outbox_seq(const DeviceId& peer) const;
   std::optional<Id> pending_handoff_id(const DeviceId& peer, View wire) const;
   void bind_outbox(const DeviceId& peer, std::uint64_t seq, View wire);
+  void require_outbox_files(const std::vector<storage::OutboxFile>& files) const;
+  std::optional<std::uint64_t> recorded_outbox_seq(const DeviceId& peer, View wire) const;
   storage::OutboxState outbox_state(const DeviceId& peer, std::uint64_t seq, View wire) const;
   void retire_outbox(const DeviceId& peer, View wire, bool cancelled);
 

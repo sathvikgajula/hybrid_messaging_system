@@ -102,6 +102,20 @@ std::array<sealed::crypto::Byte, N> parse_hex_fixed(std::string_view hex) {
   return out;
 }
 
+// A complete directory scan only proves which files are present. Also check
+// what the vault expects, under the same queue lock, before acting on a scan.
+inline void check_bound_files(const client::Core& core,
+                              const std::vector<outbox::PendingOutboxEntry>& entries) {
+  std::vector<storage::OutboxFile> files;
+  files.reserve(entries.size());
+  for (const auto& entry : entries) files.push_back({entry.peer, entry.seq, entry.wire});
+  core.require_outbox_files(files);
+}
+
+inline auto check_bindings(const client::Core& core) {
+  return [&core](const auto& entries) { check_bound_files(core, entries); };
+}
+
 class DesktopDispatch {
   using Queue = outbox::PendingWireOutbox;
   client::Core& core;
@@ -195,7 +209,7 @@ class DesktopDispatch {
     auto ids = load_dispatched_msg_ids_locked();
     // Repair already staged files first, even behind a full per-peer queue
     // or a backlog of vault-only sends. Only an exact match may be adopted.
-    for (const auto& entry : Queue::list_entries(outbox_dir)) {
+    for (const auto& entry : Queue::list_entries(outbox_dir, std::nullopt, check_bindings(core))) {
       const auto mid = core.pending_handoff_id(entry.peer, entry.wire);
       if (mid && queue_committed_wire_locked(entry.peer, hex_encode(*mid), entry.wire, ids))
         ++recovered;
@@ -231,7 +245,8 @@ class DesktopDispatch {
     if (!core.pending_handoffs(peer).empty())
       throw std::runtime_error("Earlier messages are waiting for outbox space");
     const auto cursor = vault_root / "preview-seq" / (hex_encode(peer) + ".out");
-    const auto next = Queue::next_seq_for(outbox_dir, peer, std::max(core.next_outbox_seq(peer), load_seq(cursor)));
+    const auto next = Queue::next_seq_for(outbox_dir, peer, std::max(core.next_outbox_seq(peer), load_seq(cursor)),
+                                          std::nullopt, check_bindings(core));
     Queue::check_admission(outbox_dir, peer, next, payload.size() + 16384);
     auto sent = core.d2b_send_message(peer, payload, bundle);
     recovery_blocked = true;
