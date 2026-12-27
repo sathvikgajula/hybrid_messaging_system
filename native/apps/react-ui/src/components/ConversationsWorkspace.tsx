@@ -125,8 +125,11 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
     };
   }, []);
 
+  const latestMessageId = messages.at(-1)?.msg_id;
+  const getMessageKey = React.useCallback((index: number) => messages[index].msg_id, [messages]);
   const rowVirtualizer = useVirtualizer({
     count: messages.length,
+    getItemKey: getMessageKey,
     getScrollElement: () => scrollRef.current,
     estimateSize: (index) => {
       const m = messages[index];
@@ -161,7 +164,7 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
       });
       return () => cancelAnimationFrame(raf);
     }
-  }, [messages.length, selectedPeerHex, isNearBottom, rowVirtualizer]);
+  }, [messages.length, latestMessageId, selectedPeerHex, isNearBottom, rowVirtualizer]);
 
   const handleSend = async () => {
     if (!selectedPeerHex || selectedContact?.trust === "key_changed" || !draft.trim() || sending) return;
@@ -549,6 +552,8 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
             <div className="relative flex min-h-0 flex-1 flex-col">
               <div
                 ref={scrollRef}
+                role="region"
+                aria-label="Conversation history"
                 onScroll={() => {
                   const el = scrollRef.current;
                   if (!el) return;

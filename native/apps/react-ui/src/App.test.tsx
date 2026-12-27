@@ -2,6 +2,7 @@ import { StrictMode } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { App } from "./App";
+import { ConversationsWorkspace } from "./components/ConversationsWorkspace";
 import { parseVideoFrames } from "./components/CallsWorkspace";
 import type { BootstrapState } from "./types/bridge";
 import { SyntheticFixtureBridge, type BridgeTransport } from "./bridge/client";
@@ -23,6 +24,39 @@ function connectedVideo(pollVideoFrames: NonNullable<BridgeTransport["pollVideoF
 }
 
 describe("Sealed V3 React Product UI", () => {
+  it("follows a full conversation window only while the reader is near the end", async () => {
+    const bridge = new SyntheticFixtureBridge({ unlocked: true });
+    const state = await bridge.call<BootstrapState>("bootstrap_state", "");
+    const idle = async () => {};
+    const props = {
+      state, selectedPeerHex: state.contacts![0].peer_hex, onSelectPeer: vi.fn(),
+      pendingOutboxForPeer: 0, onSendMessage: idle, onAttachFile: idle, onStartCall: idle,
+      onOpenVerify: vi.fn(), onRevokeTrust: idle, onRemoveContact: idle,
+      outbox: { phase: "ready" as const, entries: [], retry: idle, cancel: idle,
+        reload: idle, confirmEmpty: vi.fn(), unavailable: vi.fn() },
+      onOpenContacts: vi.fn(), inspectorOpen: false, onToggleInspector: vi.fn(),
+    };
+    const windowAt = (start: number) => Array.from({ length: 500 }, (_, i) => ({
+      msg_id: String(start + i), msg_index: start + i, epoch: 0, timestamp_s: 0,
+      body: "preview", direction: "incoming" as const, status: "received" as const,
+    }));
+    const { rerender } = render(<ConversationsWorkspace {...props} messages={windowAt(0)} />);
+    const history = screen.getByRole("region", { name: "Conversation history" });
+    const height = (value: number) => Object.defineProperty(history, "scrollHeight", {
+      configurable: true, value,
+    });
+    height(500);
+    await waitFor(() => expect(history.scrollTop).toBe(500));
+    height(700);
+    rerender(<ConversationsWorkspace {...props} messages={windowAt(1)} />);
+    await waitFor(() => expect(history.scrollTop).toBe(700));
+    history.scrollTop = 100;
+    fireEvent.scroll(history);
+    rerender(<ConversationsWorkspace {...props} messages={windowAt(2)} />);
+    await act(async () => { await new Promise<void>(resolve => requestAnimationFrame(() => resolve())); });
+    expect(history.scrollTop).toBe(100);
+  });
+
   it("explains the recipient hold and keeps cancellation available", async () => {
     const base = new SyntheticFixtureBridge({ unlocked: true });
     const boot = await base.call<BootstrapState>("bootstrap_state", "");

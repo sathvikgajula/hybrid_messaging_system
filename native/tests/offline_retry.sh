@@ -71,6 +71,13 @@ if [[ "${3:-}" == "--backlog" ]]; then
   phase inbox-ahead
   phase inbox-late
   phase inbox-reopened
+  phase mobile-window
+  cli_as bob dm-history "$alice" > "$root/recent"
+  awk 'NR == 1 && $NF != "backlog-51" { exit 1 }
+       NR == 199 && $NF != "backlog-251" { exit 1 }
+       NR == 200 && $NF != "backlog-249" { exit 1 }
+       $NF == "backlog-250" { exit 1 }
+       END { if (NR != 200) exit 1 }' "$root/recent"
   exit 0
 fi
 if [[ "${3:-}" == "--staged" ]]; then
