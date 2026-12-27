@@ -161,16 +161,23 @@ class PendingWireOutbox : public outbox::PendingWireOutbox {
                              client::Core& core, const client::DeviceId& peer, crypto::View wire) {
     outbox::OutboxLock dispatch(cursor.parent_path());
     std::uint64_t selected = 0;
-    recover_committed(dir, peer, wire, [&](bool) {
-      if (direct::inspect_wire_kind(wire) != direct::WireKind::delivery_ack &&
-          !core.pending_handoff_id(peer, wire))
+    recover_committed(dir, peer, wire, [&](bool) -> std::optional<std::uint64_t> {
+      if (direct::inspect_wire_kind(wire) == direct::WireKind::delivery_ack) {
+        // Another process may already have queued, delivered or cancelled
+        // this receipt. Do not append a file or advance the cursor again.
+        if (const auto prior = core.recorded_outbox_seq(peer, wire)) {
+          selected = *prior;
+          return std::nullopt;
+        }
+      } else if (!core.pending_handoff_id(peer, wire)) {
         throw std::runtime_error("outbox handoff no longer pending");
+      }
       return std::max(load_seq(cursor), core.next_outbox_seq(peer));
     }, [&](std::uint64_t seq, std::uint64_t next) {
       store_seq(cursor, next);
       core.bind_outbox(peer, seq, wire);
       selected = seq;
-    });
+    }, std::nullopt, check_bindings(core));
     return selected;
   }
 
@@ -199,7 +206,8 @@ class PendingWireOutbox : public outbox::PendingWireOutbox {
           if (state == storage::OutboxState::held) held.insert(entry.peer);
           return state != storage::OutboxState::retired;
         },
-        [&](const auto& entry) { core.retire_outbox(entry.peer, entry.wire, false); });
+        [&](const auto& entry) { core.retire_outbox(entry.peer, entry.wire, false); },
+        check_bindings(core));
   }
 };
 

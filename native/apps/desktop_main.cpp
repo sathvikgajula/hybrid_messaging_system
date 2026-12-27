@@ -2733,7 +2733,8 @@ int main(int argc, char** argv) {
         const auto text = dm_msg_edit->toPlainText().trimmed().toStdString();
         if (text.empty()) throw std::runtime_error("Message cannot be empty");
 #if defined(SEALED_HAVE_SERVICES)
-        if (prefer_mailbox) (void)sealed::preview_transport::PendingWireOutbox::list_entries(outbox_dir);
+        if (prefer_mailbox) (void)sealed::preview_transport::PendingWireOutbox::list_entries(
+            outbox_dir, std::nullopt, sealed::preview_transport::check_bindings(*core));
 #endif
         ensure_peer_pinned(peer);
         std::optional<sealed::crypto::Bytes> bundle_buf;
@@ -2760,7 +2761,8 @@ int main(int argc, char** argv) {
     auto send_call_signal = [&](const sealed::client::DeviceId& peer,
                                 const sealed::preview_call::CallSignal& sig) {
 #if defined(SEALED_HAVE_SERVICES)
-      if (prefer_mailbox) (void)sealed::preview_transport::PendingWireOutbox::list_entries(outbox_dir);
+      if (prefer_mailbox) (void)sealed::preview_transport::PendingWireOutbox::list_entries(
+          outbox_dir, std::nullopt, sealed::preview_transport::check_bindings(*core));
 #endif
       ensure_peer_pinned(peer);
       auto body = sealed::preview_call::encode_signal(sig);

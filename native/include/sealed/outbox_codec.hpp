@@ -186,6 +186,7 @@ class OutboxLock {
 class PendingWireOutbox {
  public:
   static constexpr std::size_t kMaxEntries = 256;
+  using SnapshotCheck = std::function<void(const std::vector<PendingOutboxEntry>&)>;
   static constexpr std::size_t kMaxEntriesPerPeer = 64;
   static constexpr std::size_t kMaxWireBytes = 1024 * 1024;
   static constexpr std::size_t kMaxTotalBytes = 16 * 1024 * 1024;
@@ -349,12 +350,13 @@ class PendingWireOutbox {
   static std::uint64_t next_seq_for(const std::filesystem::path& outbox_dir,
                                     const std::array<crypto::Byte, 32>& peer,
                                     std::uint64_t persisted_seq,
-                                    std::optional<crypto::View> mac_key = std::nullopt) {
+                                    std::optional<crypto::View> mac_key = std::nullopt,
+                                    const SnapshotCheck& check = {}) {
     if (persisted_seq == std::numeric_limits<std::uint64_t>::max()) {
       throw std::runtime_error("pending outbox sequence overflow (UINT64_MAX)");
     }
     std::uint64_t next = persisted_seq;
-    for (const auto& e : list_entries(outbox_dir, mac_key)) {
+    for (const auto& e : list_entries(outbox_dir, mac_key, check)) {
       // The decoder rejects UINT64_MAX before this increment.
       if (e.peer == peer && e.seq >= next) next = e.seq + 1;
     }
@@ -426,9 +428,11 @@ class PendingWireOutbox {
   static bool recover_committed(const std::filesystem::path& outbox_dir,
                                 const std::array<crypto::Byte, 32>& peer, crypto::View wire,
                                 LoadCursor&& load_cursor, Record&& record,
-                                std::optional<crypto::View> mac_key = std::nullopt) {
+                                std::optional<crypto::View> mac_key = std::nullopt,
+                                const SnapshotCheck& check = {}) {
     OutboxLock lock(outbox_dir);
     const auto entries = read_locked(outbox_dir, mac_key);
+    if (check) check(entries);
     std::uint64_t next = 0;
     std::optional<std::uint64_t> match;
     for (const auto& entry : entries) {
@@ -461,11 +465,14 @@ class PendingWireOutbox {
                      const std::array<crypto::Byte, 32>& peer, std::uint64_t seq,
                      std::optional<crypto::View> mac_key = std::nullopt,
                      const std::function<void(crypto::View)>& before_remove = {},
-                     const std::function<void(const PendingOutboxEntry&)>& validate = {}) {
-    if (missing(outbox_dir)) return false;
+                     const SnapshotCheck& check = {}) {
+    if (missing(outbox_dir)) {
+      if (check) check({});
+      return false;
+    }
     OutboxLock lock(outbox_dir);
     const auto entries = read_locked(outbox_dir, mac_key);
-    if (validate) for (const auto& entry : entries) validate(entry);
+    if (check) check(entries);
     for (const auto& entry : entries) {
       if (entry.peer == peer && entry.seq == seq) {
         if (before_remove) before_remove(entry.wire);
@@ -487,10 +494,16 @@ class PendingWireOutbox {
   // Return a complete, bounded snapshot or fail. A partial list is never actionable.
   static std::vector<PendingOutboxEntry> list_entries(
       const std::filesystem::path& outbox_dir,
-      std::optional<crypto::View> mac_key = std::nullopt) {
-    if (missing(outbox_dir)) return {};
+      std::optional<crypto::View> mac_key = std::nullopt,
+      const SnapshotCheck& check = {}) {
+    if (missing(outbox_dir)) {
+      if (check) check({});
+      return {};
+    }
     OutboxLock lock(outbox_dir);
-    return read_locked(outbox_dir, mac_key);
+    auto entries = read_locked(outbox_dir, mac_key);
+    if (check) check(entries);
+    return entries;
   }
 
   static OutboxUsage summarize(const std::vector<PendingOutboxEntry>& entries,
@@ -513,14 +526,19 @@ class PendingWireOutbox {
                                           OidFn&& oid_fn, PutFn&& put_fn,
                                           std::optional<crypto::View> mac_key = std::nullopt,
                                           const std::function<bool(const PendingOutboxEntry&)>& ready = {},
-                                          const std::function<void(const PendingOutboxEntry&)>& accepted = {}) {
+                                          const std::function<void(const PendingOutboxEntry&)>& accepted = {},
+                                          const SnapshotCheck& check = {}) {
     OutboxFlushResult res{};
     std::optional<OutboxLock> lock;
     std::vector<PendingOutboxEntry> entries;
     try {
-      if (missing(outbox_dir)) return res;
+      if (missing(outbox_dir)) {
+        if (check) check({});
+        return res;
+      }
       lock.emplace(outbox_dir);
       entries = read_locked(outbox_dir, mac_key, &res);
+      if (check) check(entries);
       remove_retired_locked(outbox_dir, entries, ready);
     } catch (const std::exception&) {
       res.unavailable = true;
@@ -537,6 +555,13 @@ class PendingWireOutbox {
         continue;
       }
       try {
+        // A different client can commit an ACK while the previous PUT is
+        // in flight. Do not rely on the batch's original delivery decision.
+        if (ready && !ready(entry)) {
+          if (!std::filesystem::remove(outbox_dir / entry_filename(entry.peer, entry.seq)))
+            throw std::runtime_error("terminal entry removal unconfirmed");
+          continue;
+        }
         const auto oid = oid_fn(entry.peer, sender_device, entry.seq);
         put_fn(oid, crypto::View{entry.wire});
         if (accepted) accepted(entry);

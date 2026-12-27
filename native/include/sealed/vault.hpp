@@ -169,6 +169,13 @@ struct D2bMessageRecord {
 
 enum class OutboxState { held, queued, retired };
 
+// Non-owning view of a file in a locked desktop queue snapshot.
+struct OutboxFile {
+    std::array<crypto::Byte, 32> peer;
+    std::uint64_t seq;
+    crypto::View wire;
+};
+
 struct D2bHandoff {
     Id msg_id{};
     crypto::Bytes wire;
@@ -317,6 +324,8 @@ public:
     std::vector<D2bHandoff> pending_handoffs(const DispatchPeer& peer);
     std::optional<Id> pending_handoff_id(const DispatchPeer& peer, View wire);
     void bind_outbox(const DispatchPeer& peer, std::uint64_t seq, View wire, bool auxiliary);
+    void require_outbox_files(const std::vector<OutboxFile>& files);
+    std::optional<std::uint64_t> recorded_outbox_seq(const DispatchPeer& peer, View wire);
     OutboxState outbox_state(const DispatchPeer& peer, std::uint64_t seq, View wire);
     void retire_outbox(const DispatchPeer& peer, View wire, bool cancelled);
     std::vector<D2bMessageRecord> list_d2b_messages(const std::array<crypto::Byte, 32>& peer_device_id,

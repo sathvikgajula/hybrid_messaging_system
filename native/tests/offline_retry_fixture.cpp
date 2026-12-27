@@ -90,15 +90,16 @@ void desktop(const fs::path& root, const std::string& pass, const std::string& b
                 Queue::list_entries(dir / "preview-outbox").empty(), "full dispatch record changed");
     return;
   }
-  if (phase == "damaged") {
+  if (phase == "damaged" || phase == "missing") {
     require(boot.find("\"outbox\":{\"available\":false") != std::string::npos,
-            "incomplete dispatch record must pause recovery");
-    for (auto cmd : {"message_retry_outbox", "message_cancel_outbox"}) {
+            "incomplete queue must pause recovery");
+    for (auto cmd : {"outbox_list", "message_retry_outbox", "message_cancel_outbox"}) {
       const auto error = invoke(bridge.get(), cmd, token,
                                 "{\"peer_hex\":\"" + bob + "\",\"seq\":0}", false);
       require(error.find("Outbox status unavailable") != std::string::npos, "queue action not blocked");
     }
-    require(Queue::list_entries(dir / "preview-outbox").size() == 1, "damaged state changed queue");
+    require(Queue::list_entries(dir / "preview-outbox").size() == (phase == "damaged" ? 1u : 0u),
+            "incomplete queue changed during recovery");
     return;
   }
   const auto history = invoke(bridge.get(), "messages_list", token, "{\"peer_hex\":\"" + bob + "\"}");
@@ -147,9 +148,20 @@ void receipt_retry(const fs::path& root, const std::string& pass, std::string_vi
     std::unique_ptr<SealedDesktopBridge, decltype(&sealed_bridge_destroy)> bridge(
         sealed_bridge_create(dir.c_str(), nullptr, (root / "preview").c_str()), sealed_bridge_destroy);
     require(bridge != nullptr, "open receipt bridge");
-    invoke(bridge.get(), "vault_unlock", "", "{\"passphrase\":\"" + pass + "\"}");
+    const auto boot = invoke(bridge.get(), "vault_unlock", "", "{\"passphrase\":\"" + pass + "\"}");
+    if (phase == "receipt-missing") {
+      require(boot.find("\"outbox\":{\"available\":false") != std::string::npos,
+              "missing receipt directory reported as empty");
+    }
   }
   const auto entries = Queue::list_entries(queue);
+  if (phase == "receipt-missing") {
+    auto core = client::Core::open_with_passphrase(dir, bytes(pass));
+    int puts = 0;
+    const auto result = Queue::flush(queue, core, [&](const auto&, View) { ++puts; });
+    require(result.unavailable && !puts && entries.empty(), "missing receipt silently lost");
+    return;
+  }
   if (phase == "receipt-drained") {
     require(entries.empty(), "receipt requeued after restart");
     return;
@@ -157,13 +169,46 @@ void receipt_retry(const fs::path& root, const std::string& pass, std::string_vi
   auto core = client::Core::open_with_passphrase(dir, bytes(pass));
   require(entries.size() == 1 && entries.front().seq == 7 &&
               core.pending_handoffs(entries.front().peer).empty(), "receipt handoff incomplete");
+  if (phase == "receipt-bind") return;
   const auto expected = fs_atomic::read_file_bounded_no_symlink(root / "receipt");
+  const auto peer = entries.front().peer;
+  const auto cursor = dir / "preview-seq" / (services::to_hex(peer) + ".out");
+  // Recovery in another process won the race with the original stage call.
+  require(Queue::stage(queue, cursor, core, peer, expected) == 7 &&
+              Queue::list_entries(queue).size() == 1, "repeat receipt stage while queued");
   const auto result = Queue::flush(queue, core, [&](const auto& target, View wire) {
     require(target == preview_transport::dm_oid(entries.front().peer, core.account().device, 7) &&
             crypto::ct_equal(wire, expected), "receipt changed");
     fs_atomic::write_file_atomic(root / "ack", wire);
   });
   require(result.flushed == 1 && !result.remaining && !result.unavailable, "receipt flush");
+  require(Queue::stage(queue, cursor, core, peer, expected) == 7 &&
+              Queue::list_entries(queue).empty() && preview_transport::load_seq(cursor) == 8,
+          "late receipt stage consumed another sequence");
+}
+
+void ack_during_flush(const fs::path& root, const std::string& pass, const std::string& bob) {
+  const auto dir = root / "alice";
+  const auto queue = dir / "preview-outbox";
+  auto core = client::Core::open_with_passphrase(dir, bytes(pass));
+  const auto peer = preview_transport::parse_hex_fixed<32>(bob);
+  require(preview_transport::DesktopDispatch(core, dir).recover() == 1, "stage original message");
+  // Simulate the real ACK arriving while a different recipient's earlier PUT runs.
+  const client::DeviceId first{};
+  Queue::stage(queue, dir / "preview-seq/first.out", core, first, bytes("SLD2A-first"));
+  const auto ack = fs_atomic::read_file_bounded_no_symlink(root / "ack");
+  int puts = 0;
+  const auto result = Queue::flush(queue, core, [&](const auto&, View wire) {
+    ++puts;
+    require(crypto::ct_equal(wire, bytes("SLD2A-first")), "late ACK ignored");
+    core.d2b_receive_wire(ack, 0, {}, client::DirectDelivery::preview_mailbox,
+                          storage::InboxSlot{peer, 0, 7});
+  });
+  const auto progress = core.inbox_progress(peer);
+  require(puts == 1 && result.flushed == 1 && !result.remaining && !result.unavailable &&
+              Queue::list_entries(queue).empty() && progress && progress->next == 8 &&
+              progress->gaps == std::vector<std::uint64_t>{0,1,2,3,4,5,6},
+          "a later queued message was retried after its acknowledgement");
 }
 
 void backlog(const fs::path& root, const std::string& pass, const std::string& bob,
@@ -194,6 +239,19 @@ void backlog(const fs::path& root, const std::string& pass, const std::string& b
     if (start == 192) {
       const auto token = field(boot, "profile_token");
       const auto args = "{\"peer_hex\":\"" + bob + "\",\"seq\":250}";
+      // A readable queue with the right number of files can still be incomplete.
+      const auto last = queue / Queue::entry_filename(peer, 251);
+      fs::rename(last, root / "saved-wire");
+      Queue::enqueue(queue, peer, 251, bytes("untracked-replacement"));
+      require(invoke(bridge.get(), "bootstrap_state", "").find("\"outbox\":{\"available\":false")
+                  != std::string::npos, "replacement hid missing wire");
+      for (auto cmd : {"outbox_list", "message_cancel_outbox", "message_retry_outbox"})
+        (void)invoke(bridge.get(), cmd, token, args, false);
+      (void)invoke(bridge.get(), "message_send", token,
+                   "{\"peer_hex\":\"" + bob + "\",\"body\":\"blocked\"}", false);
+      require(fs::remove(last), "remove replacement");
+      fs::rename(root / "saved-wire", last);
+      (void)invoke(bridge.get(), "outbox_list", token);
       for (auto expected : {"\"cancelled\":true", "\"cancelled\":false"})
         require(invoke(bridge.get(), "message_cancel_outbox", token, args).find(expected)
                     != std::string::npos, "cancel outcome");
@@ -220,6 +278,18 @@ void backlog(const fs::path& root, const std::string& pass, const std::string& b
             "missing cursor reused a retired slot");
     Queue::enqueue(queue, peer, 703, bytes("old-file"));
     Queue::stage(queue, cursor / "other.out", core, other, bytes("SLD2A-other"));
+    const auto held = queue / Queue::entry_filename(peer, 252);
+    fs::rename(held, root / "missing-bound");
+    const auto incomplete = Queue::flush(queue, core, [&](const auto&, View) { ++puts; });
+    require(incomplete.unavailable && !puts && Queue::list_entries(queue).size() == 2,
+            "incomplete queue allowed delivery to another peer");
+    fs::rename(root / "missing-bound", held);
+    const auto cancelled = Queue::stage(queue, cursor / "other.out", core, other, bytes("SLD2A-cancelled"));
+    require(Queue::cancel(queue, other, cancelled, std::nullopt,
+                         [&](View wire) { core.retire_outbox(other, wire, true); }) &&
+                Queue::stage(queue, cursor / "other.out", core, other, bytes("SLD2A-cancelled")) == cancelled &&
+                !fs::exists(queue / Queue::entry_filename(other, cancelled)),
+            "late receipt stage recreated a cancelled record");
     for (int attempt = 0; attempt < 2; ++attempt) {
       const auto mixed = Queue::flush(queue, core, [&](const auto& oid, View wire) {
         ++puts;
@@ -393,6 +463,8 @@ int main(int argc, char** argv) {
     const fs::path root = argv[2];
     if (phase.starts_with("inbox-")) {
       receive_backlog(root, pass, argv[3], phase);
+    } else if (phase == "ack-during-flush") {
+      ack_during_flush(root, pass, argv[4]);
     } else if (phase.starts_with("receipt-")) {
       receipt_retry(root, pass, phase);
     } else if (phase == "seed" || phase.starts_with("batch-") || phase == "drained") {
@@ -406,7 +478,7 @@ int main(int argc, char** argv) {
       const auto pending = sender.d2b_pending_outgoing_wires(peer);
       require(pending.size() == 1, "one committed outgoing wire");
       Queue::enqueue(root / "alice/preview-outbox", peer, 0, pending.front().wire);
-    } else if (phase == "crash" || phase == "retry" || phase == "unconfirmed" ||
+    } else if (phase == "crash" || phase == "retry" || phase == "unconfirmed" || phase == "missing" ||
                phase == "confirmed" || phase == "damaged" || phase == "full" || phase == "space") {
       desktop(root, pass, argv[4], phase);
       if (phase == "crash" || phase == "retry")

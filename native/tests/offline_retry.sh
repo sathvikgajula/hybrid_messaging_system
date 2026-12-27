@@ -44,10 +44,16 @@ test "$sent" = "dm-sent epoch=0 index=0 init=yes bytes=$size"
 test ! -e "$root/alice/preview-outbox"
 if [[ "${3:-}" == "--receipt" ]]; then
   phase receipt-stage
+  phase receipt-bind
+  mv "$root/bob/preview-outbox" "$root/saved-receipts"
+  phase receipt-missing
+  test ! -e "$root/bob/preview-outbox"
+  mv "$root/saved-receipts" "$root/bob/preview-outbox"
   phase receipt-recover
   phase receipt-drained
   test "$(cat "$root/bob/preview-seq/$alice.out")" = 8
   test ! -e "$root/bob/preview-seq/dispatched_msg_ids.txt"
+  phase ack-during-flush
   expect_line "dm-ack peer=${bob:0:8}... epoch=0 index=0" alice dm-recv "$root/ack"
   expect_line 'out [acked] e=0 i=0 offline-retry' alice dm-history "$bob"
   exit 0
@@ -83,6 +89,11 @@ code=0
 phase crash || code=$?
 test "$code" -eq 73
 test "$(cat "$root/alice/preview-seq/$bob.out")" = 1
+if [[ "${3:-}" == "--staged" ]]; then
+  mv "$root/alice/preview-outbox/"*.wire "$root/interrupted"
+  phase missing
+  mv "$root/interrupted" "$root/alice/preview-outbox/$bob-00000000000000000000.wire"
+fi
 phase retry
 phase unconfirmed
 if [[ "${3:-}" == "--staged" ]]; then
