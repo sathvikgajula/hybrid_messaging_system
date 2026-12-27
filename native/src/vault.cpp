@@ -2075,10 +2075,16 @@ std::vector<Id> Vault::acknowledged_d2b_ids(const std::vector<Id>& candidates) {
 }
 
 std::vector<D2bMessageRecord> Vault::list_d2b_messages(const std::array<crypto::Byte, 32>& peer_device_id,
-                                                       std::size_t limit) {
+                                                       std::size_t limit, MessageWindow window) {
     std::lock_guard lock(db_->mutex);
-    Query q(db_->active.get(),
-            "SELECT msg_id,direction,epoch,msg_index,status,timestamp_s,body,wire_blob "
+    need(limit <= static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()), "invalid message limit");
+    // Use the peer/sequence index to select the newest commits, including
+    // delayed deliveries. Display reads never need the saved encrypted wire.
+    const bool recent = window == MessageWindow::recent_conversation;
+    Query q(db_->active.get(), recent
+          ? "SELECT msg_id,direction,epoch,msg_index,status,timestamp_s,body "
+            "FROM d2b_messages WHERE peer_device_id=? ORDER BY seq DESC LIMIT ?"
+          : "SELECT msg_id,direction,epoch,msg_index,status,timestamp_s,body,wire_blob "
             "FROM d2b_messages WHERE peer_device_id=? ORDER BY seq ASC LIMIT ?");
     q.blob(1, peer_device_id);
     q.integer(2, static_cast<std::int64_t>(limit));
@@ -2097,10 +2103,13 @@ std::vector<D2bMessageRecord> Vault::list_d2b_messages(const std::array<crypto::
         auto body = q.bytes(6);
         m.body = crypto::Secret(body.size());
         std::copy(body.begin(), body.end(), m.body.writable().begin());
-        auto wb = q.bytes(7);
-        m.wire_blob.assign(wb.begin(), wb.end());
+        if (!recent) {
+            auto wb = q.bytes(7);
+            m.wire_blob.assign(wb.begin(), wb.end());
+        }
         out.push_back(std::move(m));
     }
+    if (recent) std::reverse(out.begin(), out.end());
     return out;
 }
 

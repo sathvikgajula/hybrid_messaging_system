@@ -425,8 +425,11 @@ public:
                                        std::optional<storage::InboxSlot> slot = std::nullopt);
   std::optional<storage::InboxProgress> inbox_progress(const DeviceId& peer) const;
   void d2b_import_peer_revocation(const DeviceId& peer_device_id, View slrv1_wire);
+  // Most recent local commits for this peer, displayed oldest to newest.
   std::vector<DirectMessage> d2b_conversation_messages(const DeviceId& peer_device_id,
                                                        std::size_t limit = 200) const;
+  // Inspection of retained wires in the oldest records. This can include
+  // cancelled messages. Only pending_handoffs authorizes recovery.
   std::vector<DirectPendingWire> d2b_pending_outgoing_wires(const DeviceId& peer_device_id,
                                                             std::size_t limit = 200) const;
   std::vector<DirectSessionInfo> d2b_sessions() const;

@@ -328,8 +328,10 @@ public:
     std::optional<std::uint64_t> recorded_outbox_seq(const DispatchPeer& peer, View wire);
     OutboxState outbox_state(const DispatchPeer& peer, std::uint64_t seq, View wire);
     void retire_outbox(const DispatchPeer& peer, View wire, bool cancelled);
+    enum class MessageWindow { oldest_records, recent_conversation };
     std::vector<D2bMessageRecord> list_d2b_messages(const std::array<crypto::Byte, 32>& peer_device_id,
-                                                    std::size_t limit = 200);
+                                                    std::size_t limit = 200,
+                                                    MessageWindow window = MessageWindow::oldest_records);
     void store_d2b_peer_revocation(const D2bRevocationRecord& rec);
     std::vector<D2bRevocationRecord> list_d2b_peer_revocations();
 

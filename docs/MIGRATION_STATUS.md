@@ -1,5 +1,7 @@
 # Migration status
 
+**27 December 2026 · #78 · P0 conversation history.** [Recent messages](adr/0011-preview-boundaries.md#conversation-history-after-recovery) are selected by local commit order. The bounded display includes delayed arrivals after a long backlog. Queue recovery still uses encrypted handoff state independently of the display limit. Physical devices and independent-host acceptance remain open.
+
 **27 December 2026 · #78 · P0 outbox consistency.** [Desktop recovery](adr/0011-preview-boundaries.md#unreadable-desktop-outbox) checks every active vault binding against the locked queue, including an absent directory. Missing or substituted files pause the queue. Late receipt staging preserves the original dispatch decision. This covers synthetic local restarts. Independent hosts, physical devices and external review remain open.
 
 **26 December 2026 · #78 · P0 offline retry.** [Schema 11 and shared desktop recovery](adr/0011-preview-boundaries.md#offline-retry-across-clients) track pending sends and receipts independently of the 250-row history view. Both desktops can receive later messages across bounded mailbox gaps and still check earlier slots after restart. The 252-message test delays slot 249 and cancels slot 250. Older messages without dispatch evidence stay in history. Independent hosts, physical devices, missing session transitions and cross-store review remain open.

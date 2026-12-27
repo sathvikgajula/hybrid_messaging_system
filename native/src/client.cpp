@@ -1931,7 +1931,8 @@ void Core::d2b_import_peer_revocation(const DeviceId& peer_device_id, View slrv1
 std::vector<DirectMessage> Core::d2b_conversation_messages(const DeviceId& peer_device_id,
                                                            std::size_t limit) const {
   impl_->require_activated();
-  auto rows = impl_->vault->list_d2b_messages(peer_device_id, limit);
+  auto rows = impl_->vault->list_d2b_messages(
+      peer_device_id, limit, storage::Vault::MessageWindow::recent_conversation);
   std::vector<DirectMessage> out;
   out.reserve(rows.size());
   for (auto& r : rows) {

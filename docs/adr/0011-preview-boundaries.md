@@ -22,6 +22,12 @@ Only A ran here. No speed, energy, portability or safety ranking was measured fo
 - Native H.264 decoding and browser JPEG decode still reach platform decoders. A future restricted process must have no vault, keys, network, general file access or signing commands. Accept only bounded data for the current session, cap memory and time, revoke the surface on stop or profile switch, fail visibly on worker loss and test restart and hot-unplug. No claim of decoder containment yet.
 - Android JNI and iOS Swift route through the mobile ABI. Existing builds cannot establish device security. P1 is a separate Linux terminal. P2 requires evidence beyond the process, kernel, GPU, compositor, audio and display. The first missing component terminates assurance.
 
+## Conversation history after recovery
+
+Conversation views show the most recent local commits for a peer, ordered from oldest to newest within that window. A delayed message appears at the end when it arrives, even if its sender index or timestamp is earlier. The CLI, mobile API and Qt use a default of 200 rows. The desktop bridge defaults to 250 and React requests 500. The contact preview examines the most recent 25. React follows a new last message when the reader is near the bottom. Higher limits can retrieve older rows from the vault. No history is deleted by a display limit.
+
+Display reads omit the stored encrypted wire. Neither displayed history nor inspection of retained wires authorizes a retry. Only the separate dispatch and cancellation records govern mailbox recovery.
+
 ## Unreadable desktop outbox
 
 The preview checks the queue in both directions. Every active encrypted vault binding needs a file with the recorded recipient, sequence and wire digest. A missing directory counts as empty only when no binding requires a file. A missing or substituted file pauses the whole queue before recovery, delivery, retry, cancellation or a new desktop send. Preserve the original files for review. Restoring the exact file allows another complete scan. The client does not infer delivery, invent another slot or regenerate an uncertain submission. Retired and cancelled records require no file.

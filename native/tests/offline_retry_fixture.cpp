@@ -236,6 +236,14 @@ void backlog(const fs::path& root, const std::string& pass, const std::string& b
     if (entries.size() != end - start)
       throw std::runtime_error("expected " + std::to_string(end - start) +
                                " recovered entries, got " + std::to_string(entries.size()));
+    if (start == 252) {
+      const auto history = invoke(bridge.get(), "messages_list", field(boot, "profile_token"),
+                                  "{\"peer_hex\":\"" + bob + "\"}");
+      require(field(boot, "last_preview") == "backlog-251" &&
+                  field(history, "body") == "backlog-2" &&
+                  history.find("\"body\":\"backlog-251\"") != std::string::npos,
+              "desktop preview or default 250-row window is stale");
+    }
     if (start == 192) {
       const auto token = field(boot, "profile_token");
       const auto args = "{\"peer_hex\":\"" + bob + "\",\"seq\":250}";
@@ -262,6 +270,9 @@ void backlog(const fs::path& root, const std::string& pass, const std::string& b
   auto core = client::Core::open_with_passphrase(dir, bytes(pass));
   const auto original = core.d2b_pending_outgoing_wires(peer, 300);
   require(original.size() == 252, "all original wires present");
+  const auto first = core.d2b_pending_outgoing_wires(peer, 1);
+  require(first.size() == 1 && first.front().wire == original.front().wire,
+          "display limit changed inspection of retained wires");
   if (start == 252) {
     // Restore stale files under different slots after deleting the ledger.
     Queue::enqueue(queue, peer, 700, original.at(250).wire);
@@ -373,8 +384,20 @@ void receive_backlog(const fs::path& root, const std::string& pass, const std::s
                                                   : std::vector<std::uint64_t>{250};
   require(after && after->next == 252 && after->gaps == gaps, "missing or consumed the wrong gap");
   require(accepted == (delayed ? 250u : phase == "inbox-late" ? 1u : 0u), "wrong delivery count");
-  require(core.d2b_conversation_messages(peer, 300).size() == (delayed ? 250u : 251u),
-          "duplicate history after restart");
+  const auto all = core.d2b_conversation_messages(peer, 300);
+  require(all.size() == (delayed ? 250u : 251u), "duplicate history after restart");
+  if (phase == "inbox-reopened") {
+    require(crypto::ct_equal(all[249].body.view(), bytes("backlog-251")) &&
+                crypto::ct_equal(all[250].body.view(), bytes("backlog-249")),
+            "late delivery must appear last in local commit order");
+    for (const auto limit : {0u, 1u, 2u, 25u, 200u, 250u, 251u, 500u}) {
+      const auto recent = core.d2b_conversation_messages(peer, limit);
+      const auto count = std::min<std::size_t>(limit, all.size());
+      require(recent.size() == count, "wrong conversation window size");
+      for (std::size_t i = 0; i < count; ++i)
+        require(recent[i].msg_id == all[all.size() - count + i].msg_id, "wrong conversation window");
+    }
+  }
 }
 
 void dispatch(const fs::path& root, const std::string& pass, const std::string& alice,
@@ -434,6 +457,15 @@ void mobile(const fs::path& root, const std::string& pass, const std::string& al
     require(rc == SEALED_MOBILE_OK && data, "mobile history");
     return std::string(data);
   };
+  if (phase == "mobile-window") {
+    const auto json = history();
+    require(field(json, "body") == "backlog-51" &&
+                json.ends_with("\"body\":\"backlog-249\"}]") &&
+                json.find("\"body\":\"backlog-251\"") != std::string::npos &&
+                json.find("\"body\":\"backlog-250\"") == std::string::npos,
+            "mobile history omitted recent delivery or included cancelled message");
+    return;
+  }
   const auto delivered = fs_atomic::read_file_bounded_no_symlink(root / "delivery");
   constexpr auto single = R"([{"dir":"in","status":"received","epoch":0,"index":0,"body":"offline-retry"}])";
   const bool replay = phase == "replay";
@@ -483,7 +515,7 @@ int main(int argc, char** argv) {
       desktop(root, pass, argv[4], phase);
       if (phase == "crash" || phase == "retry")
         dispatch(root, pass, argv[3], argv[4], phase == "crash");
-    } else if (phase == "bundle" || phase == "receive" || phase == "replay")
+    } else if (phase == "bundle" || phase == "receive" || phase == "replay" || phase == "mobile-window")
       mobile(root, pass, argv[3], phase);
     else return 2;
     std::cout << "ok " << phase << '\n';
