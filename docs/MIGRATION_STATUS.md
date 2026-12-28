@@ -1,5 +1,7 @@
 # Migration status
 
+**28 December 2026 · #75 · P0 mailbox reconnect.** The [HTTP/2 recovery test](v2/TRANSPORT_GATE.md#mailbox-recovery-under-packet-loss) keeps a 750 ms budget on ordinary loopback. Under Linux network emulation it uses the preview's 10-second budget. The Ubuntu job requires a verified 2% loss setting and new packet drops during the service suite. The separate private link uses no injected loss. Independent hosts and external review remain open.
+
 **27 December 2026 · #78 · P0 history import.** A [completed retry](v2/IDENTITY_GATE.md#history-import-and-local-trust) compares every archived row with local history. Missing or changed data and conflicting receipts cause an error without resetting trust or restoring rows. An older import without a receipt can pass if all rows match and the recorded count fits the archive. Synthetic restart tests cover 252 rows. Independent cross-store review, hosts and physical devices remain open.
 
 **27 December 2026 · #78 · P0 conversation history.** [Recent messages](adr/0011-preview-boundaries.md#conversation-history-after-recovery) are selected by local commit order. The bounded display includes delayed arrivals after a long backlog. Queue recovery still uses encrypted handoff state independently of the display limit. Physical devices and independent-host acceptance remain open.

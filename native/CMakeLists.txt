@@ -471,6 +471,11 @@ if(SEALED_SQLCIPHER_DIR)
                "$<TARGET_FILE:sealed-witness-node>"
                "$<TARGET_FILE:sealed-mailbox-node>")
       set_tests_properties(controlled-network-services PROPERTIES TIMEOUT 120)
+      if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_test(NAME netns-loss-reporting COMMAND bash
+                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/netns_loss_test.sh"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/../deploy/controlled/netns_blackout_check.sh")
+      endif()
       add_executable(sealed-network-4gib-soak tests/network_4gib_soak.cpp)
       target_link_libraries(sealed-network-4gib-soak PRIVATE sealed-services sealed-streaming-files)
       add_test(NAME controlled-network-soak-smoke COMMAND sealed-network-4gib-soak

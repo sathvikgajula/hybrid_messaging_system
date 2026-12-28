@@ -8,7 +8,7 @@ set -euo pipefail
 #   - ZERO public network interfaces (loopback `lo` + optional private veth only)
 #   - ZERO default route (`ip route` empty outside loopback)
 #   - ZERO external DNS / STUN / TURN / APNs / FCM reachability
-#   - Optional `tc netem` latency/jitter/loss/reordering injection on loopback
+#   - `tc netem` on loopback only. CI requires the default loss profile and observed drops.
 #   - Live socket & route audit (`ip -brief link`, `ip route`, `ss -tunap`) verifying
 #     zero unintended external connections
 #
@@ -20,7 +20,12 @@ if [[ "$(uname -s)" != "Linux" ]]; then
   exit 2
 fi
 
-BIN_DIR="${1:?usage: netns_blackout_check.sh <build-bin-dir> [work-dir] [netem-args]}"
+require_loss=0
+if [[ ${1:-} == --require-loss ]]; then
+  require_loss=1
+  shift
+fi
+BIN_DIR="${1:?usage: netns_blackout_check.sh [--require-loss] <build-bin-dir> [work-dir] [netem-args]}"
 WORK_DIR="${2:-/tmp/sealed-netns-blackout-$$}"
 NETEM_ARGS="${3:-delay 25ms 10ms loss 2% reorder 5% 50%}"
 
@@ -75,12 +80,37 @@ fi
 echo "ok zero non-loopback interfaces and zero external routes confirmed"
 
 echo "=== [2/5] Applying tc netem impairment on loopback ($NETEM_ARGS) ==="
-# shellcheck disable=SC2086
-if ip netns exec "$NS" tc qdisc add dev lo root netem $NETEM_ARGS 2>/dev/null; then
-  ip netns exec "$NS" tc qdisc show dev lo
+read -r -a netem_args <<<"$NETEM_ARGS"
+services_args=()
+loss_status=unsupported
+if ip netns exec "$NS" tc qdisc add dev lo root netem "${netem_args[@]}"; then
+  services_args=(--netem)
 else
-  echo "NOTE: sch_netem kernel module unavailable on this host kernel; continuing strict zero-egress ip-netns blackout verification without loopback netem."
+  echo "UNSUPPORTED: loopback netem setup failed. No packet-loss coverage."
+  if (( require_loss )); then exit 1; fi
 fi
+
+# Read kernel state instead of treating requested parameters as evidence.
+read_netem() {
+  local report header stats
+  report="$(ip netns exec "$NS" env LC_ALL=C tc -s qdisc show dev lo)"
+  printf '%s\n' "$report"
+  { read -r header; read -r stats; } <<<"$report"
+  if [[ ! $header =~ ^qdisc[[:space:]]+netem[[:space:]]+([^[:space:]]+)[[:space:]]+root([[:space:]]|$) ]]; then
+    echo "FAIL: cannot verify the loopback root netem queue" >&2
+    exit 1
+  fi
+  handle="${BASH_REMATCH[1]}"
+  if (( require_loss )) && [[ ! $header =~ [[:space:]]loss[[:space:]]+2([.]0+)?%([[:space:]]|$) ]]; then
+    echo "FAIL: required 2% loopback loss is absent" >&2
+    exit 1
+  fi
+  if [[ ! $stats =~ dropped[[:space:]]+([0-9]+), ]]; then
+    echo "FAIL: missing loopback drop counter" >&2
+    exit 1
+  fi
+  dropped="${BASH_REMATCH[1]}"
+}
 
 echo "=== [3/5] Running blackout-independence-acceptance inside air-gapped netns ==="
 ip netns exec "$NS" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
@@ -89,12 +119,33 @@ ip netns exec "$NS" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROX
   "$BIN_DIR/sealed-mailbox-node"
 
 echo "=== [4/5] Running 10-daemon controlled-network-services inside air-gapped netns ==="
+if (( ${#services_args[@]} )); then
+  read_netem
+  before_handle="$handle"
+  before_drops="$dropped"
+fi
 ip netns exec "$NS" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
   "$BIN_DIR/sealed-services-e2e-test" \
   "$WORK_DIR/services-run" \
   "$BIN_DIR/sealed-authority-node" \
   "$BIN_DIR/sealed-witness-node" \
-  "$BIN_DIR/sealed-mailbox-node"
+  "$BIN_DIR/sealed-mailbox-node" "${services_args[@]}"
+
+if (( ${#services_args[@]} )); then
+  read_netem
+  if [[ $handle != "$before_handle" ]] || (( dropped < before_drops )); then
+    echo "FAIL: loopback netem queue changed or counter reset" >&2
+    exit 1
+  fi
+  echo "services_loopback_drops=$((dropped - before_drops))"
+  if (( dropped > before_drops )); then
+    loss_status=observed
+  else
+    loss_status=unobserved
+    echo "No packet drops observed during the services test."
+    if (( require_loss )); then exit 1; fi
+  fi
+fi
 
 SOCKS="$(ip netns exec "$NS" ss -tunap || true)"
 echo "Post-test namespace sockets:"
@@ -179,4 +230,4 @@ if grep -rn "CROSS_NS_VETH_PURE_PQ" "$CROSS_MB_DATA" >/dev/null 2>&1; then
 fi
 echo "ok two-namespace private veth LAN (10.200.0.1 <-> 10.200.0.2) real pure-PQ D2b exchange verified with zero external egress and zero relay plaintext"
 
-echo "PASS: Linux ip-netns + two-namespace veth pure-PQ app exchange + tc-netem zero-egress blackout qualification succeeded."
+echo "PASS: isolated Linux services and two-namespace private exchange. loopback_drops=$loss_status veth_netem=off"
