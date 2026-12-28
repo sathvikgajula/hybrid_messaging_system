@@ -55,8 +55,8 @@ tamarin-prover +RTS -N2 -RTS --prove native/research/CheckerVeto.spthy
 
 # 2b. Reproduce offline blackout acceptance (45 checks) and 11-codec fuzz regression (Release + ASan/UBSan)
 ctest --test-dir build/audit --output-on-failure -V -R '^(blackout-independence-acceptance|codec-fuzz-regression)$'
-# On a Linux host/VM with iproute2 (CAP_NET_ADMIN), run air-gapped zero-egress netns + tc netem check:
-sudo bash deploy/controlled/netns_blackout_check.sh build/audit
+# Require verified packet drops on isolated Linux loopback. The private veth link is separate.
+sudo bash deploy/controlled/netns_blackout_check.sh --require-loss build/audit
 
 # 3. Build native product + research media + tests (macOS/Linux)
 cmake -S native -B build/audit -DCMAKE_BUILD_TYPE=Release \

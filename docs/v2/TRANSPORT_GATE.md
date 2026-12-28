@@ -24,6 +24,19 @@ Target: TLS 1.3 with pure **MLKEM768** key agreement ([draft-ietf-tls-mlkem-11](
 
 Both live servers also survived worst-case malformed-input floods (48 malformed TCP connections against `http2::Server`, 128 random-length UDP datagrams against `http3::Server`) with bounded RSS (`10.66 MiB`) and immediate subsequent SPKI-pinned client success. **Honesty boundary:** this verifies single-host loopback WAN emulation (real OS sockets + injected delay/loss/RST/malformed input), **not** multi-host internet WAN deployment, NAT traversal, or cross-ISP congestion.
 
+## Mailbox recovery under packet loss
+
+The [controlled service test](../../native/tests/services_e2e_test.cpp) opens a pinned HTTP/2 connection, reads the mailbox identity and stops the mailbox process. The stalled read must reach its deadline without receiving another full budget. After resuming the process, the same client gets one fresh call to recover. The result must match the original node ID, mailbox verification key and shard verification key. No extra retry loop surrounds the call.
+
+| Run | Budget per call | Evidence |
+|---|---:|---|
+| Ordinary `controlled-network-services` | 750 ms | Short deadline and recovery on loopback |
+| Linux namespace with `--netem` on the fixture | 10 s | Preview request budget for a fresh connection under network emulation |
+
+On Linux with network namespace privileges and the test binaries built, run `sudo bash deploy/controlled/netns_blackout_check.sh --require-loss build/native`. The Ubuntu job requires the loopback root queue to report 2% loss before and after the service suite, with the same queue handle and an increased drop count. The log records the budget, stall and recovery times, both queue readings and the drop count difference. The counter covers all ten services. It cannot identify which individual request lost a packet.
+
+Without `--require-loss`, local runs can continue on plain loopback when setup fails. The log marks this unsupported. A configured queue with no new drops reports unobserved loss. Neither outcome satisfies the CI requirement. The later private link between two namespaces has no injected loss. All processes run on one host. Independent host and sustained recovery tests remain open.
+
 ## Socket lifetime and certificate replacement
 
 The POSIX transports mark new client, listener and accepted sockets close-on-exec. Linux sets the flag at creation and acceptance. On macOS the transports set it before use and close the descriptor if that fails. The macOS streaming helper starts with inheritance disabled by default, including during the interval before the socket flag is set. Only the control and report pipes are mapped into the helper. Its stderr goes to `/dev/null`. The flag applies at exec. A fork alone still duplicates descriptors, and unrelated launchers must handle concurrent socket creation themselves.

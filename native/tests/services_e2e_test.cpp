@@ -285,9 +285,10 @@ int run_test(int argc, char** argv) {
   OPENSSL_init_ssl(0, nullptr);
   std::signal(SIGPIPE, SIG_IGN);
 
-  if (argc < 5) {
+  const bool netem = argc == 6 && std::string_view(argv[5]) == "--netem";
+  if (argc != 5 && !netem) {
     std::cerr << "usage: sealed-services-e2e-test <work_dir> <authority_bin> <witness_bin> "
-                 "<mailbox_bin>\n";
+                 "<mailbox_bin> [--netem]\n";
     return 64;
   }
   sealed::soak::Workspace workspace(argv[1]);
@@ -403,9 +404,17 @@ int run_test(int argc, char** argv) {
   // must fail at the deadline instead of taking another full connect timeout.
   {
     auto& fixture = mb_procs[4];
-    ServiceClient client(Protocol::Http2, fixture.h2_port, ca_cert, m_spkis[4],
-                         std::chrono::milliseconds(750));
-    expect(client.mailbox_info().node_id == mb_ids[4], "deadline fixture connected");
+    // Ordinary CTest stresses the short deadline. Under netem a fresh TCP/TLS
+    // handshake shares the preview's normal ten-second RPC budget.
+    using Clock = std::chrono::steady_clock;
+    static_assert(sealed::preview_transport::kRequestTimeout == std::chrono::seconds(10));
+    const auto budget = netem ? sealed::preview_transport::kRequestTimeout
+                              : std::chrono::milliseconds(750);
+    std::cout << "mailbox-deadline mode=" << (netem ? "netem" : "loopback")
+              << " budget_ms=" << budget.count() << std::endl;
+    ServiceClient client(Protocol::Http2, fixture.h2_port, ca_cert, m_spkis[4], budget);
+    const auto initial = client.mailbox_info();
+    expect(initial.node_id == mb_ids[4], "deadline fixture connected");
     {
       if (fixture.pid <= 0 || ::kill(fixture.pid, SIGSTOP) != 0)
         throw std::runtime_error("cannot pause mailbox fixture");
@@ -419,15 +428,32 @@ int run_test(int argc, char** argv) {
         paused = ::waitpid(fixture.pid, &status, WUNTRACED);
       } while (paused < 0 && errno == EINTR);
       expect(paused == fixture.pid && WIFSTOPPED(status), "paused mailbox fixture");
+      const auto stalled_at = Clock::now();
       bool expired = false;
       try {
         (void)client.mailbox_info();
       } catch (const std::runtime_error& ex) {
         expired = std::string_view(ex.what()) == "RPC deadline exceeded on path /v2/mailbox/info";
       }
-      expect(expired, "stalled request cannot reset its deadline on reconnect");
+      const auto stalled = Clock::now() - stalled_at;
+      std::cout << "mailbox-deadline stalled_ms="
+                << std::chrono::duration_cast<std::chrono::milliseconds>(stalled).count()
+                << std::endl;
+      // ServiceClient rounds elapsed time up to whole milliseconds.
+      expect(expired && stalled + std::chrono::milliseconds(1) >= budget && stalled < 2 * budget,
+             "stalled request cannot reset its deadline on reconnect");
     }
-    expect(client.mailbox_info().node_id == mb_ids[4], "fresh request reconnects after timeout");
+    // One call on the same client, with no extra retry in the fixture.
+    const auto resumed_at = Clock::now();
+    const auto recovered = client.mailbox_info();
+    const auto elapsed = Clock::now() - resumed_at;
+    std::cout << "mailbox-deadline recovery_ms="
+              << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() << std::endl;
+    expect(elapsed <= budget, "fresh request stays within one RPC budget");
+    expect(recovered.node_id == initial.node_id &&
+               recovered.mailbox_verify_key == initial.mailbox_verify_key &&
+               recovered.shard_verify_key == initial.shard_verify_key,
+           "fresh request reconnects after timeout");
   }
 
   // 4. Verify wrong SPKI pin is rejected (fail closed!).

@@ -159,10 +159,10 @@ Reproduce the standalone C++23 offline blackout acceptance suite (`blackout-inde
 ctest --test-dir build/v3-work --output-on-failure -V -R '^blackout-independence-acceptance$'
 
 # Air-gapped Linux network-namespace + tc netem zero-egress qualification (Linux host/VM with root/CAP_NET_ADMIN):
-sudo bash deploy/controlled/netns_blackout_check.sh build/v3-work
+sudo bash deploy/controlled/netns_blackout_check.sh --require-loss build/v3-work
 ```
 
-**Scope separation:** macOS executes loopback/process tests; Linux hosts/VMs execute `netns_blackout_check.sh` (which verifies empty `ip route`, loopback-only `UP` interfaces, `tc netem` latency/loss/reordering, and `ss -tunap` socket audit); neither substitutes for physical two-host LAN/radio bench validation.
+macOS tests use local processes and loopback. The Linux script checks routes, interfaces and sockets. It applies latency, loss and reordering only to loopback. The separate private link between namespaces has no injected loss. The [required loss check](../../docs/v2/TRANSPORT_GATE.md#mailbox-recovery-under-packet-loss) measures drops across the service suite. Both setups still require physical two-host LAN or radio validation.
 
 This verifies:
 - Pure-PQ ML-DSA-65 CA + mandatory SHA-256 SPKI pin enforcement (wrong SPKI pin fails closed).
