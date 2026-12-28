@@ -1,5 +1,7 @@
 # Migration status
 
+**28 December 2026 · #75 · HTTP/3 mailbox recovery.** The [stalled-read fixture](v2/TRANSPORT_GATE.md#mailbox-recovery-under-packet-loss) now exercises HTTP/3 when built alongside HTTP/2. Each transport must negotiate the expected protocol and pin, stop within one request budget plus scheduling tolerance, and recover the original mailbox identity on the same client. This test uses a single host. Independent-host recovery and sustained rotation remain open.
+
 **28 December 2026 · #75 · P0 mailbox reconnect.** The [HTTP/2 recovery test](v2/TRANSPORT_GATE.md#mailbox-recovery-under-packet-loss) keeps a 750 ms budget on ordinary loopback. Under Linux network emulation it uses the preview's 10-second budget. The Ubuntu job requires a verified 2% loss setting and new packet drops during the service suite. The separate private link uses no injected loss. Independent hosts and external review remain open.
 
 **27 December 2026 · #78 · P0 history import.** A [completed retry](v2/IDENTITY_GATE.md#history-import-and-local-trust) compares every archived row with local history. Missing or changed data and conflicting receipts cause an error without resetting trust or restoring rows. An older import without a receipt can pass if all rows match and the recorded count fits the archive. Synthetic restart tests cover 252 rows. Independent cross-store review, hosts and physical devices remain open.
