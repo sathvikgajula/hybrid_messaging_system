@@ -1,4 +1,5 @@
 #include "sealed/preview_transport.hpp"
+#include "../apps/mailbox_storage.hpp"
 #include "sealed/call_signal.hpp"
 // Multi-process controlled-network integration test (V2-07 / V2-08 / V2-13):
 // Launches 10 independent OS daemon processes over 127.0.0.1 loopback:
@@ -30,6 +31,7 @@
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <mutex>
 #include <netinet/in.h>
 #include <set>
 #include <sstream>
@@ -278,6 +280,160 @@ void stop_with_readers(DaemonProc& node, std::vector<ServiceClient> readers) {
   stopping.store(true);
   node.stop_and_wait();
   for (auto& worker : workers) expect(worker.get(), "busy reader observed interruption");
+}
+
+// Only the test executable has this mode. The regular handler commits and
+// encodes the receipt. Capture its exact bytes outside the store for the test
+// parent, then exit before either transport can send a response.
+constexpr sealed::mailbox::NodeId lost_reply_id{0x51};
+constexpr int lost_reply_exit = 71;
+
+int stop_before_reply(const fs::path& root, const fs::path& ports) {
+  if (fs::exists(root / "data") || fs::exists(root / "unsent.bin")) return 64;
+  auto stores = sealed::preview::open_mailbox_stores(root / "data", lost_reply_id, 4096);
+  std::atomic<bool> stop{false};
+  std::mutex mu;
+  auto handler = make_mailbox_handler(stores.mailbox, stores.shards, mu);
+  LoopbackServiceConfig cfg;
+  cfg.service_name = "test-lost-reply";
+  cfg.cert_pem = root / "leaf.crt";
+  cfg.key_pem = root / "leaf.key";
+  cfg.port_file = ports;
+  serve_loopback_rpc(cfg, [&](const RpcRequest& request) {
+    auto response = handler(request);
+    if (request.method == "POST" && request.path == "/v2/mailbox/put" && response.status == "200") {
+      const View receipt{reinterpret_cast<const Byte*>(response.body.data()), response.body.size()};
+      sealed::fs_atomic::write_file_atomic(root / "unsent.bin", receipt);
+      std::_Exit(lost_reply_exit);
+    }
+    return response;
+  }, stop);
+  return 1;
+}
+
+void check_lost_reply(std::string_view alpn, const fs::path& parent, const fs::path& self,
+                      const fs::path& mailbox_bin) {
+  using namespace sealed::mailbox;
+  if (alpn != "h2" && alpn != "h3") throw std::runtime_error("unknown test protocol");
+  constexpr auto ttl = sealed::preview_transport::kOperationTtlSeconds;
+  constexpr auto timeout = sealed::preview_transport::kRequestTimeout;
+  sealed::soak::Workspace workspace(parent);
+  const auto& root = workspace.path();
+  const auto ca = root / "ca.crt";
+  const auto leaf = root / "leaf.crt";
+  const auto key = root / "leaf.key";
+  generate_ca_files(ca, root / "ca.key", "test-lost-reply-ca");
+  issue_node_cert_files(ca, root / "ca.key", leaf, key, "test-lost-reply", 10);
+  const auto pin = spki_sha256_pem(leaf);
+  const auto protocol = alpn == "h3" ? Protocol::Http3 : Protocol::Http2;
+  auto connect = [&](const DaemonProc& proc) {
+    const auto port = protocol == Protocol::Http3 ? proc.h3_port : proc.h2_port;
+    expect(port != 0, "lost-reply protocol available");
+    ServiceClient client(protocol, port, ca, pin, timeout);
+    sealed::transport::Negotiated negotiated;
+    expect(client.ensure_connected(&negotiated) && negotiated.peer_spki_sha256 == pin &&
+               sealed::transport::acceptable(negotiated, alpn),
+           "lost-reply negotiated exact protocol and pin");
+    return client;
+  };
+
+  const ObjectId oid{0x42};
+  const Bytes wire{0x03, 0x00, 0x81, 0x42, 0xff, 0x00};
+  auto grant = [&](ServiceClient& client, Scope scope) {
+    return client.mailbox_issue(oid, static_cast<std::uint8_t>(scope), ttl, wire.size(),
+                                scope == Scope::put ? 1 : 0, scope == Scope::get ? 1 : 0);
+  };
+  Bytes verify_key;
+  Digest original_commitment{};
+  {
+    auto child = spawn_daemon(self, {"--stop-before-reply", root.string()}, root / "initial.ports");
+    auto client = connect(child);
+    const auto info = client.mailbox_info();
+    expect(info.node_id == lost_reply_id, "initial mailbox identity");
+    verify_key = info.mailbox_verify_key;
+    const auto original = grant(client, Scope::put);
+    original_commitment = sealed::crypto::sha256(original.token);
+    bool lost = false;
+    try {
+      (void)client.mailbox_put(original, oid, wire);
+    } catch (const std::runtime_error& ex) {
+      const std::string_view error(ex.what());
+      const auto port = protocol == Protocol::Http3 ? child.h3_port : child.h2_port;
+      lost = error == "RPC deadline exceeded on path /v2/mailbox/put" ||
+             error == "RPC failed after reconnect on path /v2/mailbox/put" ||
+             error == "failed connecting to pure-PQ controlled service on 127.0.0.1:" +
+                          std::to_string(port);
+      if (!lost) throw;
+    }
+    expect(lost, "no successful PUT reply reached the client");
+    int status = 0;
+    pid_t reaped;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    do {
+      reaped = ::waitpid(child.pid, &status, WNOHANG);
+      if (reaped > 0 || (reaped < 0 && errno != EINTR)) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    } while (std::chrono::steady_clock::now() < deadline);
+    expect(reaped == child.pid, "reaped interrupted mailbox");
+    child.pid = -1;
+    expect(WIFEXITED(status) && WEXITSTATUS(status) == lost_reply_exit,
+           "handler exited after commit and before reply");
+  }
+  const auto unsent = sealed::fs_atomic::read_file_bounded_no_symlink(root / "unsent.bin", 4096);
+  auto check_files = [&] {
+    const auto mail = root / "data/mailbox";
+    auto entry = fs::directory_iterator(mail / "objects");
+    expect(entry != fs::directory_iterator{} && entry->path().filename() == to_hex(oid) &&
+               sealed::fs_atomic::read_file_bounded_no_symlink(entry->path(), wire.size()) == wire &&
+               ++entry == fs::directory_iterator{} && fs::is_empty(mail / "staging"),
+           "one exact object file and no staged duplicate");
+  };
+  check_files();
+  auto server = spawn_daemon(mailbox_bin,
+      {"--data-dir", (root / "data").string(), "--cert", leaf.string(), "--key", key.string(),
+       "--node-id-hex", to_hex(lost_reply_id)}, root / "reopened.ports");
+  auto client = connect(server);
+  const auto info = client.mailbox_info();
+  expect(info.node_id == lost_reply_id && info.mailbox_verify_key == verify_key,
+         "ordinary mailbox retained its original receipt verification key");
+  auto counts = [&](unsigned retries, unsigned rejects, unsigned gets) {
+    const auto v = client.mailbox_visibility();
+    expect(v.node == lost_reply_id && v.objects == 1 && v.stored_bytes == wire.size() &&
+               v.puts_accepted == 1 && v.retries == retries && v.rejects == rejects &&
+               v.gets_served == gets, "exact mailbox accounting after reply loss");
+  };
+  auto check_receipt = [&] {
+    const auto receipt = client.mailbox_receipt(grant(client, Scope::receipt), oid);
+    expect(receipt && verify_receipt(*receipt, verify_key) && receipt->issuer == lost_reply_id &&
+               receipt->object == oid && receipt->capability_commitment == original_commitment &&
+               receipt->size == wire.size() && receipt->wire_digest == sealed::crypto::sha256(wire) &&
+               encode_receipt_wire(*receipt) == unsent, "stored receipt matches the withheld reply");
+  };
+  check_receipt();
+  counts(0, 0, 0);
+  const auto fresh = grant(client, Scope::put);
+  expect(sealed::crypto::sha256(fresh.token) != original_commitment, "new retry grant");
+  const auto retry = client.mailbox_put(fresh, oid, wire);
+  expect(verify_receipt(retry, verify_key) && encode_receipt_wire(retry) == unsent,
+         "fresh grant recovered the same signed receipt");
+  counts(1, 0, 0);
+  auto changed = wire;
+  changed.back() ^= 1;
+  bool conflict = false;
+  try {
+    (void)client.mailbox_put(grant(client, Scope::put), oid, changed);
+  } catch (const Denied& ex) {
+    conflict = std::string_view(ex.what()) == "object conflict";
+  }
+  expect(conflict, "same slot refused a different payload");
+  check_receipt();
+  counts(1, 1, 0);
+  expect(client.mailbox_get(grant(client, Scope::get), oid) == wire, "exact original bytes retained");
+  counts(1, 1, 1);
+  client.disconnect();
+  server.stop_and_wait();
+  check_files();
+  std::cout << "mailbox-lost-reply-ok protocol=" << alpn << '\n';
 }
 
 // The node ID and both public keys have fixed widths checked by mailbox_info().
@@ -865,6 +1021,15 @@ int run_test(int argc, char** argv) {
 
 int main(int argc, char** argv) {
   try {
+    if (argc == 5 && std::string_view(argv[1]) == "--stop-before-reply" &&
+        std::string_view(argv[3]) == "--port-file") {
+      return stop_before_reply(argv[2], argv[4]);
+    }
+    if (argc == 5 && std::string_view(argv[1]) == "--lost-reply") {
+      std::signal(SIGPIPE, SIG_IGN);
+      check_lost_reply(argv[2], argv[3], argv[0], argv[4]);
+      return 0;
+    }
     if (argc >= 3 && std::string_view(argv[1]) == "--check-closed") {
       const auto sockets = loopback_sockets();
       for (int i = 2; i < argc; ++i) {

@@ -465,6 +465,16 @@ if(SEALED_SQLCIPHER_DIR)
                            cross-client-backlog-retry PROPERTIES TIMEOUT 120)
       add_executable(sealed-services-e2e-test tests/services_e2e_test.cpp)
       target_link_libraries(sealed-services-e2e-test PRIVATE sealed-services sealed-streaming-files sealed-client)
+      add_dependencies(sealed-services-e2e-test sealed-mailbox-node)
+      foreach(proto IN ITEMS h2 h3)
+        if(proto STREQUAL "h3" AND NOT SEALED_HAVE_NGHTTP3)
+          continue()
+        endif()
+        add_test(NAME controlled-mailbox-lost-reply-${proto} COMMAND sealed-services-e2e-test
+                 --lost-reply ${proto} "${CMAKE_BINARY_DIR}/mailbox-lost-reply-${proto}"
+                 "$<TARGET_FILE:sealed-mailbox-node>")
+        set_tests_properties(controlled-mailbox-lost-reply-${proto} PROPERTIES TIMEOUT 60)
+      endforeach()
       add_test(NAME controlled-network-services COMMAND sealed-services-e2e-test
                "${CMAKE_BINARY_DIR}/services-e2e-run"
                "$<TARGET_FILE:sealed-authority-node>"

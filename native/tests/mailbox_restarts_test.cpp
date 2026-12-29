@@ -164,6 +164,21 @@ int main(int argc, char** argv) {
       std::cout << "ok test_crash_boundaries_and_final_budget_retry\n";
     }
 
+    // The first writer dies after COMMIT but before returning the receipt.
+    {
+      const auto root = fresh_root(work, "commit-before-return");
+      run_op(fixture, "provision", root);
+      run_op(fixture, "commit-first", root, 71, "mailbox-after-commit");
+      expect(run_op(fixture, "status", root) == "1,40,1,0,0", "commit survived without reply");
+      run_op(fixture, "recover-put", root);
+      expect(run_op(fixture, "status", root) == "1,40,1,0,1", "one admission after retry");
+      run_op(fixture, "get", root);
+      expect(run_op(fixture, "status", root) == "1,40,1,1,1", "original payload survived retry");
+      run_op(fixture, "check-retry-budgets", root);
+      expect(run_op(fixture, "status", root) == "1,40,2,1,2", "only explicit replacement admitted");
+      std::cout << "ok test_commit_before_reply\n";
+    }
+
     // Interrupt both sides of publication. Block cleanup during exclusive
     // recovery and ensure a different object cannot use the single slot.
     for (const bool published : {false, true}) {
