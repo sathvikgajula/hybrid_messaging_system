@@ -10,6 +10,31 @@ Access checks enforce expiry even when the node is idle between requests. Mailbo
 
 `controlled-mailbox-startup` and `controlled-mailbox-lifetime` cover legacy refusal, identity, limits, time and slot reuse. `mailbox-harness` and `mailbox-restarts` exercise blocked deletion, concurrent handles and subprocess crashes. `controlled-network-services` exercises stalled RPCs and expiry across live connections and restart. These synthetic checks leave multi-host soak, cross-store consistency and independent review open.
 
+## Lost upload replies
+
+Two different interruptions exercise a committed upload whose caller never gets a receipt.
+
+- `mailbox-restarts` stops the writer at `mailbox-after-commit`, immediately after the storage transaction and before the call returns. Reopening shows one admission. Retrying later with the spent grant returns every field of the original signed receipt unchanged. Another object cannot take the single reserved slot. A separate budget check retries with a fresh grant, then explicitly removes the synthetic object. Only the fresh grant can admit replacement bytes into the vacant slot.
+- `controlled-mailbox-lost-reply-h2` and `controlled-mailbox-lost-reply-h3` run on loopback with a private temporary store and synthetic certificates. A test process invokes the regular handler, saves its successful encoded PUT reply outside the store, and exits before returning it to the transport. The client must report a transport failure and the child must exit at the selected point. The ordinary mailbox daemon reopens the same data and keys. Each connection checks the requested protocol and certificate pin.
+
+The test checks the stored receipt **before retry** against the withheld bytes and the original verification key, object, grant commitment and payload digest. An identical PUT with a fresh 60-second grant must recover the same receipt. A one-byte change in the occupied slot must fail as an object conflict. Only one payload file may exist, with no staged copy, before reopening and after shutdown.
+
+| Observation | Stored objects | Accepted PUTs | Retries | Rejections | GETs |
+|---|---:|---:|---:|---:|---:|
+| Reopened, receipt checked | 1 | 1 | 0 | 0 | 0 |
+| Exact retry | 1 | 1 | 1 | 0 | 0 |
+| Conflicting PUT refused | 1 | 1 | 1 | 1 | 0 |
+| Original bytes read | 1 | 1 | 1 | 1 | 1 |
+
+From the repository root with a POSIX test build, SQLCipher and both HTTP libraries enabled, run the following commands. Substitute the configured build directory if needed.
+
+```sh
+cmake --build build/v3-work --target sealed-mailbox-fixture sealed-mailbox-restarts-test sealed-services-e2e-test
+ctest --test-dir build/v3-work --output-on-failure --no-tests=error -R '^(mailbox-restarts|controlled-mailbox-lost-reply-h[23])$'
+```
+
+All three tests passed on macOS arm64 on 29 December 2026. Confirm that CTest lists both protocols. HTTP/3 is conditional on build support. The new tests simulate process exit on one host. They establish receipt continuity and one admission for the tested retries while the object exists. They cannot establish power-loss durability, independent-host recovery, recipient acknowledgement or delivery exactly once after deletion or expiry.
+
 ## Storage model
 
 Development-only opaque mailboxes with **explicitly provisioned** ML-DSA-65 node identities, **transactional SQLite WAL** metadata (`mailbox.db`), and **resource-scoped** expiring capabilities. This is not anonymous permissionless admission, Outfox/OHTTP privacy routing, key transparency, or a public network.

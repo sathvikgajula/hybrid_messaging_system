@@ -84,9 +84,64 @@ int main(int argc, char** argv) {
     }
 
     auto node = Node::reopen(root, nid, limits);
-    node.set_clock(1050);
+    // Keep the post-commit writer earlier than all recovery operations.
+    node.set_clock(op == "commit-first" ? 1025 : 1050);
 
-    if (op == "put" || op == "fresh-put") {
+    if (op == "recover-put") {
+      const auto original = read_cap_file(root.parent_path() / "cap.bin");
+      const auto saved = node.receipt(original, oid);
+      if (!saved || !verify_receipt(*saved, node.verify_key()) || saved->issuer != nid ||
+          saved->object != oid || saved->wire_digest != sealed::crypto::sha256(wire) ||
+          saved->size != wire.size() ||
+          saved->capability_commitment != sealed::crypto::sha256(original.token)) {
+        throw std::runtime_error("invalid committed receipt before retry");
+      }
+      const auto retry = node.put(original, oid, wire);
+      if (retry.issuer != saved->issuer || retry.object != saved->object ||
+          retry.capability_commitment != saved->capability_commitment ||
+          retry.wire_digest != saved->wire_digest || retry.size != saved->size ||
+          retry.accepted_at != saved->accepted_at || retry.expires_at != saved->expires_at ||
+          retry.auth_tag != saved->auth_tag || retry.node_signature != saved->node_signature) {
+        throw std::runtime_error("retry replaced the committed receipt");
+      }
+      const auto second = make_obj_id(8);
+      const auto grant = node.issue(second, static_cast<std::uint8_t>(Scope::put), 60, wire.size(), 1, 0);
+      try {
+        (void)node.put(grant, second, wire);
+      } catch (const Denied& ex) {
+        if (std::string_view(ex.what()) == "object quota") return 0;
+        throw;
+      }
+      throw std::runtime_error("committed object lost its slot");
+    }
+    if (op == "check-retry-budgets") {
+      const auto original = read_cap_file(root.parent_path() / "cap.bin");
+      const auto fresh = node.issue(oid, static_cast<std::uint8_t>(Scope::put), 60, wire.size(), 1, 0);
+      const auto retry = node.put(fresh, oid, wire);
+      if (!verify_receipt(retry, node.verify_key()) ||
+          retry.capability_commitment != sealed::crypto::sha256(original.token)) {
+        throw std::runtime_error("fresh retry lost original grant binding");
+      }
+      // Only a vacant slot exercises new-admission checks. Explicitly remove
+      // the synthetic object after verifying recovery and try different bytes.
+      node.remove(original, oid);
+      Bytes next(wire.begin(), wire.end());
+      next.back() ^= 1;
+      try {
+        (void)node.put(original, oid, next);
+        throw std::runtime_error("the original admission was refunded");
+      } catch (const Denied& ex) {
+        if (std::string_view(ex.what()) != "put budget exhausted") throw;
+      }
+      const auto admitted = node.put(fresh, oid, next);
+      if (!verify_receipt(admitted, node.verify_key()) ||
+          admitted.capability_commitment != sealed::crypto::sha256(fresh.token) ||
+          admitted.wire_digest != sealed::crypto::sha256(next)) {
+        throw std::runtime_error("retry consumed the fresh grant");
+      }
+      return 0;
+    }
+    if (op == "put" || op == "fresh-put" || op == "commit-first") {
       auto cap = op == "fresh-put"
           ? node.issue(oid, static_cast<std::uint8_t>(Scope::put), 1000, wire.size(), 1, 0)
           : read_cap_file(root.parent_path() / "cap.bin");

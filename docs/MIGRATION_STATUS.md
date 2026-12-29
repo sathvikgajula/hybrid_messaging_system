@@ -1,5 +1,7 @@
 # Migration status
 
+**29 December 2026 · #76 · Lost mailbox replies.** [Storage and protocol tests](v2/MAILBOX_HARNESS.md#lost-upload-replies) interrupt an upload after commit and before the caller receives the receipt. The HTTP/2 and HTTP/3 cases restart the ordinary daemon and compare the exact signed reply, payload, files and operator counts. A separate storage test checks admission budgets. The fault simulation is confined to test executables. Independent-host and power-loss behavior remain unverified.
+
 **29 December 2026 · #75 and #82 · Mailbox CI evidence.** The [report verifier](v2/TRANSPORT_GATE.md#checking-ci-recovery-reports) checks both protocols against the run, checkout and test binaries. It checks the Linux queue readings independently of the reported drop count. Synthetic tests exercise rejection paths. The runner and checkout remain trusted. Independent-host and external verification remain open.
 
 **28 December 2026 · #75 · HTTP/3 mailbox recovery.** The [stalled-read fixture](v2/TRANSPORT_GATE.md#mailbox-recovery-under-packet-loss) now exercises HTTP/3 when built alongside HTTP/2. Each transport must negotiate the expected protocol and pin, stop within one request budget plus scheduling tolerance, and recover the original mailbox identity on the same client. This test uses a single host. Independent-host recovery and sustained rotation remain open.

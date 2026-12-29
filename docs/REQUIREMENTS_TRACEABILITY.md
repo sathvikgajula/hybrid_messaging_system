@@ -1,5 +1,7 @@
 # Requirements Traceability Ledger (Canonical Photon-to-Eye + V3 + Historical V1)
 
+**#76 · Lost upload replies.** The [storage subprocess](../native/tests/mailbox_restarts_test.cpp) uses the [test fixture](../native/tests/mailbox_fixture.cpp) to interrupt a committed PUT and check both grant budgets. Two [loopback tests](../native/tests/services_e2e_test.cpp) capture the encoded reply before the server exits, check the original receipt after restart and reject changed bytes in the occupied slot. See [reproduction and limits](v2/MAILBOX_HARNESS.md#lost-upload-replies).
+
 **#75 and #82 · Transport reports.** The [CI workflow](../.github/workflows/test.yml) uses the [verifier](../native/tools/transport_evidence.mjs) before and after each supported mailbox service run. [Negative tests](../native/tests/transport_evidence_test.mjs) cover stale or mixed reports, missing and duplicate protocols, changed binaries, pin or identity disagreement, timing bounds and inconsistent packet loss. See [scope and reproduction](v2/TRANSPORT_GATE.md#checking-ci-recovery-reports).
 
 **#75 · Stalled HTTP/3 reads.** The [service fixture](../native/tests/services_e2e_test.cpp) checks the HTTP/3 port, negotiated protocol, pinned key, timing and identity after the server resumes. It also runs the HTTP/2 case with a separate client. The [request loop](../native/src/services.cpp) reserves time for a QUIC reconnect within one read budget. See [evidence limits](v2/TRANSPORT_GATE.md#mailbox-recovery-under-packet-loss).
