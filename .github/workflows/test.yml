@@ -50,6 +50,12 @@ jobs:
     - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       with:
         persist-credentials: false
+    - name: Set up Node.js 22 for CI evidence checks
+      uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      with:
+        node-version: '22'
+    - name: Test transport evidence acceptance and rejection
+      run: node --test native/tests/transport_evidence_test.mjs
     - name: Assert zero tracked Python files in active repository
       run: |
         py_files="$(git ls-files '*.py')"
@@ -109,7 +115,16 @@ jobs:
           "-DOPENSSL_SSL_LIBRARY=$prefix/lib/libssl.a" \
           "-DSEALED_SQLCIPHER_DIR=$PWD/build/vault-dep"
         cmake --build build/product --config Release --parallel 3
-        ctest --test-dir build/product -C Release --output-on-failure --no-tests=error
+        evidence=$(node native/tools/transport_evidence.mjs begin product)
+        SEALED_CI_TRACE="${evidence%%:*}" ctest --test-dir build/product -C Release --output-on-failure --no-tests=error
+        node native/tools/transport_evidence.mjs check product "$evidence"
+    - name: Upload product transport evidence
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: sealed-product-transport
+        path: build/ci-artifacts/linux-x64/mailbox-product.json
+        if-no-files-found: error
+        retention-days: 14
 
   native-profile:
     strategy:
@@ -122,6 +137,11 @@ jobs:
     - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       with:
         persist-credentials: false
+    - name: Set up Node.js 22 for CI evidence checks and macOS static UI
+      if: runner.os != 'Windows'
+      uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      with:
+        node-version: '22'
     - name: Restore pinned static OpenSSL crypto/ssl build
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       id: crypto-cache
@@ -232,7 +252,13 @@ jobs:
           "${vault[@]}" \
           "${desktop[@]}"
         cmake --build build/native --config Release --parallel 3
-        ctest --test-dir build/native -C Release --output-on-failure --no-tests=error
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          ctest --test-dir build/native -C Release --output-on-failure --no-tests=error
+        else
+          evidence=$(node native/tools/transport_evidence.mjs begin native)
+          SEALED_CI_TRACE="${evidence%%:*}" ctest --test-dir build/native -C Release --output-on-failure --no-tests=error
+          node native/tools/transport_evidence.mjs check native "$evidence"
+        fi
         if [[ "$RUNNER_OS" == macOS ]]; then
           build/native/sealed-media-quality-test --clock-pixels
           # Report the measured stage (or the explicit encoder skip) even on green runs.
@@ -334,7 +360,9 @@ jobs:
           '-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer' \
           '-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,undefined'
         cmake --build build/san --parallel 3
-        ctest --test-dir build/san --output-on-failure --no-tests=error
+        evidence=$(node native/tools/transport_evidence.mjs begin san)
+        SEALED_CI_TRACE="${evidence%%:*}" ctest --test-dir build/san --output-on-failure --no-tests=error
+        node native/tools/transport_evidence.mjs check san "$evidence"
         build/san/sealed-framing-fuzz -runs=50000 -max_len=8192 -seed=9420
         build/san/sealed-network-fuzz -runs=50000 -max_len=16384 -seed=9420
         build/san/sealed-direct-session-fuzz -runs=50000 -max_len=16384 -seed=9420
@@ -345,13 +373,10 @@ jobs:
         set -euo pipefail
         mkdir -p build/ci-artifacts/linux-x64
         sudo bash deploy/controlled/media_relay_netns.sh "$PWD/build/native/sealed-isolated-relay-test" 2>&1 | tee build/ci-artifacts/linux-x64/media-netns.log
-        sudo bash deploy/controlled/netns_blackout_check.sh --require-loss "$PWD/build/native" /tmp/sealed-ci-netns | tee build/ci-artifacts/linux-x64/netns_blackout.log
+        evidence=$(node native/tools/transport_evidence.mjs begin netem)
+        sudo env SEALED_CI_TRACE="${evidence%%:*}" bash deploy/controlled/netns_blackout_check.sh --require-loss "$PWD/build/native" /tmp/sealed-ci-netns | tee build/ci-artifacts/linux-x64/netns_blackout.log
+        node native/tools/transport_evidence.mjs check netem "$evidence"
         bash deploy/controlled/p1_volatile_audit.sh "$PWD/build/native" | tee build/ci-artifacts/linux-x64/p1_volatile_audit.log
-    - name: Setup Node.js 22 for React 19 static UI build (macOS 15)
-      if: runner.os == 'macOS'
-      uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-      with:
-        node-version: '22'
     - name: Build & test React 19 UI + hardened Tauri 2 host (macOS 15)
       if: runner.os == 'macOS'
       run: |

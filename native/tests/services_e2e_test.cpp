@@ -32,6 +32,7 @@
 #include <iostream>
 #include <netinet/in.h>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -279,6 +280,14 @@ void stop_with_readers(DaemonProc& node, std::vector<ServiceClient> readers) {
   for (auto& worker : workers) expect(worker.get(), "busy reader observed interruption");
 }
 
+// The node ID and both public keys have fixed widths checked by mailbox_info().
+std::string mailbox_fingerprint(const MailboxInfo& info) {
+  sealed::crypto::Bytes fields(info.node_id.begin(), info.node_id.end());
+  fields.insert(fields.end(), info.mailbox_verify_key.begin(), info.mailbox_verify_key.end());
+  fields.insert(fields.end(), info.shard_verify_key.begin(), info.shard_verify_key.end());
+  return to_hex(sealed::crypto::sha256(fields));
+}
+
 // Hold the server after a successful read. A reused HTTP/3 GET reserves
 // half of the remaining budget for one QUIC reconnect. The stopped process
 // cannot complete that handshake, so the connection itself may time out.
@@ -302,6 +311,7 @@ void check_mailbox_deadline(Protocol protocol, const DaemonProc& fixture, const 
          "deadline fixture negotiated pinned transport");
   const auto initial = client.mailbox_info();
   expect(initial.node_id == node_id, "deadline fixture connected");
+  Clock::duration stalled{};
   {
     if (fixture.pid <= 0 || ::kill(fixture.pid, SIGSTOP) != 0)
       throw std::runtime_error("cannot pause mailbox fixture");
@@ -326,7 +336,7 @@ void check_mailbox_deadline(Protocol protocol, const DaemonProc& fixture, const 
                                       std::to_string(port));
       if (!expired) throw;
     }
-    const auto stalled = Clock::now() - stalled_at;
+    stalled = Clock::now() - stalled_at;
     std::cout << "mailbox-deadline stalled_ms="
               << std::chrono::duration_cast<std::chrono::milliseconds>(stalled).count()
               << " protocol=" << alpn << std::endl;
@@ -347,6 +357,20 @@ void check_mailbox_deadline(Protocol protocol, const DaemonProc& fixture, const 
              recovered.mailbox_verify_key == initial.mailbox_verify_key &&
              recovered.shard_verify_key == initial.shard_verify_key,
          "fresh request reconnects after timeout");
+  if (const auto* tag = std::getenv("SEALED_CI_TRACE")) {
+    const std::string_view trace(tag);
+    if (trace.size() != 64 || trace.find_first_not_of("0123456789abcdef") != trace.npos)
+      throw std::runtime_error("invalid CI trace identifier");
+    // Keep the initial handshake observations distinct from the two RPC responses.
+    std::ostringstream row;
+    row << "mailbox-evidence-v1 " << trace << ' ' << negotiated.alpn << ' '
+        << (netem ? "netem" : "loopback") << ' ' << budget.count() << ' '
+        << std::chrono::duration_cast<std::chrono::nanoseconds>(stalled).count() << ' '
+        << std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count() << ' '
+        << to_hex(pin) << ' ' << to_hex(negotiated.peer_spki_sha256) << ' '
+        << mailbox_fingerprint(initial) << ' ' << mailbox_fingerprint(recovered) << '\n';
+    std::cout << row.str() << std::flush;
+  }
 }
 
 }  // namespace
