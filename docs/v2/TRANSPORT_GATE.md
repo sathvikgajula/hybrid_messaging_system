@@ -39,6 +39,16 @@ On Linux with network namespace privileges and the test binaries built, run `sud
 
 Without `--require-loss`, local runs can continue on plain loopback when setup fails. The log marks this unsupported. A configured queue with no new drops reports unobserved loss. Neither outcome satisfies the CI requirement. The later private link between two namespaces has no injected loss. All processes run on one host. Independent host and sustained recovery tests remain open.
 
+### Checking CI recovery reports
+
+The [CI verifier](../../native/tools/transport_evidence.mjs) checks five runs. Linux product, Linux native, macOS native and Linux sanitizer builds run the loopback fixture. Linux native also runs the namespace fixture with mandatory packet loss. Windows lacks these services. Run `node --test native/tests/transport_evidence_test.mjs` from the repository root for the synthetic acceptance and rejection cases. Ordinary CMake builds and local CTest runs need no Node.js verifier.
+
+Before each run the verifier checks the GitHub test SHA against the checkout and hashes the test executable and three daemon binaries. The namespace profile also includes its shell script and blackout test. A fresh nonce binds the report identifier to these hashes, repository, commit, workflow run, producing attempt, job, platform and profile. For a pull request the checkout can be GitHub's test merge. The verifier clears the previous log and report, then recomputes the identifier after testing.
+
+The verifier reads only the matching successful CTest section or the dedicated namespace log. It requires exactly one ordered pair of HTTP/2 and HTTP/3 results and checks the initial negotiated pin against the provisioned pin. It compares fingerprints of the mailbox ID and both public keys before and after recovery and across protocols. It checks nanosecond durations against the fixture's integer millisecond limits, including the exclusive stall limits of 937 ms and 12,500 ms. The namespace run also requires matching queue readings and a positive drop difference that agrees with the summary.
+
+Successful jobs retain `mailbox-<profile>.json` with the platform artifacts or in the separate product artifact for 14 days. These checks detect incomplete, stale and mixed observations on a trusted runner. They cannot attest to a compromised runner or modified workflow, observe the second handshake independently, or attribute packet loss to a specific request.
+
 ## Socket lifetime and certificate replacement
 
 The POSIX transports mark new client, listener and accepted sockets close-on-exec. Linux sets the flag at creation and acceptance. On macOS the transports set it before use and close the descriptor if that fails. The macOS streaming helper starts with inheritance disabled by default, including during the interval before the socket flag is set. Only the control and report pipes are mapped into the helper. Its stderr goes to `/dev/null`. The flag applies at exec. A fork alone still duplicates descriptors, and unrelated launchers must handle concurrent socket creation themselves.
