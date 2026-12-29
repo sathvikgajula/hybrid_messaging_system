@@ -1,5 +1,7 @@
 # Migration status
 
+**29 December 2026 · #76 and #78 · Retry and cancellation after commit.** Four [cross-client tests](v2/MAILBOX_HARNESS.md#client-recovery-after-a-lost-reply) use CLI ciphertext, the desktop outbox and the mobile ABI over synthetic loopback fixtures. Both HTTP protocols retained one object and its original signed receipt. Retry produced one exact retry. Local cancellation prevented a retry even with a stale queue file, but the stored copy remained retrievable. A second read released no additional plaintext or acknowledgement. Physical devices and independent hosts remain untested here.
+
 **29 December 2026 · #76 · Lost mailbox replies.** [Storage and protocol tests](v2/MAILBOX_HARNESS.md#lost-upload-replies) interrupt an upload after commit and before the caller receives the receipt. The HTTP/2 and HTTP/3 cases restart the ordinary daemon and compare the exact signed reply, payload, files and operator counts. A separate storage test checks admission budgets. The fault simulation is confined to test executables. Independent-host and power-loss behavior remain unverified.
 
 **29 December 2026 · #75 and #82 · Mailbox CI evidence.** The [report verifier](v2/TRANSPORT_GATE.md#checking-ci-recovery-reports) checks both protocols against the run, checkout and test binaries. It checks the Linux queue readings independently of the reported drop count. Synthetic tests exercise rejection paths. The runner and checkout remain trusted. Independent-host and external verification remain open.

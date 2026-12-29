@@ -1,12 +1,34 @@
 #!/usr/bin/env bash
-# Each client invocation is a fresh process. No network endpoint or user profile.
+# Each client invocation is a fresh process. Only --lost-reply uses loopback.
 set -euo pipefail
 umask 077
 cli="$1"
 fixture="$2"
 root="$(mktemp -d "${TMPDIR:-/tmp}/sealed-retry.XXXXXXXX")"
 root="$(cd "$root" && pwd -P)"
-trap 'rm -rf "$root"' EXIT
+relay_pid=""
+reap_relay() {
+  local i code=0
+  for ((i=0; i<100; ++i)); do
+    kill -0 "$relay_pid" 2>/dev/null || break
+    sleep 0.05
+  done
+  if kill -0 "$relay_pid" 2>/dev/null; then
+    echo 'Synthetic mailbox did not stop within five seconds' >&2
+    kill -KILL "$relay_pid" 2>/dev/null || true
+  fi
+  wait "$relay_pid" || code=$?
+  relay_pid=""
+  return "$code"
+}
+cleanup() {
+  if [[ -n "$relay_pid" ]]; then
+    kill "$relay_pid" 2>/dev/null || true
+    reap_relay || true
+  fi
+  rm -rf "$root"
+}
+trap cleanup EXIT
 unset SEALED_PREVIEW_HOME SEALED_PREVIEW_MODE SEALED_LAN_IP SEALED_TEST_CRASH_AT
 mkdir "$root/preview"
 pass='synthetic-offline-retry-only'
@@ -90,18 +112,48 @@ if [[ "${3:-}" == "--staged" ]]; then
   test "$(cat "$record")" = partial
   rm "$record"
 fi
-# A committed CLI send becomes the desktop queue's only message. The sender
-# exits inside the put callback after the mailbox commits, before local removal.
-code=0
-phase crash || code=$?
-test "$code" -eq 73
-test "$(cat "$root/alice/preview-seq/$bob.out")" = 1
-if [[ "${3:-}" == "--staged" ]]; then
-  mv "$root/alice/preview-outbox/"*.wire "$root/interrupted"
-  phase missing
-  mv "$root/interrupted" "$root/alice/preview-outbox/$bob-00000000000000000000.wire"
+if [[ "${3:-}" == "--lost-reply" ]]; then
+  proto="$4"
+  outcome="$5"
+  [[ "$proto" == h2 || "$proto" == h3 ]]
+  [[ "$outcome" == retry || "$outcome" == cancel ]]
+  start_relay() {
+    local ports="$1" i
+    shift
+    "$@" --port-file "$ports" &
+    relay_pid=$!
+    for ((i=0; i<200; ++i)); do
+      if [[ -s "$ports" ]]; then return; fi
+      kill -0 "$relay_pid" || return 1
+      sleep 0.05
+    done
+    echo 'Timed out waiting for synthetic mailbox' >&2
+    return 1
+  }
+  phase relay-setup
+  start_relay "$root/initial.ports" "$6" --stop-before-reply "$root"
+  phase "lost-$proto"
+  code=0
+  reap_relay || code=$?
+  test "$code" -eq 71
+  test "$(cat "$root/alice/preview-seq/$bob.out")" = 1
+  if [[ "$outcome" == cancel ]]; then phase cancel; fi
+  start_relay "$root/reopened.ports" "$7" --data-dir "$root/data" --cert "$root/leaf.crt" \
+    --key "$root/leaf.key" --node-id-hex "$(cat "$root/relay-id")"
+  phase "resume-$outcome-$proto"
+else
+  # The sender exits after a successful local PUT, before local removal.
+  code=0
+  phase crash || code=$?
+  test "$code" -eq 73
+  test "$(cat "$root/alice/preview-seq/$bob.out")" = 1
+  if [[ "${3:-}" == "--staged" ]]; then
+    mv "$root/alice/preview-outbox/"*.wire "$root/interrupted"
+    phase missing
+    mv "$root/interrupted" "$root/alice/preview-outbox/$bob-00000000000000000000.wire"
+  fi
+  phase retry
 fi
-phase retry
 phase unconfirmed
 if [[ "${3:-}" == "--staged" ]]; then
   # One real unresolved ID and 2,047 unknown IDs. None has evidence of an ACK.
@@ -110,6 +162,11 @@ if [[ "${3:-}" == "--staged" ]]; then
 fi
 expect_line 'out [queued] e=0 i=0 offline-retry' alice dm-history "$bob"
 phase receive
+if [[ "${3:-}" == "--lost-reply" ]]; then
+  phase "refetch-$outcome-$proto"
+  kill "$relay_pid"
+  reap_relay
+fi
 phase replay
 expect_line 'in [received] e=0 i=0 offline-retry' bob dm-history "$alice"
 for attempt in 1 2; do
