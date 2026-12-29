@@ -26,7 +26,9 @@ Both live servers also survived worst-case malformed-input floods (48 malformed 
 
 ## Mailbox recovery under packet loss
 
-The [controlled service test](../../native/tests/services_e2e_test.cpp) opens a pinned HTTP/2 connection, reads the mailbox identity and stops the mailbox process. The stalled read must reach its deadline without receiving another full budget. After resuming the process, the same client gets one fresh call to recover. The result must match the original node ID, mailbox verification key and shard verification key. No extra retry loop surrounds the call.
+The [controlled service test](../../native/tests/services_e2e_test.cpp) exercises HTTP/2 and, when built, HTTP/3 separately. Each client must negotiate its requested protocol and match the provisioned pin. A missing HTTP/3 port fails the HTTP/3 case. The test reads the mailbox identity, stops the server and issues another read. After the server resumes, the same client gets one fresh call to recover within the budget. The result must match the original node ID, mailbox verification key and shard verification key. No extra retry loop surrounds the call.
+
+On a reused HTTP/3 connection the client reserves half the remaining GET budget for a QUIC reconnect. The paused process cannot finish a new handshake. The HTTP/3 case accepts the mailbox-info deadline error or a connection failure for the exact HTTP/3 endpoint. HTTP/2 requires the deadline error. Both cases reject an early error and a stall lasting 1.25 times the budget or longer. This allows one millisecond of rounding and some scheduling delay while catching a fresh full timeout after a half-budget exchange. The timer cannot establish how many packets or connection attempts occurred. The recovery call itself has no added tolerance.
 
 | Run | Budget per call | Evidence |
 |---|---:|---|
