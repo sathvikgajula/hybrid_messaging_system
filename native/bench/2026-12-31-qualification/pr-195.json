@@ -1,0 +1,421 @@
+{
+  "pull": 195,
+  "base": "beb80715aaf8b2d036f1ccedb5161075ed5de010",
+  "branch": "v3/offline-qualification",
+  "head": "fb7c9928425022c2d7e24393259520a37f1a5bc5",
+  "testMerge": "b6765808d2273c134173be199a492f87ac98292a",
+  "main": "cac41d39ef018aaef2e89871d90463df2f66b2e7",
+  "tree": "a2a17edae99681d19c0cc5f11be915d37f34c99a",
+  "parents": [
+    "beb80715aaf8b2d036f1ccedb5161075ed5de010",
+    "fb7c9928425022c2d7e24393259520a37f1a5bc5"
+  ],
+  "runs": [
+    {
+      "event": "pull_request",
+      "run": 53043436170,
+      "attempt": 1,
+      "checkout": "b6765808d2273c134173be199a492f87ac98292a",
+      "checks": [
+        {
+          "name": "android-apk-build",
+          "id": 164248188408,
+          "producer": 164248188408,
+          "attempt": 1,
+          "os": "ubuntu-24.04",
+          "requested": "2026-12-31T21:46:34Z",
+          "start": "2026-12-31T21:46:35Z",
+          "end": "2026-12-31T21:51:45Z",
+          "steps": 18
+        },
+        {
+          "name": "formal-verification-proverif",
+          "id": 164248188320,
+          "producer": 164248188320,
+          "attempt": 1,
+          "os": "ubuntu-24.04",
+          "requested": "2026-12-31T21:46:34Z",
+          "start": "2026-12-31T21:46:35Z",
+          "end": "2026-12-31T21:46:44Z",
+          "steps": 8
+        },
+        {
+          "name": "ios-mobile-build",
+          "id": 164248257279,
+          "producer": 164248257279,
+          "attempt": 1,
+          "os": "macos-15",
+          "requested": "2026-12-31T21:46:44Z",
+          "start": "2026-12-31T21:46:46Z",
+          "end": "2026-12-31T21:54:16Z",
+          "steps": 16
+        },
+        {
+          "name": "native-profile (macos-15)",
+          "id": 164251644593,
+          "producer": 164251644593,
+          "attempt": 1,
+          "os": "macos-15",
+          "requested": "2026-12-31T21:55:18Z",
+          "start": "2026-12-31T21:55:20Z",
+          "end": "2026-12-31T22:15:46Z",
+          "steps": 25
+        },
+        {
+          "name": "native-profile (ubuntu-24.04)",
+          "id": 164251644594,
+          "producer": 164251644594,
+          "attempt": 1,
+          "os": "ubuntu-24.04",
+          "requested": "2026-12-31T21:55:18Z",
+          "start": "2026-12-31T21:55:20Z",
+          "end": "2026-12-31T22:16:02Z",
+          "steps": 26
+        },
+        {
+          "name": "native-profile (windows-2022)",
+          "id": 164251644601,
+          "producer": 164251644601,
+          "attempt": 1,
+          "os": "windows-2022",
+          "requested": "2026-12-31T21:55:18Z",
+          "start": "2026-12-31T21:55:20Z",
+          "end": "2026-12-31T21:57:35Z",
+          "steps": 24
+        },
+        {
+          "name": "python-free-product-verify",
+          "id": 164248188062,
+          "producer": 164248188062,
+          "attempt": 1,
+          "os": "ubuntu-24.04",
+          "requested": "2026-12-31T21:46:34Z",
+          "start": "2026-12-31T21:46:35Z",
+          "end": "2026-12-31T21:55:18Z",
+          "steps": 17
+        }
+      ],
+      "reports": [
+        {
+          "run": "53043436170",
+          "commit": "b6765808d2273c134173be199a492f87ac98292a",
+          "job": "164248188062",
+          "attempt": "1",
+          "profile": "product",
+          "os": "Linux",
+          "artifact": 18362437045,
+          "digest": "sha256:dc10c690244757ad49546ea85d0d12f0c4f44da98eb643669adc4c06d460e853",
+          "report": "25931c512ac13c9a33e1ecf0dc295d355b9230639544f2edd9ccce33e2f9784c",
+          "protocols": [
+            {
+              "protocol": "h2",
+              "stalledNs": 754876348,
+              "recoveryNs": 1641790
+            },
+            {
+              "protocol": "h3",
+              "stalledNs": 755112897,
+              "recoveryNs": 2844449
+            }
+          ]
+        },
+        {
+          "run": "53043436170",
+          "commit": "b6765808d2273c134173be199a492f87ac98292a",
+          "job": "164251644594",
+          "attempt": "1",
+          "profile": "native",
+          "os": "Linux",
+          "artifact": 18362738681,
+          "digest": "sha256:25c99b479a7fdbb71d74d01cc8ef62ca26d5a7954861b743fa86b7076aff5ab9",
+          "report": "50a32e857cab8d9b63d3d235a0e59a0f046c04d71b601fd0f12ae48a005253b5",
+          "protocols": [
+            {
+              "protocol": "h2",
+              "stalledNs": 755332837,
+              "recoveryNs": 1654182
+            },
+            {
+              "protocol": "h3",
+              "stalledNs": 753146983,
+              "recoveryNs": 2044503
+            }
+          ]
+        },
+        {
+          "run": "53043436170",
+          "commit": "b6765808d2273c134173be199a492f87ac98292a",
+          "job": "164251644594",
+          "attempt": "1",
+          "profile": "san",
+          "os": "Linux",
+          "artifact": 18362738681,
+          "digest": "sha256:25c99b479a7fdbb71d74d01cc8ef62ca26d5a7954861b743fa86b7076aff5ab9",
+          "report": "229d8dcda7e37f155cd769ea8f099766062d522654400ad7fe49ca80e97c1684",
+          "protocols": [
+            {
+              "protocol": "h2",
+              "stalledNs": 755838240,
+              "recoveryNs": 3427141
+            },
+            {
+              "protocol": "h3",
+              "stalledNs": 750736217,
+              "recoveryNs": 4366772
+            }
+          ]
+        },
+        {
+          "run": "53043436170",
+          "commit": "b6765808d2273c134173be199a492f87ac98292a",
+          "job": "164251644594",
+          "attempt": "1",
+          "profile": "netem",
+          "os": "Linux",
+          "artifact": 18362738681,
+          "digest": "sha256:25c99b479a7fdbb71d74d01cc8ef62ca26d5a7954861b743fa86b7076aff5ab9",
+          "report": "80a77cbf109abd99ee369e6ea6f47fd1b8cec8ebc8c3b9eef3fa90a2a548566c",
+          "drops": 72,
+          "protocols": [
+            {
+              "protocol": "h2",
+              "stalledNs": 10001053970,
+              "recoveryNs": 149196287
+            },
+            {
+              "protocol": "h3",
+              "stalledNs": 10004026861,
+              "recoveryNs": 402985886
+            }
+          ]
+        },
+        {
+          "run": "53043436170",
+          "commit": "b6765808d2273c134173be199a492f87ac98292a",
+          "job": "164251644593",
+          "attempt": "1",
+          "profile": "native",
+          "os": "macOS",
+          "artifact": 18363517886,
+          "digest": "sha256:c94c16f85d0a6e6e48d869adc98d400528ab17a5ca4d8b4382c62fb28e404dda",
+          "report": "ca098e9847905e561a2742fccd385326efba2a102dcabc4fb0bd83b39ceb34be",
+          "protocols": [
+            {
+              "protocol": "h2",
+              "stalledNs": 756534084,
+              "recoveryNs": 1855458
+            },
+            {
+              "protocol": "h3",
+              "stalledNs": 754451250,
+              "recoveryNs": 2576208
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "event": "push",
+      "run": 53047223145,
+      "attempt": 1,
+      "checkout": "cac41d39ef018aaef2e89871d90463df2f66b2e7",
+      "checks": [
+        {
+          "name": "android-apk-build",
+          "id": 164260668221,
+          "producer": 164260668221,
+          "attempt": 1,
+          "os": "ubuntu-24.04",
+          "requested": "2026-12-31T22:17:29Z",
+          "start": "2026-12-31T22:17:30Z",
+          "end": "2026-12-31T22:22:13Z",
+          "steps": 18
+        },
+        {
+          "name": "formal-verification-proverif",
+          "id": 164260668251,
+          "producer": 164260668251,
+          "attempt": 1,
+          "os": "ubuntu-24.04",
+          "requested": "2026-12-31T22:17:29Z",
+          "start": "2026-12-31T22:17:30Z",
+          "end": "2026-12-31T22:17:37Z",
+          "steps": 8
+        },
+        {
+          "name": "ios-mobile-build",
+          "id": 164260721956,
+          "producer": 164260721956,
+          "attempt": 1,
+          "os": "macos-15",
+          "requested": "2026-12-31T22:17:37Z",
+          "start": "2026-12-31T22:17:39Z",
+          "end": "2026-12-31T22:24:35Z",
+          "steps": 16
+        },
+        {
+          "name": "native-profile (macos-15)",
+          "id": 164263667755,
+          "producer": 164263667755,
+          "attempt": 1,
+          "os": "macos-15",
+          "requested": "2026-12-31T22:24:59Z",
+          "start": "2026-12-31T22:25:02Z",
+          "end": "2026-12-31T22:36:05Z",
+          "steps": 25
+        },
+        {
+          "name": "native-profile (ubuntu-24.04)",
+          "id": 164263667780,
+          "producer": 164263667780,
+          "attempt": 1,
+          "os": "ubuntu-24.04",
+          "requested": "2026-12-31T22:24:59Z",
+          "start": "2026-12-31T22:25:01Z",
+          "end": "2026-12-31T22:44:59Z",
+          "steps": 26
+        },
+        {
+          "name": "native-profile (windows-2022)",
+          "id": 164263667740,
+          "producer": 164263667740,
+          "attempt": 1,
+          "os": "windows-2022",
+          "requested": "2026-12-31T22:24:59Z",
+          "start": "2026-12-31T22:25:01Z",
+          "end": "2026-12-31T22:27:58Z",
+          "steps": 24
+        },
+        {
+          "name": "python-free-product-verify",
+          "id": 164260667969,
+          "producer": 164260667969,
+          "attempt": 1,
+          "os": "ubuntu-24.04",
+          "requested": "2026-12-31T22:17:29Z",
+          "start": "2026-12-31T22:17:30Z",
+          "end": "2026-12-31T22:24:59Z",
+          "steps": 17
+        }
+      ],
+      "reports": [
+        {
+          "run": "53047223145",
+          "commit": "cac41d39ef018aaef2e89871d90463df2f66b2e7",
+          "job": "164260667969",
+          "attempt": "1",
+          "profile": "product",
+          "os": "Linux",
+          "artifact": 18363153888,
+          "digest": "sha256:a88891b46f7c93d2646dee9efd72d90fdd1c109cba4b29867e078d8f6520e5bc",
+          "report": "de1b12e3d9b8cacd8ba5b4a6d8148840dece0306f591a0d8a7f772ad4774aa7a",
+          "protocols": [
+            {
+              "protocol": "h2",
+              "stalledNs": 755062272,
+              "recoveryNs": 1785114
+            },
+            {
+              "protocol": "h3",
+              "stalledNs": 757952014,
+              "recoveryNs": 2063244
+            }
+          ]
+        },
+        {
+          "run": "53047223145",
+          "commit": "cac41d39ef018aaef2e89871d90463df2f66b2e7",
+          "job": "164263667780",
+          "attempt": "1",
+          "profile": "native",
+          "os": "Linux",
+          "artifact": 18364098456,
+          "digest": "sha256:94a8a592fc10f6b6f03a34a46e12bf9f18fcd834cbe7f4da3e92f3cdd3b959ad",
+          "report": "f68d380055b3854e38ff8a77827f8dfc779d5b7c290688943cef39ae1ef7de7e",
+          "protocols": [
+            {
+              "protocol": "h2",
+              "stalledNs": 755437899,
+              "recoveryNs": 3406086
+            },
+            {
+              "protocol": "h3",
+              "stalledNs": 757727390,
+              "recoveryNs": 5117439
+            }
+          ]
+        },
+        {
+          "run": "53047223145",
+          "commit": "cac41d39ef018aaef2e89871d90463df2f66b2e7",
+          "job": "164263667780",
+          "attempt": "1",
+          "profile": "san",
+          "os": "Linux",
+          "artifact": 18364098456,
+          "digest": "sha256:94a8a592fc10f6b6f03a34a46e12bf9f18fcd834cbe7f4da3e92f3cdd3b959ad",
+          "report": "27d6e6c4dc37338697e15eef5fc3e9fb2ec5202b8c4220e80a216e3d1626c603",
+          "protocols": [
+            {
+              "protocol": "h2",
+              "stalledNs": 756352352,
+              "recoveryNs": 4157224
+            },
+            {
+              "protocol": "h3",
+              "stalledNs": 755911566,
+              "recoveryNs": 5840840
+            }
+          ]
+        },
+        {
+          "run": "53047223145",
+          "commit": "cac41d39ef018aaef2e89871d90463df2f66b2e7",
+          "job": "164263667780",
+          "attempt": "1",
+          "profile": "netem",
+          "os": "Linux",
+          "artifact": 18364098456,
+          "digest": "sha256:94a8a592fc10f6b6f03a34a46e12bf9f18fcd834cbe7f4da3e92f3cdd3b959ad",
+          "report": "8a37656229e9c4e0b2a116b0bc487f1b202b221b4576132bbc8d2e23076c8884",
+          "drops": 76,
+          "protocols": [
+            {
+              "protocol": "h2",
+              "stalledNs": 10006385311,
+              "recoveryNs": 1190187839
+            },
+            {
+              "protocol": "h3",
+              "stalledNs": 10008561572,
+              "recoveryNs": 174377324
+            }
+          ]
+        },
+        {
+          "run": "53047223145",
+          "commit": "cac41d39ef018aaef2e89871d90463df2f66b2e7",
+          "job": "164263667755",
+          "attempt": "1",
+          "profile": "native",
+          "os": "macOS",
+          "artifact": 18364388364,
+          "digest": "sha256:438822f03298c4197a6a0a7189b96dd76c5594c714fe971ba27c578c0cc26949",
+          "report": "8c45ebc02fba9a53aedc481fd7034a64f4da10adce93e757caf1a24d502b81ac",
+          "protocols": [
+            {
+              "protocol": "h2",
+              "stalledNs": 749665500,
+              "recoveryNs": 1371583
+            },
+            {
+              "protocol": "h3",
+              "stalledNs": 752262417,
+              "recoveryNs": 2307542
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
