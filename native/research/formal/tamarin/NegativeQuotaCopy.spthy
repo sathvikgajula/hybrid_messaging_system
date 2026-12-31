@@ -1,0 +1,10 @@
+/* Regression control only. A toy duplicated accounting row is not linear. */
+theory NegativeQuotaCopy
+begin
+rule DuplicateFixture:
+ [ Fr(~s), Fr(~t) ] --> [ Credit(~s,~t), Credit(~s,~t) ]
+rule Redeem:
+ [ Credit(s,t), Fr(~r) ] --[ Counted(s,t,~r) ]-> []
+lemma at_most_once:
+ "All s t r v #i #j. Counted(s,t,r)@i & Counted(s,t,v)@j ==> #i=#j"
+end

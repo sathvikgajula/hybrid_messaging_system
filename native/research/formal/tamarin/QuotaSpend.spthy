@@ -1,0 +1,23 @@
+/* One abstract authenticated credit. Any number of credits can be
+   authorized. Authority is unique, serials are fresh, replicas cannot
+   authorize locally. Revocation and redemption serialize. */
+theory QuotaSpend
+begin
+rule Authorize:
+ [ Fr(~scope), Fr(~serial) ] --[ Grant(~scope,~serial) ]->
+ [ Credit(~scope,~serial), Out(<~scope,~serial>) ]
+rule Cancel:
+ [ Credit(s,t) ] --[ Revoked(s,t) ]-> []
+rule Redeem:
+ [ Credit(s,t), In(<s,t>), Fr(~request) ] --[ Counted(s,t,~request) ]-> [ !Receipt(s,t,~request) ]
+rule Reopen:
+ [ !Receipt(s,t,r) ] --[ Reopened(s,t,r) ]-> []
+lemma usable:
+ exists-trace "Ex s t r #i. Reopened(s,t,r)@i"
+lemma within_issued_budget:
+ "All s t r #i. Counted(s,t,r)@i ==> (Ex #j. Grant(s,t)@j & #j<#i)"
+lemma at_most_once:
+ "All s t r v #i #j. Counted(s,t,r)@i & Counted(s,t,v)@j ==> #i=#j"
+lemma revoked_is_final:
+ "All s t r #i #j. Revoked(s,t)@i & Counted(s,t,r)@j ==> F"
+end

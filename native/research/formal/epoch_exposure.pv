@@ -1,0 +1,28 @@
+(* An arbitrary epoch and its successors under an ideal, authenticated fresh
+   contribution. The state snapshot after three advances exposes *all* remaining
+   receive keys. A second observation after healing exposes the old root only.
+   The public wire contains no other copies of epoch secrets in this model. *)
+type key.
+free net:channel.
+fun advance(key,key):key.
+fun traffic(key):key.
+fun seal(key,bitstring,bitstring):bitstring.
+reduc forall m:bitstring,k:key,id:bitstring; unseal(k,id,seal(k,id,m))=m.
+free past,retained,healed,compromised:bitstring [private].
+query attacker(past).
+query attacker(retained).
+query attacker(healed).
+query attacker(compromised).
+event Visible(bitstring).
+query x:bitstring; event(Visible(x)).
+process
+  (! new g:bitstring; new k0:key; new a:key; new b:key; new c:key;
+   let k1=advance(k0,a) in let k2=advance(k1,b) in let k3=advance(k2,c) in
+   out(net,(g,seal(traffic(k0),g,past),seal(traffic(k1),g,retained)));
+   out(net,(traffic(k1),traffic(k2),k3));
+   in(net,w:bitstring);
+   let msg=unseal(traffic(k1),g,w) in event Visible(msg))
+  |
+  (! new h:bitstring; new exposed:key; new honest:key;
+   out(net,(h,exposed,seal(traffic(exposed),h,compromised)));
+   out(net,seal(traffic(advance(exposed,honest)),h,healed)))

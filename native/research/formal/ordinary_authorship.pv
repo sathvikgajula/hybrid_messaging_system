@@ -1,0 +1,12 @@
+(* Single shared message key known to both parties. Check transcript
+   equivalence for either origin including a subsequent key disclosure.
+   No signed setup, device metadata, timing or MLS signature is modelled. *)
+free wire:channel.
+type key.
+fun packet(bitstring,key,bitstring):bitstring.
+reduc forall m:bitstring,k:key,r:bitstring; read(packet(m,k,r),k)=m.
+process
+  ! new both:key; new local_r:bitstring; new peer_r:bitstring;
+    in(wire,m:bitstring);
+    out(wire,choice[packet(m,both,local_r),packet(m,both,peer_r)]);
+    out(wire,both)

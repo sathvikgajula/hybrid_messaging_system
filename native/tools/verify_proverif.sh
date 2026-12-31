@@ -131,4 +131,12 @@ run_and_check "superseded_receive.pv" \
   "RESULT event(Drained(p_1,s_1,e_1,i_1,m_1)) ==> event(Reopened(s_1)) is true." \
   "RESULT not event(Delivered) is false."
 
-echo "ALL 30 PROVERIF FORMAL ASSERTIONS ACROSS 8 SEALED V3 MODELS PASSED."
+run_and_check "epoch_exposure.pv" \
+  "RESULT not attacker(past[]) is true." \
+  "RESULT not attacker(retained[]) is false." \
+  "RESULT not attacker(healed[]) is true." \
+  "RESULT not attacker(compromised[]) is false." \
+  "RESULT not event(Visible(x)) is false."
+run_and_check "ordinary_authorship.pv" "RESULT Observational equivalence is true."
+
+echo "ALL 36 PROVERIF FORMAL ASSERTIONS ACROSS 10 SEALED V3 MODELS PASSED."
