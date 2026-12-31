@@ -9,6 +9,7 @@ type Snapshot = {
 };
 
 type RetryResult = { flushed: number; remaining: number; corrupted: number; last_error: string };
+type CancelResult = { cancelled: boolean; already_retired?: boolean; cleanup_pending?: boolean };
 const loading: Snapshot = { phase: "loading", entries: [] };
 const count = (n: number) => Number.isSafeInteger(n) && n >= 0;
 
@@ -79,12 +80,17 @@ export function useOutbox(bridge: BridgeTransport, token: string) {
     let notice = "Operation unconfirmed. Check the refreshed queue.";
     try {
       if (target) {
-        const result = await bridge.call<{ cancelled: boolean }>("message_cancel_outbox", token, {
+        const result = await bridge.call<CancelResult>("message_cancel_outbox", token, {
           peer_hex: target.peer_hex, seq: target.seq,
         });
-        notice = result.cancelled === true
-          ? "Removed from the local queue."
-          : "Cancellation unconfirmed. The queue may have changed.";
+        if (result.cancelled === true && !result.already_retired) {
+          notice = "Local retries stopped. A stored copy may still arrive.";
+        } else if (result.cancelled === false && result.already_retired === true) {
+          notice = "Already off the local queue.";
+        } else {
+          notice = "Cancellation unconfirmed. The queue may have changed.";
+        }
+        if (result.cleanup_pending === true) notice += " Queue file cleanup is pending.";
       } else {
         const r = await bridge.call<RetryResult>("message_retry_outbox", token);
         if (count(r.flushed) && count(r.remaining) && count(r.corrupted) && typeof r.last_error === "string") {

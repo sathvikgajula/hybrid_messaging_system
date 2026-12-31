@@ -1,5 +1,6 @@
 export type TrustState = "verified" | "unverified" | "key_changed";
 export type MessageDeliveryStatus = "queued" | "unconfirmed" | "relay_accepted" | "acked" | "received" | "failed";
+export type LocalMessageStatus = "pending" | "queued" | "held" | "cancelled" | "not_queued" | "unknown" | "unavailable";
 export type MessageKind = "text" | "attachment" | "call_event" | "unsupported_binary";
 export type CallPhase =
   | "idle"
@@ -245,6 +246,7 @@ export interface ChatMessage {
   epoch: number;
   msg_index: number;
   status: MessageDeliveryStatus;
+  local_status?: LocalMessageStatus;
   timestamp_s: number;
   body: string;
   call_event?: CallEventMeta;

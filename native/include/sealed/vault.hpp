@@ -153,6 +153,14 @@ struct D2bSessionRecord {
     std::int64_t revision = 0;
 };
 
+// Read-only history metadata. A binding alone does not prove that the file
+// is still present. Never use these display fields to authorize dispatch.
+struct MessageDispatch {
+    enum class State { unknown, pending, bound, retired, cancelled };
+    State state = State::unknown;
+    std::uint64_t seq = 0;  // meaningful only for bound
+};
+
 struct D2bMessageRecord {
     Id msg_id{};
     std::array<crypto::Byte, 32> peer_device_id{};
@@ -165,6 +173,7 @@ struct D2bMessageRecord {
     crypto::Bytes wire_blob;     // exact outbox wire for idempotent retry (cleared on ack)
     bool recover_to_outbox = false;  // explicitly owned by the preview mailbox
     crypto::Bytes pending_receipt;
+    MessageDispatch dispatch;
 };
 
 enum class OutboxState { held, queued, retired };
@@ -328,7 +337,9 @@ public:
     void require_outbox_files(const std::vector<OutboxFile>& files);
     std::optional<std::uint64_t> recorded_outbox_seq(const DispatchPeer& peer, View wire);
     OutboxState outbox_state(const DispatchPeer& peer, std::uint64_t seq, View wire);
-    void retire_outbox(const DispatchPeer& peer, View wire, bool cancelled);
+    // False for a repeated completion. Conflicting bindings still throw.
+    bool retire_outbox(const DispatchPeer& peer, View wire, bool cancelled,
+                       std::optional<std::uint64_t> expected_slot = std::nullopt);
     enum class MessageWindow { oldest_records, recent_conversation };
     std::vector<D2bMessageRecord> list_d2b_messages(const std::array<crypto::Byte, 32>& peer_device_id,
                                                     std::size_t limit = 200,

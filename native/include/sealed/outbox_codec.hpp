@@ -476,7 +476,10 @@ class PendingWireOutbox {
     for (const auto& entry : entries) {
       if (entry.peer == peer && entry.seq == seq) {
         if (before_remove) before_remove(entry.wire);
-        return std::filesystem::remove(outbox_dir / entry_filename(peer, seq));
+        // The callback may already have committed a cancellation. Its
+        // caller needs the cleanup result separately from that decision.
+        std::error_code error;
+        return std::filesystem::remove(outbox_dir / entry_filename(peer, seq), error);
       }
     }
     return false;

@@ -359,11 +359,15 @@ int run_blackout_suite(const fs::path& root, const fs::path& mailbox_bin) {
     auto collect = [&](const auto&, auto wire) {
       submitted.emplace_back(reinterpret_cast<const char*>(wire.data()), wire.size());
     };
+    expect(conversation_snapshot(probe, probe_dir, b_dev).held &&
+               !conversation_snapshot(probe, probe_dir, bob_dev).held,
+           "queue review follows the contact with the changed key");
     auto held = PendingWireOutbox::flush(probe_dir, probe, collect, std::nullopt, &receipt);
     expect(probe.peer_key_changed(b_dev) && held.remaining == 2 && held.flushed == 1 &&
                receipt.accepted && submitted == std::vector<std::string>{"SLD2Aother"},
            "reopened outbox holds conflicting peer and reports other submission correctly");
     probe.confirm_peer_safety_number(b_dev, bob.compute_peer_safety_number(probe_id), true);
+    expect(!conversation_snapshot(probe, probe_dir, b_dev).held, "key comparison releases queue review");
     auto resumed = PendingWireOutbox::flush(probe_dir, probe, collect);
     auto drained = PendingWireOutbox::flush(probe_dir, probe, collect);
     expect(resumed.flushed == 2 && drained.flushed == 0 && drained.remaining == 0 &&

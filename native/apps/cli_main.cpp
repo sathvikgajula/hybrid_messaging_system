@@ -1,4 +1,5 @@
 #include "sealed/client.hpp"
+#include "sealed/preview_dispatch.hpp"
 #include "sealed/recovery.hpp"
 #include "sealed/security_status.hpp"
 #include "sealed/streaming_files.hpp"
@@ -674,13 +675,16 @@ int main(int argc, char** argv) {
     }
     if (cmd == "dm-history" && pos.size() > 2) {
       auto peer_dev = parse_hex32(pos[2]);
-      for (const auto& m : core.d2b_conversation_messages(peer_dev)) {
-        const char* dir = (m.direction == sealed::client::DirectMessageDirection::outgoing) ? "out" : "in";
-        const char* st = (m.status == sealed::client::DirectMessageStatus::queued)   ? "queued"
-                         : (m.status == sealed::client::DirectMessageStatus::acked)  ? "acked"
-                                                                                     : "received";
+      const auto view = sealed::preview_transport::conversation_snapshot(core, root / "preview-outbox", peer_dev);
+      for (const auto& m : view.messages) {
+        if (m.direction == sealed::client::DirectMessageDirection::outgoing) {
+          std::cout << (m.status == sealed::client::DirectMessageStatus::acked ? "out [acked]" : "out [unconfirmed]")
+                    << " [local=" << view.local_status(m) << "]";
+        } else {
+          std::cout << "in [received]";
+        }
         std::string body(reinterpret_cast<const char*>(m.body.view().data()), m.body.view().size());
-        std::cout << dir << " [" << st << "] e=" << m.epoch << " i=" << m.msg_index << " " << body
+        std::cout << " e=" << m.epoch << " i=" << m.msg_index << " " << body
                   << '\n';
       }
       return 0;

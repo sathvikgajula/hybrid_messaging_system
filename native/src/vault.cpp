@@ -2063,21 +2063,45 @@ OutboxState Vault::outbox_state(const DispatchPeer& peer, std::uint64_t seq, Vie
     return OutboxState::queued;
 }
 
-void Vault::retire_outbox(const DispatchPeer& peer, View wire, bool cancelled) {
+bool Vault::retire_outbox(const DispatchPeer& peer, View wire, bool cancelled,
+                          std::optional<std::uint64_t> expected_slot) {
     std::lock_guard lock(db_->mutex);
     Tx tx(db_->active.get());
     // Persist before unlink. Keep the terminal decision even after an ACK
     // erases the conversation's wire, or the local dispatch file disappears.
+    const auto hash = crypto::sha384(wire);
+    if (expected_slot) {
+        // Terminal rows are absent from the active queue scan. Check both
+        // directions of the original binding before authorizing cleanup.
+        need(*expected_slot <= std::numeric_limits<std::int64_t>::max(), "invalid outbox slot");
+        Query conflict(db_->active.get(),
+                       "SELECT 1 FROM d2b_dispatch WHERE (peer=?1 AND queue_seq=?2 AND wire_hash<>?3) "
+                       "OR (wire_hash=?3 AND queue_seq<>?2)");
+        conflict.blob(1, peer);
+        conflict.integer(2, static_cast<std::int64_t>(*expected_slot));
+        conflict.blob(3, hash);
+        need(!conflict.row(), "outbox slot conflict");
+    }
     Query q(db_->active.get(), cancelled
         ? "INSERT INTO d2b_dispatch(wire_hash,peer,state) VALUES(?,?,3) "
-          "ON CONFLICT(wire_hash) DO UPDATE SET state=3,receipt=NULL WHERE peer=excluded.peer"
-        : "UPDATE d2b_dispatch SET state=2,receipt=NULL WHERE wire_hash=? AND peer=? AND state!=3");
-    q.blob(1, crypto::sha384(wire));
+          "ON CONFLICT(wire_hash) DO UPDATE SET state=3,receipt=NULL WHERE peer=excluded.peer AND state IN(0,1)"
+        : "UPDATE d2b_dispatch SET state=2,receipt=NULL WHERE wire_hash=? AND peer=? AND state IN(0,1)");
+    q.blob(1, hash);
     q.blob(2, peer);
     q.done();
-    need(sqlite3_changes(db_->active.get()) == 1, "outbox retirement conflict");
+    const bool changed = sqlite3_changes(db_->active.get()) == 1;
+    if (!changed) {
+        // An ACK can win during a PUT or before a stale Cancel. Only a
+        // matching terminal row authorizes cleanup without a new decision.
+        Query prior(db_->active.get(), "SELECT state FROM d2b_dispatch WHERE wire_hash=? AND peer=?");
+        prior.blob(1, hash);
+        prior.blob(2, peer);
+        need(prior.row() && (prior.number(0) == 2 || (cancelled && prior.number(0) == 3)),
+             "outbox retirement conflict");
+    }
     tx.commit();
-    if (cancelled) fault("dispatch-after-cancel-commit");
+    if (cancelled && changed) fault("dispatch-after-cancel-commit");
+    return changed;
 }
 
 std::vector<Id> Vault::acknowledged_d2b_ids(const std::vector<Id>& candidates) {
@@ -2106,8 +2130,10 @@ std::vector<D2bMessageRecord> Vault::list_d2b_messages(const std::array<crypto::
     // delayed deliveries. Display reads never need the saved encrypted wire.
     const bool recent = window == MessageWindow::recent_conversation;
     Query q(db_->active.get(), recent
-          ? "SELECT msg_id,direction,epoch,msg_index,status,timestamp_s,body "
-            "FROM d2b_messages WHERE peer_device_id=? ORDER BY seq DESC LIMIT ?"
+          ? "SELECT m.msg_id,m.direction,m.epoch,m.msg_index,m.status,m.timestamp_s,m.body,"
+            "COALESCE(d.state,-1),d.queue_seq FROM d2b_messages m "
+            "LEFT JOIN d2b_dispatch d ON m.direction=0 AND d.message_seq=m.seq AND d.peer=m.peer_device_id "
+            "WHERE m.peer_device_id=? ORDER BY m.seq DESC LIMIT ?"
           : "SELECT msg_id,direction,epoch,msg_index,status,timestamp_s,body,wire_blob "
             "FROM d2b_messages WHERE peer_device_id=? ORDER BY seq ASC LIMIT ?");
     q.blob(1, peer_device_id);
@@ -2130,6 +2156,18 @@ std::vector<D2bMessageRecord> Vault::list_d2b_messages(const std::array<crypto::
         if (!recent) {
             auto wb = q.bytes(7);
             m.wire_blob.assign(wb.begin(), wb.end());
+        } else {
+            // A legacy row may lack dispatch evidence. Incoming messages
+            // may have an outgoing receipt, which belongs to the other lane.
+            using State = MessageDispatch::State;
+            switch (q.number(7)) {
+                case -1: break;
+                case 0: m.dispatch.state = State::pending; break;
+                case 1: m.dispatch = {State::bound, static_cast<std::uint64_t>(q.number(8))}; break;
+                case 2: m.dispatch.state = State::retired; break;
+                case 3: m.dispatch.state = State::cancelled; break;
+                default: throw std::runtime_error("invalid dispatch state");
+            }
         }
         out.push_back(std::move(m));
     }

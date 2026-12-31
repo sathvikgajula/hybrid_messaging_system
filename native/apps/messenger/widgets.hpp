@@ -38,9 +38,21 @@
 #include <QWidget>
 
 #include <functional>
+#include <string_view>
 #include <vector>
 
 namespace sealed::messenger {
+
+inline QString outgoing_status(bool acknowledged, std::string_view local) {
+  QString queue = QStringLiteral("Queue unknown");
+  if (local == "pending") queue = QStringLiteral("Pending handoff");
+  else if (local == "queued") queue = QStringLiteral("Queued locally");
+  else if (local == "held") queue = QStringLiteral("Queued · Held for review");
+  else if (local == "cancelled") queue = QStringLiteral("Cancelled locally");
+  else if (local == "not_queued") queue = QStringLiteral("Not queued");
+  else if (local == "unavailable") queue = QStringLiteral("Queue status unavailable");
+  return queue + (acknowledged ? QStringLiteral(" · Acknowledged") : QStringLiteral(" · Unconfirmed"));
+}
 
 // Architectural message bubble (subtle Obsidian/Alabaster surface + Iris outgoing tint; zero WhatsApp green).
 class MessageBubble : public QWidget {
@@ -65,6 +77,7 @@ class MessageBubble : public QWidget {
 
     if (!meta_text_.isEmpty()) {
       meta_ = new QLabel(meta_text_);
+      meta_->setWordWrap(true);
       meta_->setAlignment(Qt::AlignRight);
       meta_->setObjectName(outgoing_ ? QStringLiteral("bubbleMetaOut")
                                      : QStringLiteral("bubbleMetaIn"));
@@ -141,6 +154,7 @@ class CallEventRow : public QWidget {
     auto* lay = new QHBoxLayout(this);
     lay->setContentsMargins(0, 8, 0, 8);
     auto* chip = new QLabel(text);
+    chip->setWordWrap(true);
     chip->setAlignment(Qt::AlignCenter);
     chip->setObjectName(QStringLiteral("callEventChip"));
     lay->addStretch();

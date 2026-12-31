@@ -99,7 +99,7 @@ printf '%s\n' "$pass_bob" | "$cli" --passphrase-stdin "$root/bob" dm-recv "$root
 printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" dm-recv "$root/ack0.bin" | grep -q 'dm-ack'
 printf '%s\n' "$pass_bob" | "$cli" --passphrase-stdin "$root/bob" dm-send "$alice_dev" "$root/reply1.bin" 'hello-alice-pcs-epoch1' | grep -q 'dm-sent epoch=1 index=0 init=no'
 printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" dm-recv "$root/reply1.bin" "$root/ack1.bin" | grep -q 'text=hello-alice-pcs-epoch1'
-printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" dm-history "$bob_dev" | grep -q 'out \[acked\] e=0 i=0 hello-bob-cli-v3'
+printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" dm-history "$bob_dev" | grep -Fq 'out [acked] [local=not_queued] e=0 i=0 hello-bob-cli-v3'
 printf '%s\n' "$pass" | "$cli" --passphrase-stdin "$root/acct" dm-sessions | grep -q 'confirmed=yes'
 
 echo 'cli-smoke-ok'

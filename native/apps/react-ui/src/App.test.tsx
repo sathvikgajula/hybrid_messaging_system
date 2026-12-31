@@ -2,7 +2,7 @@ import { StrictMode } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { App } from "./App";
-import { ConversationsWorkspace } from "./components/ConversationsWorkspace";
+import { ConversationsWorkspace, OutgoingStatus } from "./components/ConversationsWorkspace";
 import { parseVideoFrames } from "./components/CallsWorkspace";
 import type { BootstrapState } from "./types/bridge";
 import { SyntheticFixtureBridge, type BridgeTransport } from "./bridge/client";
@@ -24,6 +24,105 @@ function connectedVideo(pollVideoFrames: NonNullable<BridgeTransport["pollVideoF
 }
 
 describe("Sealed V3 React Product UI", () => {
+  it("shows cancellation even after a late acknowledgement and never infers a receipt", () => {
+    const message = { direction: "outgoing" as const, status: "unconfirmed" as const,
+      epoch: 0, msg_index: 0, msg_id: "local", body: "text", timestamp_s: 0 };
+    const { rerender } = render(<OutgoingStatus phase="ready" message={message} />);
+    expect(screen.getByText("Queue unknown")).toBeInTheDocument();
+    expect(screen.getByText("Unconfirmed")).toBeInTheDocument();
+    rerender(<OutgoingStatus phase="ready" message={{ ...message, local_status: "not_queued" }} />);
+    expect(screen.getByText("Not queued")).toBeInTheDocument();
+    expect(screen.getByText("Unconfirmed")).toBeInTheDocument();
+    rerender(<OutgoingStatus phase="unavailable" message={{ ...message, local_status: "queued" }} />);
+    expect(screen.getByText("Queue status unavailable")).toBeInTheDocument();
+    expect(screen.queryByText("Queued locally")).toBeNull();
+    rerender(<OutgoingStatus phase="ready" message={{ ...message, local_status: "cancelled", status: "acked" }} />);
+    expect(screen.getByText("Cancelled locally")).toBeInTheDocument();
+    expect(screen.getByText("Acknowledged")).toBeInTheDocument();
+    rerender(<OutgoingStatus phase="ready" message={{ ...message, direction: "incoming", status: "received" }} />);
+    expect(screen.queryByText(/Acknowledged|Cancelled locally|Queue unknown/)).toBeNull();
+  });
+
+  it.each([
+    { outcome: "cancelled", notice: "Local retries stopped. A stored copy may still arrive.", label: "Cancelled locally", ack: "Unconfirmed" },
+    { outcome: "cleanup", notice: "Local retries stopped. A stored copy may still arrive. Queue file cleanup is pending.",
+      label: "Cancelled locally", ack: "Unconfirmed" },
+    { outcome: "completed", notice: "Already off the local queue.", label: "Not queued", ack: "Acknowledged" },
+  ])("refreshes the conversation after Cancel in Settings ($outcome)", async ({ outcome, notice, label, ack }) => {
+    const base = new SyntheticFixtureBridge({ unlocked: true });
+    const boot = await base.call<BootstrapState>("bootstrap_state", "");
+    const row = { peer_hex: boot.contacts![0].peer_hex, seq: 4, wire_bytes: 88,
+      authenticated_mac: false, held_for_review: false };
+    let queued = true;
+    const bridge: BridgeTransport = {
+      async call<T>(cmd: string, token: string, args?: Record<string, unknown>) {
+        if (cmd === "outbox_list") return { entries: queued ? [row] : [] } as T;
+        if (cmd === "message_cancel_outbox") {
+          queued = false;
+          return (outcome === "completed" ? { cancelled: false, already_retired: true }
+            : { cancelled: true, cleanup_pending: outcome === "cleanup" }) as T;
+        }
+        if (cmd === "messages_list") return {
+          peer_hex: row.peer_hex, pending_outbox_for_peer: Number(queued), outbox_available: true,
+          messages: [{ msg_id: "local", direction: "outgoing", timestamp_s: 0,
+            status: !queued && outcome === "completed" ? "acked" : "unconfirmed",
+            epoch: 0, msg_index: 0, body: "Keep me",
+            local_status: queued ? "queued" : outcome === "completed" ? "not_queued" : "cancelled" }],
+        } as T;
+        const response = await base.call<T>(cmd, token, args);
+        if (cmd === "bootstrap_state") Object.assign((response as BootstrapState).outbox,
+          { available: true, total_entries: Number(queued) });
+        return response;
+      },
+    };
+    const height = vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(480);
+    try {
+      render(<App bridgeOverride={bridge} />);
+      expect(await screen.findByText("Queued locally")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: /^Settings \(/i }));
+      fireEvent.click(screen.getByRole("button", { name: /Network & Outbox/i }));
+      fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+      await screen.findByText("No messages in the queue.");
+      expect(screen.getByText(notice)).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: /^Conversations \(/i }));
+      expect(await screen.findByText(label)).toBeInTheDocument();
+      expect(screen.getByText(ack)).toBeInTheDocument();
+      if (outcome === "completed") expect(screen.queryByText("Cancelled locally")).toBeNull();
+      expect(screen.queryByText("Queued locally")).toBeNull();
+    } finally {
+      height.mockRestore();
+    }
+  });
+
+  it("refreshes once after a recovered handoff with no new ACK or second flush", async () => {
+    const base = new SyntheticFixtureBridge({ unlocked: true });
+    let recovered = false;
+    let reads = 0;
+    const bridge: BridgeTransport = {
+      async call<T>(cmd: string, token: string, args?: Record<string, unknown>) {
+        if (cmd === "mailbox_poll") {
+          const count = recovered ? 0 : 1;
+          recovered = true;
+          return { new_messages: 0, new_acks: 0, flushed: 0, recovered: count } as T;
+        }
+        if (cmd === "messages_list") ++reads;
+        return base.call<T>(cmd, token, args);
+      },
+    };
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      await act(async () => { render(<App bridgeOverride={bridge} />); });
+      const before = reads;
+      expect(before).toBeGreaterThan(0);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1200); });
+      expect(reads).toBe(before + 1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1200); });
+      expect(reads).toBe(before + 1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("follows a full conversation window only while the reader is near the end", async () => {
     const bridge = new SyntheticFixtureBridge({ unlocked: true });
     const state = await bridge.call<BootstrapState>("bootstrap_state", "");
@@ -88,10 +187,12 @@ describe("Sealed V3 React Product UI", () => {
     const boot = await base.call<BootstrapState>("bootstrap_state", "");
     const row = { peer_hex: boot.contacts![0].peer_hex, seq: 3, wire_bytes: 121, authenticated_mac: false, held_for_review: false };
     let queued = true;
+    let historyReads = 0;
     const bridge: BridgeTransport = {
       async call<T>(cmd: string, token: string, args?: Record<string, unknown>) {
         if (cmd === "outbox_list") return { entries: queued ? [row] : [] } as T;
         if (cmd === "message_send") queued = false;
+        if (cmd === "messages_list") ++historyReads;
         const response = await base.call<T>(cmd, token, args);
         if (cmd === "bootstrap_state") {
           Object.assign((response as BootstrapState).outbox, { available: true, total_entries: queued ? 1 : 0 });
@@ -101,10 +202,12 @@ describe("Sealed V3 React Product UI", () => {
     };
     render(<App bridgeOverride={bridge} />);
     expect(await screen.findByRole("button", { name: "Retry all queued" })).toBeEnabled();
+    const readsBeforeSend = historyReads;
     fireEvent.change(screen.getByLabelText("Message composer"), { target: { value: "fresh" } });
     fireEvent.click(screen.getByRole("button", { name: "Send encrypted message" }));
     await waitFor(() => expect(screen.queryByRole("button", { name: "Retry all queued" })).toBeNull());
     expect(queued).toBe(false);
+    expect(historyReads).toBe(readsBeforeSend + 1);
   });
 
   it("blocks both retry controls after a failed read and reports partial retries and cancellation races", async () => {

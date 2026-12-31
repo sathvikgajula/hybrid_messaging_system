@@ -4,7 +4,6 @@ import type { OutboxControls } from "../useOutbox";
 import {
   AlertTriangle,
   ArrowDown,
-  Check,
   CheckCheck,
   Clock,
   Info,
@@ -21,7 +20,36 @@ import {
   Video,
   X,
 } from "lucide-react";
-import type { BootstrapState, ChatMessage, ContactItem } from "../types/bridge";
+import type { BootstrapState, ChatMessage, ContactItem, LocalMessageStatus } from "../types/bridge";
+
+const queueLabels: Record<LocalMessageStatus, string> = {
+  pending: "Pending handoff",
+  queued: "Queued locally",
+  held: "Queued · Held for review",
+  cancelled: "Cancelled locally",
+  not_queued: "Not queued",
+  unknown: "Queue unknown",
+  unavailable: "Queue status unavailable",
+};
+
+export function OutgoingStatus({ message, phase }: { message: ChatMessage; phase: OutboxControls["phase"] }) {
+  if (message.direction !== "outgoing") return null;
+  const local = message.local_status ?? "unknown";
+  const acked = message.status === "acked";
+  const label = local === "cancelled" || phase === "ready" ? queueLabels[local]
+    : phase === "unavailable" ? queueLabels.unavailable : "Checking queue…";
+  return (
+    <span className="inline-flex flex-wrap items-center justify-end gap-x-1.5 gap-y-0.5">
+      <span title={local === "cancelled" ? "Local retries stopped. A stored copy may still arrive." : undefined}>
+        {label}
+      </span>
+      <span className="inline-flex items-center gap-1">
+        {acked ? <CheckCheck size={12} /> : <Clock size={11} />}
+        {acked ? "Acknowledged" : "Unconfirmed"}
+      </span>
+    </span>
+  );
+}
 
 interface ConversationsWorkspaceProps {
   state: BootstrapState;
@@ -620,7 +648,7 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
                           {kind === "call_event" ? (
                             <div className="my-1 flex justify-center">
                               <div
-                                className="inline-flex items-center gap-2 rounded-full border px-3 py-1 text-[11.5px]"
+                                className="inline-flex flex-wrap items-center justify-center gap-2 rounded-2xl border px-3 py-1 text-[11.5px]"
                                 style={{
                                   backgroundColor: "var(--bg-surface)",
                                   borderColor: "var(--border-subtle)",
@@ -635,6 +663,7 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
                                 <span>
                                   {m.call_event?.summary ?? "Encrypted call event"}
                                 </span>
+                                <OutgoingStatus message={m} phase={outbox.phase} />
                                 <span
                                   className="font-mono-code text-[10.5px]"
                                   style={{ color: "var(--ink-muted)" }}
@@ -646,7 +675,7 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
                           ) : kind === "unsupported_binary" ? (
                             <div className="my-1 flex justify-center">
                               <div
-                                className="inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px]"
+                                className="inline-flex flex-wrap items-center justify-center gap-1.5 rounded-2xl border px-3 py-1 text-[11px]"
                                 style={{
                                   backgroundColor: "var(--warn-soft)",
                                   borderColor: "var(--warn-border)",
@@ -658,6 +687,7 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
                                   Unsupported binary payload ({m.byte_length ?? 0} B
                                   {m.diagnostic_reason ? ` · ${m.diagnostic_reason}` : ""})
                                 </span>
+                                <OutgoingStatus message={m} phase={outbox.phase} />
                               </div>
                             </div>
                           ) : (
@@ -683,40 +713,13 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
                                   {m.body}
                                 </p>
                                 <div
-                                  className="font-mono-code mt-1.5 flex items-center justify-end gap-1.5 text-[10.5px]"
+                                  className="font-mono-code mt-1.5 flex flex-wrap items-center justify-end gap-1.5 text-[10.5px]"
                                   style={{
                                     color: outgoing ? "var(--bubble-out-meta)" : "var(--bubble-in-meta)",
                                   }}
                                 >
                                   <span>{formatShortTime(m.timestamp_s)}</span>
-                                  {outgoing && (
-                                    <span
-                                      className="inline-flex items-center gap-0.5"
-                                      title={
-                                        m.status === "acked"
-                                          ? "Recipient authenticated SLD2A HMAC ACK"
-                                          : m.status === "relay_accepted"
-                                          ? "Accepted by local pure-PQ mailbox"
-                                          : m.status === "queued" ? "Queued locally in durable outbox"
-                                          : m.status === "failed" ? "Send failed" : "Delivery unconfirmed"
-                                      }
-                                    >
-                                      {m.status === "acked" ? (
-                                        <>
-                                          <CheckCheck size={12} /> ACK
-                                        </>
-                                      ) : m.status === "relay_accepted" ? (
-                                        <>
-                                          <Check size={12} /> Relay
-                                        </>
-                                      ) : (
-                                        <>
-                                          <Clock size={11} /> {m.status === "queued" ? "Queued" :
-                                            m.status === "failed" ? "Failed" : "Unconfirmed"}
-                                        </>
-                                      )}
-                                    </span>
-                                  )}
+                                  <OutgoingStatus message={m} phase={outbox.phase} />
                                 </div>
                               </div>
                             </div>

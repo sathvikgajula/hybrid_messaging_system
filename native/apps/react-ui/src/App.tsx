@@ -135,8 +135,8 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
   }, []);
 
   const token = state?.profile_token ?? "";
-  const outbox = useOutbox(bridge, state?.unlocked ? token : "");
-  const { reload: reloadOutbox, unavailable: outboxUnavailable, confirmEmpty } = outbox;
+  const queue = useOutbox(bridge, state?.unlocked ? token : "");
+  const { reload: reloadOutbox, unavailable: outboxUnavailable, confirmEmpty } = queue;
   const live = useRef({ token, peer: selectedPeerHex });
   const messageRead = useRef(0);
   useLayoutEffect(() => {
@@ -208,11 +208,33 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
     refreshBootstrap();
   }, [refreshBootstrap]);
 
+  // Manual changes in Settings can finish without a mailbox event. Drop
+  // earlier labels before the action and reload the live conversation once.
+  const afterQueueAction = useCallback(async (action: () => Promise<void>) => {
+    if (!token || token !== live.current.token) return;
+    ++messageRead.current;
+    setMessages(previous => previous.map(m =>
+      m.direction === "outgoing" && m.local_status !== "cancelled"
+        ? { ...m, local_status: "unavailable" } : m));
+    await action();
+    const peer = live.current.peer;
+    if (peer && token === live.current.token) await refreshMessages(peer, token);
+  }, [token, refreshMessages]);
+  const reloadQueueAndHistory = useCallback(() => afterQueueAction(reloadOutbox),
+    [afterQueueAction, reloadOutbox]);
+  const outbox: typeof queue = {
+    ...queue,
+    reload: reloadQueueAndHistory,
+    retry: () => afterQueueAction(queue.retry),
+    cancel: target => afterQueueAction(() => queue.cancel(target)),
+  };
+
+  const peerHeld = state?.contacts?.some(c => c.peer_hex === selectedPeerHex && c.trust === "key_changed");
   useEffect(() => {
     if (state?.unlocked && selectedPeerHex && token) {
       refreshMessages(selectedPeerHex, token);
     }
-  }, [state?.unlocked, selectedPeerHex, token, refreshMessages]);
+  }, [state?.unlocked, selectedPeerHex, token, peerHeld, refreshMessages]);
 
   // Refocus reads status only. A delayed reply must never replace the vault or session.
   useEffect(() => {
@@ -268,6 +290,7 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
           new_call_events?: number;
           new_acks: number;
           flushed: number;
+          recovered?: number;
           outbox_unavailable?: boolean;
           connectivity?: BootstrapState["connectivity"];
         }>("mailbox_poll", token);
@@ -284,6 +307,7 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
           res.new_messages > 0 ||
           (res.new_call_events ?? 0) > 0 ||
           res.new_acks > 0 ||
+          (res.recovered ?? 0) > 0 ||
           res.flushed > 0
         ) {
           if (active) await refreshBootstrap();

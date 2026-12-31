@@ -1056,19 +1056,7 @@ struct SealedDesktopBridge {
 
   std::vector<sealed::outbox::PendingOutboxEntry> validated_outbox(
       std::set<sealed::client::DeviceId>* held = nullptr) const {
-    std::vector<bool> retired;
-    auto entries = sealed::outbox::PendingWireOutbox::list_entries(
-        outbox_dir, std::nullopt, [&](const auto& snapshot) {
-          sealed::preview_transport::check_bound_files(*core, snapshot);
-          for (const auto& entry : snapshot) {
-            const auto state = core->outbox_state(entry.peer, entry.seq, entry.wire);
-            if (held && state == sealed::storage::OutboxState::held) held->insert(entry.peer);
-            retired.push_back(state == sealed::storage::OutboxState::retired);
-          }
-        });
-    for (std::size_t i = entries.size(); i-- > 0;)
-      if (retired[i]) entries.erase(entries.begin() + static_cast<std::ptrdiff_t>(i));
-    return entries;
+    return sealed::preview_transport::validated_outbox(*core, outbox_dir, held);
   }
 
   std::optional<sealed::outbox::OutboxUsage> outbox_usage(
@@ -1554,8 +1542,10 @@ struct SealedDesktopBridge {
       const auto ph = hex_encode(peer);
       unread_counts[ph] = 0;
       const std::size_t lim = static_cast<std::size_t>(std::clamp<std::int64_t>(args.i64("limit", 250), 1, 2000));
-      const auto msgs = core->d2b_conversation_messages(peer, lim);
-      const auto outbox_u = outbox_usage(peer);
+      const auto view = sealed::preview_transport::conversation_snapshot(
+          *core, outbox_dir, peer, lim, outbox_recovery_blocked);
+      const auto& msgs = view.messages;
+      const auto& outbox_u = view.usage;
       std::ostringstream oss;
       oss << "{\"peer_hex\":" << json_escape(ph)
           << ",\"outbox_available\":" << (outbox_u ? "true" : "false")
@@ -1578,8 +1568,10 @@ struct SealedDesktopBridge {
             << json_escape(m.direction == sealed::client::DirectMessageDirection::outgoing ? "outgoing" : "incoming")
             << ",\"epoch\":" << m.epoch
             << ",\"msg_index\":" << m.msg_index
-            << ",\"status\":" << json_escape(status_s)
-            << ",\"timestamp_s\":" << m.timestamp_s
+            << ",\"status\":" << json_escape(status_s);
+        if (m.direction == sealed::client::DirectMessageDirection::outgoing)
+          oss << ",\"local_status\":" << json_escape(view.local_status(m));
+        oss << ",\"timestamp_s\":" << m.timestamp_s
             << ",\"body\":" << json_escape(cls.text);
         if (cls.kind == sealed::bridge_msg::MessageKind::call_event && cls.call_signal) {
           oss << ",\"call_event\":{\"signal_kind\":"
@@ -1667,15 +1659,19 @@ struct SealedDesktopBridge {
         throw std::runtime_error("Invalid outbox sequence");
       const auto seq = static_cast<std::uint64_t>(requested);
       sealed::outbox::OutboxLock dispatch(vault_root / "preview-seq");
+      std::optional<bool> cancelled;
       const bool removed = sealed::outbox::PendingWireOutbox::cancel(
           outbox_dir, peer, seq, std::nullopt,
-          [&](sealed::crypto::View wire) { core->retire_outbox(peer, wire, true); },
+          [&](sealed::crypto::View wire) { cancelled = core->retire_outbox(peer, wire, true, seq); },
           [&](const auto& entries) {
             sealed::preview_transport::check_bound_files(*core, entries);
             for (const auto& entry : entries) (void)core->outbox_state(entry.peer, entry.seq, entry.wire);
           });
       ++state_version;
-      return std::string("{\"cancelled\":") + (removed ? "true}" : "false}");
+      if (!cancelled.has_value()) return R"({"cancelled":false})";
+      std::string result = *cancelled ? R"({"cancelled":true)" : R"({"cancelled":false,"already_retired":true)";
+      if (!removed) result += R"(,"cleanup_pending":true)";
+      return result + "}";
     }
 
     if (cmd == "mailbox_poll") {
@@ -1683,11 +1679,12 @@ struct SealedDesktopBridge {
       std::size_t new_call_events = 0;
       std::size_t new_acks = 0;
       std::size_t flushed = 0;
+      std::size_t recovered = 0;
 #if defined(SEALED_HAVE_SERVICES)
       if (preview_mode && !mailbox_endpoint().has_value() && outbox_recovery_blocked)
-        (void)recover_committed_d2b_wires_locked();
+        recovered = recover_committed_d2b_wires_locked();
       if (preview_mode && mailbox_endpoint().has_value()) {
-        (void)recover_committed_d2b_wires_locked();
+        recovered = recover_committed_d2b_wires_locked();
         const auto fr = flush_outbox_locked();
         // Stop before consuming an inbound wire whose ACK could not be queued.
         if (fr.unavailable) {
@@ -1796,13 +1793,14 @@ struct SealedDesktopBridge {
           connectivity_summary = "Pure-PQ HTTP/2 mailbox connected (127.0.0.1:" +
                                  std::to_string(mailbox_endpoint()->h2_port) + ")";
         }
-        if (new_messages > 0 || new_call_events > 0 || new_acks > 0 || flushed > 0) ++state_version;
       }
 #endif
+      if (new_messages || new_call_events || new_acks || flushed || recovered) ++state_version;
       std::ostringstream oss;
       oss << "{\"new_messages\":" << new_messages
           << ",\"new_call_events\":" << new_call_events
           << ",\"new_acks\":" << new_acks
+          << ",\"recovered\":" << recovered
           << ",\"flushed\":" << flushed
           << ",\"connectivity\":{\"state\":" << json_escape(connectivity_state)
           << ",\"summary\":" << json_escape(connectivity_summary) << "}}";

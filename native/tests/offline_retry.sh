@@ -64,6 +64,10 @@ sent="$(cli_as alice dm-send "$bob" "$root/cli.wire" offline-retry "$root/prekey
 size="$(wc -c <"$root/cli.wire" | tr -d '[:space:]')"
 test "$sent" = "dm-sent epoch=0 index=0 init=yes bytes=$size"
 test ! -e "$root/alice/preview-outbox"
+expect_line 'out [unconfirmed] [local=pending] e=0 i=0 offline-retry' alice dm-history "$bob"
+test ! -e "$root/alice/preview-outbox"
+local_status=not_queued
+suffix=""
 if [[ "${3:-}" == "--receipt" ]]; then
   phase receipt-stage
   phase receipt-bind
@@ -77,7 +81,10 @@ if [[ "${3:-}" == "--receipt" ]]; then
   test ! -e "$root/bob/preview-seq/dispatched_msg_ids.txt"
   phase ack-during-flush
   expect_line "dm-ack peer=${bob:0:8}... epoch=0 index=0" alice dm-recv "$root/ack"
-  expect_line 'out [acked] e=0 i=0 offline-retry' alice dm-history "$bob"
+  expect_line 'out [acked] [local=not_queued] e=0 i=0 offline-retry' alice dm-history "$bob"
+  phase ack-during-put
+  expect_line 'out [acked] [local=not_queued] e=0 i=0 offline-retry
+out [acked] [local=not_queued] e=0 i=1 ack-during-put' alice dm-history "$bob"
   exit 0
 fi
 if [[ "${3:-}" == "--backlog" ]]; then
@@ -137,7 +144,13 @@ if [[ "${3:-}" == "--lost-reply" ]]; then
   reap_relay || code=$?
   test "$code" -eq 71
   test "$(cat "$root/alice/preview-seq/$bob.out")" = 1
-  if [[ "$outcome" == cancel ]]; then phase cancel; fi
+  expect_line 'out [unconfirmed] [local=queued] e=0 i=0 offline-retry' alice dm-history "$bob"
+  if [[ "$outcome" == cancel ]]; then
+    phase cancel
+    local_status=cancelled
+    suffix="-cancelled"
+    expect_line 'out [unconfirmed] [local=cancelled] e=0 i=0 offline-retry' alice dm-history "$bob"
+  fi
   start_relay "$root/reopened.ports" "$7" --data-dir "$root/data" --cert "$root/leaf.crt" \
     --key "$root/leaf.key" --node-id-hex "$(cat "$root/relay-id")"
   phase "resume-$outcome-$proto"
@@ -150,17 +163,18 @@ else
   if [[ "${3:-}" == "--staged" ]]; then
     mv "$root/alice/preview-outbox/"*.wire "$root/interrupted"
     phase missing
+    expect_line 'out [unconfirmed] [local=unavailable] e=0 i=0 offline-retry' alice dm-history "$bob"
     mv "$root/interrupted" "$root/alice/preview-outbox/$bob-00000000000000000000.wire"
   fi
   phase retry
 fi
-phase unconfirmed
+phase "unconfirmed$suffix"
 if [[ "${3:-}" == "--staged" ]]; then
   # One real unresolved ID and 2,047 unknown IDs. None has evidence of an ACK.
   printf '%032x\n' {1..2047} >>"$record"
   phase full
 fi
-expect_line 'out [queued] e=0 i=0 offline-retry' alice dm-history "$bob"
+expect_line "out [unconfirmed] [local=$local_status] e=0 i=0 offline-retry" alice dm-history "$bob"
 phase receive
 if [[ "${3:-}" == "--lost-reply" ]]; then
   phase "refetch-$outcome-$proto"
@@ -171,9 +185,9 @@ phase replay
 expect_line 'in [received] e=0 i=0 offline-retry' bob dm-history "$alice"
 for attempt in 1 2; do
   expect_line "dm-ack peer=${bob:0:8}... epoch=0 index=0" alice dm-recv "$root/ack"
-  expect_line 'out [acked] e=0 i=0 offline-retry' alice dm-history "$bob"
+  expect_line "out [acked] [local=$local_status] e=0 i=0 offline-retry" alice dm-history "$bob"
 done
-phase confirmed
+phase "confirmed$suffix"
 test "$(cat "$root/alice/preview-seq/$bob.out")" = 1
 if [[ "${3:-}" == "--staged" ]]; then
   # Only the first message now has evidence of an ACK. Reuse its slot.
