@@ -341,7 +341,12 @@ impl DeviceSnapshot {
         out.extend_from_slice(STATE_MAGIC);
         push_blob(&mut out, self.key_pair.public())?;
         push_blob(&mut out, &self.credential_bytes)?;
-        let map = self.provider.storage().values.read().stage("storage read")?;
+        let map = self
+            .provider
+            .storage()
+            .values
+            .read()
+            .stage("storage read")?;
         push_u32(
             &mut out,
             u32::try_from(map.len()).map_err(|_| "too many kv entries")?,
@@ -583,7 +588,10 @@ pub unsafe extern "C" fn sealed_mls_create_group(
         )
         .stage("create group")?;
         *out_epoch = grp.epoch().as_u64();
-        write_buf(out_epoch_auth, grp.epoch_authenticator().as_slice().to_vec())?;
+        write_buf(
+            out_epoch_auth,
+            grp.epoch_authenticator().as_slice().to_vec(),
+        )?;
         write_buf(out_state, snap.encode()?)?;
         Ok(())
     })
@@ -631,7 +639,10 @@ pub unsafe extern "C" fn sealed_mls_add_members(
         let commit_b = commit.tls_serialize_detached().stage("encode commit")?;
         let welcome_b = welcome.tls_serialize_detached().stage("encode welcome")?;
         *out_epoch = grp.epoch().as_u64();
-        write_buf(out_epoch_auth, grp.epoch_authenticator().as_slice().to_vec())?;
+        write_buf(
+            out_epoch_auth,
+            grp.epoch_authenticator().as_slice().to_vec(),
+        )?;
         write_buf(out_commit, commit_b)?;
         write_buf(out_welcome, welcome_b)?;
         write_buf(out_state, snap.encode()?)?;
@@ -673,7 +684,10 @@ pub unsafe extern "C" fn sealed_mls_join_welcome(
         require(grp.ciphersuite() == SUITE, "joined wrong suite")?;
         *out_epoch = grp.epoch().as_u64();
         write_buf(out_group_id, grp.group_id().as_slice().to_vec())?;
-        write_buf(out_epoch_auth, grp.epoch_authenticator().as_slice().to_vec())?;
+        write_buf(
+            out_epoch_auth,
+            grp.epoch_authenticator().as_slice().to_vec(),
+        )?;
         write_buf(out_members_blob, encode_members(&grp)?)?;
         write_buf(out_state, snap.encode()?)?;
         Ok(())
@@ -711,14 +725,17 @@ pub unsafe extern "C" fn sealed_mls_process_commit(
         let ProcessedMessageContent::StagedCommitMessage(staged) = processed.into_content() else {
             return Err("message is not a commit");
         };
-        let has_membership = staged.add_proposals().next().is_some()
-            || staged.remove_proposals().next().is_some();
+        let has_membership =
+            staged.add_proposals().next().is_some() || staged.remove_proposals().next().is_some();
         grp.merge_staged_commit(&snap.provider, *staged)
             .stage("merge staged commit")?;
         *out_epoch = grp.epoch().as_u64();
         *out_active = if grp.is_active() { 1 } else { 0 };
         *out_changed_membership = if has_membership { 1 } else { 0 };
-        write_buf(out_epoch_auth, grp.epoch_authenticator().as_slice().to_vec())?;
+        write_buf(
+            out_epoch_auth,
+            grp.epoch_authenticator().as_slice().to_vec(),
+        )?;
         write_buf(out_sender_cred, sender_cred)?;
         write_buf(out_members_blob, encode_members(&grp)?)?;
         write_buf(out_state, snap.encode()?)?;
@@ -752,7 +769,10 @@ pub unsafe extern "C" fn sealed_mls_self_update(
             .tls_serialize_detached()
             .stage("encode update commit")?;
         *out_epoch = grp.epoch().as_u64();
-        write_buf(out_epoch_auth, grp.epoch_authenticator().as_slice().to_vec())?;
+        write_buf(
+            out_epoch_auth,
+            grp.epoch_authenticator().as_slice().to_vec(),
+        )?;
         write_buf(out_commit, commit_b)?;
         write_buf(out_state, snap.encode()?)?;
         Ok(())
@@ -785,7 +805,10 @@ pub unsafe extern "C" fn sealed_mls_remove_member(
             .tls_serialize_detached()
             .stage("encode removal commit")?;
         *out_epoch = grp.epoch().as_u64();
-        write_buf(out_epoch_auth, grp.epoch_authenticator().as_slice().to_vec())?;
+        write_buf(
+            out_epoch_auth,
+            grp.epoch_authenticator().as_slice().to_vec(),
+        )?;
         write_buf(out_commit, commit_b)?;
         write_buf(out_state, snap.encode()?)?;
         Ok(())
@@ -905,7 +928,10 @@ pub unsafe extern "C" fn sealed_mls_group_info(
         let grp = load_group(&snap, in_slice(gid_ptr, gid_len)?)?;
         *out_epoch = grp.epoch().as_u64();
         *out_active = if grp.is_active() { 1 } else { 0 };
-        write_buf(out_epoch_auth, grp.epoch_authenticator().as_slice().to_vec())?;
+        write_buf(
+            out_epoch_auth,
+            grp.epoch_authenticator().as_slice().to_vec(),
+        )?;
         write_buf(out_members_blob, encode_members(&grp)?)?;
         Ok(())
     })
