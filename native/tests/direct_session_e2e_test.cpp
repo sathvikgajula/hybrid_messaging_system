@@ -356,15 +356,36 @@ int main() {
                                          gina.root_vk, empty_rev, kNow);
     check(as_str(g_acc_h.dm0_plaintext.view()) == "H->G DM0", "Gina received Hank DM0");
     check(as_str(h_acc_g.dm0_plaintext.view()) == "G->H DM0", "Hank received Gina DM0");
+    // One reply was already in flight when the peers learned of the crossing.
+    const bool smaller_is_gina = gina.device_id < hank.device_id;
+    auto& old_receiver = smaller_is_gina ? g_acc_h : h_acc_g;
+    auto& old_sender = smaller_is_gina ? h_to_g.session : g_to_h.session;
+    const auto in_flight = old_receiver.session.encrypt_message(as_view("already sent"));
     const bool gina_keeps_init =
         DirectSession::resolve_simultaneous_initiation(g_to_h.session, g_acc_h.session);
     const bool hank_keeps_init =
         DirectSession::resolve_simultaneous_initiation(h_to_g.session, h_acc_g.session);
     check(gina_keeps_init != hank_keeps_init, "both sides agree on ONE canonical session");
+    check(gina_keeps_init == smaller_is_gina, "smaller initiating device wins");
     DirectSession& g_canon = gina_keeps_init ? g_to_h.session : g_acc_h.session;
     DirectSession& h_canon = hank_keeps_init ? h_to_g.session : h_acc_g.session;
     check(g_canon.session_id() == h_canon.session_id(), "canonical session_id matches both sides");
     check(!g_canon.is_superseded() && !h_canon.is_superseded(), "canonical active");
+    // Explicit snapshots exercise the session library. The client vault only retains the winner.
+    auto old_init = DirectSession::deserialize(old_sender.serialize().view());
+    auto old_resp = DirectSession::deserialize(old_receiver.session.serialize().view());
+    check(old_init.is_superseded() && old_resp.is_superseded() &&
+              old_init.session_id() == old_resp.session_id() &&
+              old_init.session_id() != g_canon.session_id(), "superseded pair survives serialization");
+    const auto old_ack = old_init.verify_ack(old_receiver.ack_wire);
+    check(old_ack.acked_epoch == 0 && old_ack.acked_index == 0, "superseded DM0 acknowledgement");
+    const auto late = old_init.decrypt_message(in_flight);
+    check(as_str(late.plaintext.view()) == "already sent" && old_init.is_superseded() &&
+              old_resp.verify_ack(late.ack_wire).acked_index == late.msg_index,
+          "superseded reply drains without reactivating the session");
+    auto drained = DirectSession::deserialize(old_init.serialize().view());
+    expect_throw<ReplayError>([&] { (void)drained.decrypt_message(in_flight); },
+                              "previously drained reply after reopen");
     auto canon_msg = (g_canon.is_initiator() ? h_canon : g_canon).encrypt_message(as_view("canon"));
     check(as_str((g_canon.is_initiator() ? g_canon : h_canon).decrypt_message(canon_msg).plaintext.view()) ==
               "canon",
