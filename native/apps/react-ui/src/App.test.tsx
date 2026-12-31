@@ -136,6 +136,16 @@ describe("Sealed V3 React Product UI", () => {
     }
   });
 
+  it("keeps the scrollable history keyboard accessible beside the peer inspector", async () => {
+    render(<App bridgeOverride={new SyntheticFixtureBridge({ unlocked: true })} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Toggle peer inspector" }));
+    expect(await screen.findByLabelText("Peer Identity Inspector")).toBeInTheDocument();
+    const history = screen.getByRole("region", { name: "Conversation history" });
+    expect(history.tabIndex).toBe(0);
+    history.focus();
+    expect(history).toHaveFocus();
+  });
+
   it("follows a full conversation window only while the reader is near the end", async () => {
     const bridge = new SyntheticFixtureBridge({ unlocked: true });
     const state = await bridge.call<BootstrapState>("bootstrap_state", "");

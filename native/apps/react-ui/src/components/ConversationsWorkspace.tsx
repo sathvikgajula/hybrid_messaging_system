@@ -576,12 +576,13 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
               </div>
             )}
 
-            {/* Virtualized Message Timeline (10k+ message smooth scroll, zero clipping) */}
+            {/* The scroll area needs its own tab stop even when every message is text. */}
             <div className="relative flex min-h-0 flex-1 flex-col">
               <div
                 ref={scrollRef}
                 role="region"
                 aria-label="Conversation history"
+                tabIndex={0}
                 onScroll={() => {
                   const el = scrollRef.current;
                   if (!el) return;
@@ -589,6 +590,7 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
                   setIsNearBottom(dist < 96);
                 }}
                 className="min-h-0 flex-1 overflow-y-auto px-6"
+                style={{ outlineOffset: -2 }}
               >
                 {messages.length === 0 ? (
                   <div className="flex h-full flex-col items-center justify-center text-center">
