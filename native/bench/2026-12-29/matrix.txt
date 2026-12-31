@@ -1,0 +1,10 @@
+publishers slots=5 workers=1 packets=1250 first_ms=1.2095 work_p95_ms=1.34271 max_ms=1.37254 over_20ms=0
+publishers slots=5 workers=2 packets=1250 first_ms=0.77725 work_p95_ms=0.839708 max_ms=0.876042 over_20ms=0
+virtual slots=2 loss_pct=0 decoded=500 plc=0 udp_equivalent_bytes=41949 work_p95_ms=0.568625 rotate_tick_ms=0.445959 work_max_ms=0.624584 over_20ms=0
+virtual slots=2 loss_pct=2 decoded=490 plc=10 udp_equivalent_bytes=41170 work_p95_ms=0.574667 rotate_tick_ms=0.461875 work_max_ms=0.628833 over_20ms=0
+virtual slots=6 loss_pct=0 decoded=6000 plc=0 udp_equivalent_bytes=545232 work_p95_ms=2.01521 rotate_tick_ms=1.91721 work_max_ms=2.46129 over_20ms=0
+virtual slots=6 loss_pct=2 decoded=5880 plc=120 udp_equivalent_bytes=534377 work_p95_ms=2.00396 rotate_tick_ms=1.91267 work_max_ms=2.45358 over_20ms=0
+virtual slots=25 loss_pct=0 decoded=25000 plc=0 udp_equivalent_bytes=2293948 work_p95_ms=8.33175 rotate_tick_ms=7.64729 work_max_ms=10.0879 over_20ms=0
+virtual slots=25 loss_pct=2 decoded=24500 plc=500 udp_equivalent_bytes=2248299 work_p95_ms=8.04775 rotate_tick_ms=7.55346 work_max_ms=9.56079 over_20ms=0
+virtual slots=50 loss_pct=0 decoded=50000 plc=0 udp_equivalent_bytes=4563904 work_p95_ms=15.6799 rotate_tick_ms=16.3314 work_max_ms=25.4525 over_20ms=1
+virtual slots=50 loss_pct=2 decoded=49000 plc=1000 udp_equivalent_bytes=4472886 work_p95_ms=16.3 rotate_tick_ms=15.3867 work_max_ms=69.4588 over_20ms=6

@@ -1,0 +1,5 @@
+operation,codec,avg_wire_bytes,samples,p50_us,p95_us,p99_us
+sframe_audio_encode_encrypt,opus_48khz_20ms_voip,95,100,177.12,285.67,294.42
+sframe_audio_decrypt_decode,opus_48khz_20ms_voip,95,90,14.50,31.67,53.83
+sframe_video_16kib_encrypt,fragmented_mtu1150,17700,1,242.79,242.79,242.79
+sframe_video_16kib_decrypt,fragmented_mtu1150,17700,1,197.88,197.88,197.88

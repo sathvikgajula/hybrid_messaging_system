@@ -1,0 +1,297 @@
+{
+  "repository": "sathvikgajula/hybrid_messaging_system",
+  "pr": 191,
+  "head": "7b9087302530665f2b22a49f6775e02de93486b0",
+  "test_merge": "7090b3c40d9f5696df7af1f3719a3c8bc6d4c774",
+  "run": 52490548306,
+  "main": "608e6c60a49221e8ecba9e50f4aecdf1bfb34c12",
+  "main_run": 52481163591,
+  "main_checks_passed": 7,
+  "successful_jobs_attempt_1": [
+    {
+      "id": 162387315260,
+      "name": "python-free-product-verify"
+    },
+    {
+      "id": 162387315699,
+      "name": "formal-verification-proverif"
+    },
+    {
+      "id": 162387315736,
+      "name": "ios-mobile-build"
+    },
+    {
+      "id": 162387315748,
+      "name": "native-profile (windows-2022)"
+    },
+    {
+      "id": 162387315816,
+      "name": "android-apk-build"
+    },
+    {
+      "id": 162387315938,
+      "name": "native-profile (ubuntu-24.04)"
+    }
+  ],
+  "macos_attempts": [
+    {
+      "attempt": 1,
+      "id": 162387315769,
+      "conclusion": "cancelled",
+      "start": "2026-12-29T09:23:54Z",
+      "end": "2026-12-29T09:38:55Z",
+      "runner_id": 0,
+      "steps": 0
+    },
+    {
+      "attempt": 2,
+      "id": 162396894000,
+      "conclusion": "cancelled",
+      "start": "2026-12-29T09:41:15Z",
+      "end": "2026-12-29T09:56:16Z",
+      "runner_id": 0,
+      "steps": 0
+    },
+    {
+      "attempt": 3,
+      "id": 162405922737,
+      "conclusion": "cancelled",
+      "start": "2026-12-29T09:57:52Z",
+      "end": "2026-12-29T10:12:52Z",
+      "runner_id": 0,
+      "steps": 0
+    },
+    {
+      "attempt": 4,
+      "id": 162414848257,
+      "conclusion": "cancelled",
+      "start": "2026-12-29T10:13:52Z",
+      "end": "2026-12-29T10:28:53Z",
+      "runner_id": 0,
+      "steps": 0
+    },
+    {
+      "attempt": 5,
+      "id": 162423797540,
+      "conclusion": "cancelled",
+      "start": "2026-12-29T10:29:55Z",
+      "end": "2026-12-29T10:44:56Z",
+      "runner_id": 0,
+      "steps": 0
+    },
+    {
+      "attempt": 6,
+      "id": 162432283746,
+      "conclusion": "cancelled",
+      "start": "2026-12-29T10:45:18Z",
+      "end": "2026-12-29T11:00:19Z",
+      "runner_id": 0,
+      "steps": 0
+    },
+    {
+      "attempt": 7,
+      "id": 162728326231,
+      "conclusion": "cancelled",
+      "start": "2026-12-29T18:50:29Z",
+      "end": "2026-12-29T19:05:29Z",
+      "runner_id": 0,
+      "steps": 0
+    },
+    {
+      "attempt": 8,
+      "id": 162737774502,
+      "conclusion": "cancelled",
+      "start": "2026-12-29T19:05:58Z",
+      "end": "2026-12-29T19:20:59Z",
+      "runner_id": 0,
+      "steps": 0
+    },
+    {
+      "attempt": 9,
+      "id": 162748268475,
+      "conclusion": "cancelled",
+      "start": "2026-12-29T19:23:02Z",
+      "end": "2026-12-29T19:38:02Z",
+      "runner_id": 0,
+      "steps": 0
+    }
+  ],
+  "artifacts": [
+    {
+      "id": 18132715567,
+      "name": "sealed-product-transport",
+      "digest": "sha256:4e9c858dc67d36d3419eecebbfac2570d4c19b4dcc0061a48fc31e9cd54ba224",
+      "expires_at": "2027-01-12T09:29:08Z"
+    },
+    {
+      "id": 18132628309,
+      "name": "sealed-ubuntu-24.04-X64",
+      "digest": "sha256:0bfc36c25798ee8742b26bbe61d42a29d97c961b721eb9f1771fbf7b81d23adb",
+      "expires_at": "2027-01-12T09:40:54Z"
+    },
+    {
+      "id": 18132206977,
+      "name": "sealed-windows-2022-X64",
+      "digest": "sha256:fab8b9225df697c27471b47e6a442398fd2fd5a6f8f60244e9883c314f16bc77",
+      "expires_at": "2027-01-12T09:27:09Z"
+    },
+    {
+      "id": 18132087013,
+      "name": "sealed-android-arm64-apk",
+      "digest": "sha256:0606ffc876328489cfb194a2c120c5970ae8fa26da2fc81e6a4bf1c241583960",
+      "expires_at": "2027-01-12T09:26:10Z"
+    }
+  ],
+  "recovery_reports": [
+    {
+      "profile": "product",
+      "job": "python-free-product-verify",
+      "commit": "7090b3c40d9f5696df7af1f3719a3c8bc6d4c774",
+      "os": "Linux",
+      "arch": "X64",
+      "attempt": "1",
+      "sha256": {
+        "build/product/sealed-services-e2e-test": "1ca7388d14599d47d409a6636288054133a98961a174a2acd38a18fecab6f314",
+        "build/product/sealed-authority-node": "dcf94f9bfc0de46568e05aecbb5a4b3dadc926362ab178d5fe4c10b1b61a9a45",
+        "build/product/sealed-witness-node": "153781afa9f37074b993b08eb2796ff88d0032664733cfa7811331fb25b7bec8",
+        "build/product/sealed-mailbox-node": "36185cd55b60c70167d95061c76417778ff1b95c45ce6eb513542849fd507cab"
+      },
+      "protocols": [
+        {
+          "protocol": "h2",
+          "mode": "loopback",
+          "budgetMs": 750,
+          "stalledNs": 754959405,
+          "recoveryNs": 2188268,
+          "pin_matched": true,
+          "identity_matched": true
+        },
+        {
+          "protocol": "h3",
+          "mode": "loopback",
+          "budgetMs": 750,
+          "stalledNs": 751910093,
+          "recoveryNs": 2613856,
+          "pin_matched": true,
+          "identity_matched": true
+        }
+      ]
+    },
+    {
+      "profile": "native",
+      "job": "native-profile",
+      "commit": "7090b3c40d9f5696df7af1f3719a3c8bc6d4c774",
+      "os": "Linux",
+      "arch": "X64",
+      "attempt": "1",
+      "sha256": {
+        "build/native/sealed-services-e2e-test": "1ca7388d14599d47d409a6636288054133a98961a174a2acd38a18fecab6f314",
+        "build/native/sealed-authority-node": "dcf94f9bfc0de46568e05aecbb5a4b3dadc926362ab178d5fe4c10b1b61a9a45",
+        "build/native/sealed-witness-node": "153781afa9f37074b993b08eb2796ff88d0032664733cfa7811331fb25b7bec8",
+        "build/native/sealed-mailbox-node": "36185cd55b60c70167d95061c76417778ff1b95c45ce6eb513542849fd507cab"
+      },
+      "protocols": [
+        {
+          "protocol": "h2",
+          "mode": "loopback",
+          "budgetMs": 750,
+          "stalledNs": 754831789,
+          "recoveryNs": 3846155,
+          "pin_matched": true,
+          "identity_matched": true
+        },
+        {
+          "protocol": "h3",
+          "mode": "loopback",
+          "budgetMs": 750,
+          "stalledNs": 750890559,
+          "recoveryNs": 2542652,
+          "pin_matched": true,
+          "identity_matched": true
+        }
+      ]
+    },
+    {
+      "profile": "san",
+      "job": "native-profile",
+      "commit": "7090b3c40d9f5696df7af1f3719a3c8bc6d4c774",
+      "os": "Linux",
+      "arch": "X64",
+      "attempt": "1",
+      "sha256": {
+        "build/san/sealed-services-e2e-test": "75e795bef43778acdccbb66bb49500e90bfc03fa1394fba2c3eea88ee73c0d88",
+        "build/san/sealed-authority-node": "ac98c56ddcd3b95dcc85f88ec284f982aef07d297b8e511c6c22a247fb6b0b93",
+        "build/san/sealed-witness-node": "9e5e3cc6463f32a900f3cd4c4dc9a89185494f4fb430c9b4ee23bf9e8a797549",
+        "build/san/sealed-mailbox-node": "85194629015f4232e21daf5ffff002740ed75915f8e8bd5082c4f04e58862061"
+      },
+      "protocols": [
+        {
+          "protocol": "h2",
+          "mode": "loopback",
+          "budgetMs": 750,
+          "stalledNs": 755874346,
+          "recoveryNs": 3044315,
+          "pin_matched": true,
+          "identity_matched": true
+        },
+        {
+          "protocol": "h3",
+          "mode": "loopback",
+          "budgetMs": 750,
+          "stalledNs": 754393367,
+          "recoveryNs": 4978734,
+          "pin_matched": true,
+          "identity_matched": true
+        }
+      ]
+    },
+    {
+      "profile": "netem",
+      "job": "native-profile",
+      "commit": "7090b3c40d9f5696df7af1f3719a3c8bc6d4c774",
+      "os": "Linux",
+      "arch": "X64",
+      "attempt": "1",
+      "sha256": {
+        "build/native/sealed-services-e2e-test": "1ca7388d14599d47d409a6636288054133a98961a174a2acd38a18fecab6f314",
+        "build/native/sealed-authority-node": "dcf94f9bfc0de46568e05aecbb5a4b3dadc926362ab178d5fe4c10b1b61a9a45",
+        "build/native/sealed-witness-node": "153781afa9f37074b993b08eb2796ff88d0032664733cfa7811331fb25b7bec8",
+        "build/native/sealed-mailbox-node": "36185cd55b60c70167d95061c76417778ff1b95c45ce6eb513542849fd507cab",
+        "build/native/sealed-blackout-acceptance-test": "5c2b2e8fb95149dd7117cb1f112b5e2a1c9fb0dd9fbf5abc7ae0a925441d94f4",
+        "deploy/controlled/netns_blackout_check.sh": "5302e8b3dcdc7d59a7092f82228356691a24ca8293e5b3d8cc6c54d75c2ce2de"
+      },
+      "protocols": [
+        {
+          "protocol": "h2",
+          "mode": "netem",
+          "budgetMs": 10000,
+          "stalledNs": 10002543404,
+          "recoveryNs": 245180106,
+          "pin_matched": true,
+          "identity_matched": true
+        },
+        {
+          "protocol": "h3",
+          "mode": "netem",
+          "budgetMs": 10000,
+          "stalledNs": 10006764493,
+          "recoveryNs": 164974788,
+          "pin_matched": true,
+          "identity_matched": true
+        }
+      ],
+      "loss": {
+        "percent": 2,
+        "before": {
+          "handle": "8001:",
+          "dropped": 12
+        },
+        "after": {
+          "handle": "8001:",
+          "dropped": 106
+        },
+        "drops": 94
+      }
+    }
+  ]
+}

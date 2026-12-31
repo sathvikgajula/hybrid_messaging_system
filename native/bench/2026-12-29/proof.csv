@@ -1,0 +1,2 @@
+system,hash,field,conjectured_pq_bits,proof_bytes,samples,prove_p50_ms,prove_p95_ms,verify_p50_ms,verify_p95_ms,formal_zk_blinding
+winterfell_0.13.1_admission_stark,blake3_256,f128,112,12582,20,5.288,10.236,0.151,0.428,no_computational_integrity_poc

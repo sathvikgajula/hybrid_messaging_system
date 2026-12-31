@@ -1,0 +1,10 @@
+label,suite,scale_or_workers,op,samples,p50_ms,p95_ms,mean_ms,ops_per_s,db_mib,wal_mib,rss_mib,note
+macos-arm64,scale,1000,issue,100,0.0516,0.0755,0.0565,17708.93,4.88,3.99,8.62,ok
+macos-arm64,scale,1000,put_new,100,0.8109,1.5789,0.9164,1091.23,4.88,3.99,8.62,ok
+macos-arm64,scale,1000,put_retry,100,0.0791,0.1014,0.0832,12024.65,4.88,3.99,8.62,ok
+macos-arm64,scale,1000,get,100,0.0873,0.1028,0.0902,11090.37,4.88,3.99,8.62,ok
+macos-arm64,scale,1000,receipt,100,0.0334,0.0439,0.0349,28673.13,4.88,3.99,8.62,ok
+macos-arm64,scale,1000,visibility,100,0.0054,0.0059,0.0055,181392.08,4.88,3.99,8.62,ok
+macos-arm64,multiproc_pooled_5k,1,mixed_put_get_rcpt,160,0.1771,1.3240,0.3926,729.30,23.81,0.00,8.91,errors=0;put_mean=1.15ms;get_mean=0.18ms;rcpt_mean=0.05ms;wall=219.39ms
+macos-arm64,multiproc_pooled_5k,4,mixed_put_get_rcpt,640,0.1728,3.5983,1.1099,1525.84,25.49,0.00,8.98,errors=0;put_mean=3.04ms;get_mean=0.66ms;rcpt_mean=0.07ms;wall=419.44ms
+macos-arm64,multiproc_pooled_5k,8,mixed_put_get_rcpt,1280,0.1441,4.6736,1.6404,2306.12,27.72,0.00,9.16,errors=0;put_mean=3.86ms;get_mean=1.32ms;rcpt_mean=0.06ms;wall=555.05ms

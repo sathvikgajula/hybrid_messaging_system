@@ -1,0 +1,30 @@
+ok swift scene has populated synthetic account
+ok swift inactive locks synchronously
+ok swift inactive clears previous errors
+ok swift inactive stays locked after resume and native refresh
+ok swift inactive requires reauthentication
+ok swift inactive restores only after explicit unlock
+ok swift background locks synchronously
+ok swift background clears previous errors
+ok swift background stays locked after resume and native refresh
+ok swift background requires reauthentication
+ok swift background restores only after explicit unlock
+ok swift vault created and unlocked
+ok swift honest gate D/G unavailable status
+ok swift send disabled while gates closed
+ok swift resign-active locked vault
+ok swift locked vault fails closed
+ok swift wrong passphrase refused
+ok swift unlock succeeded
+ok swift contact stored
+ok swift encrypted privacy settings persisted
+ok swift linked device activated without root seed
+ok swift device revoked
+ok swift history import reset contact trust
+ok swift streaming file recovered exact bytes
+ok swift NoClobber refused overwrite
+ok swift opaque wakeup roundtrip
+ok swift peer numbers match
+ok swift retained key confirmed
+ok swift D2b DM0 decrypted
+ok swift D2b ACK transitioned to acked

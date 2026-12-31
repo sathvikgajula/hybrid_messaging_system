@@ -1,0 +1,7 @@
+ok valid Winterfell 0.13.1 STARK proof verified (12582 bytes)
+ok tampered proof byte rejected
+ok wrong credential commitment rejected
+ok wrong epoch_id rejected
+ok wrong relay_id rejected
+ok wrong nullifier rejected
+ok duplicate nullifier double-spend replay rejected
