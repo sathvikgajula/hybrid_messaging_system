@@ -10,6 +10,25 @@ Access checks enforce expiry even when the node is idle between requests. Mailbo
 
 `controlled-mailbox-startup` and `controlled-mailbox-lifetime` cover legacy refusal, identity, limits, time and slot reuse. `mailbox-harness` and `mailbox-restarts` exercise blocked deletion, concurrent handles and subprocess crashes. `controlled-network-services` exercises stalled RPCs and expiry across live connections and restart. These synthetic checks leave multi-host soak, cross-store consistency and independent review open.
 
+### Duplicate suppression and expiry
+
+`mailbox-harness` advances a synthetic clock on a local `Node` with space for one object. The original 60-second grant expires well before the default 14-day retention deadline. A second grant spans that deadline and allows one new PUT and two reads.
+
+| Point in the test | Expected result |
+|---|---|
+| One second before expiry | An identical PUT returns every field of the original receipt. The deadline stays fixed and the second grant keeps its admission budget. GET returns the original bytes. |
+| At expiry, before collection | GET and the identical PUT fail. Receipt lookup returns no record. The committed totals still include the expired object. |
+| After a failed unlink and restart | Committed totals drop to zero. The object ID remains unavailable and another object cannot claim the reserved capacity. |
+| After cleanup and reopening | The same ID and bytes can be admitted again using the unspent budget. A new receipt records the second admission and a new deadline. |
+| After another restart | An identical PUT returns the second receipt even with no admission budget left. GET succeeds. Two admissions, two retries and two reads have left one stored object. |
+
+The collection counter includes one expired grant and one removed object. The original signature still verifies after removal. It proves historical acceptance only. A client cannot infer current availability, recipient acknowledgement or permanent duplicate suppression from that signature. The test controls sweep timing directly and makes no claim about HTTP scheduling or physical erasure.
+
+```sh
+cmake --build build/v3-work --target sealed-mailbox-test
+ctest --test-dir build/v3-work --no-tests=error --output-on-failure -R '^mailbox-harness$'
+```
+
 ## Lost upload replies
 
 Two different interruptions exercise a committed upload whose caller never gets a receipt.

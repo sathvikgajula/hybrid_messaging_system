@@ -16,6 +16,7 @@ using sealed::mailbox::Limits;
 using sealed::mailbox::Node;
 using sealed::mailbox::NodeId;
 using sealed::mailbox::ObjectId;
+using sealed::mailbox::Receipt;
 using sealed::mailbox::ResourceId;
 using sealed::mailbox::Scope;
 using sealed::mailbox::verify_receipt;
@@ -77,6 +78,102 @@ bool dir_contains_bytes(const fs::path& dir, sealed::crypto::View needle) {
   }
   return false;
 }
+
+bool denied(auto op) {
+  try { op(); } catch (const Denied&) { return true; }
+  return false;
+}
+
+bool same_receipt(const Receipt& a, const Receipt& b) {
+  return a.issuer == b.issuer && a.object == b.object &&
+         a.capability_commitment == b.capability_commitment && a.wire_digest == b.wire_digest &&
+         a.size == b.size && a.accepted_at == b.accepted_at && a.expires_at == b.expires_at &&
+         a.auth_tag == b.auth_tag && a.node_signature == b.node_signature;
+}
+
+void retention_boundary(const fs::path& dir) {
+  const auto issuer = node_id(3);
+  const auto object = object_id(9);
+  const auto wire = framed(0x55);
+  const auto path = dir / "objects" / object_hex(object);
+  const Limits limits{.max_object_bytes = wire.size(), .max_store_bytes = wire.size(), .max_objects = 1};
+  constexpr auto put = static_cast<std::uint8_t>(Scope::put);
+  constexpr auto scopes = put | static_cast<std::uint8_t>(Scope::get) |
+                          static_cast<std::uint8_t>(Scope::receipt);
+  constexpr std::uint64_t lifetime = 14 * 86400;
+  constexpr auto expiry = 100 + lifetime;
+  Capability grant{};
+  Receipt first{}, replacement{};
+  {
+    auto node = Node::provision(dir, issuer, limits);
+    node.set_clock(100);
+    const auto original = node.issue(object, put, 60, wire.size(), 1, 0);
+    first = node.put(original, object, wire);
+    expect(first.issuer == issuer && first.object == object && first.size == wire.size() &&
+               first.capability_commitment == sealed::crypto::sha256(original.token) &&
+               first.wire_digest == sealed::crypto::sha256(wire) &&
+               first.accepted_at == 100 && first.expires_at == expiry &&
+               verify_receipt(first, node.verify_key()), "default object lifetime is fourteen days");
+    node.set_clock(expiry - 1);
+    expect(node.gc_expired() == 1, "only the original grant expired");
+    grant = node.issue(object, scopes, 60, wire.size(), 1, 2);
+    expect(same_receipt(node.put(grant, object, wire), first) && node.get(grant, object) == wire,
+           "fresh grant exact retry preserves original receipt and deadline");
+    node.set_clock(expiry);
+    expect(!node.receipt(grant, object) && denied([&] { node.get(grant, object); }) &&
+               denied([&] { node.put(grant, object, wire); }),
+           "exact expiry blocks reads, receipt lookup and retry before collection");
+    const auto expired = node.visibility();
+    expect(expired.objects == 1 && expired.stored_bytes == wire.size() &&
+               expired.puts_accepted == 1 && expired.gets_served == 1 && expired.retries == 1,
+           "expired committed row stays counted until the sweep");
+    // Prevent unlink without depending on privileges. Keep the original bytes.
+    fs::rename(path, dir / "saved");
+    fs::create_directory(path);
+    expect(node.gc_expired() == 0 && node.visibility().objects == 0 &&
+               node.visibility().stored_bytes == 0,
+           "failed unlink hides the row without reporting reclamation");
+  }
+  {
+    auto node = Node::reopen(dir, issuer, limits);
+    node.set_clock(expiry + 1);
+    const auto other = object_id(10);
+    const auto candidate = node.issue(other, put, 60, wire.size(), 1, 0);
+    const auto pending = node.visibility();
+    expect(pending.objects == 0 && pending.stored_bytes == 0 && !node.receipt(grant, object) &&
+               denied([&] { node.put(grant, object, wire); }) &&
+               denied([&] { node.put(candidate, other, wire); }),
+           "blocked cleanup prevents reuse and retains the reservation across restart");
+    fs::remove(path);
+    fs::rename(dir / "saved", path);
+    expect(node.gc_expired() == 1 && !fs::exists(path) && node.gc_expired() == 0,
+           "repair releases the expired object once");
+  }
+  {
+    auto node = Node::reopen(dir, issuer, limits);
+    node.set_clock(expiry + 2);
+    expect(!node.receipt(grant, object) && verify_receipt(first, node.verify_key()),
+           "purged receipt absent on reopen but historical signature still verifies");
+    replacement = node.put(grant, object, wire);
+    expect(replacement.issuer == issuer && replacement.object == object &&
+               replacement.size == wire.size() && replacement.wire_digest == first.wire_digest &&
+               replacement.capability_commitment == sealed::crypto::sha256(grant.token) &&
+               replacement.accepted_at == expiry + 2 && replacement.expires_at == expiry + 2 + lifetime &&
+               verify_receipt(replacement, node.verify_key()),
+           "same bytes and slot after purge create a new admission with the unspent grant");
+  }
+  auto node = Node::reopen(dir, issuer, limits);
+  node.set_clock(expiry + 3);
+  const auto current = node.receipt(grant, object);
+  expect(current && same_receipt(*current, replacement) &&
+             same_receipt(node.put(grant, object, wire), replacement) && node.get(grant, object) == wire,
+         "reopened exact retry returns only the new receipt");
+  const auto totals = node.visibility();
+  expect(totals.puts_accepted == 2 && totals.retries == 2 && totals.gets_served == 2 &&
+             totals.objects == 1 && totals.stored_bytes == wire.size() &&
+             totals.gc_removed == 2 && totals.rejects == 4,
+         "two admissions across two lifetimes with one retained object");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -84,6 +181,7 @@ int main(int argc, char** argv) {
       argc > 1 ? fs::path{argv[1]} : fs::temp_directory_path() / "sealed-v2-08-mailbox";
   fs::remove_all(root);
   fs::create_directories(root);
+  retention_boundary(root / "retention");
 
   auto alice_id = node_id(1);
   auto bob_id = node_id(2);
@@ -354,10 +452,6 @@ int main(int argc, char** argv) {
                  .max_store_bytes = slots ? wire.size() * 2 : wire.size(),
                  .max_objects = slots ? 1u : 2u, .default_ttl_seconds = 10};
       const auto path = dir / "objects" / object_hex(object);
-      auto denied = [](auto op) {
-        try { op(); } catch (const Denied&) { return true; }
-        return false;
-      };
       auto assert_reserved = [&](Node& node, const Capability& candidate) {
         expect(denied([&] { node.put(candidate, other, wire); }),
                slots ? "pending deletion holds slot" : "pending deletion holds bytes");
