@@ -12,6 +12,7 @@ android {
         applicationId = "app.sealed.mobile"
         minSdk = 26
         targetSdk = 35
+        testInstrumentationRunner = "app.sealed.mobile.OfflineQualification"
         versionCode = 1
         versionName = "2.0.0-dev"
 

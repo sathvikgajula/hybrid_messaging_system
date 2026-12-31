@@ -276,22 +276,40 @@ int main(int argc, char** argv) {
   expect(decoded.token == wake.token, "wakeup roundtrip");
 
 #if defined(__APPLE__) && defined(SEALED_HAVE_KEYCHAIN)
+  const char* service = "sealed.v2.platform.test";
+  const auto rnd = sealed::crypto::random_secret(16);
+  std::string account = "fixture-";
+  for (auto b : rnd.view()) account += std::to_string(b) + "-";
+  bool stored = false;
   try {
-    const char* service = "sealed.v2.platform.test";
-    const char* account = "v2-11-device";
-    sealed::platform::delete_keychain_item(service, account);
     auto kc = sealed::platform::wrap_with_keychain(service, account, active.view(), history.view());
+    stored = true;
     expect(kc.kind == sealed::platform::ProtectorKind::macos_keychain, "keychain wrap kind");
-    sealed::crypto::Secret ka(32);
-    sealed::crypto::Secret kh(32);
+    sealed::crypto::Secret ka(32), kh(32);
+    auto rejected = [&](const std::string& id, const auto& data) {
+      try { sealed::platform::unwrap_with_keychain(service, id, data, ka, kh); }
+      catch (const std::exception&) { return true; }
+      return false;
+    };
+    expect(rejected(account+"other", kc), "keychain wrong account");
+    auto broken = kc;
+    broken.blob.back() ^= 1;
+    expect(rejected(account, broken), "keychain corrupted envelope");
     sealed::platform::unwrap_with_keychain(service, account, kc, ka, kh);
-    expect(std::equal(active.view().begin(), active.view().end(), ka.view().begin()),
-           "keychain unwrap");
+    expect(std::equal(active.view().begin(), active.view().end(), ka.view().begin()) &&
+           std::equal(history.view().begin(), history.view().end(), kh.view().begin()),
+           "keychain unwrap active and history");
     sealed::platform::delete_keychain_item(service, account);
+    expect(rejected(account, kc), "keychain deleted item unavailable");
     std::cout << "ok macos keychain wrap\n";
   } catch (const std::exception& ex) {
-    std::cout << "skip macos keychain (" << ex.what() << ")\n";
+    sealed::platform::delete_keychain_item(service, account);
+    if (stored || std::string(ex.what()) != "keychain add" ||
+        std::getenv("SEALED_REQUIRE_KEYCHAIN") != nullptr) throw;
+    std::cout << "skip macos keychain (initial storage unavailable)\n";
   }
+#elif defined(__APPLE__)
+  if (std::getenv("SEALED_REQUIRE_KEYCHAIN")) throw std::runtime_error("missing Keychain provider");
 #endif
 
   std::cout << "platform-vaults-ok\n";
