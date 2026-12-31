@@ -1,5 +1,7 @@
 # Migration status
 
+**30 December 2026 · Encrypted reference worker.** The [reciprocal trial](v2/GROUP_GATE.md#reciprocal-recovery) now persists both peers and checks both enrollments across worker exits. Seven opt-in MLS cases passed in each build. Only the worker can restart while the test supervisor holds its wrapping key. The [ledger](v3/COMPLETION_LEDGER.md#qualification-update--30-december-2026) separates the staged workflow on #191 from this local research change. P0 remains controlled, P1 is unqualified, P2 unavailable and Production blocked.
+
 **30 December 2026 · Process-level MLS tests.** [Six Release cases and two C++ sanitizer cases](../native/bench/2026-12-30-interop/README.md) passed locally. The reference provider remains in memory. The Sealed adapter survives process exits either side of publication. [PR #191](https://github.com/sathvikgajula/hybrid_messaging_system/pull/191) remains blocked after the eleventh hosted macOS acquisition failure. No profile, integration or release gate changed.
 
 **30 December 2026 · Local verification.** [Schema 12 and isolated two-engine MLS](v3/COMPLETION_LEDGER.md#qualification-update--30-december-2026) are local only. #191 awaits a hosted macOS ARM64 runner. No activation or qualification status changed. [Evidence and commands](../native/bench/2026-12-30/README.md).
