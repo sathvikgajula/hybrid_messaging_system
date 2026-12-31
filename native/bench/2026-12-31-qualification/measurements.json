@@ -1,0 +1,110 @@
+[
+  {
+    "run": 53043436170,
+    "checkout": "b6765808d2273c134173be199a492f87ac98292a",
+    "Linux": {
+      "relay": {
+        "2": {
+          "verified": 250,
+          "worstP95ms": 0.044408
+        },
+        "6": {
+          "verified": 1250,
+          "worstP95ms": 0.058649
+        },
+        "25": {
+          "verified": 6000,
+          "worstP95ms": 0.188635
+        },
+        "50": {
+          "verified": 12250,
+          "worstP95ms": 0.381838
+        }
+      },
+      "rpcDrops": 6,
+      "seconds": {
+        "generate": 7.54082,
+        "seal_and_shard": 62.8287,
+        "network_upload_5nodes_sigkill_resume": 63.706631,
+        "network_download_3of5_sigkill_resume": 29.202614,
+        "reconstruct_and_decrypt": 46.676881
+      }
+    },
+    "macOS": {
+      "relay": {
+        "2": {
+          "verified": 250,
+          "worstP95ms": 0.279084
+        },
+        "6": {
+          "verified": 1250,
+          "worstP95ms": 0.106125
+        },
+        "25": {
+          "verified": 6000,
+          "worstP95ms": 0.278333
+        },
+        "50": {
+          "verified": 12250,
+          "worstP95ms": 0.418
+        }
+      },
+      "nativePoll": {
+        "durationMs": 600162.09,
+        "updates": 17996,
+        "fps": 29.98523282268629,
+        "p50ms": 33.915,
+        "p95ms": 37.497,
+        "worstGapMs": 158.4089999999851,
+        "audioRx": 30000,
+        "reverseAudioRx": 30000,
+        "audioOverruns": 0
+      }
+    }
+  },
+  {
+    "run": 53047223145,
+    "checkout": "cac41d39ef018aaef2e89871d90463df2f66b2e7",
+    "Linux": {
+      "relay": {
+        "2": {
+          "verified": 250,
+          "worstP95ms": 0.069319
+        },
+        "6": {
+          "verified": 1250,
+          "worstP95ms": 0.098735
+        },
+        "25": {
+          "verified": 6000,
+          "worstP95ms": 0.261679
+        },
+        "50": {
+          "verified": 12250,
+          "worstP95ms": 0.60027
+        }
+      },
+      "rpcDrops": 8
+    },
+    "macOS": {
+      "relay": {
+        "2": {
+          "verified": 250,
+          "worstP95ms": 1.179209
+        },
+        "6": {
+          "verified": 1250,
+          "worstP95ms": 5.210125
+        },
+        "25": {
+          "verified": 6000,
+          "worstP95ms": 1.250542
+        },
+        "50": {
+          "verified": 12250,
+          "worstP95ms": 1.033042
+        }
+      }
+    }
+  }
+]

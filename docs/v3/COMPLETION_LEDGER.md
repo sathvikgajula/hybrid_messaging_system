@@ -18,6 +18,26 @@
 
 ---
 
+## Protected qualification integration · 31 December 2026
+
+**P0 remains a controlled preview. P1 and P2 are unqualified. Production remains blocked.** [PR #195](https://github.com/sathvikgajula/hybrid_messaging_system/pull/195) merged after seven successful checks and independent verification of the five transport reports. The merge passed the same seven checks with five new reports. Only the verified merged branch was deleted. The [acceptance register](ACCEPTANCE_REGISTER.md) retains the requirements of all eleven open issues. The prior diagnostic runs below cannot substitute for either accepted run.
+
+| Revision | Exact commit | CI |
+|---|---|---|
+| Base | `beb80715aaf8b2d036f1ccedb5161075ed5de010` | [52939137858](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/52939137858) |
+| Head | `fb7c9928425022c2d7e24393259520a37f1a5bc5` | [53043436170](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53043436170) tested the merge below |
+| Test merge | `b6765808d2273c134173be199a492f87ac98292a` | 7/7, attempt 1 |
+| Merged main | `cac41d39ef018aaef2e89871d90463df2f66b2e7` | [53047223145](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53047223145) · 7/7, attempt 1 |
+
+All three revisions after the base have tree `a2a17edae99681d19c0cc5f11be915d37f34c99a`. The [eight revisions](../../native/bench/2026-12-31-qualification/replay.json), [job and report receipts](../../native/bench/2026-12-31-qualification/pr-195.json) and [trial measurements](../../native/bench/2026-12-31-qualification/measurements.json) include the exact coordinates. [Audit procedure](../../AUDIT_PACKET.md).
+
+- **Network and recovery.** Linux counted 72 and 76 drops during the two impairment tests. Fresh H2/H3 recovery took 149.2/403.0 ms on the PR and 1190.2/174.4 ms on main. The ordinary 750 ms bound and impaired 10 s bound both remained enforced. Separately, the H2 partition trial recorded six and eight drops during its RPC and recovered the original object before the next upload after a forced mailbox restart. All clients shared a host kernel.
+- **Mobile and custody.** Both runs passed simulator and emulator trials. Ubuntu passed the private-root PTY checks and the isolated swtpm counter, TPM2 PKCS#11 and SoftHSM trials. The separate token-backed MLS test is local. Neither path proves attested supervisor recovery after power loss or secure physical erasure.
+- **PR-only measurements.** The interrupted 4 GiB five-process upload and three-process download took 63.71 s and 29.20 s. Reconstruction verified SHA-256. Over 600.16 s the synthetic loop observed 17,996 frames, 29.99 fps, 33.92/37.50 ms median/p95 capture-to-poll, a 158.41 ms maximum edge-inclusive gap and 30,000 audio units in each direction. No camera-to-display measurement follows. Main did not repeat either opt-in soak.
+- **Reproducibility.** Two fresh macOS ARM64 builds from the exact head at base epoch 1798709039 matched all 59 recorded file hashes. The two normalized ZIPs also matched. Both Linux comparison jobs passed diffoscope. The Mac executables retain ad hoc linker signatures and Homebrew dependencies. The [review bundle](../../native/bench/2026-12-31-qualification/README.md#detached-verification) is not a release installer.
+
+No live credentials, operational admission, product messaging activation, licensing grant or owner-controlled signing occurred in this integration. Keep general protocol composition, host and device qualification, distribution review, independent audits and release approval open.
+
 ## Qualification trials · 31 December 2026
 
 The [acceptance register](ACCEPTANCE_REGISTER.md) captures all eleven open issues and the inherited criteria at `beb80715aaf8b2d036f1ccedb5161075ed5de010` (main [run 52939137858](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/52939137858)). [Local evidence](../../native/bench/2026-12-31-qualification/README.md) includes 36 expected ProVerif verdicts, 56 positive and three negative Tamarin results, isolated admission accounting and two matching macOS builds. [Verification instructions](../../AUDIT_PACKET.md) identify the independent checks.

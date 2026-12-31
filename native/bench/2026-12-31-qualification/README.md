@@ -2,6 +2,21 @@
 
 The [register](../../../docs/v3/ACCEPTANCE_REGISTER.md) retains the original and inherited requirements for all 11 open issues. [Audit procedure](../../../AUDIT_PACKET.md).
 
+## Detached verification
+
+Use `bash native/tools/audit_verify.sh` in a clean checkout to check the in-tree records. The [prior integration](../2026-12-31-integration/README.md) covers PRs #191–193. The new verifier checks the continuity of [#194](pr-194.json), [#195](pr-195.json), its [eight commits](replay.json) and [measurement summaries](measurements.json). The records include job and attempt IDs, runner platforms, staged scheduling, archive digests and the raw report hashes for four accepted runs. #194 used a single-parent integration. #195 has both parents.
+
+For independent reproduction, authenticate the original Actions metadata and archives before using the [offline run verifier](../2026-12-30-interop/verify-run.mjs). A recorded digest is not a signature. Both #195 runs used seven original producers, a new netem observation, two read-only PTY sessions and one private-root session. The original macOS and Linux PR archives additionally contain the 18,000-row frame trace and interrupted-transfer records.
+
+| Locally retained file for the merged tree | SHA-256 |
+|---|---|
+| Sealed-integrated-cac41d39ef01.zip | `0e0bdef34d77e7ce1ac6af7200db6acf330c31c6a06f13011b9fa7080d398e8d` |
+| Sealed-Mac-arm64-local-stage-a2a17edae996.zip | `29894e9a58c7d5933953691c2bf60cb416313c5de471ad57844d6854efbf0e4e` |
+
+The review packet contained 745 manifest entries. Its offline verifier recomputed the complete Git tree including file modes, 50 synthetic JSON reports across ten runs, and the summary from the included #195 trial data. Five isolated changed copies failed verification, one for each of the review coordinates, declaration count, impairment report, source and revision mapping. No acceptance evidence was edited. The untouched copy passed again. Reproducible archiving applies to the same enclosed materials. New scanner metadata and fresh benchmark runs can differ.
+
+The host-specific Mac stage was built from a Git archive of the tested head. Both installs were normalized to executable mode 0755 under bin and 0644 elsewhere, with SOURCE_DATE_EPOCH=1798709039, UTC timestamps, sorted paths, and Info-ZIP with extra fields excluded. Both 20,936,008-byte archives matched. One extraction reproduced the [59 digests](installed.sha256). The six executables have no team identity, and require local Qt, Opus, nghttp2 and nghttp3 libraries. Do not use this stage as a signed or portable installer.
+
 ## Local execution
 
 On macOS 15.5 ARM64, Apple clang 17.0.0, CMake 4.3.2 and Node 25.9.0, [local results](local.txt) cover 15 Release CTest cases, then five targeted checks with overlap. The malformed namespace mode also returned usage error 64. The Swift host smoke completed twice. The Keychain provider reported initial storage unavailable. Clock and media tests ran, with no VideoToolbox encoder available. The 15 Node cases include 12 historical provenance controls and three quota tests.

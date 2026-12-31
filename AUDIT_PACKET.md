@@ -8,7 +8,7 @@ Authenticate its SHA-256 independently before extraction. Use a Unix filesystem 
 
 ## Check a source checkout
 
-Run `bash native/tools/audit_verify.sh` to validate the recorded measurements, the existing historical report chain and quota tests. The command also tests the inventory verifier against missing, duplicate and inconsistent file records. It uses only Node, a shell and shasum. To repeat proofs with the pinned external tools installed, run `bash native/tools/verify_proverif.sh` and `bash native/tools/verify_tamarin.sh`. Require exact verdicts, including the expected negative controls. Compare the actual implementation and assumptions independently.
+Run `bash native/tools/audit_verify.sh` to validate the recorded measurements, the five recorded integrations through PR #195 and quota tests. The command also tests the inventory verifier against missing, duplicate and inconsistent file records. It uses only Node, a shell and shasum. To repeat proofs with the pinned external tools installed, run `bash native/tools/verify_proverif.sh` and `bash native/tools/verify_tamarin.sh`. Require exact verdicts, including the expected negative controls. Compare the actual implementation and assumptions independently.
 
 For two builds, provision OpenSSL 3.5.10 at commit 938b2b47eb2a7c2d12fd0f23aa14b560249883ca and the SQLCipher amalgamation from 367f8d64f4252a7c1dd478a56ebe4b31c66b1867 following the pinned workflow. Supply the absolute OPENSSL_ROOT_DIR and SEALED_SQLCIPHER_DIR paths and Qt 6, Opus, nghttp2 and nghttp3. Use a fresh directory for each run. The comparator runs independently of the Python-free product build.
 
