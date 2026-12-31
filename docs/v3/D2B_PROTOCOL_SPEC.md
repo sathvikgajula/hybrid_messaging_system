@@ -16,9 +16,9 @@ Candidate **D2b** targets properties **P1–P7** against an **active quantum adv
 | **P2** Pure-PQ confidentiality | **REQUIRED** | IND-CCA2 `ML-KEM-768` (FIPS 203) + `HKDF-SHA-384` + `AES-256-GCM` (128-bit authentication tag). No plaintext release before AEAD tag verification. |
 | **P3** Asynchronous first contact | **REQUIRED** | Initiator encrypts and sends Message 0 (`SLD2I`) while responder is offline, using verified signed prekey (`SPK`) + single-use one-time prekey (`OPK`). **Fail-closed:** zero silent fallback when OPK is missing or exhausted. |
 | **P4** Forward Secrecy (FS) | **REQUIRED** | Transactional single-use OPK erasure on accept, per-message symmetric `HKDF-SHA-384` chain advancement with immediate message-key erasure (`OPENSSL_cleanse`), and bounded skipped-key eviction. |
-| **P5** Post-Compromise Security (PCS) | **REQUIRED** | Continuous fresh `ML-KEM-768` epoch ratcheting on every directional turn (mixing fresh uncompromised KEM shared secrets into the root key `rk_e`). Healing is guaranteed after one uncompromised bidirectional turn (`ek_A → ct_pcs → pkB_next → ct_next`); healing time is bounded by uncompromised message turns, **not** universal wall-clock time under arbitrary network delay. |
+| **P5** Post-Compromise Security (PCS) | **REQUIRED** | The ratchet mixes fresh `ML-KEM-768` contributions into `rk_e` on directional turns. The target is healing after one uncompromised bidirectional turn (`ek_A → ct_pcs → pkB_next → ct_next`). The symbolic scenario in §6 covers a specific compromise and recovery schedule. General healing bounds and implementation correspondence remain review items. There is no wall-clock guarantee. |
 | **P6** Symmetric-only ordinary DM auth | **REQUIRED** | **Zero** `ML-DSA-65` (or any public-key) signatures appear on ordinary DM messages (`SLD2M`) or delivery ACKs (`SLD2A`). Ordinary DMs are authenticated exclusively via `AES-256-GCM` with symmetric ratchet keys. |
-| **P7** Ordinary-DM authorship non-transferability | **REQUIRED** | Both endpoints can derive any symmetric message key `mk` from their shared ratchet state, so a recipient can forge any transcript of ordinary DM ciphertexts/MACs; a third-party judge cannot cryptographically distinguish genuine ordinary DMs from recipient-forged transcripts. No public signatures or transferable message evidence are emitted into receipts, logs, or notifications. |
+| **P7** Ordinary-DM authorship non-transferability | **REQUIRED** | The design uses symmetric message authentication and requires that receipts, logs and notifications carry no transferable proof of ordinary message authorship. Independent review must assess the complete transcript, compromise timing and implementation. The symbolic checks in §6 do not establish this property. |
 | **P8** Handshake-participation deniability | **EXPLICITLY SCOPED OUT** | `SLD2I` carries `sig_init = ML-DSA-65.Sign(skA, ...)` over a transcript naming responder `device_id_B` and `slcr1_digest_B`. Therefore, the initial setup message proves to a third party that Alice's device initiated a session with Bob's device. It does **not** prove the authorship or contents of any subsequent ordinary DM. |
 
 ---
@@ -179,7 +179,7 @@ Total size: `103 B`. Because `ack_key` is symmetric, ACKs provide authenticated 
 ## 5. Stateful Bounds, Edge Cases & Failure Modes
 
 ### 5.1 Transactional OPK Consumption & Prekey Exhaustion
-- Responder MUST consume `opk_id` inside the same SQLCipher `BEGIN IMMEDIATE` transaction that decrypts Message 0 and commits the new session + decrypted inbox handoff.
+- The responder authenticates and decrypts Message 0 in memory. It MUST commit consumption of `opk_id`, the new session and the decrypted inbox handoff together in one SQLCipher `BEGIN IMMEDIATE` transaction. The preview checks the prior prekey state and session revision inside that transaction.
 - Exact duplicate delivery of the same `SLD2I` (identical `session_id` / `transcript_hash`) is idempotent and does not re-deliver duplicate plaintext.
 - A competing `SLD2I` referencing an already-consumed `opk_id` is **hard-rejected** (anti-replay and OPK-race protection).
 - If no unused OPK is available when initiating, initiation fails closed (`ErrOpkExhausted`); clients hold the unsent intent and retry once new OPKs are published.
@@ -196,25 +196,33 @@ Total size: `103 B`. Because `ack_key` is symmetric, ACKs provide authenticated 
 ### 5.3 Simultaneous Initiation Tie-Breaker
 If Alice and Bob both initiate offline to each other before receiving each other's `SLD2I`, two valid `session_id`s exist concurrently (`sid_AB` initiated by Alice, `sid_BA` initiated by Bob):
 - **Deterministic canonical tie-breaker:** Compare `(device_id_A, device_id_B)` lexicographically (32-byte unsigned memcmp). The device with the **lexicographically smaller `device_id`** is the canonical initiator; its initiated session becomes the **primary active session** for future sends.
-- The non-canonical session is NOT silently dropped until its in-flight `SLD2I` Message 0 is decrypted and delivered to the local inbox; afterwards, the non-canonical session is marked `SUPERSEDED` (still able to drain already-in-flight replies if any, while all new outbound sends route exclusively over the canonical primary session).
+- The non-canonical session MUST still deliver its in-flight `SLD2I` Message 0. The protocol calls for marking it `SUPERSEDED`, draining already-in-flight replies and sending new messages only on the primary session.
+
+**Preview limitation.** The [tie-breaker test](../../native/tests/direct_session_e2e_test.cpp) checks selection in memory. The [client](../../native/src/client.cpp) commits the received Message 0 with the selected session. The [vault](../../native/src/vault.cpp) persists a single session per peer. Retaining and draining replies on the superseded session across restart remains an open requirement.
 
 ### 5.4 Crash Recovery & Persistence Ordering
-1. **Outbound send:** Compute new ratchet state + exact wire bytes → persist `{updated_session_snapshot, exact_outbox_wire, delivery_status=QUEUED}` inside ONE SQLCipher `BEGIN IMMEDIATE` transaction → transmit exact persisted wire bytes (retries re-send the exact stored bytes, never re-ratcheting!).
-2. **Inbound receive:** Verify headers/signatures/AEAD in memory → persist `{updated_session_snapshot, consumed_opk_id (if init), decrypted_inbox_record}` inside ONE SQLCipher `BEGIN IMMEDIATE` transaction → ONLY THEN emit `SLD2A` delivery ACK and advance mailbox cursor.
+1. **Outbound send.** Commit the updated session, exact wire bytes, message record and dispatch intent together before transmission. The preview mailbox queue is separate. Only eligible mailbox intents may be recovered, and retries reuse the persisted bytes. A local cancellation suppresses retries. It cannot recall a copy already stored by a mailbox. Local dispatch state and peer acknowledgement are distinct.
+2. **Inbound receive.** Verify the message in memory. Commit the updated session, prekeys for setup and inbox record together. In preview mailbox mode this transaction also retains the exact pending receipt and records any supplied mailbox slot progress. Hand the acknowledgement to the caller only after commit.
 
 ### 5.5 Honest Security Limitations (Erasure & Rollback)
 - In-memory secrets are cleared with `OPENSSL_cleanse`, and SQLCipher runs with `PRAGMA secure_delete = ON`.
 - **Platform reality:** Application-level zeroization does **not** defeat SSD flash wear-leveling, OS swap/hibernation files, VM/filesystem snapshots, or screenshots/copies retained by the recipient.
-- **Storage rollback:** Restoring an old filesystem snapshot of `active.db` can roll back `send_msg_index` (risking AEAD nonce/key reuse if the restored client sends again on the same epoch) or resurrect a consumed OPK. Without monotonic hardware counters, storage rollback remains an explicit platform threat-model boundary; users restoring from encrypted history backups (`SLHB1`) ALWAYS generate fresh device keys and establish fresh D2b sessions rather than restoring active ratchets.
+- **Storage rollback.** Restoring an old filesystem snapshot of `active.db` can roll back `send_msg_index` (risking AEAD nonce/key reuse if the restored client sends again on the same epoch) or resurrect a consumed OPK. Protection against rollback of the entire local store remains a platform dependency.
+- **History import.** The [portable history archive](../v2/IDENTITY_GATE.md) excludes source device keys, ratchets, pending sends and D2b preview messages. Import preserves existing destination sessions and pending messages. A fresh destination must establish its own identity and sessions.
 
 ---
 
 ## 6. Formal Verification Status
 
-Symbolic Dolev-Yao models of `sealed.v3.d2b.v1` are checked in and executed automatically in CI:
-- `native/research/formal/gate_d_d2b.pv` (ProVerif: secrecy of DM0/DM1, Forward Secrecy under `phase 1` compromise of `skA`/`skB`/`spkB_sk`, injective authentication of `BobAcceptInit`/`AliceConfirmed`/`BobRecvDM1`, and explicit non-vacuity reachability proofs).
-- `native/research/formal/gate_d_d2b_pcs.pv` (ProVerif: explicit `rk0` Epoch 0 compromise with PCS healing proof that post-ratchet `dm1_secret` remains secret and authenticated, plus reachability proof).
-- `native/research/formal/gate_d_d2b_kci.pv` (ProVerif: explicit Key Compromise Impersonation resistance — responder `skB`/`spkB_sk` leaked to attacker, proving honest Alice cannot be impersonated to Bob, plus reachability proof).
-- `native/research/formal/gate_d_d2b.spthy` (Tamarin Prover stateful multiset-rewriting model with explicit `exists-trace` reachability lemmas, linear OPK consumption, and `Compromise_Epoch0` PCS healing lemma).
+The [ProVerif harness](../../native/tools/verify_proverif.sh) checks 18 expected results across four D2b models, including reachability. The [execution log](FORMAL_VERIFICATION_LOG.md) records a specific CI run.
 
-**Symbolic vs. Computational Honesty:** Automated ProVerif execution verifies Dolev-Yao protocol logic and non-vacuity, **not** concrete QROM/lattice tightness, side-channel resistance, or C++ implementation memory safety. Independent human cryptographic & systems review remains mandatory before opening production Gate D.
+| Model | Expected results | Scope |
+|---|---:|---|
+| `gate_d_d2b.pv` | 8 | DM0 and DM1 secrecy, authentication and key confirmation |
+| `gate_d_d2b_fs.pv` | 4 | Forward secrecy after a modeled later compromise |
+| `gate_d_d2b_pcs.pv` | 4 | Exposure of epoch 0 and recovery in the modeled subsequent turn |
+| `gate_d_d2b_kci.pv` | 2 | Initiator authentication with modeled responder key exposure |
+
+The [Tamarin harness](../../native/tools/verify_tamarin.sh) covers recovery, preview and veto models. It does not run `gate_d_d2b.spthy`. No D2b Tamarin result is claimed here.
+
+Symbolic results depend on idealized primitives and the events and schedules modeled. They do not establish computational security, side-channel resistance, implementation equivalence or memory safety. Independent cryptographic and systems review remains mandatory before production Gate D can open.

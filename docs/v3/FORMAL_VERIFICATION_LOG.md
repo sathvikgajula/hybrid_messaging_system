@@ -1,5 +1,7 @@
 # Sealed V3 — Formal Verification Execution Log (`sealed.v3.d2b.v1`)
 
+This is a record of the PR #139 run below. Its 18 results cover the four D2b models. The [current ProVerif harness](../../native/tools/verify_proverif.sh) expects another nine results from three separate recovery and committee models. Check the run for the exact commit under review before citing a CI outcome.
+
 ## 1. Execution Provenance
 
 - **Tool:** ProVerif `2.05` (built from SHA-256-verified upstream source `https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz`, SHA-256 `4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4`, OCaml 4.14.1, `-nointeract` CLI build).
@@ -53,11 +55,12 @@ ALL 18 PROVERIF FORMAL ASSERTIONS ACROSS 4 D2b MODELS PASSED.
 |---|---|---|
 | `gate_d_d2b.pv` | Active Dolev-Yao confidentiality of DM0 & DM1; injective initiator auth (`BobAcceptInit`), injective responder key confirmation (`AliceConfirmed`), injective symmetric-only ordinary DM auth (`BobRecvDM1`). | Yes (`BobRecvDM0`, `AliceConfirmed`, `BobRecvDM1` all reachable). |
 | `gate_d_d2b_fs.pv` | Forward Secrecy of DM0 and DM1 after `phase 1` compromise of `(skA, skB, spkB_sk)` (assuming erased OPK & ephemeral ratchet keys). | Yes (`BobRecvDM0`, `BobRecvDM1` reachable). |
-| `gate_d_d2b_pcs.pv` | Post-Compromise Security healing: explicit `rk0` leak breaks DM0 (`attacker(dm0_secret[]) is false`), yet after one passive uncompromised `ML-KEM-768` turn, DM1 confidentiality and injective authentication heal completely against an active adversary on `c`. | Yes (`BobRecvDM1` reachable AND `dm0_secret` compromise proven real). |
+| `gate_d_d2b_pcs.pv` | In the modeled schedule, exposure of `rk0` makes DM0 available to the adversary. DM1 secrecy and injective authentication hold after the modeled uncompromised turn. | Yes (`BobRecvDM1` reachable and DM0 exposure confirmed). |
 | `gate_d_d2b_kci.pv` | Key Compromise Impersonation resistance: full leak of responder `(skB, spkB_sk, opkB_sk)` does not allow attacker to impersonate honest initiator Alice to Bob. | Yes (`BobAcceptInit` reachable). |
-| `gate_d_d2b.spthy` | Companion Tamarin Prover multiset-rewriting model (with `executable_full_flow` `exists-trace` lemma). | **Not yet tool-executed** (`tamarin-prover` not installed in CI/local host; retained for external reviewers). |
+
+The companion `gate_d_d2b.spthy` file is outside this ProVerif run. The [separate Tamarin harness](../../native/tools/verify_tamarin.sh) specifies seven recovery, preview and veto models with 37 expected positive verdicts and two expected negative controls. It does not invoke the D2b model. This log provides no D2b Tamarin execution evidence.
 
 ### Mandatory Honesty Limits
 1. **Symbolic Dolev-Yao vs. Computational/QROM:** ProVerif verifies symbolic protocol structure under idealized cryptographic primitives. It does **not** establish concrete QROM reduction tightness, side-channel resistance, constant-time behavior, or C++ implementation memory safety.
-2. **P8 explicitly outside target:** As decided by the Owner, D2b uses explicit `ML-DSA-65` session-setup authentication (`sig_init`), so handshake participation is non-deniable while ordinary DM payloads (`SLD2M`) remain strictly symmetric-only and non-transferable (**P6 + P7**).
+2. **P8 is outside scope.** The signed setup exposes handshake participation. Ordinary messages use symmetric authentication. The results above do not prove the P7 authorship non-transferability goal.
 3. **Production activation still gated:** Automated ProVerif CI verification is a required prerequisite, **not** a substitute for independent external cryptographic and systems review.
