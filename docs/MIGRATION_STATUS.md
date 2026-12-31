@@ -1,5 +1,7 @@
 # Migration status
 
+**30 December 2026 · Process-level MLS tests.** [Six Release cases and two C++ sanitizer cases](../native/bench/2026-12-30-interop/README.md) passed locally. The reference provider remains in memory. The Sealed adapter survives process exits either side of publication. [PR #191](https://github.com/sathvikgajula/hybrid_messaging_system/pull/191) remains blocked after the eleventh hosted macOS acquisition failure. No profile, integration or release gate changed.
+
 **30 December 2026 · Local verification.** [Schema 12 and isolated two-engine MLS](v3/COMPLETION_LEDGER.md#qualification-update--30-december-2026) are local only. #191 awaits a hosted macOS ARM64 runner. No activation or qualification status changed. [Evidence and commands](../native/bench/2026-12-30/README.md).
 
 **29 December 2026 · Local acceptance update.** [Current ledger](v3/COMPLETION_LEDGER.md#acceptance-update--29-december-2026) and [reproduction record](../native/bench/2026-12-29/README.md). Protected main ends at #190. #191 awaits its required macOS check. The following client work is local. Release passed 88 of 89 and ASan/UBSan passed 86 of 87, each with one codec skip. The Swift host, browser fixture, Android policy and research tests have separate scopes. The application, hardware and independent review gates remain open.

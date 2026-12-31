@@ -1,5 +1,7 @@
 # Sealed V3 — Persistent Project Memory
 
+**30 December 2026 · Local follow-up.** Keep the [process trials](v2/GROUP_GATE.md#process-isolation-and-encrypted-recovery) opt-in. The Sealed endpoint verifies credentials and persists encrypted state. The reference peer retains its store in memory. Do not infer bilateral policy or persistent recovery. [Attempt 11](../native/bench/2026-12-30-interop/runner.csv) failed before runner assignment. Respect the [integration sequence](v3/COMPLETION_LEDGER.md#qualification-update--30-december-2026) and preserve all seven checks.
+
 **30 December 2026 · Local P0 schema 12.** See the [current ledger](v3/COMPLETION_LEDGER.md#qualification-update--30-december-2026). Preserve first-terminal decisions, exact handoffs, legacy holds, bounded mailbox gaps and separate acknowledgement status. A lost reply can leave a retrievable copy after cancellation. The superseded cache authorizes receive-only operations and cannot retain roots or accept an unseen KEM turn. Keep the isolated two-engine MLS trial separate. No profile promotion or production approval. The 21 local predecessors remain dependent on #191.
 
 **#78 · Import provenance introduced in schema 9.** [History import](v2/IDENTITY_GATE.md#history-import-and-local-trust) preserves existing local sessions and queued operations. Backups exclude D2b preview messages. A failure after intent is recorded may leave verification cleared. Use the same authenticated archive for recovery. Older builds reject these preview vaults.
