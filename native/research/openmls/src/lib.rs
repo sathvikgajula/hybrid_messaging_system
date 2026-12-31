@@ -850,6 +850,25 @@ pub unsafe extern "C" fn sealed_mls_unprotect_app(
     })
 }
 
+/// Only used on a staged replacement after C++ verifies the authorized
+/// replacement head. The published snapshot never contains both branches.
+#[no_mangle]
+pub unsafe extern "C" fn sealed_mls_retire_fork(
+    in_state_ptr: *const u8,
+    in_state_len: usize,
+    gid_ptr: *const u8,
+    gid_len: usize,
+    out_state: *mut SealedMlsBuf,
+) -> i32 {
+    ffi_guard(|| {
+        let snap = DeviceSnapshot::decode(in_slice(in_state_ptr, in_state_len)?)?;
+        let mut grp = load_group(&snap, in_slice(gid_ptr, gid_len)?)?;
+        grp.delete(snap.provider.storage()).stage("retire fork")?;
+        write_buf(out_state, snap.encode()?)?;
+        Ok(())
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn sealed_mls_purge_inactive_group(
     in_state_ptr: *const u8,

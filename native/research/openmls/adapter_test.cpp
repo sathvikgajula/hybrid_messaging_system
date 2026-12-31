@@ -22,6 +22,7 @@
 #include <iomanip>
 #include <iostream>
 #include <stdexcept>
+#include <cstdlib>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -156,7 +157,7 @@ struct TestDeviceIdentity {
 };
 
 // Helper to run an isolated OS subprocess (verifying true process-restart durability!).
-void run_subproc(const fs::path& self_bin, const std::vector<std::string>& extra_args) {
+void run_subproc(const fs::path& self_bin, const std::vector<std::string>& extra_args, int expected = 0) {
   std::vector<std::string> args = {self_bin.string()};
   args.insert(args.end(), extra_args.begin(), extra_args.end());
   std::vector<char*> cargv;
@@ -170,7 +171,7 @@ void run_subproc(const fs::path& self_bin, const std::vector<std::string>& extra
     ::_exit(127);
   }
   int st = 0;
-  if (::waitpid(pid, &st, 0) != pid || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+  if (::waitpid(pid, &st, 0) != pid || !WIFEXITED(st) || WEXITSTATUS(st) != expected) {
     throw std::runtime_error("subprocess failed: " + extra_args[0]);
   }
 }
@@ -197,6 +198,12 @@ std::array<Byte, 32> read_key32(const fs::path& p) {
 // Subprocess worker modes so process-restart durability is tested across real OS processes!
 int handle_subproc_mode(int argc, char** argv) {
   const std::string_view cmd = argv[1];
+  if (cmd == "--sub-commit" && argc == 8) {
+    auto dev = DurableMlsDevice::reopen(argv[2], read_key32(argv[3]));
+    if (::setenv("SEALED_MLS_TEST_EXIT", argv[7], 1) != 0) return 2;
+    (void)dev.process_commit(read_bin(argv[4]), read_bin(argv[5]), load_policy_from_dir(argv[6]));
+    return 0;
+  }
   if (cmd == "--sub-join" && argc == 7) {
     const fs::path state_p = argv[2];
     const auto skey = read_key32(argv[3]);
@@ -432,24 +439,61 @@ int main(int argc, char** argv) {
     //      Epoch 3: Bob self-update (PCS)
     //      Epoch 4: Alice adds Alice-laptop (multi-device same account!)
     // -------------------------------------------------------------------------
+    const auto late1 = alice.protect_app(gid, Bytes{1, 2, 3});
+    const auto late2 = alice.protect_app(gid, Bytes{4, 5, 6});
+    const auto expired = alice.protect_app(gid, Bytes{7});
+    auto stale_bob = DurableMlsDevice::reopen(bob_st, bob_id.storage_key);
     t0 = Clock::now();
     auto upd_a = alice.self_update(gid);
     const double ms_update = elapsed_ms(t0);
-    auto bob_p2 = bob.process_commit(gid, upd_a.commit_wire, policy);
-    expect(bob_p2.epoch == 2 && bob_p2.epoch_authenticator == upd_a.epoch_authenticator,
-           "Bob processed Alice epoch 2 PCS self-update");
+    write_bin(work_dir / "update.bin", upd_a.commit_wire);
+    for (const auto* boundary : {"before-rename", "after-sync"}) {
+      run_subproc(self_bin, {"--sub-commit", bob_st.string(), (work_dir / "bob.key").string(),
+                             (work_dir / "gid.bin").string(), (work_dir / "update.bin").string(),
+                             (work_dir / "policy").string(), boundary}, 71);
+      bob = DurableMlsDevice::reopen(bob_st, bob_id.storage_key);
+      const auto persisted = bob.group_info(gid, policy);
+      expect(!fs::exists(bob_st.string() + ".pending"), "no abandoned pending epoch after reopen");
+      const bool before = std::string_view(boundary) == "before-rename";
+      expect(persisted.epoch == (before ? 1u : 2u) &&
+                 persisted.epoch_authenticator == (before ? add1 : upd_a).epoch_authenticator,
+             "epoch transition interrupted at snapshot publication boundary");
+    }
 
+    bool stale_refused = false;
+    try { (void)stale_bob.self_update(gid); }
+    catch (const std::runtime_error& e) {
+      stale_refused = std::string(e.what()).find("stale MLS snapshot") != std::string::npos;
+    }
+    expect(stale_refused && stale_bob.group_info(gid, policy).epoch == 1,
+           "stale writer cannot publish or adopt a competing transition");
+    bob = DurableMlsDevice::reopen(bob_st, bob_id.storage_key);
+    expect(bob.group_info(gid, policy).epoch_authenticator == upd_a.epoch_authenticator &&
+               bob.unprotect_app(gid, late2, policy).plaintext == Bytes({4, 5, 6}),
+           "prior epoch decrypts after restart without undoing the update");
     auto upd_b = bob.self_update(gid);
     auto alice_p3 = alice.process_commit(gid, upd_b.commit_wire, policy);
     expect(alice_p3.epoch == 3 && alice_p3.epoch_authenticator == upd_b.epoch_authenticator,
            "Alice processed Bob epoch 3 PCS self-update");
 
+    bob = DurableMlsDevice::reopen(bob_st, bob_id.storage_key);
+    expect(bob.unprotect_app(gid, late1, policy).plaintext == Bytes({1, 2, 3}),
+           "two-epoch receive bound includes the oldest retained epoch");
+    bob = DurableMlsDevice::reopen(bob_st, bob_id.storage_key);
+    bool repeated = false;
+    try { (void)bob.unprotect_app(gid, late2, policy); } catch (...) { repeated = true; }
+    expect(repeated, "prior-epoch replay refused across restart");
     auto laptop_kp = alice_laptop.create_key_package();
     auto add_laptop = alice.add_members(gid, {laptop_kp}, policy);
     auto bob_p4 = bob.process_commit(gid, add_laptop.commit_wire, policy);
     expect(bob_p4.epoch == 4 && bob_p4.members.size() == 4,
            "multi-device add_members brought group to 4 leaves at epoch 4");
 
+    bob = DurableMlsDevice::reopen(bob_st, bob_id.storage_key);
+    bool outside_window = false;
+    try { (void)bob.unprotect_app(gid, expired, policy); } catch (...) { outside_window = true; }
+    expect(outside_window && bob.group_info(gid, policy).epoch_authenticator == add_laptop.epoch_authenticator,
+           "third previous epoch refused without rolling back membership");
     auto [lgid, linfo] = alice_laptop.join_welcome(add_laptop.welcome_wire, policy);
     expect(lgid == gid && linfo.epoch == 4 && linfo.epoch_authenticator == add_laptop.epoch_authenticator,
            "Alice linked laptop joined epoch 4 via Welcome");
@@ -668,7 +712,24 @@ int main(int argc, char** argv) {
     (void)alice.create_group(gid_rec, policy);
     auto carol_rec_kp = carol.create_key_package();
     auto rec_add = alice.add_members(gid_rec, {carol_rec_kp}, policy);
-    auto [rgid, rinfo] = carol.recover_from_fork(rec_add.welcome_wire, policy);
+    bool ordinary_join_refused = false;
+    try { (void)carol.join_welcome(rec_add.welcome_wire, policy); }
+    catch (const std::runtime_error&) { ordinary_join_refused = true; }
+    carol = DurableMlsDevice::reopen(carol_st, carol_id.storage_key);
+    expect(ordinary_join_refused && carol.is_forked(), "ordinary Welcome cannot clear a fork hold");
+    const RecoveryHead approved{gid_rec, rec_add.epoch, rec_add.epoch_authenticator};
+    auto wrong_head = approved;
+    wrong_head.authenticator[0] ^= 1;
+    bool wrong_head_refused = false;
+    try { (void)carol.recover_from_fork(rec_add.welcome_wire, policy, wrong_head); }
+    catch (const std::runtime_error&) { wrong_head_refused = true; }
+    carol = DurableMlsDevice::reopen(carol_st, carol_id.storage_key);
+    expect(wrong_head_refused && carol.is_forked(), "incorrect recovery head cannot lift hold");
+    auto [rgid, rinfo] = carol.recover_from_fork(rec_add.welcome_wire, policy, approved);
+    carol = DurableMlsDevice::reopen(carol_st, carol_id.storage_key);
+    bool retired_group = false;
+    try { (void)carol.group_info(gid, policy); } catch (...) { retired_group = true; }
+    expect(retired_group, "fork cannot become active on another group's recovery");
     expect(rgid == gid_rec && !carol.is_forked() &&
                rinfo.epoch_authenticator == rec_add.epoch_authenticator,
            "Carol completed authorized fork recovery and cleared forked state");
