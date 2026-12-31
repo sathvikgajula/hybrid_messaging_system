@@ -290,6 +290,12 @@ fn main() {
         [mode, role] if mode == "--reference-worker" => return isolated::worker(role),
         #[cfg(unix)]
         [mode, path] if mode == "--adapter" => return adapter::run(path),
+        #[cfg(unix)]
+        [mode, path] if mode == "--reciprocal" => return adapter::reciprocal::run(path),
+        #[cfg(unix)]
+        [mode, op, fault] if mode == "--bound-worker" => {
+            return adapter::reciprocal::worker(op, fault)
+        }
         _ => panic!("expected no arguments or --isolated"),
     }
     for creator in [true, false] {

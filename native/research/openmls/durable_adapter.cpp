@@ -287,6 +287,11 @@ std::vector<sealed::research_mls::VerifiedMlsMember> parse_and_verify_members(
     const auto leaf_idx = get_u32(members_blob, off);
     const auto cred_wire = get_blob(members_blob, off);
     const auto leaf_vk = get_blob(members_blob, off);
+    if (policy.enrolled_leaves) {
+      const auto expected = policy.enrolled_leaves->find(leaf_idx);
+      need(expected != policy.enrolled_leaves->end() && expected->second == cred_wire,
+           "unapproved MLS roster position");
+    }
     out.push_back(sealed::research_mls::verify_mls_credential_binding(
         cred_wire, leaf_vk, policy, leaf_idx));
   }
@@ -370,6 +375,16 @@ VerifiedMlsMember verify_mls_credential_binding(View slml1_wire, View expected_l
   const auto transcript = binding_transcript(role, cred.account, cred.device, leaf_vk);
   const View ctx{reinterpret_cast<const Byte*>(kBindingCtx), std::strlen(kBindingCtx)};
   need(dev_vk.verify(transcript, ctx, sig), "SLML1 device signature verification failed");
+  if (policy.enrolled_leaves) {
+    const auto& pins = *policy.enrolled_leaves;
+    const auto pin = std::find_if(pins.begin(), pins.end(), [&](const auto& item) {
+      return std::ranges::equal(item.second, slml1_wire);
+    });
+    need(pin != pins.end(), "unenrolled MLS identity");
+    // The ABI supplies only the authenticated sender credential on app
+    // messages and commits. Recover its index from the pinned roster.
+    leaf_index = pin->first;
+  }
 
   return VerifiedMlsMember{leaf_index, role, cred, leaf_vk};
 }
@@ -533,6 +548,15 @@ CommitResult DurableMlsDevice::add_members(View group_id, const std::vector<Byte
                               group_id.size(), kps_blob.data(), kps_blob.size(), &next_st.b,
                               &commit.b, &welcome.b, &epoch, &eauth.b) == 0,
        "sealed_mls_add_members failed");
+  if (policy.enrolled_leaves) {
+    OwnedBuf check_auth, members;
+    std::uint64_t next_epoch = 0;
+    std::uint8_t active = 0;
+    need(sealed_mls_group_info(next_st.b.ptr, next_st.b.len, group_id.data(), group_id.size(),
+                                &next_epoch, &check_auth.b, &active, &members.b) == 0 &&
+             active && next_epoch == epoch, "cannot verify candidate roster");
+    (void)parse_and_verify_members(members.to_bytes(), policy);
+  }
   persist_atomic(next_st.to_bytes(), forked_);
   return CommitResult{commit.to_bytes(), welcome.to_bytes(), epoch, eauth.to_bytes()};
 }

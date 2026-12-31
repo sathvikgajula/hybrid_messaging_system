@@ -41,6 +41,9 @@ struct MlsPolicyContext {
   // Devices revoked via verified root-signed SLRV1 records.
   std::set<client::DeviceId> revoked_devices;
   std::int64_t now_s = 0;
+  // When supplied, require the exact enrolled SLML1 bytes, including the
+  // signed role, device and leaf. An explicitly empty map authorizes nobody.
+  std::optional<std::map<std::uint32_t, Bytes>> enrolled_leaves;
 
   void trust_root_vk(View root_vk);
   void apply_revocation_wire(View slrv1_wire);

@@ -167,6 +167,9 @@ if(SEALED_RESEARCH_MLS)
               --release --locked --target-dir "${interop_target}"
       DEPENDS "${mls_src}/interop/src/main.rs" "${mls_src}/interop/src/isolated.rs"
               "${mls_src}/interop/src/adapter.rs"
+              "${mls_src}/interop/src/adapter/binding.rs"
+              "${mls_src}/interop/src/adapter/snapshot.rs"
+              "${mls_src}/interop/src/adapter/reciprocal.rs"
               "${mls_src}/interop/Cargo.toml"
               "${mls_src}/interop/Cargo.lock" VERBATIM)
     add_custom_target(sealed-mls-interop ALL DEPENDS "${interop_exe}")
@@ -259,7 +262,10 @@ if(SEALED_SQLCIPHER_DIR)
       add_dependencies(sealed-mls-durable-test sealed-mls-interop-adapter-test)
       add_test(NAME research-mls-cross-engine-restarts COMMAND "${interop_exe}" --adapter
                $<TARGET_FILE:sealed-mls-interop-adapter-test>)
-      set_tests_properties(research-mls-cross-engine-restarts PROPERTIES TIMEOUT 120)
+      add_test(NAME research-mls-reciprocal-recovery COMMAND "${interop_exe}" --reciprocal
+               $<TARGET_FILE:sealed-mls-interop-adapter-test>)
+      set_tests_properties(research-mls-cross-engine-restarts research-mls-reciprocal-recovery
+                           PROPERTIES TIMEOUT 120)
     endif()
   endif()
   if(SEALED_HAVE_NGHTTP2)

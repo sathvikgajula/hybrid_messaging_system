@@ -17,7 +17,7 @@ struct Fixture {
     exe: PathBuf,
     dir: PathBuf,
     key: Zeroizing<Vec<u8>>,
-    roots: Vec<Vec<u8>>,
+    pins: Vec<Vec<u8>>,
 }
 
 impl Drop for Fixture {
@@ -42,7 +42,7 @@ impl Fixture {
             exe,
             dir,
             key,
-            roots: vec![],
+            pins: vec![],
         }
     }
 
@@ -57,8 +57,8 @@ impl Fixture {
             .expect("start durable adapter");
         let mut input = child.stdin.take().unwrap();
         input.write_all(&self.key).unwrap();
-        for root in &self.roots {
-            send(&mut input, root).unwrap();
+        for pin in &self.pins {
+            send(&mut input, pin).unwrap();
         }
         if let Some(msg) = wire {
             send(&mut input, msg).unwrap();
@@ -113,11 +113,11 @@ impl Fixture {
 pub(super) fn run(path: &str) {
     let mut f = Fixture::new(path);
     let client = reference_with(&mut |pk| {
-        let mut setup = f.call("enroll", Some(pk), 3);
-        let credential = setup.pop().unwrap();
+        let setup = f.call("enroll", Some(pk), 6);
+        let credential = setup[4].clone();
         assert!(credential.starts_with(b"SLML1"));
         assert_ne!(setup[0], setup[1]);
-        f.roots = setup;
+        f.pins = setup;
         credential
     });
     let package = client
@@ -206,3 +206,8 @@ pub(super) fn run(path: &str) {
     assert!(!dir.exists(), "fixture cleanup failed");
     println!("PASS adapter suite=0x0021 verified_binding=true before_rename=1 after_sync=2 final_epoch=5");
 }
+
+mod binding;
+const GID: &[u8] = b"Sealed-RES";
+pub(crate) mod reciprocal;
+mod snapshot;

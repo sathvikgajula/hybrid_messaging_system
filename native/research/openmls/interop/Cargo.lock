@@ -2383,12 +2383,14 @@ dependencies = [
 name = "sealed-mls-interop"
 version = "0.1.0"
 dependencies = [
+ "ml-dsa",
  "mls-rs",
  "mls-rs-core",
  "mls-rs-crypto-awslc",
  "openmls",
  "openmls_basic_credential",
  "openmls_rust_crypto",
+ "sha2",
  "tls_codec",
  "zeroize",
 ]

@@ -88,21 +88,52 @@ void run(std::string_view op) {
     require(info.active && info.epoch == 0 && info.members.size() == 1, "group creation");
     emit(admin_vk);
     emit(peer_root_vk);
+    emit(device.credential_wire());
+    emit(device.leaf_verify_key());
     emit(binding);
+    emit(peer_vk);
     return;
   }
 
-  policy.trust_root_vk(read_frame());
+  auto admin_root = read_frame();
   auto peer_root = read_frame();
+  require(admin_root != peer_root, "distinct roots");
+  policy.trust_root_vk(admin_root);
   policy.trust_root_vk(peer_root);
+  const auto admin_wire = read_frame();
+  const auto admin_key = read_frame();
+  const auto peer_wire = read_frame();
+  const auto peer_key = read_frame();
+  require(!admin_key.empty() && !peer_key.empty() && admin_key != peer_key, "leaf keys");
+  policy.enrolled_leaves.emplace();
+  policy.enrolled_leaves->emplace(0, admin_wire);
+  policy.enrolled_leaves->emplace(1, peer_wire);
+  const auto admin_pin = verify_mls_credential_binding(admin_wire, admin_key, policy, 0);
+  const auto peer_pin = verify_mls_credential_binding(peer_wire, peer_key, policy, 1);
+  require(admin_pin.device_cred.root_vk == admin_root && admin_pin.role == GroupRole::admin &&
+          peer_pin.device_cred.root_vk == peer_root && peer_pin.role == GroupRole::member &&
+          admin_pin.device_cred.device != peer_pin.device_cred.device, "role and account pins");
   auto device = DurableMlsDevice::reopen(state, key);
   require(!device.is_forked() && device.role() == GroupRole::admin &&
+          device.credential_wire() == admin_wire && device.leaf_verify_key() == admin_key &&
           !std::filesystem::exists("admin.slgs.pending"), "reopen");
   const auto info = device.group_info(gid, policy);
   require(info.active && !info.forked, "inactive");
   auto verify_peer = [&](const VerifiedMlsMember& m) {
-    require(m.role == GroupRole::member && m.device_cred.root_vk == peer_root, "peer binding");
+    require(m.leaf_index == 1 && m.role == GroupRole::member && m.device_cred.root_vk == peer_root &&
+            m.device_cred.device == peer_pin.device_cred.device &&
+            m.device_cred.root_signature == peer_pin.device_cred.root_signature &&
+            m.mls_leaf_vk == peer_key, "peer binding");
   };
+  require(info.members.size() == 1 || info.members.size() == 2, "roster size");
+  const auto& self = info.members.front();
+  require(self.leaf_index == 0 && self.role == GroupRole::admin &&
+          self.device_cred.root_signature == admin_pin.device_cred.root_signature &&
+          self.mls_leaf_vk == admin_key, "admin roster pin");
+  if (info.members.size() == 2) {
+    require(info.members[1].leaf_index == 1, "peer index");
+    verify_peer(info.members[1]);
+  }
   if (op == "add") {
     auto package = read_frame();
     finish_input();
@@ -134,6 +165,12 @@ void run(std::string_view op) {
       auto message = device.unprotect_app(gid, wire, policy);
       verify_peer(message.sender);
       require(message.plaintext == Bytes({1, 2, 3}), "unexpected plaintext");
+    } else if (op == "refuse-unpinned") {
+      policy.enrolled_leaves->erase(1);
+      must_refuse([&] { device.unprotect_app(gid, wire, policy); }, "unenrolled MLS identity");
+    } else if (op == "refuse-position") {
+      std::swap(policy.enrolled_leaves->at(0), policy.enrolled_leaves->at(1));
+      must_refuse([&] { device.process_commit(gid, wire, policy); }, "unapproved MLS roster position");
     } else if (op == "refuse") {
       must_refuse([&] { device.unprotect_app(gid, wire, policy); }, "sealed_mls_unprotect_app failed");
     } else if (op == "refuse-membership") {
