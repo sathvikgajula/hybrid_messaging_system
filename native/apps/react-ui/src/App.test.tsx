@@ -47,6 +47,8 @@ describe("Sealed V3 React Product UI", () => {
     { outcome: "cancelled", notice: "Local retries stopped. A stored copy may still arrive.", label: "Cancelled locally", ack: "Unconfirmed" },
     { outcome: "cleanup", notice: "Local retries stopped. A stored copy may still arrive. Queue file cleanup is pending.",
       label: "Cancelled locally", ack: "Unconfirmed" },
+    { outcome: "unreadable", notice: "Local retries stopped. A stored copy may still arrive. Queue file cleanup is pending.",
+      label: "Cancelled locally", ack: "Unconfirmed" },
     { outcome: "completed", notice: "Already off the local queue.", label: "Not queued", ack: "Acknowledged" },
   ])("refreshes the conversation after Cancel in Settings ($outcome)", async ({ outcome, notice, label, ack }) => {
     const base = new SyntheticFixtureBridge({ unlocked: true });
@@ -56,14 +58,18 @@ describe("Sealed V3 React Product UI", () => {
     let queued = true;
     const bridge: BridgeTransport = {
       async call<T>(cmd: string, token: string, args?: Record<string, unknown>) {
-        if (cmd === "outbox_list") return { entries: queued ? [row] : [] } as T;
+        if (cmd === "outbox_list") {
+          if (!queued && outcome === "unreadable") throw new Error("private detail");
+          return { entries: queued ? [row] : [] } as T;
+        }
         if (cmd === "message_cancel_outbox") {
           queued = false;
           return (outcome === "completed" ? { cancelled: false, already_retired: true }
-            : { cancelled: true, cleanup_pending: outcome === "cleanup" }) as T;
+            : { cancelled: true, cleanup_pending: outcome === "cleanup" || outcome === "unreadable" }) as T;
         }
         if (cmd === "messages_list") return {
-          peer_hex: row.peer_hex, pending_outbox_for_peer: Number(queued), outbox_available: true,
+          peer_hex: row.peer_hex, pending_outbox_for_peer: Number(queued),
+          outbox_available: queued || outcome !== "unreadable",
           messages: [{ msg_id: "local", direction: "outgoing", timestamp_s: 0,
             status: !queued && outcome === "completed" ? "acked" : "unconfirmed",
             epoch: 0, msg_index: 0, body: "Keep me",
@@ -82,7 +88,14 @@ describe("Sealed V3 React Product UI", () => {
       fireEvent.click(screen.getByRole("button", { name: /^Settings \(/i }));
       fireEvent.click(screen.getByRole("button", { name: /Network & Outbox/i }));
       fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
-      await screen.findByText("No messages in the queue.");
+      if (outcome === "unreadable") {
+        await screen.findByText("Status unavailable");
+        expect(screen.getByRole("button", { name: "Flush Queue" })).toBeDisabled();
+        expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+        expect(screen.queryByText(/private detail/)).toBeNull();
+      } else {
+        await screen.findByText("No messages in the queue.");
+      }
       expect(screen.getByText(notice)).toBeInTheDocument();
       fireEvent.click(screen.getByRole("button", { name: /^Conversations \(/i }));
       expect(await screen.findByText(label)).toBeInTheDocument();
