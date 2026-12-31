@@ -1,6 +1,7 @@
 import Foundation
 
 /// Process lifecycle boundaries for lock-on-background. No networking.
+@MainActor
 public final class AppLifecycle {
     public private(set) var unlocked: Bool = false
     private var lockHandler: (() -> Void)?

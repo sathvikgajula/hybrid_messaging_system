@@ -45,30 +45,45 @@ public final class SealedAppModel: ObservableObject {
     @Published public var camAuthStatus = "Unknown"
     @Published public var appearance: SealedAppearancePreference = .system {
         didSet {
-            UserDefaults.standard.set(appearance.rawValue, forKey: "sealed.ui.appearance")
+            if monitorSystem {
+                UserDefaults.standard.set(appearance.rawValue, forKey: "sealed.ui.appearance")
+            }
         }
     }
 
     private var vault: SealedVaultClient?
     private let lifecycle = AppLifecycle()
-    private let pathMonitor = NWPathMonitor()
+    private let pathMonitor: NWPathMonitor?
+    private let monitorSystem: Bool
     private let vaultRoot: String
 
-    public init(vaultRoot: String? = nil) {
-        if let saved = UserDefaults.standard.string(forKey: "sealed.ui.appearance"),
+    public convenience init(vaultRoot: String? = nil) {
+        if let root = vaultRoot {
+            self.init(vaultRoot: root, monitorSystem: true)
+        } else {
+            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            self.init(vaultRoot: appSupport.appendingPathComponent("SealedV2/default-account").path, monitorSystem: true)
+        }
+    }
+
+    // Host smoke tests exercise the same vault and scene transitions without
+    // reading user preferences, observing networks or querying device permissions.
+    package init(vaultRoot: String, monitorSystem: Bool) {
+        self.monitorSystem = monitorSystem
+        self.pathMonitor = monitorSystem ? NWPathMonitor() : nil
+        if monitorSystem, let saved = UserDefaults.standard.string(forKey: "sealed.ui.appearance"),
            let pref = SealedAppearancePreference(rawValue: saved) {
             self.appearance = pref
         }
-        if let root = vaultRoot {
-            self.vaultRoot = root
-        } else {
-            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-            self.vaultRoot = appSupport.appendingPathComponent("SealedV2/default-account").path
-        }
+        self.vaultRoot = vaultRoot
         lifecycle.onWillResignActive { [weak self] in
-            Task { @MainActor in
-                self?.lockVault()
-            }
+            // The scene callback already runs on the main actor. A deferred
+            // task can leave account details live or lock a later session.
+            self?.lockVault()
+        }
+        guard let pathMonitor else {
+            networkAvailable = false
+            return
         }
         pathMonitor.pathUpdateHandler = { [weak self] path in
             Task { @MainActor in
@@ -89,6 +104,7 @@ public final class SealedAppModel: ObservableObject {
     }
 
     public func refreshMediaPermissions() {
+        guard monitorSystem else { return }
         #if canImport(AVFoundation)
         micAuthStatus = Self.label(for: AVCaptureDevice.authorizationStatus(for: .audio))
         camAuthStatus = Self.label(for: AVCaptureDevice.authorizationStatus(for: .video))
@@ -141,6 +157,7 @@ public final class SealedAppModel: ObservableObject {
         status = nil
         contacts = []
         devices = []
+        lastError = nil
     }
 
     public func refresh() {
@@ -233,6 +250,13 @@ public struct SealedRootView: View {
     @State private var contactFilter = ""
 
     public init() {}
+
+    private func clearDrafts() {
+        passphrase = ""
+        newPeer = ""
+        newLabel = ""
+        contactFilter = ""
+    }
 
     private var accentColor: Color {
         let effectiveDark = (model.appearance == .dark) || (model.appearance == .system && systemScheme == .dark)
@@ -468,7 +492,11 @@ public struct SealedRootView: View {
         }
         .preferredColorScheme(model.appearance.colorScheme)
         .onChange(of: scenePhase) { newPhase in
+            if newPhase != .active { clearDrafts() }
             model.handleScenePhase(newPhase)
+        }
+        .onChange(of: model.isUnlocked) { unlocked in
+            if !unlocked { clearDrafts() }
         }
     }
 
