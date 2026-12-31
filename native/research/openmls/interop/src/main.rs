@@ -17,21 +17,29 @@ use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::OpenMlsRustCrypto;
 use tls_codec::{Deserialize, Serialize};
 
+mod isolated;
+
 const OPEN: Ciphersuite = Ciphersuite::MLS_192_MLKEM768_AES256GCM_SHA384_MLDSA65;
 const RS: CipherSuite = CipherSuite::MLKEM768_AES256_MLDSA65;
 
-fn reference() -> Client<impl MlsConfig> {
+fn reference(name: &[u8]) -> Client<impl MlsConfig> {
+    use mls_rs::storage_provider::in_memory::InMemoryGroupStateStorage;
     let provider = AwsLcCryptoProvider::new();
     let suite = provider
         .cipher_suite_provider(RS)
         .expect("AWS-LC draft suite");
     let (sk, pk) = suite.signature_key_generate().expect("reference identity");
-    let cred = RsCredential::new(b"reference".to_vec()).into_credential();
+    let cred = RsCredential::new(name.to_vec()).into_credential();
     let policy = DefaultMlsRules::default()
         .with_encryption_options(EncryptionOptions::new(true, PaddingMode::None));
     Client::builder()
         .identity_provider(BasicIdentityProvider)
         .crypto_provider(provider)
+        .group_state_storage(
+            InMemoryGroupStateStorage::new()
+                .with_max_epoch_retention(2)
+                .unwrap(),
+        )
         .mls_rules(policy)
         .signing_identity(SigningIdentity::new(cred, pk), sk, RS)
         .build()
@@ -43,8 +51,11 @@ fn read_open(msg: &MlsMessage) -> MlsMessageIn {
 }
 
 fn read_rs(msg: MlsMessageOut) -> MlsMessage {
-    let bytes = msg.tls_serialize_detached().unwrap();
-    let m = MlsMessage::from_bytes(&bytes).expect("reference decode");
+    decode_rs(&msg.tls_serialize_detached().unwrap())
+}
+
+fn decode_rs(bytes: &[u8]) -> MlsMessage {
+    let m = MlsMessage::from_bytes(bytes).expect("reference decode");
     assert!(m.to_bytes().unwrap() == bytes, "noncanonical encoding");
     m
 }
@@ -55,6 +66,7 @@ fn check<C: MlsConfig>(p: &OpenMlsRustCrypto, o: &MlsGroup, r: &Group<C>, epoch:
     assert_eq!(r.current_epoch(), epoch);
     assert_eq!(o.group_id().as_slice(), r.group_id());
     assert_eq!(o.members().count(), 2);
+    assert_eq!(r.roster().members_iter().count(), 2);
     assert!(
         o.epoch_authenticator().as_slice() == r.epoch_authenticator().unwrap().as_bytes(),
         "epoch disagreement"
@@ -102,7 +114,11 @@ fn exchange<C: MlsConfig>(
 }
 
 fn apply_open(o: &mut MlsGroup, p: &OpenMlsRustCrypto, wire: &MlsMessage) {
-    let msg = read_open(wire).try_into_protocol_message().unwrap();
+    merge_open(o, p, read_open(wire));
+}
+
+fn merge_open(o: &mut MlsGroup, p: &OpenMlsRustCrypto, wire: MlsMessageIn) {
+    let msg = wire.try_into_protocol_message().unwrap();
     let ProcessedMessageContent::StagedCommitMessage(c) = o
         .process_message(p, msg)
         .expect("OpenMLS commit")
@@ -113,10 +129,7 @@ fn apply_open(o: &mut MlsGroup, p: &OpenMlsRustCrypto, wire: &MlsMessage) {
     o.merge_staged_commit(p, *c).unwrap();
 }
 
-fn lifecycle(open_creates: bool, open_wins: bool) {
-    let p = OpenMlsRustCrypto::default();
-    let key = SignatureKeyPair::generate(p.crypto(), OPEN.signature_algorithm()).unwrap();
-    let signer = key.signer(p.crypto());
+fn open_config(key: &SignatureKeyPair) -> (CredentialWithKey, Capabilities, MlsGroupCreateConfig) {
     let cred = CredentialWithKey {
         credential: BasicCredential::new(b"openmls".to_vec()).into(),
         signature_key: key.to_public_vec().into(),
@@ -131,9 +144,18 @@ fn lifecycle(open_creates: bool, open_wins: bool) {
     let cfg = MlsGroupCreateConfig::builder()
         .ciphersuite(OPEN)
         .capabilities(caps.clone())
+        .max_past_epochs(2)
         .use_ratchet_tree_extension(true)
         .build();
-    let client = reference();
+    (cred, caps, cfg)
+}
+
+fn lifecycle(open_creates: bool, open_wins: bool) {
+    let p = OpenMlsRustCrypto::default();
+    let key = SignatureKeyPair::generate(p.crypto(), OPEN.signature_algorithm()).unwrap();
+    let signer = key.signer(p.crypto());
+    let (cred, caps, cfg) = open_config(&key);
+    let client = reference(b"reference");
     let (mut o, mut r) = if open_creates {
         let mut o = MlsGroup::new(&p, &signer, &cfg, cred).unwrap();
         let kp = client
@@ -255,6 +277,13 @@ fn lifecycle(open_creates: bool, open_wins: bool) {
 fn main() {
     assert_eq!(u16::from(OPEN), 0x0021);
     assert_eq!(RS.raw_value(), 0x0021);
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    match args.as_slice() {
+        [] => (),
+        [mode] if mode == "--isolated" => return isolated::run(),
+        [mode, role] if mode == "--reference-worker" => return isolated::worker(role),
+        _ => panic!("expected no arguments or --isolated"),
+    }
     for creator in [true, false] {
         for winner in [true, false] {
             lifecycle(creator, winner);

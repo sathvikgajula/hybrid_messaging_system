@@ -165,11 +165,14 @@ if(SEALED_RESEARCH_MLS)
     add_custom_command(OUTPUT "${interop_exe}"
       COMMAND "${SEALED_CARGO}" build --manifest-path "${mls_src}/interop/Cargo.toml"
               --release --locked --target-dir "${interop_target}"
-      DEPENDS "${mls_src}/interop/src/main.rs" "${mls_src}/interop/Cargo.toml"
+      DEPENDS "${mls_src}/interop/src/main.rs" "${mls_src}/interop/src/isolated.rs"
+              "${mls_src}/interop/Cargo.toml"
               "${mls_src}/interop/Cargo.lock" VERBATIM)
     add_custom_target(sealed-mls-interop ALL DEPENDS "${interop_exe}")
     add_test(NAME research-mls-independent-interop COMMAND "${interop_exe}")
-    set_tests_properties(research-mls-independent-interop PROPERTIES TIMEOUT 120)
+    add_test(NAME research-mls-isolated-interop COMMAND "${interop_exe}" --isolated)
+    set_tests_properties(research-mls-independent-interop research-mls-isolated-interop
+                         PROPERTIES TIMEOUT 120)
   endif()
 endif()
 if(SEALED_FUZZ_FRAMING)
