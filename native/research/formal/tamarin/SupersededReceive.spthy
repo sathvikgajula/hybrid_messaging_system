@@ -1,0 +1,49 @@
+/* One durable receive slot per instance. Freeze authorizes one context.
+   Authenticated input is ideal. A precommit crash preserves the slot,
+   a postcommit restart only recovers the receipt. No trusted-time proof. */
+theory SupersededReceive
+begin
+
+rule Freeze:
+  [ Fr(~p), Fr(~s), Fr(~e), Fr(~i), Fr(~m) ]
+  --[ Issued(~p,~s,~e,~i,~m) ]->
+  [ Slot(~p,~s,~e,~i,'fresh'), !Valid(~p,~s,~e,~i,~m), Out(<~p,~s,~e,~i,~m>) ]
+
+rule CrashBefore:
+  [ Slot(p,s,e,i,'fresh'), !Valid(p,s,e,i,m), In(<p,s,e,i,m>) ]
+  --[ Before(s) ]-> [ Slot(p,s,e,i,'reopened') ]
+
+rule Commit:
+  [ Slot(p,s,e,i,r), !Valid(p,s,e,i,m), In(<p,s,e,i,m>) ]
+  --[ Accepted(p,s,e,i,m) ]-> [ Receipt(p,s,e,i) ]
+
+rule CrashAfter:
+  [ Receipt(p,s,e,i) ]
+  --[ RecoveredReceipt(p,s,e,i) ]-> [ ]
+
+rule Expire:
+  [ Slot(p,s,e,i,r) ]
+  --[ Retired(s) ]-> [ ]
+
+lemma restart_and_commit:
+  exists-trace
+  "Ex p s e i m #x #y #z. Before(s)@x & Accepted(p,s,e,i,m)@y &
+    RecoveredReceipt(p,s,e,i)@z & #x < #y & #y < #z"
+
+lemma restart_and_expire:
+  exists-trace "Ex s #x #y. Before(s)@x & Retired(s)@y & #x < #y"
+
+lemma issued_context:
+  "All p s e i m #x. Accepted(p,s,e,i,m)@x ==>
+    (Ex #y. Issued(p,s,e,i,m)@y & #y < #x)"
+
+lemma one_delivery:
+  "All p s e i m n #x #y. Accepted(p,s,e,i,m)@x & Accepted(p,s,e,i,n)@y ==> #x = #y"
+
+lemma expiry_excludes_delivery:
+  "All p s e i m #x #y. Retired(s)@x & Accepted(p,s,e,i,m)@y ==> F"
+
+lemma committed_receipt_only:
+  "All p s e i #x. RecoveredReceipt(p,s,e,i)@x ==>
+    (Ex m #y. Accepted(p,s,e,i,m)@y & #y < #x)"
+end

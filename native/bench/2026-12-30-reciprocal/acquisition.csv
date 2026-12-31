@@ -1,0 +1,3 @@
+run,attempt,native_job,new_jobs,gap_after_ios_s,elapsed_s,runner,steps,conclusion,observation
+52899962549,1,163774507014,7,235,901,0,0,cancelled,hosted-acquisition-failed-with-arm64-notice
+52899962549,2,163782648984,1,1450,867,1000002414,24,success,assigned

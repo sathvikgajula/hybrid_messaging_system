@@ -1,0 +1,95 @@
+[
+  {
+    "run": "52490548306",
+    "commit": "7090b3c40d9f5696df7af1f3719a3c8bc6d4c774",
+    "job": "162387315260",
+    "attempt": "1",
+    "profile": "product",
+    "os": "Linux",
+    "artifact": 18132715567,
+    "digest": "sha256:4e9c858dc67d36d3419eecebbfac2570d4c19b4dcc0061a48fc31e9cd54ba224",
+    "report": "8e23e492f4ed699f7700d2cf584b91ad4b80a03e44304c5c69952a876068bc31",
+    "protocols": [
+      {
+        "protocol": "h2",
+        "stalledNs": 754959405,
+        "recoveryNs": 2188268
+      },
+      {
+        "protocol": "h3",
+        "stalledNs": 751910093,
+        "recoveryNs": 2613856
+      }
+    ]
+  },
+  {
+    "run": "52490548306",
+    "commit": "7090b3c40d9f5696df7af1f3719a3c8bc6d4c774",
+    "job": "162387315938",
+    "attempt": "1",
+    "profile": "native",
+    "os": "Linux",
+    "artifact": 18132628309,
+    "digest": "sha256:0bfc36c25798ee8742b26bbe61d42a29d97c961b721eb9f1771fbf7b81d23adb",
+    "report": "5f557c21616a3f7672a445d9bc6b52bfb439cf1f6b0f89166b4a17a74a35508b",
+    "protocols": [
+      {
+        "protocol": "h2",
+        "stalledNs": 754831789,
+        "recoveryNs": 3846155
+      },
+      {
+        "protocol": "h3",
+        "stalledNs": 750890559,
+        "recoveryNs": 2542652
+      }
+    ]
+  },
+  {
+    "run": "52490548306",
+    "commit": "7090b3c40d9f5696df7af1f3719a3c8bc6d4c774",
+    "job": "162387315938",
+    "attempt": "1",
+    "profile": "san",
+    "os": "Linux",
+    "artifact": 18132628309,
+    "digest": "sha256:0bfc36c25798ee8742b26bbe61d42a29d97c961b721eb9f1771fbf7b81d23adb",
+    "report": "d02361acfe44b6d76e3d6a1807c86bf2acb2272d4524ccbd79412a933226392f",
+    "protocols": [
+      {
+        "protocol": "h2",
+        "stalledNs": 755874346,
+        "recoveryNs": 3044315
+      },
+      {
+        "protocol": "h3",
+        "stalledNs": 754393367,
+        "recoveryNs": 4978734
+      }
+    ]
+  },
+  {
+    "run": "52490548306",
+    "commit": "7090b3c40d9f5696df7af1f3719a3c8bc6d4c774",
+    "job": "162387315938",
+    "attempt": "1",
+    "profile": "netem",
+    "os": "Linux",
+    "artifact": 18132628309,
+    "digest": "sha256:0bfc36c25798ee8742b26bbe61d42a29d97c961b721eb9f1771fbf7b81d23adb",
+    "report": "410aa70abb85c8207a1d91ad5b6b1e67195cdbdcafd0bf4f7702cac935ed29f3",
+    "drops": 94,
+    "protocols": [
+      {
+        "protocol": "h2",
+        "stalledNs": 10002543404,
+        "recoveryNs": 245180106
+      },
+      {
+        "protocol": "h3",
+        "stalledNs": 10006764493,
+        "recoveryNs": 164974788
+      }
+    ]
+  }
+]

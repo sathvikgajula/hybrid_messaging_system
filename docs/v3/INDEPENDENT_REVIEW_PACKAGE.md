@@ -19,7 +19,7 @@ This self-contained package equips an independent cryptographer and systems secu
 
 ### Explicit Non-Claims (Do Not Audit As Satisfied)
 - **P8 (Handshake-participation deniability):** Explicitly scoped out by Owner decision selecting D2b; signed `SLD2I` handshake transcripts may provide transferable evidence of session setup participation.
-- **Computational proof / machine-checked C++ equivalence:** ProVerif 2.05 proves Dolev-Yao symbolic properties of the abstract models (**27/27 assertions across 7 models** including `guarded_recovery_veto.pv`, weakened negative-control `guarded_recovery_veto_weak.pv`, and `committee_epoch_separation.pv`), and Tamarin 1.12.0 + Maude 3.5.1 verifies **7 stateful models (39 lemmas including 2 expected negative-control falsifications + `CheckerVeto.spthy`)**; QROM computational security proofs and C++-to-model equivalence require expert human review.
+- **Computational proof and machine-checked C++ equivalence** remain open. The [dated local record](../../native/bench/2026-12-30/README.md) includes 30 expected ProVerif query results across eight models and eight Tamarin models with 43 positive lemmas plus two expected negative controls. Check retained-message-key exposure, acknowledgement lifetime, clock rollback, process interleavings, independent MLS ordering and mapping from implementation to abstract events. The finite one-slot abstractions assume authenticated input and atomic publication.
 - **Offline disk-image rollback defense:** Atomic disk persistence (`fs_atomic` / SQLCipher WAL / `SLUS2` / `SCAH1`) provides crash durability; defeating full disk-image rewind requires an independent external freshness witness floor (`verify_external_freshness_floor` / `BootCheck`), not local disk state alone.
 - **Permissionless anonymity & `SOVS2` operational ZK:** `AdmissionPolicy.permissionless` remains `false`; Winterfell 0.13.1 STARK (`native/research/pq_zk_admission/`) is an isolated computational-integrity PoC (NOT formally blinded ZK); `ClosedOperationalProofVerifier` and `EnrollmentBinding::allow_unproven_oprf_to_vss_link=false` stay fail-closed.
 - **FIPS 140-3 module validation & OS vendor signing:** Using FIPS 203/204/205 algorithms in OpenSSL 3.5+ does not constitute FIPS 140-3 module certification; OS app stores still rely on classical vendor root CAs.
@@ -33,7 +33,7 @@ This self-contained package equips an independent cryptographer and systems secu
 |---|---|---|---|
 | **EVP Crypto Provider** | `native/README.md` | `native/include/sealed/crypto.hpp`, `native/src/crypto.cpp` | `native-primitives`, `provider-refusal`, `native-profile-wire` |
 | **Direct Session D2b** | `docs/v3/D2B_PROTOCOL_SPEC.md`, `docs/v3/FORMAL_VERIFICATION_LOG.md`, `native/research/formal/gate_d_d2b*.pv`, `gate_d_d2b.spthy` | `native/include/sealed/direct_session.hpp`, `native/src/direct_session.cpp` | `formal-verification-proverif` (18/18), `direct-session-e2e` (30/30), `sealed-direct-session-fuzz` (50k) |
-| **Vault v7 & Client Integration** | `native/VAULT.md`, `native/CLIENT.md` | `native/src/vault.cpp`, `native/src/client.cpp`, `native/src/platform.cpp`, `native/src/recovery.cpp` | `vault-restarts`, `platform-vaults`, `shared-client-core`, `direct-messaging-client-e2e`, `identity-recovery-freshness` (27/27) |
+| **Vault v12 & Client Integration** | `native/VAULT.md`, `native/CLIENT.md` | `native/src/vault.cpp`, `native/src/client.cpp`, `native/src/platform.cpp`, `native/src/recovery.cpp` | `vault-restarts`, `platform-vaults`, `shared-client-core`, `direct-messaging-client-e2e`, `identity-recovery-freshness` (27/27) |
 | **Atomic FS & 4-Role PQ TUF** | `docs/v2/RELEASE_GATE.md` | `native/include/sealed/fs_atomic.hpp`, `native/include/sealed/update_manifest.hpp`, `native/src/update_manifest.cpp` | `release-update-manifest-verify` (15/15), `sealed-update-manifest-fuzz` (50k) |
 | **Directory, 3-of-4 Witnesses & Transport** | `docs/v2/TRANSPORT_GATE.md`, `docs/v2/ADMISSION_GATE.md` | `native/src/network.cpp`, `transport.cpp`, `quic.cpp`, `http2.cpp`, `http3.cpp`, `mailbox.cpp`, `services.cpp` | `controlled-network`, `pure-pq-transport`, `transport-wan-fault-emulation`, `mailbox-harness`, `mailbox-restarts`, `controlled-network-services`, `sealed-network-fuzz` (50k) |
 | **Streaming Files & 3-of-5 RS** | `docs/v2/FILES_GATE.md` | `native/src/streaming_files.cpp`, `native/research/tink_helper/` | `streaming-files-engine`, `controlled-network-soak-smoke`, `sealed-files-4gib-soak`, `sealed-network-4gib-soak` |
@@ -48,7 +48,7 @@ This self-contained package equips an independent cryptographer and systems secu
 # 1. Verify zero tracked Python files in repository
 git ls-files '*.py'
 
-# 2. Reproduce ProVerif 2.05 (27/27 assertions, 7 models) and Tamarin 1.12.0 (7 models, 39 lemmas)
+# 2. Reproduce ProVerif 2.05 (30 queries, 8 models) and Tamarin 1.12.0 (8 models, 45 lemmas)
 bash native/tools/verify_proverif.sh
 bash native/tools/verify_tamarin.sh
 tamarin-prover +RTS -N2 -RTS --prove native/research/CheckerVeto.spthy

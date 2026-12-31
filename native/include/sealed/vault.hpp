@@ -150,6 +150,7 @@ struct D2bSessionRecord {
     std::array<crypto::Byte, 32> peer_device_id{};
     std::array<crypto::Byte, 32> session_id{};
     crypto::Secret state_blob{0};  // SLDS1 snapshot
+    bool draining = false;
     std::int64_t revision = 0;
 };
 
@@ -319,14 +320,18 @@ public:
                                   const D2bMessageRecord* msg,
                                   std::optional<View> updated_prekeys_blob = std::nullopt,
                                   std::optional<InboxSlot> slot = std::nullopt,
-                                  std::optional<View> previous_prekeys = std::nullopt);
+                                  std::optional<View> previous_prekeys = std::nullopt,
+                                  const D2bSessionRecord* retired = nullptr,
+                                  bool init_is_retired = false);
     std::optional<D2bSessionRecord> load_d2b_session(const std::array<crypto::Byte, 32>& peer_device_id);
-    std::optional<D2bSessionRecord> load_d2b_session_by_id(const std::array<crypto::Byte, 32>& session_id);
+    std::optional<D2bSessionRecord> load_d2b_session_by_id(const std::array<crypto::Byte, 32>& session_id,
+                                                         std::int64_t now_s);
     std::vector<D2bSessionRecord> list_d2b_sessions();
     bool mark_d2b_message_acked(const std::array<crypto::Byte, 32>& peer_device_id,
                                 const std::array<crypto::Byte, 32>& session_id,
                                 std::uint64_t epoch, std::uint64_t msg_index,
-                                std::optional<InboxSlot> slot = std::nullopt);
+                                std::optional<InboxSlot> slot = std::nullopt,
+                                std::int64_t drain_revision = 0, std::int64_t now_s = 0);
     std::vector<Id> acknowledged_d2b_ids(const std::vector<Id>& candidates);
     using DispatchPeer = std::array<crypto::Byte, 32>;
     std::optional<InboxProgress> inbox_progress(const DispatchPeer& peer);

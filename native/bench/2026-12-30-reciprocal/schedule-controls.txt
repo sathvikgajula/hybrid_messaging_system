@@ -1,0 +1,20 @@
+✔ allow exact barriers and delayed allocation
+✔ zero-step cancellation remains explicitly cancelled
+✔ reject iOS before proof
+✔ reject matrix before product
+✔ reject queued macOS during iOS
+✔ reject slow iOS after creation
+✔ reject no runner for success
+✔ reject wrong Mac image
+✔ reject missing job
+✔ reject duplicated job
+✔ reject unrelated head
+✔ reject invalid timestamp
+✔ reject unfinished matrix
+ℹ tests 13
+ℹ suites 0
+ℹ pass 13
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0

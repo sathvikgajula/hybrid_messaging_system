@@ -4,11 +4,13 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
 #include <stdexcept>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -82,6 +84,9 @@ int sealed_mls_unprotect_app(const std::uint8_t* in_state_ptr, std::size_t in_st
                              const std::uint8_t* wire_ptr, std::size_t wire_len,
                              SealedMlsBuf* out_state, SealedMlsBuf* out_pt,
                              SealedMlsBuf* out_sender_cred);
+
+int sealed_mls_retire_fork(const std::uint8_t* state, std::size_t state_len,
+                            const std::uint8_t* gid, std::size_t gid_len, SealedMlsBuf* out_state);
 
 int sealed_mls_purge_inactive_group(const std::uint8_t* in_state_ptr, std::size_t in_state_len,
                                     const std::uint8_t* gid_ptr, std::size_t gid_len,
@@ -173,18 +178,53 @@ Bytes binding_transcript(sealed::research_mls::GroupRole role,
   return msg;
 }
 
-void write_atomic_file(const fs::path& path, View data) {
+void checkpoint([[maybe_unused]] const char* boundary) {
+#ifdef SEALED_MLS_TEST_FAULTS
+  const auto* fault = std::getenv("SEALED_MLS_TEST_EXIT");
+  if (fault && std::strcmp(fault, boundary) == 0) ::_exit(71);
+#endif
+}
+
+// The private state directory reserves .lock and .pending beside each SLGS1
+// file. At most one unpublished ciphertext exists per cooperating writer set.
+class SnapshotLock {
+ public:
+  explicit SnapshotLock(const fs::path& path)
+      : fd_(::open((path.string() + ".lock").c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600)) {
+    if (fd_ < 0 || ::flock(fd_, LOCK_EX) != 0) {
+      if (fd_ >= 0) ::close(fd_);
+      throw std::runtime_error("cannot lock MLS snapshot");
+    }
+  }
+  ~SnapshotLock() { ::close(fd_); }
+  SnapshotLock(const SnapshotLock&) = delete;
+  SnapshotLock& operator=(const SnapshotLock&) = delete;
+  void discard_pending(const fs::path& path) const {
+    const auto tmp = path.string() + ".pending";
+    struct stat st{};
+    if (::lstat(tmp.c_str(), &st) != 0) {
+      need(errno == ENOENT, "cannot inspect pending MLS snapshot");
+      return;
+    }
+    need(S_ISREG(st.st_mode) && st.st_nlink == 1 && st.st_uid == ::geteuid() &&
+         (st.st_mode & 077) == 0 && ::unlink(tmp.c_str()) == 0, "unexpected pending MLS snapshot");
+  }
+ private:
+  int fd_;
+};
+
+void write_atomic_file(const fs::path& path, View data, bool snapshot = false) {
   if (path.has_parent_path()) {
     fs::create_directories(path.parent_path());
   }
-  const fs::path tmp = path.string() + ".tmp." + std::to_string(::getpid());
-  int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+  const fs::path tmp = path.string() + (snapshot ? ".pending" : ".tmp." + std::to_string(::getpid()));
+  int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
   need(fd >= 0, "open temp state file failed");
   std::size_t off = 0;
   while (off < data.size()) {
     ssize_t n = ::write(fd, data.data() + off, data.size() - off);
-    if (n < 0) {
-      if (errno == EINTR) continue;
+    if (n <= 0) {
+      if (n < 0 && errno == EINTR) continue;
       ::close(fd);
       ::unlink(tmp.c_str());
       throw std::runtime_error("write temp state file failed");
@@ -197,17 +237,18 @@ void write_atomic_file(const fs::path& path, View data) {
     throw std::runtime_error("fsync temp state file failed");
   }
   ::close(fd);
+  if (snapshot) checkpoint("before-rename");
   if (::rename(tmp.c_str(), path.c_str()) != 0) {
     ::unlink(tmp.c_str());
     throw std::runtime_error("atomic rename state file failed");
   }
-  if (path.has_parent_path()) {
-    int dfd = ::open(path.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
-    if (dfd >= 0) {
-      ::fsync(dfd);
-      ::close(dfd);
-    }
-  }
+  const auto parent = path.has_parent_path() ? path.parent_path() : fs::path(".");
+  const int dfd = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  need(dfd >= 0, "open snapshot directory failed, reopen required");
+  const auto rc = ::fsync(dfd);
+  ::close(dfd);
+  need(rc == 0, "sync snapshot directory failed, reopen required");
+  if (snapshot) checkpoint("after-sync");
 }
 
 Bytes read_file_bytes(const fs::path& path, std::size_t max_bytes) {
@@ -246,6 +287,11 @@ std::vector<sealed::research_mls::VerifiedMlsMember> parse_and_verify_members(
     const auto leaf_idx = get_u32(members_blob, off);
     const auto cred_wire = get_blob(members_blob, off);
     const auto leaf_vk = get_blob(members_blob, off);
+    if (policy.enrolled_leaves) {
+      const auto expected = policy.enrolled_leaves->find(leaf_idx);
+      need(expected != policy.enrolled_leaves->end() && expected->second == cred_wire,
+           "unapproved MLS roster position");
+    }
     out.push_back(sealed::research_mls::verify_mls_credential_binding(
         cred_wire, leaf_vk, policy, leaf_idx));
   }
@@ -329,17 +375,51 @@ VerifiedMlsMember verify_mls_credential_binding(View slml1_wire, View expected_l
   const auto transcript = binding_transcript(role, cred.account, cred.device, leaf_vk);
   const View ctx{reinterpret_cast<const Byte*>(kBindingCtx), std::strlen(kBindingCtx)};
   need(dev_vk.verify(transcript, ctx, sig), "SLML1 device signature verification failed");
+  if (policy.enrolled_leaves) {
+    const auto& pins = *policy.enrolled_leaves;
+    const auto pin = std::find_if(pins.begin(), pins.end(), [&](const auto& item) {
+      return std::ranges::equal(item.second, slml1_wire);
+    });
+    need(pin != pins.end(), "unenrolled MLS identity");
+    // The ABI supplies only the authenticated sender credential on app
+    // messages and commits. Recover its index from the pinned roster.
+    leaf_index = pin->first;
+  }
 
   return VerifiedMlsMember{leaf_index, role, cred, leaf_vk};
 }
 
-void DurableMlsDevice::persist_atomic() const {
+void DurableMlsDevice::persist_atomic(Bytes next_state, bool next_forked, View new_fork) {
+  struct Wipe {
+    Bytes& data;
+    ~Wipe() { if (!data.empty()) OPENSSL_cleanse(data.data(), data.size()); }
+  } next_guard{next_state};
+  // A stable lock survives snapshot replacement. Serialize compare-and-publish
+  // across cooperating processes. A stale handle must reopen and revalidate.
+  if (state_path_.has_parent_path()) fs::create_directories(state_path_.parent_path());
+  SnapshotLock lock(state_path_);
+  if (disk_digest_) {
+    const auto current = read_file_bytes(state_path_, 64 * 1024 * 1024);
+    need(crypto::sha256(current) == *disk_digest_, "stale MLS snapshot, reopen required");
+    lock.discard_pending(state_path_);
+  } else {
+    struct stat st{};
+    need(::lstat(state_path_.c_str(), &st) < 0 && errno == ENOENT, "MLS snapshot already exists");
+  }
   Bytes plain;
+  Wipe plain_guard{plain};
+  Bytes fork_id;
+  if (next_forked) {
+    if (new_fork.empty()) fork_id = fork_id_;
+    else fork_id.assign(new_fork.begin(), new_fork.end());
+  }
+  plain.reserve(18 + leaf_vk_.size() + slml1_cred_.size() + next_state.size() + fork_id.size());
   plain.push_back(static_cast<Byte>(role_));
-  plain.push_back(forked_ ? 1 : 0);
+  plain.push_back(!fork_id.empty() ? 2 : (next_forked ? 1 : 0));
   put_blob(plain, leaf_vk_);
   put_blob(plain, slml1_cred_);
-  put_blob(plain, rust_state_);
+  put_blob(plain, next_state);
+  if (!fork_id.empty()) put_blob(plain, fork_id);
 
   auto nonce_sec = crypto::random_secret(12);
   Bytes header;
@@ -352,8 +432,13 @@ void DurableMlsDevice::persist_atomic() const {
   Bytes disk = header;
   disk.insert(disk.end(), sealed.tag.begin(), sealed.tag.end());
   disk.insert(disk.end(), sealed.ciphertext.begin(), sealed.ciphertext.end());
-  write_atomic_file(state_path_, disk);
-  OPENSSL_cleanse(plain.data(), plain.size());
+  need(disk.size() <= 64 * 1024 * 1024, "oversized MLS state");
+  const auto digest = crypto::sha256(disk);
+  write_atomic_file(state_path_, disk, true);
+  disk_digest_ = digest;
+  rust_state_.swap(next_state);
+  forked_ = next_forked;
+  fork_id_.swap(fork_id);
 }
 
 DurableMlsDevice DurableMlsDevice::create(const fs::path& state_path,
@@ -376,13 +461,13 @@ DurableMlsDevice DurableMlsDevice::create(const fs::path& state_path,
   dev.forked_ = false;
   dev.leaf_vk_ = std::move(leaf_vk);
   dev.slml1_cred_ = std::move(slml1);
-  dev.rust_state_ = st2.to_bytes();
-  dev.persist_atomic();
+  dev.persist_atomic(st2.to_bytes(), false);
   return dev;
 }
 
 DurableMlsDevice DurableMlsDevice::reopen(const fs::path& state_path,
                                           const std::array<Byte, 32>& storage_key) {
+  SnapshotLock lock(state_path);
   const auto disk = read_file_bytes(state_path, 64 * 1024 * 1024);
   need(disk.size() >= 5 + 12 + 16 && std::memcmp(disk.data(), "SLGS1", 5) == 0,
        "corrupt SLGS1 encrypted group state");
@@ -403,7 +488,14 @@ DurableMlsDevice DurableMlsDevice::reopen(const fs::path& state_path,
   dev.leaf_vk_ = get_blob(pv, off);
   dev.slml1_cred_ = get_blob(pv, off);
   dev.rust_state_ = get_blob(pv, off);
+  need(pv[1] <= 2, "unknown fork status");
+  if (pv[1] == 2) {
+    dev.fork_id_ = get_blob(pv, off);
+    need(!dev.fork_id_.empty(), "unbound fork marker");
+  }
+  dev.disk_digest_ = crypto::sha256(disk);
   need(off == pv.size(), "trailing bytes in decrypted SLGS1");
+  lock.discard_pending(state_path);
   return dev;
 }
 
@@ -412,8 +504,7 @@ Bytes DurableMlsDevice::create_key_package() {
   need(sealed_mls_create_key_package(rust_state_.data(), rust_state_.size(), &next_st.b, &kp.b) ==
            0,
        "sealed_mls_create_key_package failed");
-  rust_state_ = next_st.to_bytes();
-  persist_atomic();
+  persist_atomic(next_st.to_bytes(), forked_);
   return kp.to_bytes();
 }
 
@@ -426,6 +517,7 @@ VerifiedMlsMember DurableMlsDevice::inspect_and_verify_key_package(View kp_wire,
 }
 
 GroupSnapshotInfo DurableMlsDevice::create_group(View group_id, const MlsPolicyContext& policy) {
+  need(!forked_, "forked device requires explicit recovery");
   need(role_ == GroupRole::admin, "only admin may create group");
   (void)verify_mls_credential_binding(slml1_cred_, leaf_vk_, policy, 0);
   OwnedBuf next_st, eauth;
@@ -433,9 +525,7 @@ GroupSnapshotInfo DurableMlsDevice::create_group(View group_id, const MlsPolicyC
   need(sealed_mls_create_group(rust_state_.data(), rust_state_.size(), group_id.data(),
                                group_id.size(), &next_st.b, &epoch, &eauth.b) == 0,
        "sealed_mls_create_group failed");
-  rust_state_ = next_st.to_bytes();
-  forked_ = false;
-  persist_atomic();
+  persist_atomic(next_st.to_bytes(), false);
   return group_info(group_id, policy);
 }
 
@@ -458,13 +548,27 @@ CommitResult DurableMlsDevice::add_members(View group_id, const std::vector<Byte
                               group_id.size(), kps_blob.data(), kps_blob.size(), &next_st.b,
                               &commit.b, &welcome.b, &epoch, &eauth.b) == 0,
        "sealed_mls_add_members failed");
-  rust_state_ = next_st.to_bytes();
-  persist_atomic();
+  if (policy.enrolled_leaves) {
+    OwnedBuf check_auth, members;
+    std::uint64_t next_epoch = 0;
+    std::uint8_t active = 0;
+    need(sealed_mls_group_info(next_st.b.ptr, next_st.b.len, group_id.data(), group_id.size(),
+                                &next_epoch, &check_auth.b, &active, &members.b) == 0 &&
+             active && next_epoch == epoch, "cannot verify candidate roster");
+    (void)parse_and_verify_members(members.to_bytes(), policy);
+  }
+  persist_atomic(next_st.to_bytes(), forked_);
   return CommitResult{commit.to_bytes(), welcome.to_bytes(), epoch, eauth.to_bytes()};
 }
 
 std::pair<Bytes, GroupSnapshotInfo> DurableMlsDevice::join_welcome(View welcome_wire,
                                                                    const MlsPolicyContext& policy) {
+  need(!forked_, "forked device requires explicit recovery");
+  return join_verified(welcome_wire, policy);
+}
+
+std::pair<Bytes, GroupSnapshotInfo> DurableMlsDevice::join_verified(
+    View welcome_wire, const MlsPolicyContext& policy, const RecoveryHead* approved) {
   OwnedBuf next_st, gid, eauth, members_blob;
   std::uint64_t epoch = 0;
   need(sealed_mls_join_welcome(rust_state_.data(), rust_state_.size(), welcome_wire.data(),
@@ -480,9 +584,18 @@ std::pair<Bytes, GroupSnapshotInfo> DurableMlsDevice::join_welcome(View welcome_
   }
   need(has_admin, "group welcome has no authorized admin");
 
-  rust_state_ = next_st.to_bytes();
-  forked_ = false;
-  persist_atomic();
+  if (approved) {
+    need(!fork_id_.empty() && approved->group_id != fork_id_ &&
+             gid.to_bytes() == approved->group_id && epoch == approved->epoch &&
+             crypto::ct_equal(eauth.to_bytes(), approved->authenticator),
+         "recovery head does not match approved replacement");
+    OwnedBuf retired;
+    need(sealed_mls_retire_fork(next_st.b.ptr, next_st.b.len, fork_id_.data(),
+                                fork_id_.size(), &retired.b) == 0, "cannot retire fork");
+    persist_atomic(retired.to_bytes(), false);
+  } else {
+    persist_atomic(next_st.to_bytes(), false);
+  }
   return {gid.to_bytes(),
           GroupSnapshotInfo{epoch, eauth.to_bytes(), true, false, std::move(members)}};
 }
@@ -508,8 +621,7 @@ InboundCommitInfo DurableMlsDevice::process_commit(View group_id, View commit_wi
   }
   auto members = parse_and_verify_members(members_blob.to_bytes(), policy);
 
-  rust_state_ = next_st.to_bytes();
-  persist_atomic();
+  persist_atomic(next_st.to_bytes(), forked_);
   return InboundCommitInfo{epoch,
                            eauth.to_bytes(),
                            active != 0,
@@ -525,8 +637,7 @@ CommitResult DurableMlsDevice::self_update(View group_id) {
   need(sealed_mls_self_update(rust_state_.data(), rust_state_.size(), group_id.data(),
                               group_id.size(), &next_st.b, &commit.b, &epoch, &eauth.b) == 0,
        "sealed_mls_self_update failed");
-  rust_state_ = next_st.to_bytes();
-  persist_atomic();
+  persist_atomic(next_st.to_bytes(), forked_);
   return CommitResult{commit.to_bytes(), {}, epoch, eauth.to_bytes()};
 }
 
@@ -539,8 +650,7 @@ CommitResult DurableMlsDevice::remove_member(View group_id, std::uint32_t leaf_i
                                 group_id.size(), leaf_index, &next_st.b, &commit.b, &epoch,
                                 &eauth.b) == 0,
        "sealed_mls_remove_member failed");
-  rust_state_ = next_st.to_bytes();
-  persist_atomic();
+  persist_atomic(next_st.to_bytes(), forked_);
   return CommitResult{commit.to_bytes(), {}, epoch, eauth.to_bytes()};
 }
 
@@ -551,8 +661,7 @@ Bytes DurableMlsDevice::protect_app(View group_id, View plaintext) {
                               group_id.size(), plaintext.data(), plaintext.size(), &next_st.b,
                               &wire.b) == 0,
        "sealed_mls_protect_app failed");
-  rust_state_ = next_st.to_bytes();
-  persist_atomic();
+  persist_atomic(next_st.to_bytes(), forked_);
   return wire.to_bytes();
 }
 
@@ -565,8 +674,7 @@ ReceivedAppMessage DurableMlsDevice::unprotect_app(View group_id, View ciphertex
                                 &pt.b, &sender_cred.b) == 0,
        "sealed_mls_unprotect_app failed");
   auto sender = verify_mls_credential_binding(sender_cred.to_bytes(), {}, policy, 0);
-  rust_state_ = next_st.to_bytes();
-  persist_atomic();
+  persist_atomic(next_st.to_bytes(), forked_);
   return ReceivedAppMessage{pt.to_bytes(), std::move(sender)};
 }
 
@@ -597,8 +705,8 @@ bool DurableMlsDevice::check_and_mark_fork(View group_id, std::uint64_t expected
        CRYPTO_memcmp(local_auth.data(), expected_epoch_authenticator.data(), local_auth.size()) !=
            0);
   if (diverged && !forked_) {
-    forked_ = true;
-    persist_atomic();
+    need(!group_id.empty(), "unbound fork");
+    persist_atomic(rust_state_, true, group_id);
   }
   return diverged;
 }
@@ -608,13 +716,13 @@ void DurableMlsDevice::purge_inactive_group(View group_id) {
   need(sealed_mls_purge_inactive_group(rust_state_.data(), rust_state_.size(), group_id.data(),
                                        group_id.size(), &next_st.b) == 0,
        "sealed_mls_purge_inactive_group failed");
-  rust_state_ = next_st.to_bytes();
-  persist_atomic();
+  persist_atomic(next_st.to_bytes(), forked_);
 }
 
 std::pair<Bytes, GroupSnapshotInfo> DurableMlsDevice::recover_from_fork(
-    View admin_welcome_wire, const MlsPolicyContext& policy) {
-  return join_welcome(admin_welcome_wire, policy);
+    View admin_welcome_wire, const MlsPolicyContext& policy, const RecoveryHead& approved) {
+  need(forked_ && !fork_id_.empty(), "recovery requires a bound fork");
+  return join_verified(admin_welcome_wire, policy, &approved);
 }
 
 // ============================================================================

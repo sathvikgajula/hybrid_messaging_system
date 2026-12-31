@@ -1,6 +1,6 @@
 # Native iOS & Android Applications (V2-11)
 
-The SwiftUI and Android previews use the same native client and encrypted P0 vault (schema 11). The mobile ABI does not export vault or signing keys. Platform hardware wrapping is a separate qualification.
+The SwiftUI and Android previews use the same native client and encrypted P0 vault (schema 12). The mobile ABI does not export vault or signing keys. Platform hardware wrapping is a separate qualification.
 
 | Component | Path | Status & Verified Evidence |
 |---|---|---|

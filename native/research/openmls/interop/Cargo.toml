@@ -1,0 +1,17 @@
+[package]
+name = "sealed-mls-interop"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+mls-rs = { git = "https://github.com/sus0pid/mls-rs.git", rev = "877b2acfd2b4ea2234baa70e3e522768ca403d56" }
+mls-rs-core = { git = "https://github.com/sus0pid/mls-rs.git", rev = "877b2acfd2b4ea2234baa70e3e522768ca403d56", features = ["post-quantum"] }
+mls-rs-crypto-awslc = { git = "https://github.com/sus0pid/mls-rs.git", rev = "877b2acfd2b4ea2234baa70e3e522768ca403d56", features = ["post-quantum"] }
+openmls = { git = "https://github.com/openmls/openmls", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_basic_credential = { git = "https://github.com/openmls/openmls", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_rust_crypto = { git = "https://github.com/openmls/openmls", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["draft-ietf-mls-pq-ciphersuites"] }
+tls_codec = "=0.5.0"
+zeroize = "=1.9.2"
+ml-dsa = { version = "=0.1.3", default-features = false }
+sha2 = "=0.11.3"

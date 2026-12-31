@@ -126,4 +126,9 @@ run_and_check "committee_epoch_separation.pv" \
   "RESULT inj-event(SuccessorAccepted(ep_1,s_2)) ==> inj-event(SourceSent(ep_1,s_2)) is true."
 
 echo ""
-echo "ALL 27 PROVERIF FORMAL ASSERTIONS ACROSS 7 SEALED V3 MODELS PASSED."
+run_and_check "superseded_receive.pv" \
+  "RESULT inj-event(Drained(p_1,s_1,e_1,i_1,m_1)) ==> inj-event(Issued(p_1,s_1,e_1,i_1,m_1)) is true." \
+  "RESULT event(Drained(p_1,s_1,e_1,i_1,m_1)) ==> event(Reopened(s_1)) is true." \
+  "RESULT not event(Delivered) is false."
+
+echo "ALL 30 PROVERIF FORMAL ASSERTIONS ACROSS 8 SEALED V3 MODELS PASSED."

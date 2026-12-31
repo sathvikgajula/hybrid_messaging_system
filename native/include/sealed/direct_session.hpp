@@ -51,6 +51,7 @@ inline constexpr std::size_t kMaxSlcr1Bytes = 16384;
 inline constexpr std::size_t kMaxPlaintextBytes = 1024 * 1024;  // 1 MiB DM cap
 inline constexpr std::uint64_t kMaxSkipPerChain = 256;
 inline constexpr std::size_t kMaxSkippedKeysPerSession = 1024;
+inline constexpr std::size_t kSupersededWindow = 16;
 inline constexpr std::uint64_t kMaxEpochJump = 64;
 
 inline constexpr std::uint8_t kFlagKemRatchet = 0x01;
@@ -316,6 +317,7 @@ class DirectSession {
   };
 
   void cleanse_all() noexcept;
+  void freeze_receive_window();
   void store_skipped_key(const SkippedKeyId& id, const std::array<Byte, 32>& mk);
   Bytes make_ack(std::uint8_t acked_dir, std::uint64_t acked_epoch,
                  std::uint64_t acked_index) const;

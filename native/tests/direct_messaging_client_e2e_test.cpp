@@ -79,7 +79,7 @@ int main(int argc, char** argv) {
     const fs::path alice_dir = root / "alice";
     const fs::path bob_dir = root / "bob";
 
-    // 1. Provision Alice & Bob SQLCipher schema 11 vaults + pin peer root keys + verify 60-digit safety numbers
+    // 1. Provision Alice & Bob SQLCipher schema 12 vaults + pin peer root keys + verify 60-digit safety numbers
     sealed::client::DeviceId alice_dev{};
     sealed::client::DeviceId bob_dev{};
     Bytes bob_bundle;

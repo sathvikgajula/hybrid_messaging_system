@@ -1,0 +1,55 @@
+PASS suite=0x0021 openmls_creator=true openmls_commit_first=true final_epoch=5
+PASS suite=0x0021 openmls_creator=true openmls_commit_first=false final_epoch=5
+PASS suite=0x0021 openmls_creator=false openmls_commit_first=true final_epoch=5
+PASS suite=0x0021 openmls_creator=false openmls_commit_first=false final_epoch=5
+ok encrypted group state magic SLGS1 on disk
+ok plaintext MLS state never stored on disk
+ok wrong AES-256-GCM storage key refused on reopen
+ok untrusted account root KeyPackage rejected fail-closed
+ok root-revoked device SLRV1 KeyPackage rejected fail-closed
+ok admin added Bob & Carol at epoch 1
+ok subprocess Bob joined Welcome and matched epoch 1 authenticator
+ok Carol joined Welcome and verified all 3 SLCR1+SLML1 members
+ok restarted subprocess Bob decrypted message and rejected tamper & replay
+ok non-admin member refused add_members
+ok no abandoned pending epoch after reopen
+ok epoch transition interrupted at snapshot publication boundary
+ok no abandoned pending epoch after reopen
+ok epoch transition interrupted at snapshot publication boundary
+ok stale writer cannot publish or adopt a competing transition
+ok prior epoch decrypts after restart without undoing the update
+ok Alice processed Bob epoch 3 PCS self-update
+ok two-epoch receive bound includes the oldest retained epoch
+ok prior-epoch replay refused across restart
+ok multi-device add_members brought group to 4 leaves at epoch 4
+ok third previous epoch refused without rolling back membership
+ok Alice linked laptop joined epoch 4 via Welcome
+ok new joiner at epoch 4 cannot decrypt epoch 1 prior-epoch history
+ok replayed past Commit rejected without mutating persisted state
+ok out-of-order future Commit (epoch 4 before 2/3) rejected transactionally
+ok offline Carol caught up across 3 epochs in restarted subprocess
+ok offline-recovered Carol verified epoch 4 message from Alice linked laptop
+ok located Bob leaf index
+ok Bob marked inactive after removal commit at epoch 5
+ok remaining member Carol decrypts post-removal epoch 5 message
+ok removed Bob cannot decrypt post-removal epoch 5 message
+ok Carol decrypts message sent while Bob was removed
+ok active member refused purge_inactive_group
+ok removed Bob re-added with fresh KeyPackage at new epoch
+ok re-added Bob cannot decrypt message from epoch while removed
+ok re-added Bob decrypts new-epoch message after re-add
+ok concurrent commits produced divergent epoch 6 authenticators
+ok Alice-laptop applied canonical epoch 6A while Carol forked onto epoch 6B
+ok malicious DS split-brain cross-partition app message rejected
+ok Carol detected divergent epoch and persisted forked flag
+ok forked device withholds application messaging across restart
+ok forked device withholds commit processing until explicit authorized recovery
+ok ordinary Welcome cannot clear a fork hold
+ok incorrect recovery head cannot lift hold
+ok fork cannot become active on another group's recovery
+ok Carol completed authorized fork recovery and cleared forked state
+ok recovered Carol exchanges authenticated messages cleanly
+ok 32-leaf Welcome and Commit exceed 200 KiB bulk threshold
+ok non-circular ML-KEM-768 + 3-of-5 RS bulk Welcome recovered exact bytes with 2 shards lost
+ok bulk artifact envelope rejects mismatched target epoch AAD
+ok joiner verified all 32 SLCR1+SLML1 members from bulk-transported Welcome

@@ -1,0 +1,84 @@
+{
+  "scope": "Linux inventory only",
+  "run": 52899962549,
+  "commit": "8e4255f29bf414e68b6b1619572d5a1e5e88beee",
+  "rows": [
+    {
+      "profile": "product",
+      "job": 163772068464,
+      "artifact": 18303830454,
+      "digest": "sha256:af05675349ab895cd47f700fc20024dbcfa29c6a7c76df6d2980fe9761ae1576",
+      "report": "872872b2c84d76828a50f6cc8ff4dae1dfa6c6af4dca96f0c93bcf72db1b54aa",
+      "protocols": [
+        {
+          "protocol": "h2",
+          "stalledNs": 755204002,
+          "recoveryNs": 1318583
+        },
+        {
+          "protocol": "h3",
+          "stalledNs": 755657323,
+          "recoveryNs": 2096954
+        }
+      ]
+    },
+    {
+      "profile": "native",
+      "job": 163774506987,
+      "artifact": 18302794686,
+      "digest": "sha256:a59847d26e22945074ce1fb1d258de3e15f11e125653372942fee7bebc8bb65f",
+      "report": "25719164b9d6a93d7fe28cb952c554de1c717172680fafb38089c208f0864366",
+      "protocols": [
+        {
+          "protocol": "h2",
+          "stalledNs": 755177929,
+          "recoveryNs": 2791976
+        },
+        {
+          "protocol": "h3",
+          "stalledNs": 752576190,
+          "recoveryNs": 3467523
+        }
+      ]
+    },
+    {
+      "profile": "san",
+      "job": 163774506987,
+      "artifact": 18302794686,
+      "digest": "sha256:a59847d26e22945074ce1fb1d258de3e15f11e125653372942fee7bebc8bb65f",
+      "report": "ff168604438c9a2889d8eb7b821d283f3101332e6fe6f1fdbd77fd19a2376a1c",
+      "protocols": [
+        {
+          "protocol": "h2",
+          "stalledNs": 756589865,
+          "recoveryNs": 3657938
+        },
+        {
+          "protocol": "h3",
+          "stalledNs": 758772677,
+          "recoveryNs": 6885730
+        }
+      ]
+    },
+    {
+      "profile": "netem",
+      "job": 163774506987,
+      "artifact": 18302794686,
+      "digest": "sha256:a59847d26e22945074ce1fb1d258de3e15f11e125653372942fee7bebc8bb65f",
+      "report": "49469e8b13faef2be875f4ee7c62cfe7c3be5accf3bbcbfc78da92620ddafde3",
+      "drops": 61,
+      "protocols": [
+        {
+          "protocol": "h2",
+          "stalledNs": 10005456448,
+          "recoveryNs": 161421402
+        },
+        {
+          "protocol": "h3",
+          "stalledNs": 10006545181,
+          "recoveryNs": 188227791
+        }
+      ]
+    }
+  ]
+}

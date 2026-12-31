@@ -62,7 +62,7 @@ struct ProtocolStatus {
   std::string network_reason =
       "durable 3-of-4 Byzantine witness directory & loopback daemons; permissionless blocked";
   std::string platform_reason =
-      "SLWK v2 Argon2id wrap + encrypted SQLCipher schema 11 metadata; mobile hardware verification open";
+      "SLWK v2 Argon2id wrap + encrypted SQLCipher schema 12 metadata; mobile hardware verification open";
 };
 
 enum class Trust : std::uint8_t { unverified = 0, locally_marked = 1 };
@@ -235,6 +235,7 @@ struct DirectReceiveResult {
   Bytes ack_wire;  // non-empty for received_init and received_message
   bool key_confirmed_now = false;
   bool kem_ratcheted_now = false;
+  bool superseded = false;
 };
 
 enum class DirectMessageDirection : std::uint8_t { outgoing = 0, incoming = 1 };

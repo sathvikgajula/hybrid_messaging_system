@@ -90,4 +90,7 @@ run_tamarin_model "NegativePreviewBoundary" "--prove" "confirmed_and_verified_fi
 run_tamarin_model "NegativeStaleCopy" "--prove=mutual_exclusion_veto_apply" "mutual_exclusion_veto_apply" mutual_exclusion_veto_apply
 run_tamarin_model "CheckerVeto" "--prove" "none" "${CHECKER_Q[@]}"
 
-echo "ALL 7 TAMARIN FORMAL MODELS (39 LEMMAS: 37 VERIFIED + 2 EXPECTED NEGATIVE CONTROLS) VERIFIED."
+run_tamarin_model "SupersededReceive" "--prove" "none" restart_and_commit restart_and_expire \
+  issued_context one_delivery expiry_excludes_delivery committed_receipt_only
+
+echo "ALL 8 TAMARIN FORMAL MODELS (45 LEMMAS: 43 VERIFIED + 2 EXPECTED NEGATIVE CONTROLS) VERIFIED."

@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -40,6 +41,9 @@ struct MlsPolicyContext {
   // Devices revoked via verified root-signed SLRV1 records.
   std::set<client::DeviceId> revoked_devices;
   std::int64_t now_s = 0;
+  // When supplied, require the exact enrolled SLML1 bytes, including the
+  // signed role, device and leaf. An explicitly empty map authorizes nobody.
+  std::optional<std::map<std::uint32_t, Bytes>> enrolled_leaves;
 
   void trust_root_vk(View root_vk);
   void apply_revocation_wire(View slrv1_wire);
@@ -77,6 +81,14 @@ struct GroupSnapshotInfo {
   bool active = false;
   bool forked = false;
   std::vector<VerifiedMlsMember> members;
+};
+
+// Supplied by the controlled test's independent ordering fixture.
+// Never infer authorization from a Welcome itself.
+struct RecoveryHead {
+  Bytes group_id;
+  std::uint64_t epoch;
+  Bytes authenticator;
 };
 
 struct ReceivedAppMessage {
@@ -151,11 +163,16 @@ public:
   // Explicit authorized fork recovery: joins a fresh admin-issued Welcome for the canonical group
   // after verifying all members' SLCR1 credentials, preserving this device's identity and clearing fork.
   std::pair<Bytes, GroupSnapshotInfo> recover_from_fork(View admin_welcome_wire,
-                                                        const MlsPolicyContext& policy);
+                                                        const MlsPolicyContext& policy,
+                                                        const RecoveryHead& approved);
 
 private:
   DurableMlsDevice() = default;
-  void persist_atomic() const;
+  std::pair<Bytes, GroupSnapshotInfo> join_verified(View welcome_wire, const MlsPolicyContext& policy,
+                                                      const RecoveryHead* approved = nullptr);
+  void persist_atomic(Bytes next_state, bool next_forked, View new_fork = {});
+  Bytes fork_id_;
+  std::optional<std::array<Byte, 32>> disk_digest_;
 
   std::filesystem::path state_path_;
   std::array<Byte, 32> storage_key_{};

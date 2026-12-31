@@ -136,6 +136,10 @@ if(BUILD_TESTING)
 endif()
 option(SEALED_FUZZ_FRAMING "Build the local Clang/libFuzzer framing harness" OFF)
 option(SEALED_RESEARCH_MLS "Opt in to the synthetic draft-suite OpenMLS C ABI trial" OFF)
+option(SEALED_RESEARCH_MLS_INTEROP "Test independent draft MLS engines (experimental pinned contributor branch)" OFF)
+if(SEALED_RESEARCH_MLS_INTEROP AND NOT SEALED_RESEARCH_MLS)
+  message(FATAL_ERROR "MLS interoperability requires the isolated SEALED_RESEARCH_MLS build")
+endif()
 if(SEALED_RESEARCH_MLS)
   if(NOT BUILD_TESTING OR NOT UNIX)
     message(FATAL_ERROR "The MLS trial is restricted to POSIX test builds")
@@ -155,6 +159,25 @@ if(SEALED_RESEARCH_MLS)
   target_link_libraries(sealed-mls-trial PRIVATE sealed-mls-experiment)
   add_test(NAME research-mls-exact-suite COMMAND sealed-mls-trial 2)
   add_test(NAME research-mls-fork COMMAND sealed-mls-trial 2 fork)
+  if(SEALED_RESEARCH_MLS_INTEROP)
+    set(interop_target "${CMAKE_CURRENT_BINARY_DIR}/interop-cargo" CACHE PATH "Isolated MLS interoperability build")
+    set(interop_exe "${interop_target}/release/sealed-mls-interop")
+    add_custom_command(OUTPUT "${interop_exe}"
+      COMMAND "${SEALED_CARGO}" build --manifest-path "${mls_src}/interop/Cargo.toml"
+              --release --locked --target-dir "${interop_target}"
+      DEPENDS "${mls_src}/interop/src/main.rs" "${mls_src}/interop/src/isolated.rs"
+              "${mls_src}/interop/src/adapter.rs"
+              "${mls_src}/interop/src/adapter/binding.rs"
+              "${mls_src}/interop/src/adapter/snapshot.rs"
+              "${mls_src}/interop/src/adapter/reciprocal.rs"
+              "${mls_src}/interop/Cargo.toml"
+              "${mls_src}/interop/Cargo.lock" VERBATIM)
+    add_custom_target(sealed-mls-interop ALL DEPENDS "${interop_exe}")
+    add_test(NAME research-mls-independent-interop COMMAND "${interop_exe}")
+    add_test(NAME research-mls-isolated-interop COMMAND "${interop_exe}" --isolated)
+    set_tests_properties(research-mls-independent-interop research-mls-isolated-interop
+                         PROPERTIES TIMEOUT 120)
+  endif()
 endif()
 if(SEALED_FUZZ_FRAMING)
   add_executable(sealed-framing-fuzz tests/framing_fuzz.cpp src/framing.cpp)
@@ -222,6 +245,7 @@ if(SEALED_SQLCIPHER_DIR)
   target_link_libraries(sealed-client PUBLIC sealed-vault sealed-platform sealed-recovery sealed-direct-session sealed-crypto)
   if(SEALED_RESEARCH_MLS AND BUILD_TESTING)
     add_library(sealed-mls-durable STATIC research/openmls/durable_adapter.cpp)
+    target_compile_definitions(sealed-mls-durable PRIVATE SEALED_MLS_TEST_FAULTS=1)
     target_include_directories(sealed-mls-durable PUBLIC research/openmls include)
     target_compile_features(sealed-mls-durable PUBLIC cxx_std_23)
     add_dependencies(sealed-mls-durable sealed-mls-build)
@@ -231,6 +255,18 @@ if(SEALED_SQLCIPHER_DIR)
     add_test(NAME research-mls-durable-adapter COMMAND sealed-mls-durable-test
              --work-dir "${CMAKE_BINARY_DIR}/mls-durable-run")
     set_tests_properties(research-mls-durable-adapter PROPERTIES TIMEOUT 120)
+    if(SEALED_RESEARCH_MLS_INTEROP AND UNIX)
+      add_executable(sealed-mls-interop-adapter-test research/openmls/interop_adapter_test.cpp)
+      target_link_libraries(sealed-mls-interop-adapter-test PRIVATE sealed-mls-durable)
+      add_dependencies(sealed-mls-interop-adapter-test sealed-mls-interop)
+      add_dependencies(sealed-mls-durable-test sealed-mls-interop-adapter-test)
+      add_test(NAME research-mls-cross-engine-restarts COMMAND "${interop_exe}" --adapter
+               $<TARGET_FILE:sealed-mls-interop-adapter-test>)
+      add_test(NAME research-mls-reciprocal-recovery COMMAND "${interop_exe}" --reciprocal
+               $<TARGET_FILE:sealed-mls-interop-adapter-test>)
+      set_tests_properties(research-mls-cross-engine-restarts research-mls-reciprocal-recovery
+                           PROPERTIES TIMEOUT 120)
+    endif()
   endif()
   if(SEALED_HAVE_NGHTTP2)
     add_library(sealed-services STATIC src/services.cpp)

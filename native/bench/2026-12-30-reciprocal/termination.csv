@@ -1,0 +1,15 @@
+build,case,status,seconds
+mls,research-mls-exact-suite,passed,0.0202074
+mls,research-mls-fork,passed,0.0174124
+mls,research-mls-independent-interop,passed,0.291025
+mls,research-mls-isolated-interop,passed,0.233475
+mls,research-mls-durable-adapter,passed,0.822382
+mls,research-mls-cross-engine-restarts,passed,0.324354
+mls,research-mls-reciprocal-recovery,passed,1.49108
+mlssan,research-mls-exact-suite,passed,0.455971
+mlssan,research-mls-fork,passed,0.0556082
+mlssan,research-mls-independent-interop,passed,0.0809627
+mlssan,research-mls-isolated-interop,passed,0.241236
+mlssan,research-mls-durable-adapter,passed,1.67161
+mlssan,research-mls-cross-engine-restarts,passed,1.65503
+mlssan,research-mls-reciprocal-recovery,passed,2.355
