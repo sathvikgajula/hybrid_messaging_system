@@ -2,9 +2,10 @@
 # Run only against a new disposable software token on a synthetic group.
 set -euo pipefail
 umask 077
-[[ $# == 2 && -n ${SOFTHSM_MODULE:-} && -n ${SOFTHSM_INCLUDE:-} ]]
-[[ $SOFTHSM_MODULE == /* && -f $SOFTHSM_MODULE && -f "$SOFTHSM_INCLUDE/pkcs11.h" ]]
-[[ $1 == /* && -x $1 && $2 == /* && -x $2 && $EUID != 0 ]]
+[[ $# == 2 || ( $# == 3 && $3 == --measure ) ]] || exit 64
+[[ -n ${SOFTHSM_MODULE:-} && -n ${SOFTHSM_INCLUDE:-} ]] || exit 64
+[[ $SOFTHSM_MODULE == /* && $SOFTHSM_INCLUDE == /* && -f $SOFTHSM_MODULE && -f "$SOFTHSM_INCLUDE/pkcs11.h" ]] || exit 64
+[[ $1 == /* && -x $1 && $2 == /* && -x $2 && $EUID != 0 ]] || exit 64
 src=$(cd "$(dirname "$0")" && pwd)
 d=$(mktemp -d /tmp/sealed-mls-test.XXXXXXXX)
 trap 'rm -rf -- "$d"' EXIT
@@ -20,6 +21,12 @@ softhsm2-util --module "$SOFTHSM_MODULE" --init-token --free --label sealedTrial
   --so-pin "$(openssl rand -hex 12)" --pin "$FIXTURE_PIN"
 "${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -I"$SOFTHSM_INCLUDE" \
    "$src/provider.cpp" "-Wl,-rpath,$(dirname "$SOFTHSM_MODULE")" "$SOFTHSM_MODULE" -o "$SEALED_TRIAL_PROVIDER"
-"$1" --token-reciprocal "$2"
+if [[ $# == 3 ]]; then
+  node "$src/paired.mjs" "$1" "$2" > paired.csv
+  cat paired.csv
+  node "$src/summarize.mjs" paired.csv
+else
+  "$1" --token-reciprocal "$2"
+fi
 "$SEALED_TRIAL_PROVIDER" empty </dev/null
 echo 'PASS no token secret keys after the group fixture exits'

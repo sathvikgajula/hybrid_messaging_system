@@ -4,17 +4,17 @@
 set -euo pipefail
 umask 077
 if [[ ${1:-} != --private ]]; then
-  [[ $(uname -s) == Linux && $EUID != 0 && $# == 1 ]]
+  [[ $(uname -s) == Linux && $EUID != 0 && $# == 1 ]] || exit 64
   exec sudo unshare --mount --net --propagation private --fork -- \
     bash "$0" --private "$(id -u)" "$(id -g)" "$(cd "$1" && pwd -P)" \
     "$(readlink /proc/self/ns/net)" "$(readlink /proc/self/ns/mnt)"
 fi
-[[ $EUID == 0 && $2 =~ ^[1-9][0-9]*$ && $3 =~ ^[0-9]+$ ]]
-[[ $(readlink /proc/self/ns/net) != "$5" && $(readlink /proc/self/ns/mnt) != "$6" ]]
+[[ $EUID == 0 && $2 =~ ^[1-9][0-9]*$ && $3 =~ ^[0-9]+$ ]] || exit 64
+[[ $(readlink /proc/self/ns/net) != "$5" && $(readlink /proc/self/ns/mnt) != "$6" ]] || exit 64
 uid=$2 gid=$3 bin=$4
 source deploy/controlled/volatile_root.sh
 ip link set lo up
-[[ $(ip -o link | wc -l) == 1 && -z $(ip route show default) && -z $(ip -6 route show default) ]]
+[[ $(ip -o link | wc -l) == 1 && -z $(ip route show default) && -z $(ip -6 route show default) ]] || exit 64
 ulimit -c 0
 # Copy just the two P1 programs onto a fresh read-only executable mount.
 base=$(mktemp -d /tmp/sealed-p1-ns.XXXXXXXX)
@@ -41,7 +41,7 @@ done
 echo 'RO_MOUNT_PTY_SESSIONS: PASS (2)'
 result=$(prlimit --memlock=268435456:268435456 --core=0:0 -- \
   "${enter[@]}" /run/sealed-terminal-test /run/sealed-volatile-terminal)
-[[ $result == volatile-terminal-ok ]]
+[[ $result == volatile-terminal-ok ]] || exit 64
 test -z "$(find "$base/work" -mindepth 1 -print -quit)"
 echo 'PRIVATE_ROOT_PTY: PASS (fresh devpts and empty scratch)'
 cd /

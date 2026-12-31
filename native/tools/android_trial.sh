@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Use a dedicated emulator, AVD directory and adb server on a disposable runner.
 set -euo pipefail
-[[ "${GITHUB_ACTIONS:-}" == true && "$RUNNER_OS" == Linux && -e /dev/kvm ]]
+[[ "${GITHUB_ACTIONS:-}" == true && "$RUNNER_OS" == Linux && -e /dev/kvm ]] || exit 64
 sdk="$ANDROID_HOME/cmdline-tools/latest/bin"
 export PATH="$sdk:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
 work=$(mktemp -d "$RUNNER_TEMP/sealed-android.XXXXXXXX")
@@ -45,7 +45,7 @@ if [[ ! -w /dev/kvm ]]; then
   # The hosted runner authorizes non-interactive sudo only for its default
   # target. Drop privileges BEFORE starting the emulator. Never chmod KVM.
   kvm_gid=$(stat -c %g /dev/kvm)
-  [[ $kvm_gid -gt 0 && $(stat -c %G /dev/kvm) == kvm ]]
+  [[ $kvm_gid -gt 0 && $(stat -c %G /dev/kvm) == kvm ]] || exit 64
   run=(sudo -n setpriv --reuid="$(id -u)" --regid="$(id -g)" --groups="$kvm_gid" --no-new-privs -- \
     env -i "HOME=$HOME" "ANDROID_HOME=$ANDROID_HOME" "USER=$(id -un)" \
     "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" "ADB_SERVER_SOCKET=$ADB_SERVER_SOCKET" "ANDROID_ADB_SERVER_PORT=5037" "PATH=$PATH")
@@ -64,8 +64,9 @@ if [[ "$(device shell getprop sys.boot_completed | tr -d '\r')" != 1 ]]; then
   tail -30 "$work/log" >&2
   exit 1
 fi
-device shell svc wifi disable
-device shell svc data disable
+source "$(dirname "$0")/android_radio.sh"
+disable_trial_radio wifi wifi
+disable_trial_radio data phone
 device shell input keyevent KEYCODE_WAKEUP
 device shell wm dismiss-keyguard
 apk=native/mobile/android/app/build/outputs/apk

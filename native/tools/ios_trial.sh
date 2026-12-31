@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # No personal simulator or provisioning profile. Create one disposable instance.
 set -euo pipefail
-[[ "${GITHUB_ACTIONS:-}" == true && "$(uname -m)" == arm64 ]]
+[[ "${GITHUB_ACTIONS:-}" == true && "$(uname -m)" == arm64 ]] || exit 64
 root=$PWD
 d=$(mktemp -d "$RUNNER_TEMP/sealed-ios.XXXXXXXX")
 udid=''

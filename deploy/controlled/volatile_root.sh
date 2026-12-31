@@ -4,19 +4,19 @@
 make_trial_root() {
   local jail=$1 data=$2 uid=$3 gid=$4 tty=$5
   shift 5
-  [[ $EUID == 0 && $uid -gt 0 && $gid -gt 0 && $jail == /tmp/sealed-* ]]
+  [[ $EUID == 0 && $uid -gt 0 && $gid -gt 0 && $jail == /tmp/sealed-* ]] || exit 64
   local exe deps lib
   mkdir "$jail"
   mount -t tmpfs -o size=192m,noswap,nosuid,nodev,mode=755 tmpfs "$jail"
   install -d -m 0755 "$jail/run" "$jail/work" "$jail/dev"
   for exe in "$@"; do
-    [[ -f $exe && ! -L $exe && ${exe##*/} == sealed-* ]]
+    [[ -f $exe && ! -L $exe && ${exe##*/} == sealed-* ]] || exit 64
     install -m 0555 "$exe" "$jail/run/"
     deps=$(setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs -- \
         env -i PATH=/usr/bin:/bin LC_ALL=C ldd "$exe")
-    [[ -n $deps && $deps != *"not found"* ]]
+    [[ -n $deps && $deps != *"not found"* ]] || exit 64
     while IFS= read -r lib; do
-      [[ $lib =~ ^/(usr/)?lib(64)?/[-a-zA-Z0-9._/+]+$ && $lib != *..* && $lib == *.so* ]]
+      [[ $lib =~ ^/(usr/)?lib(64)?/[-a-zA-Z0-9._/+]+$ && $lib != *..* && $lib == *.so* ]] || exit 64
       install -D -m 0555 "$lib" "$jail$lib"
     done < <(awk '$2=="=>" && $3~/^\//{print $3} $1~/^\//{print $1}' <<<"$deps" | sort -u)
   done
@@ -34,7 +34,7 @@ make_trial_root() {
   mount --bind "$data" "$jail/work"
   mount -o remount,ro,noswap,nosuid,nodev "$jail"
   findmnt -n -o OPTIONS --target "$jail/run" | grep -Eq '(^|,)ro(,|$)'
-  [[ $(stat -c %d "$jail") != "$(stat -c %d "$data")" ]]
+  [[ $(stat -c %d "$jail") != "$(stat -c %d "$data")" ]] || exit 64
 }
 trial_command() {
   # Preserve the server PID for the SIGKILL/restart test.

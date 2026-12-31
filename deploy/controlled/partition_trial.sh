@@ -2,7 +2,7 @@
 # Independent of the existing H2/H3 loopback/netem acceptance report.
 set -euo pipefail
 umask 077
-[[ $EUID == 0 && $(uname -s) == Linux && $# == 1 && ${SUDO_UID:-0} != 0 ]]
+[[ $EUID == 0 && $(uname -s) == Linux && $# == 1 && ${SUDO_UID:-0} != 0 ]] || exit 64
 as_user=(setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs --)
 bin=$1
 source deploy/controlled/volatile_root.sh
@@ -41,10 +41,10 @@ fixture="$bin/sealed-blackout-acceptance-test"
 "${as_user[@]}" cp "$dir/b/pki"/{ca,mailbox}.crt "$dir/a"
 # After issuance neither network node needs the fixture authority secret.
 "${as_user[@]}" rm -- "$dir/b/pki"/ca.{key,crt}
-[[ ! -e "$dir/b/pki/ca.key" ]]
+[[ ! -e "$dir/b/pki/ca.key" ]] || exit 64
 make_trial_root "$dir/root-a" "$dir/a" "$SUDO_UID" "$SUDO_GID" no "$fixture"
 make_trial_root "$dir/root-b" "$dir/b" "$SUDO_UID" "$SUDO_GID" no "$bin/sealed-mailbox-node"
-[[ $(stat -c %d "$dir/root-a") != "$(stat -c %d "$dir/root-b")" ]]
+[[ $(stat -c %d "$dir/root-a") != "$(stat -c %d "$dir/root-b")" ]] || exit 64
 trial_command "$dir/root-a" "$SUDO_UID" "$SUDO_GID"
 client=("${enter[@]}")
 trial_command "$dir/root-b" "$SUDO_UID" "$SUDO_GID"
@@ -79,7 +79,7 @@ drops(){
 before=$(drops)
 exchange partition
 after=$(drops)
-[[ $before =~ ^[0-9]+$ && $after =~ ^[0-9]+$ && $after -gt $before ]]
+[[ $before =~ ^[0-9]+$ && $after =~ ^[0-9]+$ && $after -gt $before ]] || exit 64
 echo "RPC interval queue drops: $((after-before))"
 ip netns exec "$a" tc -s qdisc show dev "$a" | tee "$dir/a/partition.txt"
 grep -Eq 'dropped [1-9][0-9]*' "$dir/a/partition.txt"

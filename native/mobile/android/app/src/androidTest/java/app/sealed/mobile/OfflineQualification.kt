@@ -22,6 +22,12 @@ class OfflineQualification : Instrumentation() {
         val keys = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         var success = false
         try {
+            val network = checkNotNull(targetContext.getSystemService(android.net.ConnectivityManager::class.java))
+            val deadline = android.os.SystemClock.elapsedRealtime() + 15_000L
+            while (network.activeNetwork != null && android.os.SystemClock.elapsedRealtime() < deadline) {
+                android.os.SystemClock.sleep(250)
+            }
+            check(network.activeNetwork == null)
             val protector = KeystoreProtector(id)
             val packet = NativeSession().use { session ->
                 check(!session.isUnlocked)
@@ -61,6 +67,7 @@ class OfflineQualification : Instrumentation() {
             checkNotNull(NativeVaultClient.open(path, pass)).use {
                 check(checkNotNull(it.exportRootVk()).contentEquals(publicRoot))
             }
+            check(network.activeNetwork == null)
             success = true
         } catch (error: Throwable) {
             sendStatus(1, Bundle().apply { putString("failure", error.javaClass.simpleName + " at " +

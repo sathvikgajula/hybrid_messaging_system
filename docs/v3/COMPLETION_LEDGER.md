@@ -26,6 +26,8 @@ The [first candidate and corrections](../../native/bench/2026-12-31-qualificatio
 
 [PR #195](https://github.com/sathvikgajula/hybrid_messaging_system/pull/195) has a [revision log](../../native/bench/2026-12-31-qualification/README.md#reproduction-and-correction-log) with the Windows and simulator corrections, an additional Linux lock failure and local reproduction. The isolated Ubuntu guest passed PTY, swtpm NV and software-token tests. The two revised MLS builds each passed seven cases and the separate token worker trial. The detached verifier now binds both inventory formats to the eight scan inputs and 58 payload hashes. Each candidate must still pass the seven protected checks on its own tree. Only the detached record can identify the final commit that contains this ledger.
 
+[Subsequent measurements](../../native/bench/2026-12-31-qualification/README.md#follow-up-measurements) cover a phone-service readiness failure, an explicit Bash guard correction, twenty paired token trials and a separate package declaration index. Six scanner rows still lack a declaration after reconstruction. These five project packages and the actual shipping obligations require review. No license was selected.
+
 P0 remains controlled. P1 requires independent hosts and verified volatile operation. P2 requires measured hardware and the physical boundary. Production remains blocked. The new fixtures do not establish full MLS composition, attested anti-rollback, anonymous PQ admission, device behavior, license clearance, external review or owner approval. Keep those criteria open until evidence is integrated.
 
 ## Protected integrations · 31 December 2026

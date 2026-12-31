@@ -53,7 +53,7 @@ The two PTY audits still run with mandatory session checks. Another session runs
 
 The first Linux job [164228746443](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53036576771/job/164228746443) also failed. The subprocess reported permission denied opening the swtpm NVRAM lock under /dev/shm. Ubuntu Noble’s packaged swtpm profile grants locking under /tmp. The corrected test mounts a new noswap tmpfs there in a private mount namespace and checks the active filesystem and device change. No AppArmor rules changed. The same job had already exercised the two PTY sessions, eight drops during the partitioned RPC, recovery of the original object before a fresh H2 exchange, and both 4 GiB transfers. The [Mac trial](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53036576771/job/164228746253) received 18,000 video frames and 30,000 audio units in each direction. There was one audio overrun. These are diagnostic observations only.
 
-[Run 53039277938](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53039277938) used test merge `d6173b6c4024a3869562d0fa44e7ef407bace2d0`. The Android emulator, iOS simulator and Windows jobs passed. This revision still used the old lock location. A successor must pass every required job and provenance check independently.
+[Run 53039277938](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53039277938) used test merge `d6173b6c4024a3869562d0fa44e7ef407bace2d0`. The Android emulator, iOS simulator and Windows jobs passed. [Linux job 164238125506](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53039277938/job/164238125506) passed the private PTY root check and recovered the original encrypted object after nine RPC-interval drops and a forced restart with distinct read-only roots. The same swtpm lock error occurred under the old location. A successor must pass every required job and provenance check independently.
 
 | PR #195 revision | Change |
 |---|---|
@@ -73,3 +73,30 @@ The first successful token primitive run used the packaged library path instead 
 The original Syft defaults reported placeholder SHA-1 values for six installed binaries. The updated scan selects all file metadata. The verifier checked the actual SHA-256 values of 58 installed files, six lockfiles and two mobile manifests in both SBOM formats, plus five source digests in the native SBOM. The 59th installed file is the separately verified native SBOM. Ten inventory controls, twelve provenance checks and three quota checks passed. Reported license gaps are unchanged.
 
 A follow-up guest run used OpenJDK 17 with the same record driver precompiled for Java 17, the resolved TPM module path and a new private /tmp mount. It passed encryption, reopen after mismatched associated data, refusal after NV advancement and final key removal. A first attempt at this run exceeded the initramfs capacity and an intermediate version misread two stacked mounts. The final test verifies the active tmpfs and the changed device ID. The guest did not load the runner’s AppArmor policy. The hosted step still has to exercise that policy, dpkg discovery and javac.
+
+## Follow-up measurements
+
+### Emulator startup
+
+[Android job 164242526057](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53041721943/job/164242526057) on revision `a1be7aaaeb5515d72d71123bd72c4c3a74868530`, test merge `01a1145db1edda3a52bdd48d3f80cfafdde4af08`, returned exit 20 with “Can't find service: phone” after the system boot property was set. No app instrumentation result was recorded. This disqualifies that run. The bounded readiness check repeats only the requested disable command on the exact service-missing exit and message. The service must become available and disabling it must succeed before installation. Instrumentation also requires a working connectivity manager and no active default network at entry and completion. Five local host controls covered delayed readiness, denied permission, a different service, adb failure and continued absence.
+
+### Token worker cost
+
+[Forty scenarios](paired.csv) followed one warmup per mode. Each pair alternated launch order. Each sample includes the entire two-worker reciprocal scenario, restarts and the test assertions. External slot creation, helper compilation and the pre/post empty-token checks were outside the timed interval. The Mac also handled other work during this sample. The measurements are indicative and do not predict message latency or a hardware provider’s timing.
+
+| Synthetic workflow | Median ms | p95 ms | Maximum ms |
+|---|---:|---:|---:|
+| Original fixture | 2286.93 | 2712.94 | 2892.72 |
+| Software token | 6967.17 | 9880.55 | 10383.71 |
+
+The median of the 20 within-pair ratios was 3.235. Each run reached the intended retired epoch and left the disposable provider empty. The measured process boundary has substantial cost. Keep it isolated pending hardware measurements, authenticated persistence and review. To reproduce, follow the [custody instructions](../../research/custody/README.md) with the optional `--measure` argument. The CSV parser rejects missing scenarios, incorrect ordering, incorrect modes and nonpositive times.
+
+### Declaration coverage
+
+The scanner’s 1,347 overlapping rows had 1,253 missing declarations. The [separate reconciliation](../../../AUDIT_PACKET.md#reconcile-declarations-offline) found explicit declarations in 634 of 637 distinct Cargo manifests. Two offline runs produced [identical outputs](declarations.sha256). The extraction verified each registry checksum before reading Cargo.toml and used the two pinned commits for the Git packages. Five separate controls rejected missing and duplicate Cargo index rows, a different registry digest, a substituted license and an altered local manifest hash.
+
+Of the 1,253 unclassified rows, 1,247 now have a matching package declaration. The remaining six rows refer to five project packages (one occurs in both lists): sealed-desktop-tauri, sealed-mls-interop, sealed-mls-trial, sealed-isolated-issuance and sealed-react-ui. No license or shipping authorization has been inferred. An upstream declaration is one input to a distribution review.
+
+### Guard compatibility
+
+The macOS Bash 3.2 shell continued after a false standalone double-bracket test despite errexit. In a negative option check this started a second disposable software-token run. That run does not count toward the timing series. All new fixture entry checks now exit explicitly on failed prerequisites. The eight disallowed invocations returned status 64, the ordinary reciprocal path passed, and the unknown timing option was rejected. The harness does not contact a personal token.

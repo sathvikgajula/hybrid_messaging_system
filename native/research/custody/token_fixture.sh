@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
-[[ ${SEALED_TEST_TOKEN:-} == isolated && $EUID != 0 && ! -e /dev/tpm0 && ! -e /dev/tpmrm0 ]]
-[[ $(ip -o link | wc -l) == 1 && -z $(ip route show default) ]]
+[[ ${SEALED_TEST_TOKEN:-} == isolated && $EUID != 0 && ! -e /dev/tpm0 && ! -e /dev/tpmrm0 ]] || exit 64
+[[ $(ip -o link | wc -l) == 1 && -z $(ip route show default) ]] || exit 64
 src=$(cd "$(dirname "$0")" && pwd)
-[[ $(stat -f -c %T /tmp) == tmpfs ]]
+[[ $(stat -f -c %T /tmp) == tmpfs ]] || exit 64
 dir=$(mktemp -d /tmp/sealed-token.XXXXXXXX)
 bin=$(mktemp -d /tmp/sealed-ops.XXXXXXXX)
 pid=''

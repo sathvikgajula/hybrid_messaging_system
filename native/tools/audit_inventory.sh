@@ -2,7 +2,7 @@
 # Supply a verified syft binary separately. Only lockfiles and the installed
 # stage are considered. No access to source checkout local vaults or build caches.
 set -euo pipefail
-[[ $# == 3 && "$1" == /* && "$2" == /* && "$3" == /* && ! -e "$3" ]]
+[[ $# == 3 && "$1" == /* && "$2" == /* && "$3" == /* && ! -e "$3" ]] || exit 64
 root=$1 stage=$2 out=$3
 mkdir "$out"
 export SYFT_FILE_METADATA_SELECTION=all
