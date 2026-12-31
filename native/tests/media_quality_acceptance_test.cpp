@@ -505,6 +505,8 @@ int main(int argc, char** argv) {
         check(!poll_ms.empty(), "decoded source IDs observed at IPC");
         const auto run_s = std::chrono::duration<double>(finish - run_t0).count();
         const auto tail = ms(finish - last_update);
+        const auto first = ms(observations.front().polled - run_t0);
+        const auto worst_gap = std::max({first, max_gap, tail});
         auto p95_ms = [](std::vector<double> samples) {
           std::sort(samples.begin(), samples.end());
           return samples.at((samples.size() * 95 + 99) / 100 - 1);
@@ -565,6 +567,7 @@ int main(int argc, char** argv) {
                   << " capture_to_poll_p99_ms=" << poll_ms[(poll_ms.size() * 99 + 99) / 100 - 1]
                   << " missing_poll_ids=" << total_frames - binary_rgba_updates
                   << " max_update_gap_ms=" << max_gap
+                  << " full_interval_gap_ms=" << worst_gap
                   << " last_update_to_end_ms=" << tail
                   << " encode_p95_ms=" << p95_ms(encode_ms)
                   << " send_service_p95_ms=" << p95_ms(service_ms)
@@ -606,6 +609,9 @@ int main(int argc, char** argv) {
                       b_tel.video_pending + b_tel.video_queue_drops <= b_tel.rx_video_frames,
               "bounded compressed queue and consistent delivery counters");
         if (soak) {
+          // Count both edges as well as gaps between observations.
+          // Native polling only. No inference about screen presentation.
+          check(worst_gap < 1000.0, "no full second of native video starvation");
           check(binary_rgba_updates / run_s >= 24.0 &&
                     poll_ms[(poll_ms.size() - 1) / 2] <= 150 &&
                     poll_ms[(poll_ms.size() * 95 + 99) / 100 - 1] <= 250,

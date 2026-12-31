@@ -62,7 +62,7 @@ list_deps() {
   if [[ "$(uname -s)" == "Darwin" ]]; then
     otool -L "$1" | tail -n +2 | awk '{print $1}'
   else
-    ldd "$1" | awk '{for(i=1;i<=NF;i++) if ($i ~ /^\//) print $i}'
+    ldd "$1" | awk '/=> not found/ {exit 1} {for(i=1;i<=NF;i++) if ($i ~ /^\//) print $i}'
   fi
 }
 
@@ -76,7 +76,8 @@ list_deps() {
   for b in "${BINS[@]}"; do
     path="$BIN_DIR/$b"
     sha="$(hash_file "$path")"
-    deps="$(list_deps "$path" || true)"
+    deps="$(list_deps "$path")"
+    [[ -n "$deps" ]] || { echo "FAIL: empty dependency report for $b" >&2; exit 1; }
     if echo "$deps" | grep -Eiq '(libpython|sealed_mls_trial|libsframe|tink)'; then
       echo "FAIL: prohibited runtime/research library linked into $b:" >&2
       echo "$deps" >&2

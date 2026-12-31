@@ -293,6 +293,13 @@ fn main() {
         #[cfg(unix)]
         [mode, path] if mode == "--reciprocal" => return adapter::reciprocal::run(path),
         #[cfg(unix)]
+        [mode, path] if mode == "--token-reciprocal" => {
+            adapter::custody::enable();
+            adapter::reciprocal::run(path);
+            println!("PASS reciprocal workers with token-held wrapping keys");
+            return;
+        }
+        #[cfg(unix)]
         [mode, op, fault] if mode == "--bound-worker" => {
             return adapter::reciprocal::worker(op, fault)
         }

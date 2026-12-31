@@ -1,5 +1,6 @@
 //! One encrypted file per synthetic mls-rs peer. The supervisor keeps the
-//! current wrapping key only in RAM, outside both MLS processes.
+//! current wrapping key in RAM in the baseline. In the token trial only a
+//! public selector and a sealed data-key capsule reach the supervisor.
 use super::*;
 use mls_rs::storage_provider::in_memory::InMemoryGroupStateStorage;
 use mls_rs_core::group::{EpochRecord, GroupState, GroupStateStorage};

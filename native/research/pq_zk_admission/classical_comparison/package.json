@@ -1,0 +1,1 @@
+{"name":"sealed-isolated-issuance","private":true,"type":"module","dependencies":{"@cloudflare/privacypass-ts":"0.9.0"}}

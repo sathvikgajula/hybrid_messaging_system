@@ -1,5 +1,5 @@
 //! This fixture has exactly two enrolled devices. The test supervisor provides
-//! their public enrollment records, an ordered commit decision and storage keys.
+//! their public enrollment records, an ordered commit decision and key delivery.
 //! The two engines never exchange private MLS state.
 use super::*;
 use binding::Pins;
@@ -238,21 +238,14 @@ pub(crate) fn worker(op: &str, fault: &str) {
 
 struct Supervisor {
     admin: Fixture,
-    key: Zeroizing<Vec<u8>>,
-}
-
-fn random_key() -> Zeroizing<Vec<u8>> {
-    let c = AwsLcCryptoProvider::new()
-        .cipher_suite_provider(RS)
-        .unwrap();
-    Zeroizing::new(c.random_bytes_vec(c.aead_key_size()).unwrap())
+    key: custody::Slot,
 }
 
 impl Supervisor {
     fn file(&self) -> PathBuf {
         self.admin.dir.join(STATE)
     }
-    fn published(&self, next: &[u8]) -> bool {
+    fn published(&self, next: &custody::Slot) -> bool {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .current_dir(&self.admin.dir)
             .args(["--bound-worker", "resolve", "ok"])
@@ -261,8 +254,8 @@ impl Supervisor {
             .spawn()
             .unwrap();
         let mut input = child.stdin.take().unwrap();
-        input.write_all(&self.key).unwrap();
-        input.write_all(next).unwrap();
+        self.key.deliver(&mut input);
+        next.deliver(&mut input);
         for frame in &self.admin.pins {
             send(&mut input, frame).unwrap();
         }
@@ -299,9 +292,9 @@ impl Supervisor {
             .spawn()
             .unwrap();
         let mut input = child.stdin.take().unwrap();
-        let next = random_key();
-        input.write_all(&self.key).unwrap();
-        input.write_all(&next).unwrap();
+        let next = custody::Slot::new(b"mls-rs");
+        self.key.deliver(&mut input);
+        next.deliver(&mut input);
         if op == "join" {
             let vk = receive(child.stdout.as_mut().unwrap()).unwrap();
             self.admin.pins = self.admin.call("enroll", Some(&vk), 6);
@@ -400,7 +393,7 @@ impl Supervisor {
 pub(crate) fn run(path: &str) {
     let mut s = Supervisor {
         admin: Fixture::new(path),
-        key: random_key(),
+        key: custody::Slot::new(b"mls-rs"),
     };
     s.act("join", None);
     s.status(1, 1);

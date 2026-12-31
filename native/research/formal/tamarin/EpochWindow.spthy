@@ -1,0 +1,53 @@
+/* Project on one receive slot selected after any committed prefix.
+   Each Pending is a candidate snapshot handle, not a stored key.
+   Any number can be abandoned or presented out of order. Publication
+   must consume the matching current durable version. */
+theory EpochWindow
+begin
+rule Join:
+  [ Fr(~g), Fr(~e) ] --[ Begin(~g,~e) ]-> [ Head(~g,~e) ]
+rule Prefix:
+  [ Head(g,e), Fr(~n) ] --[ Advanced(g,e,~n) ]-> [ Head(g,~n) ]
+rule Select:
+  [ Head(g,e), Fr(~s) ] --[ Selected(g,e,~s) ]->
+  [ Live(~s,'zero'), !Version(g,e,~s,'zero') ]
+rule RotateOne:
+  [ Live(s,'zero'), !Version(g,e,s,'zero') ] --[ Once(s) ]->
+  [ Live(s,'one'), !Version(g,e,s,'one') ]
+rule RotateTwo:
+  [ Live(s,'one'), !Version(g,e,s,'one') ] --[ Twice(s) ]->
+  [ Live(s,'two'), !Version(g,e,s,'two') ]
+rule RotateThree:
+  [ Live(s,'two') ] --[ Erased(s) ]-> [ !Gone(s) ]
+rule Later:
+  [ !Gone(s) ] --[ LaterEpoch(s) ]-> [ ]
+rule Stage:
+  [ !Version(g,e,s,a), Fr(~id) ] --[ Prepared(s,a,~id) ]-> [ Pending(g,e,s,a,~id) ]
+rule Interrupt:
+  [ Pending(g,e,s,a,id) ] --[ Aborted(s,a,id) ]-> [ ]
+rule Publish:
+  [ Pending(g,e,s,a,id), Live(s,a) ] --[ Used(g,e,s,a,id) ]-> [ !Spent(g,e,s) ]
+rule AfterPublication:
+  [ !Spent(g,e,s) ] --[ Recovered(g,e,s) ]-> [ ]
+lemma durable_delivery:
+  exists-trace
+  "Ex g e s r t #b #c #f #h. Aborted(s,'one',r)@b & Twice(s)@c &
+   Used(g,e,s,'two',t)@f & Recovered(g,e,s)@h & #b<#c & #c<#f & #f<#h"
+lemma retirement:
+  exists-trace "Ex s #a #b. Erased(s)@a & LaterEpoch(s)@b & #a<#b"
+lemma stale_candidate:
+  exists-trace "Ex s r #a #b #c. Prepared(s,'one',r)@a & Twice(s)@b &
+    Aborted(s,'one',r)@c & #a<#b & #b<#c"
+lemma stale_cannot_commit:
+  "All g e s r #a #b. Twice(s)@a & Used(g,e,s,'one',r)@b ==> F"
+lemma durable_once:
+  "All g e s a b r t #i #j. Used(g,e,s,a,r)@i & Used(g,e,s,b,t)@j ==> #i=#j"
+lemma no_revival:
+  "All g e s a r #i #j. Erased(s)@i & Used(g,e,s,a,r)@j ==> F"
+lemma two_steps:
+  "All g e s r #i. Used(g,e,s,'two',r)@i ==> (Ex #j #k. Once(s)@j & Twice(s)@k & #j<#k & #k<#i)"
+lemma interrupted_write_never_commits:
+  "All g e s a r #i #j. Aborted(s,a,r)@i & Used(g,e,s,a,r)@j ==> F"
+lemma receipt_has_commit:
+  "All g e s #i. Recovered(g,e,s)@i ==> (Ex a r #j. Used(g,e,s,a,r)@j & #j<#i)"
+end

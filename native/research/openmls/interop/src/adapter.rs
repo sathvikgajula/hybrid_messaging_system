@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 struct Fixture {
     exe: PathBuf,
     dir: PathBuf,
-    key: Zeroizing<Vec<u8>>,
+    key: custody::Slot,
     pins: Vec<Vec<u8>>,
 }
 
@@ -32,7 +32,7 @@ impl Fixture {
         let suite = AwsLcCryptoProvider::new()
             .cipher_suite_provider(RS)
             .unwrap();
-        let key = Zeroizing::new(suite.random_bytes_vec(32).unwrap());
+        let key = custody::Slot::new(b"openmls");
         let suffix = u64::from_be_bytes(suite.random_bytes_vec(8).unwrap().try_into().unwrap());
         let dir = std::env::current_dir()
             .unwrap()
@@ -56,7 +56,7 @@ impl Fixture {
             .spawn()
             .expect("start durable adapter");
         let mut input = child.stdin.take().unwrap();
-        input.write_all(&self.key).unwrap();
+        self.key.deliver(&mut input);
         for pin in &self.pins {
             send(&mut input, pin).unwrap();
         }
@@ -209,5 +209,6 @@ pub(super) fn run(path: &str) {
 
 mod binding;
 const GID: &[u8] = b"Sealed-RES";
+pub(crate) mod custody;
 pub(crate) mod reciprocal;
 mod snapshot;

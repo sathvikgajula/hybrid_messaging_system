@@ -93,4 +93,9 @@ run_tamarin_model "CheckerVeto" "--prove" "none" "${CHECKER_Q[@]}"
 run_tamarin_model "SupersededReceive" "--prove" "none" restart_and_commit restart_and_expire \
   issued_context one_delivery expiry_excludes_delivery committed_receipt_only
 
-echo "ALL 8 TAMARIN FORMAL MODELS (45 LEMMAS: 43 VERIFIED + 2 EXPECTED NEGATIVE CONTROLS) VERIFIED."
+run_tamarin_model "EpochWindow" "--prove" "none" durable_delivery retirement stale_candidate stale_cannot_commit durable_once \
+  no_revival two_steps interrupted_write_never_commits receipt_has_commit
+run_tamarin_model "QuotaSpend" "--prove" "none" usable within_issued_budget at_most_once revoked_is_final
+run_tamarin_model "NegativeQuotaCopy" "--prove" "at_most_once" at_most_once
+
+echo "ALL 11 TAMARIN FORMAL MODELS (59 LEMMAS: 56 VERIFIED + 3 EXPECTED NEGATIVE CONTROLS) VERIFIED."

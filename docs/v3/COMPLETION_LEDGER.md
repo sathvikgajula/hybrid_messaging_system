@@ -18,6 +18,18 @@
 
 ---
 
+## Qualification trials · 31 December 2026
+
+The [acceptance register](ACCEPTANCE_REGISTER.md) captures all eleven open issues and the inherited criteria at `beb80715aaf8b2d036f1ccedb5161075ed5de010` (main [run 52939137858](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/52939137858)). [Local evidence](../../native/bench/2026-12-31-qualification/README.md) includes 36 expected ProVerif verdicts, 56 positive and three negative Tamarin results, isolated admission accounting and two matching macOS builds. [Verification instructions](../../AUDIT_PACKET.md) identify the independent checks.
+
+The [first candidate and corrections](../../native/bench/2026-12-31-qualification/README.md#corrections-after-the-first-candidate) record the simulator and Windows failures. The token experiment delivered data keys directly to both MLS workers through pipes and confirmed an empty software token after orderly teardown. It does not prove machine restart safety. The isolated RFC 9578 comparator is classical and excluded from product admission. The raw CTest counts explicitly exclude the unavailable local codec.
+
+[PR #195](https://github.com/sathvikgajula/hybrid_messaging_system/pull/195) has a [revision log](../../native/bench/2026-12-31-qualification/README.md#reproduction-and-correction-log) with the Windows and simulator corrections, an additional Linux lock failure and local reproduction. The isolated Ubuntu guest passed PTY, swtpm NV and software-token tests. The two revised MLS builds each passed seven cases and the separate token worker trial. The detached verifier now binds both inventory formats to the eight scan inputs and 58 payload hashes. Each candidate must still pass the seven protected checks on its own tree. Only the detached record can identify the final commit that contains this ledger.
+
+[Subsequent measurements](../../native/bench/2026-12-31-qualification/README.md#follow-up-measurements) cover a phone-service readiness failure, an explicit Bash guard correction, twenty paired token trials and a separate package declaration index. Six scanner rows still lack a declaration after reconstruction. These five project packages and the actual shipping obligations require review. No license was selected.
+
+P0 remains controlled. P1 requires independent hosts and verified volatile operation. P2 requires measured hardware and the physical boundary. Production remains blocked. The new fixtures do not establish full MLS composition, attested anti-rollback, anonymous PQ admission, device behavior, license clearance, external review or owner approval. Keep those criteria open until evidence is integrated.
+
 ## Protected integrations · 31 December 2026
 
 **P0 stays a controlled preview. P1 is unqualified, P2 is unavailable and Production is blocked.** This record supersedes the earlier pending-PR and local-only integration status. The [qualification checklist](#p0-multi-host-evidence-and-separate-p1-qualification) and issue exit criteria still apply. No production accounts were migrated. No owner signing or deployment occurred.

@@ -168,6 +168,7 @@ if(SEALED_RESEARCH_MLS)
       DEPENDS "${mls_src}/interop/src/main.rs" "${mls_src}/interop/src/isolated.rs"
               "${mls_src}/interop/src/adapter.rs"
               "${mls_src}/interop/src/adapter/binding.rs"
+              "${mls_src}/interop/src/adapter/custody.rs"
               "${mls_src}/interop/src/adapter/snapshot.rs"
               "${mls_src}/interop/src/adapter/reciprocal.rs"
               "${mls_src}/interop/Cargo.toml"
@@ -918,6 +919,11 @@ if(BUILD_TESTING)
            --output "${CMAKE_BINARY_DIR}/sbom-test.json"
            --build-dir "${CMAKE_BINARY_DIR}" --verify)
   set_tests_properties(sbom-generator-verify PROPERTIES TIMEOUT 30)
+  add_test(NAME sbom-source-epoch COMMAND "${CMAKE_COMMAND}"
+           "-DGENERATOR=$<TARGET_FILE:sealed-sbom-gen>"
+           "-DREPO_ROOT=${CMAKE_CURRENT_SOURCE_DIR}/.."
+           "-DWORK=${CMAKE_BINARY_DIR}/sbom-source-epoch"
+           -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/sbom_epoch.cmake")
   add_test(NAME sbom-media-profiles COMMAND "${CMAKE_COMMAND}"
            "-DGENERATOR=$<TARGET_FILE:sealed-sbom-gen>"
            "-DREPO_ROOT=${CMAKE_CURRENT_SOURCE_DIR}/.."
