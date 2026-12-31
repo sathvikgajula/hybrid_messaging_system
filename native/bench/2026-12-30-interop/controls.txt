@@ -1,0 +1,44 @@
+✔ main coordinates and original producers
+✔ reject changed run_attempt
+✔ reject changed head_sha
+✔ reject changed head_branch
+✔ reject changed event
+✔ reject changed workflow_id
+✔ reject changed head_repository
+✔ resolve copied checks to the actual earlier attempts
+✔ reject missing attempt
+✔ reject duplicated job
+✔ reject duplicated context
+✔ reject other run
+✔ reject foreign branch
+✔ reject other runner
+✔ reject changed step
+✔ reject ambiguous origin
+✔ reject skipped required step
+✔ reject cancelled macOS
+✔ reject missing runner
+✔ reject artifact predates job
+✔ reject expired archive
+✔ reject wrong artifact run
+✔ reject wrong artifact repository
+✔ reject wrong artifact revision
+ℹ tests 24
+ℹ suites 0
+ℹ pass 24
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+✔ accept the five configured profiles and bind one result to each protocol
+✔ reject stale runs, mixed context, binary drift and mismatched checkout
+✔ reject missing, duplicated, mixed or malformed protocol evidence in either mode
+✔ enforce nanosecond bounds independently of rounded log times
+✔ require exactly one successful CTest invocation of the selected binaries
+✔ reject incomplete or contradictory kernel and namespace evidence
+ℹ tests 6
+ℹ suites 0
+ℹ pass 6
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0

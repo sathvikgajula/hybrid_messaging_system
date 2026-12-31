@@ -1,0 +1,12 @@
+attempt,job,started_utc,completed_utc,seconds,runner,steps,error,warning
+1,162387315769,2026-12-29T09:23:54Z,2026-12-29T09:38:55Z,901,0,0,hosted-runner-not-acquired,macOS-arm64-capacity
+2,162396894000,2026-12-29T09:41:15Z,2026-12-29T09:56:16Z,901,0,0,hosted-runner-not-acquired,macOS-arm64-capacity
+3,162405922737,2026-12-29T09:57:52Z,2026-12-29T10:12:52Z,900,0,0,hosted-runner-not-acquired,macOS-arm64-capacity
+4,162414848257,2026-12-29T10:13:52Z,2026-12-29T10:28:53Z,901,0,0,hosted-runner-not-acquired,macOS-arm64-capacity
+5,162423797540,2026-12-29T10:29:55Z,2026-12-29T10:44:56Z,901,0,0,hosted-runner-not-acquired,macOS-arm64-capacity
+6,162432283746,2026-12-29T10:45:18Z,2026-12-29T11:00:19Z,901,0,0,hosted-runner-not-acquired,macOS-arm64-capacity
+7,162728326231,2026-12-29T18:50:29Z,2026-12-29T19:05:29Z,900,0,0,hosted-runner-not-acquired,macOS-arm64-capacity
+8,162737774502,2026-12-29T19:05:58Z,2026-12-29T19:20:59Z,901,0,0,hosted-runner-not-acquired,macOS-arm64-capacity
+9,162748268475,2026-12-29T19:23:02Z,2026-12-29T19:38:02Z,900,0,0,hosted-runner-not-acquired,macOS-arm64-capacity
+10,163697556855,2026-12-31T01:17:41Z,2026-12-31T01:32:42Z,901,0,0,hosted-runner-not-acquired,macOS-arm64-capacity
+11,163729918380,2026-12-31T02:33:04Z,2026-12-31T02:48:04Z,900,0,0,hosted-runner-not-acquired,macOS-arm64-capacity
