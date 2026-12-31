@@ -18,9 +18,43 @@
 
 ---
 
+## Qualification update · 30 December 2026
+
+**P0 remains a controlled development preview. P1 is unqualified. P2 is unavailable. Production is blocked.** All eleven milestone issues #72–82 remain open. This entry supersedes older descriptions of local session recovery, group interoperability and CI status. The detailed issue and module exit criteria below still apply.
+
+### Integration and evidence
+
+| Revision | Status and scope |
+|---|---|
+| Protected main [#190](https://github.com/sathvikgajula/hybrid_messaging_system/pull/190) at `608e6c60a49221e8ecba9e50f4aecdf1bfb34c12` | **CI VERIFIED** for the [observed push](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/52481163591). Seven successes. [Five retained transport reports](../../native/bench/2026-12-30/main190-reports.json) matched the producing jobs and artifacts. |
+| [#191](https://github.com/sathvikgajula/hybrid_messaging_system/pull/191) at `7b9087302530665f2b22a49f6775e02de93486b0` | **BLOCKED** on [run 52490548306](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/52490548306). Test merge `7090b3c40d9f5696df7af1f3719a3c8bc6d4c774` has parents main and PR head. Six successes. [Four Linux reports](../../native/bench/2026-12-30/pr191-reports.json) matched. The macOS native report is missing. No merge or branch deletion. |
+| Local series through `d46fb0fdfdf38622a7ba33a91b0b56211c8d7001` | **LOCALLY VERIFIED** patch replay. Starting from GitHub's actual test-merge tree `a3485f9bc00ea48e04e3b247b5eb97acaf069237`, all 21 intermediate trees matched the [manifest](../../native/bench/2026-12-30/commits.txt), ending at `7be10abfa78efefdbce36011a2e8344e426b4b6a`. Combined patch SHA-256 `c51caec376201b3ac260a66f4fed5894b57740edbef1af80087cfc037369ae67`. No dependent PR opened. |
+| Local `6d56498410ca92ed36a49d107b1f9b00e507780d` and `9ec62a5c87f75d126b122be71d842cdfdcebbe70` | **LOCALLY VERIFIED** #73. Schema 12, bounded retired receive keys, receipt binding, restart and symbolic tests. No automatic migration of user accounts was run. |
+| Local `4dfae86356f07ae216ad04d58ec6297c72e3ae89` and `4f6240337a1f33e4d1e1332f64a2adb036bb61df` | **LOCALLY VERIFIED** #74 on the combined candidate. Encrypted snapshot publication, explicit fork recovery, independent draft-suite wire trial and opt-in test registration. |
+| Evidence `6967dc705bb7c5b82b8854105a0a7ad33da8b2a8` | [Reproduction record](../../native/bench/2026-12-30/README.md), [cases](../../native/bench/2026-12-30/ctest.csv), [model results](../../native/bench/2026-12-30/models.txt), [measurements](../../native/bench/2026-12-30/interop.csv) and [checksums](../../native/bench/2026-12-30/SHA256SUMS). Local commits use a synthetic root. Replaying on GitHub will produce different commit IDs. |
+
+**Hosted runner diagnosis.** GitHub check annotations for [attempts 1–10](../../native/bench/2026-12-30/runner.csv) report failed hosted-runner acquisition and macOS ARM64 capacity constraints. Each ended after 900–901 seconds with runner ID 0 and no steps. The single [targeted rerun](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/52490548306/job/163697556855) lasted 901 seconds. The PR trigger worked. No concurrency cancellation is configured, matrix fail-fast is disabled and the 45-minute runtime limit was never reached. No YAML or protection change was justified. Preserve the actual macOS 15 ARM64 job. The separate iOS success is a different obligation.
+
+**Integration sequence.** Preserve active ruleset 30774755, pull requests, the observed zero approval threshold, all seven GitHub Actions contexts, and force-push and deletion protections. When hosted acquisition recovers, obtain the missing success for the exact candidate. Check current head, base, test merge, reviews and all required contexts before merging. Verify the resulting main push and reports, then delete only the merged and unchanged topic. Replay the original 21 changes on the verified main in a clean PR, check every intermediate tree against the manifest where the base matches, and repeat the checks. Integrate the local #73 and isolated #74 work subsequently. No previous CI result transfers to a new revision.
+
+### Software evidence and limits
+
+- Release passed 88 of 89 cases with one skip in 85.54 seconds. ASan and UBSan passed 86 of 87 cases with one skip in 125.25 seconds. Both had zero failures. VideoToolbox was unavailable, and Keychain and hardware video subchecks remain unverified. React passed 25 tests and the TypeScript check. The [formal harnesses](../../native/bench/2026-12-30/models.txt) matched 30 ProVerif results and 43 positive Tamarin lemmas plus two expected negative controls. The finite bounds table matched.
+- [D2b](D2B_PROTOCOL_SPEC.md#53-simultaneous-initiation-tie-breaker) keeps one sending session. Per superseded peer the provisional receive budget is 16 one-use message keys, one receipt key, a 2,048-byte state ceiling, 32 committed receive events and an exclusive five-minute deadline. Maximum 64 peers. Authenticated late messages can drain across restart. Retired control traffic cannot start or change live calls. The owner selected refusal of an unseen KEM turn. Old roots, private KEM seeds and chain keys are absent from the frozen representation. The remaining keys are sensitive. No unconditional FS/PCS, trusted clock, storage rollback protection or physical erasure claim follows.
+- [MLS research](../v2/GROUP_GATE.md#independent-engine-trial--30-december-2026) passed four Release cases and a separate sanitizer run of the C++ durable adapter. Two past epochs remain available. Stale writes fail. A held fork requires an approved replacement head and cannot silently resume. The independent mls-rs development fork and OpenMLS exercised both creator roles and both supplied orders of concurrent commits, membership removal, replay refusal and bilateral key rotation. Twenty fresh processes completed all 80 two-member lifecycles. Median 80.7375 ms and p95 84.751 ms **per process of four lifecycles**. The workload uses synthetic credentials, one host, supplied ordering and a draft suite. No proof of healing after compromise or production interoperation.
+
+### P0 multi-host evidence and separate P1 qualification
+
+- [x] One-host controlled tests, synthetic crash boundaries, local models, and an isolated cross-engine wire trial recorded. These checks grant no promotion.
+- [ ] Integrate the candidates in order. Verify the actual PR and main revisions, seven successful jobs and complete H2/H3 report sets, including verified Linux loss. Retain reproducible builds and independently review dependency and distribution terms.
+- [ ] On independently administered private hosts, record versions, role isolation, routes, pins, monotonic timing and redacted evidence. Exercise bidirectional reconnect, pin rotation, verified packet loss, partition and restart. Require no downgrade, duplicate delivery or revival of cancelled sends. Check recovery within 10 seconds under loss and the 750 ms controlled loopback target separately.
+- [ ] Reconcile mailbox objects, receipts, expiry, quotas and failed deletion under independent storage failures. Exercise queue recovery, file transfer and witness/guardian operations across failures. Record outage, tail latency, resource limits and recovery without public egress. Do not substitute two local processes for separate failure domains.
+- [ ] For **P1**, boot isolated Linux endpoints and require actual pairing and bidirectional text under the [volatile audit](../VOLATILE_TERMINAL.md). Verify locked memory, no swap, dumps or persistent client data, read-only boot, operator logs and restart with fresh identities. Keep session evidence separate from host inspection. No P0 vault, disk-backed MLS state or silent fallback in P1.
+- [ ] Keep **P2 and production closed** until appropriate hardware qualification, physical mobile and media tests, off-grid transport, independent committee hosts, discrete anchors and full endpoint attestation are available. Require independent cryptographic and systems audits, formal/computational assessment of retained-key and ordering assumptions, finalized applicable standards, licensing, reproducible packaging, owner-controlled offline signing and explicit release approval. Gate D, Gate G, permissionless admission and operational SOVS2 remain closed.
+
 ## Acceptance update · 29 December 2026
 
-**P0 remains a private development preview. P1 is unqualified. P2 is unavailable. Production is blocked.** All eleven [milestone issues](https://github.com/sathvikgajula/hybrid_messaging_system/milestone/18) remain open. This update supersedes the older counts and progress labels below. It does not grant release authority. Use the [measurement record](../../native/bench/2026-12-29/README.md) for commands, build options, sample sizes, failures, hardware limits and [test names](../../native/bench/2026-12-29/tests.csv).
+**P0 remains a private development preview. P1 is unqualified. P2 is unavailable. Production is blocked.** All eleven [milestone issues](https://github.com/sathvikgajula/hybrid_messaging_system/milestone/18) remain open. This historical entry describes the 29 December checkpoint. It does not grant release authority. Use the [measurement record](../../native/bench/2026-12-29/README.md) for commands, build options, sample sizes, failures, hardware limits and [test names](../../native/bench/2026-12-29/tests.csv).
 
 ### Provenance and integration order
 
@@ -63,7 +97,7 @@ The [owner specification](../PHOTON_TO_EYE_MASTER_SPEC.md) defines the objective
 
 ### Historical baseline
 
-The following sections preserve earlier reports. In particular, the old #145 placeholder, schema 8, 15 update assertions, earlier formal counts and scope labels describe historical work. They do not classify the current tree. Current local schema is 11, with no schema or protocol change in this follow-up. Treat dates on previously measured performance and CI as part of each claim.
+The following sections preserve earlier reports. In particular, the old #145 placeholder, schema 8, 15 update assertions, earlier formal counts and scope labels describe historical work. They do not classify the current tree. The local schema on 29 December was 11. Treat dates on previously measured performance and CI as part of each claim.
 
 ## 1. Integrated Sealed V3 Pull Request & CI Provenance (`main`)
 
