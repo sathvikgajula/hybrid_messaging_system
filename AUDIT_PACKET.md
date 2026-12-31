@@ -1,0 +1,27 @@
+# Independent verification packet
+
+Status is controlled preview. Do not sign or deploy these materials. Begin with the [acceptance register](docs/v3/ACCEPTANCE_REGISTER.md), [completion ledger](docs/v3/COMPLETION_LEDGER.md) and [local measurements](native/bench/2026-12-31-qualification/README.md).
+
+## Check a detached archive
+
+Authenticate its SHA-256 independently before extraction. Use a Unix filesystem that retains executable modes. Run `node verify.mjs` from the extracted archive root with Node 22.13 or newer. This checks integrity against the enclosed manifest and source tree without installing packages or accessing the network. A digest delivered with an archive cannot authenticate its author. Independently compare the commit and tree with GitHub and review each required job and report. A local candidate is never a merged release.
+
+## Check a source checkout
+
+Run `bash native/tools/audit_verify.sh` to validate the recorded measurements, the existing historical report chain and quota tests. The command uses only Node, a shell and shasum. To repeat proofs with the pinned external tools installed, run `bash native/tools/verify_proverif.sh` and `bash native/tools/verify_tamarin.sh`. Require exact verdicts, including the expected negative controls. Compare the actual implementation and assumptions independently.
+
+For two builds, provision OpenSSL 3.5.10 at commit 938b2b47eb2a7c2d12fd0f23aa14b560249883ca and the SQLCipher amalgamation from 367f8d64f4252a7c1dd478a56ebe4b31c66b1867 following the pinned workflow. Supply the absolute OPENSSL_ROOT_DIR and SEALED_SQLCIPHER_DIR paths and Qt 6, Opus, nghttp2 and nghttp3. Use a fresh directory for each run. The comparator runs independently of the Python-free product build.
+
+```sh
+export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+work="$(mktemp -d)"
+bash native/tools/double_build.sh "$work/compare"
+bash native/tools/audit_inventory.sh "$PWD" "$work/compare/stage-b" "$work/inventory"
+(cd "$work/inventory" && shasum -a 256 -c SHA256SUMS)
+```
+
+Supply Syft 1.58.0 separately. Expected upstream archive SHA-256 values are `24818be31c9473ad791e80802412e0942da8a2747facb53432b0c3053a699053` for Darwin ARM64 and `8bf6b1b9f1cd0b9eaca595f8f4b45f5d2815850a5b0f78d31fac0023772d24e8` for Linux x86_64. Scan only the staged payload and selected dependency manifests. Generated scanner UUIDs and timestamps are evidence metadata outside the byte comparison. Resolve NOASSERTION, tooling and bundled third-party notices before distribution.
+
+## Independent exit checks
+
+Repeat the private network and hardware plan in the ledger. Require the original Actions artifacts, successful real job steps on the candidate and merge, authenticated release/update metadata, restore and rollback results, external cryptographic and systems reviews, and explicit owner approval. Never collect live account files or private signing material in the packet. Record discrepancies by source SHA and affected criterion.

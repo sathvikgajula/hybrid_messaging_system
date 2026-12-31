@@ -18,6 +18,12 @@
 
 ---
 
+## Qualification trials · 31 December 2026
+
+The [acceptance register](ACCEPTANCE_REGISTER.md) captures all eleven open issues and the inherited criteria at `beb80715aaf8b2d036f1ccedb5161075ed5de010` (main [run 52939137858](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/52939137858)). [Local evidence](../../native/bench/2026-12-31-qualification/README.md) includes 36 expected ProVerif verdicts, 56 positive and three negative Tamarin results, isolated admission accounting and two matching macOS builds. [Verification instructions](../../AUDIT_PACKET.md) identify the independent checks.
+
+P0 remains controlled. P1 requires independent hosts and verified volatile operation. P2 requires measured hardware and the physical boundary. Production remains blocked. The new fixtures do not establish full MLS composition, attested anti-rollback, anonymous PQ admission, device behavior, license clearance, external review or owner approval. Keep those criteria open until evidence is integrated.
+
 ## Protected integrations · 31 December 2026
 
 **P0 stays a controlled preview. P1 is unqualified, P2 is unavailable and Production is blocked.** This record supersedes the earlier pending-PR and local-only integration status. The [qualification checklist](#p0-multi-host-evidence-and-separate-p1-qualification) and issue exit criteria still apply. No production accounts were migrated. No owner signing or deployment occurred.

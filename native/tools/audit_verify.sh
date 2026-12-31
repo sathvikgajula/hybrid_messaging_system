@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Read-only checks against recorded evidence. Temporary SQLite tests use synthetic inputs.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+d=native/bench/2026-12-31-qualification
+old=native/bench/2026-12-31-integration
+(cd "$d" && shasum -a 256 -c SHA256SUMS)
+(cd "$old" && shasum -a 256 -c SHA256SUMS)
+node "$old/verify.mjs"
+node --test "$old/verify.test.mjs" native/research/pq_zk_admission/quota.test.mjs
+echo 'Recorded measurements and local controls passed. No release or hardware qualification.'
