@@ -1,0 +1,140 @@
+{
+  "run": 52913356001,
+  "head": "92a806081a0a2b19776cef297dabc02a880f9b40",
+  "checkout": "f56b0a703eec26de0f77ce46aa7c51dc946c0015",
+  "jobs": [
+    {
+      "attempt": 1,
+      "name": "ios-mobile-build",
+      "id": 163815958869,
+      "created_at": "2026-12-31T06:07:24Z",
+      "started_at": "2026-12-31T06:07:24Z",
+      "completed_at": "2026-12-31T06:22:24Z",
+      "runner_id": 0,
+      "steps": 0,
+      "conclusion": "cancelled"
+    },
+    {
+      "attempt": 1,
+      "name": "native-profile (macos-15)",
+      "id": 163822157097,
+      "created_at": "2026-12-31T06:22:25Z",
+      "started_at": "2026-12-31T06:22:28Z",
+      "completed_at": "2026-12-31T06:37:44Z",
+      "runner_id": 1000002521,
+      "steps": 24,
+      "conclusion": "success"
+    },
+    {
+      "attempt": 1,
+      "name": "native-profile (ubuntu-24.04)",
+      "id": 163822157073,
+      "created_at": "2026-12-31T06:22:25Z",
+      "started_at": "2026-12-31T06:22:27Z",
+      "completed_at": "2026-12-31T06:38:01Z",
+      "runner_id": 1000002522,
+      "steps": 25,
+      "conclusion": "success"
+    },
+    {
+      "attempt": 1,
+      "name": "native-profile (windows-2022)",
+      "id": 163822157092,
+      "created_at": "2026-12-31T06:22:25Z",
+      "started_at": "2026-12-31T06:22:27Z",
+      "completed_at": "2026-12-31T06:25:45Z",
+      "runner_id": 1000002523,
+      "steps": 23,
+      "conclusion": "success"
+    },
+    {
+      "attempt": 2,
+      "name": "ios-mobile-build",
+      "id": 163828736478,
+      "created_at": "2026-12-31T06:38:32Z",
+      "started_at": "2026-12-31T06:43:36Z",
+      "completed_at": "2026-12-31T06:46:17Z",
+      "runner_id": 1000002552,
+      "steps": 13,
+      "conclusion": "success"
+    },
+    {
+      "attempt": 2,
+      "name": "native-profile (macos-15)",
+      "id": 163831921676,
+      "created_at": "2026-12-31T06:46:17Z",
+      "started_at": "2026-12-31T06:46:17Z",
+      "completed_at": "2026-12-31T07:01:18Z",
+      "runner_id": 0,
+      "steps": 0,
+      "conclusion": "cancelled"
+    },
+    {
+      "attempt": 2,
+      "name": "native-profile (ubuntu-24.04)",
+      "id": 163831921674,
+      "created_at": "2026-12-31T06:46:17Z",
+      "started_at": "2026-12-31T06:46:20Z",
+      "completed_at": "2026-12-31T07:06:22Z",
+      "runner_id": 1000002558,
+      "steps": 25,
+      "conclusion": "success"
+    },
+    {
+      "attempt": 2,
+      "name": "native-profile (windows-2022)",
+      "id": 163831921789,
+      "created_at": "2026-12-31T06:46:17Z",
+      "started_at": "2026-12-31T06:46:20Z",
+      "completed_at": "2026-12-31T06:49:45Z",
+      "runner_id": 1000002560,
+      "steps": 23,
+      "conclusion": "success"
+    }
+  ],
+  "artifacts": [
+    {
+      "name": "sealed-ubuntu-24.04-X64",
+      "id": 18311965834,
+      "created_at": "2026-12-31T07:06:18Z",
+      "digest": "sha256:aa8e4781b21a24f3cf4e2131d53ebe9389a0816ef80ccb6f5bf82f72cd0be797"
+    },
+    {
+      "name": "sealed-ubuntu-24.04-X64",
+      "id": 18309649698,
+      "created_at": "2026-12-31T06:37:57Z",
+      "digest": "sha256:9f22bcbf0a413c91d6c9f7f75a04d42412f90d6d8a1545a20cab86f99ebac082"
+    },
+    {
+      "name": "sealed-windows-2022-X64",
+      "id": 18309643646,
+      "created_at": "2026-12-31T06:49:42Z",
+      "digest": "sha256:92fe715dbd3a8006e5f801e27d6337ee1ff0786417356c6b3fa9eba1c25abfc2"
+    },
+    {
+      "name": "sealed-android-arm64-apk",
+      "id": 18309340104,
+      "created_at": "2026-12-31T06:09:23Z",
+      "digest": "sha256:a5c101b7c92bfc8f4d2466c27c0fdfeba42551e1c714fb6dfbad30274e918b62"
+    },
+    {
+      "name": "sealed-macos-15-ARM64",
+      "id": 18309134081,
+      "created_at": "2026-12-31T06:37:35Z",
+      "digest": "sha256:636c8a0f46f62e100c6fd1c8fae0e8ed6d20b8e93192bb08b9d4f9e43572089d"
+    },
+    {
+      "name": "sealed-windows-2022-X64",
+      "id": 18308353934,
+      "created_at": "2026-12-31T06:25:41Z",
+      "digest": "sha256:83f6bdda31ac179a44895a0d5d3a9a5817abd4e91e0a8185a534bdf593297ba6"
+    },
+    {
+      "name": "sealed-product-transport",
+      "id": 18308248222,
+      "created_at": "2026-12-31T06:13:41Z",
+      "digest": "sha256:5d159663b8243958d61fa0934a45583c7b589c8cfac3fefc9207771f402c8096"
+    }
+  ],
+  "accepted": false
+}
