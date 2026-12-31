@@ -1,6 +1,8 @@
 # Sealed V3 — Persistent Project Memory
 
-**#78 · P0 schema 9.** [History import](v2/IDENTITY_GATE.md#history-import-and-local-trust) preserves existing local sessions and queued operations. Backups exclude D2b preview messages. A failure after intent is recorded may leave verification cleared. Use the same authenticated archive for recovery. Older builds reject these preview vaults.
+**29 December 2026 · Current P0 schema 11.** Preserve exact message and receipt handoffs, first-terminal-decision semantics, per-peer legacy holds and bounded mailbox gaps. Peer acknowledgement is independent of local cancellation. A committed copy can still be retrieved after a lost reply. A session snapshot outside the vault can retain a superseded reply, but the preview stores only the winning session. Start with the [dated ledger](v3/COMPLETION_LEDGER.md#acceptance-update--29-december-2026) and [reproduction record](../native/bench/2026-12-29/README.md). Later sections are historical. No production, permissionless, migration, P1 or P2 approval.
+
+**#78 · Import provenance introduced in schema 9.** [History import](v2/IDENTITY_GATE.md#history-import-and-local-trust) preserves existing local sessions and queued operations. Backups exclude D2b preview messages. A failure after intent is recorded may leave verification cleared. Use the same authenticated archive for recovery. Older builds reject these preview vaults.
 
 **#77 · File transfer.** Use the [full helper workflow](v2/FILES_GATE.md#reproducing-the-interrupted-transfer-for-77) for 4 GiB evidence. The routine network smoke uses 4 MiB. Keep the synthetic transfer configuration and generated keys inside a private scratch directory. Five local daemons share one host.
 

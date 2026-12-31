@@ -1,5 +1,7 @@
 # Sealed V3 — Master Roadmap
 
+Historical phase names in this table predate the current deployment profiles. Use the [dated acceptance ledger](v3/COMPLETION_LEDGER.md#acceptance-update--29-december-2026) for current evidence and prerequisites.
+
 | Priority | Phase | Objective | Current State |
 |---|---|---|---|
 | **P0** | Baseline & Architecture Audit | Sync `main` (`1c5a92e`), verify local Apple Silicon build, inspect PRs #145–#150 and CI | **Complete** |

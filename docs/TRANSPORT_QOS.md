@@ -54,6 +54,8 @@ build/v3-work/sealed-media-capacity-test
 
 ## Link choices
 
+[RFC 8835 §4.1](https://www.rfc-editor.org/rfc/rfc8835.html#section-4.1) motivates measuring byte allocation under shared congestion. [Meng et al., NSDI 2026](https://www.usenix.org/conference/nsdi26/presentation/meng) motivate accounting for encoder adaptation delay. The replay measures completed bytes and pictures while the encoder is simulated. [nghttp2 priority updates](https://nghttp2.org/documentation/nghttp2_submit_priority_update.html) and [nghttp3 client stream priorities](https://nghttp2.org/nghttp3/nghttp3_conn_set_client_stream_priority.html) do not establish fairness across a separate UDP audio flow. Keep the policy experimental until simultaneous real transfers and calls are measured.
+
 - Owner-controlled wired or local wireless links can carry live calls subject to measurement. Loopback or pinned direct LAN preview reveals peer addresses. The production gate requires a separately reviewed relay-only path, selected subscriptions, membership rekey and no content keys on the forwarding node.
 - A low-rate lawful radio carries sparse control. Intermittent contact permits bounded asynchronous delivery until expiry. A partition cannot guarantee timely recovery alerts or live media.
 - Specialized RF, optical and quantum links remain research. No public fallback, discovery, push, DNS or time dependency is authorized. Recheck the entire lifecycle with WAN disconnected and traffic observation before claiming deployment independence.

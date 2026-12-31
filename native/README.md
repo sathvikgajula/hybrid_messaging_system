@@ -16,8 +16,8 @@ It is not a public listener or messaging transport.
 identities, expiring capabilities, durable receipts and quotas. See
 [`docs/v2/MAILBOX_HARNESS.md`](../docs/v2/MAILBOX_HARNESS.md). No sockets.
 
-`sealed-files` seals multi-segment objects and 3-of-5 authenticated shards
-(development streaming profile pending Tink). See
+`sealed-streaming-files` seals multi-segment objects and 3-of-5 authenticated shards
+(a separate optional helper tests Tink interoperability). See
 [`docs/v2/FILES_GATE.md`](../docs/v2/FILES_GATE.md).
 
 `sealed-crypto` is a reusable local primitive library (`sealed/crypto.hpp`).
@@ -40,39 +40,19 @@ guarantee about OS swap, crash dumps, provider temporaries or physical erasure.
 
 ## Build and verify
 
-From the repository root, with CMake ≥3.25, a C++23 compiler, OpenSSL ≥3.5
-development headers/library and the existing PQ-capable Python environment:
+From the repository root, use CMake 3.25 or later, a C++23 compiler and OpenSSL 3.5 or later with the required provider, development headers and libraries. Use a new build directory for each profile.
 
 ```sh
-cmake -S native -B build/native -DCMAKE_BUILD_TYPE=Release \
-  -DPython3_EXECUTABLE="$PWD/.venv-pqc/bin/python"
+cmake -S native -B build/native -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
 cmake --build build/native
 ctest --test-dir build/native --output-on-failure --no-tests=error
 ```
 
-On macOS, if CMake picks the wrong library, add
-`-DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"` to the configure command.
-The OpenSSL CLI on `PATH` is not evidence about the linked library.
-For the standalone inventory executable, configure with `-DBUILD_TESTING=OFF`
-instead of the Python argument, then run `build/native/sealed-provider-check`.
+Optional targets depend on what CMake actually detects. For the SQLCipher client, HTTP/2, HTTP/3, Qt, Opus, sanitizer and isolated research configurations, use the [December 29 commands](bench/2026-12-29/README.md). Confirm the component matrix and enumerate tests with `ctest --test-dir build/native -N`. A minimal configuration cannot qualify omitted components.
 
-The interoperability CTest is a cross-runtime test, not just an algorithm name check:
-Python generates fresh keys and a context-bound signature. C++ verifies that
-signature, encapsulates to the Python public key, and uses HKDF and GCM to
-produce a single synthetic authenticated sample. Python decapsulates and opens
-it. In reverse, C++ creates ephemeral keys and signs; Python verifies,
-encapsulates and seals; C++ decapsulates and authenticates the result.
-Wrong message/context, altered signature, wrong AAD, truncated/trailing
-fixture data, and an unavailable provider are rejection cases. The fixture
-passes only public inputs and ciphertext over pipes; it does not persist keys.
-This tests agreement across API bindings, not independent validation of the
-underlying algorithms. No fixture format is a messaging wire format.
+On macOS, select the intended dependency prefix with `-DOPENSSL_ROOT_DIR="$OPENSSL_PREFIX"`. Check the linked provider with `build/native/sealed-provider-check`. Setting `-DBUILD_TESTING=OFF` omits the test fixtures. `-DSEALED_BENCHMARK=ON` builds the primitive latency sampler. Use a separate directory for sanitizers.
 
-`-DSEALED_TEST_PYTHON=OFF` runs native tests without finding Python;
-`-DBUILD_TESTING=OFF` omits all fixtures. `-DSEALED_BENCHMARK=ON` builds
-`sealed-primitive-bench` (CSV on stdout, linked library on stderr).
-Use `-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer`
-for a separate Debug build with a supported Clang toolchain.
+The active verification path uses `native-primitives`, `standards-kat-verification`, `provider-refusal` and `native-profile-wire`. Inspect the [archival parity record](../docs/v2/PYTHON_RETIREMENT_PARITY.md) for the retired cross-runtime oracle. No active build, test or runtime needs a Python environment.
 
 Known-answer provenance: NIST [ML-KEM keyGen](https://github.com/usnistgov/ACVP-Server/tree/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-KEM-keyGen-FIPS203)
 and [ML-DSA keyGen](https://github.com/usnistgov/ACVP-Server/tree/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-DSA-keyGen-FIPS204),
@@ -108,4 +88,11 @@ maintenance. Review exact versions again before distribution.
 - **Migration is offline, not a connection mode.** A future importer must
   distinguish historical data from active keys and session state. Historical
   trust records are not proof that a new V2 identity is the same peer.
-  No importer, live data migration, or deployment is included here.
+  No importer, live data migration, or deployment is included here.CI actions use commit IDs. Hosted runner images and toolchains can still change. Review exact versions again before distribution. Development evidence does not confer release provenance or FIPS module validation.
+
+## Architecture boundaries
+
+- V1 is archived. Keep historical records separate from active identities, ratchets, pins and operations. The [history-only importer](../docs/v2/IDENTITY_GATE.md#history-import-and-local-trust) does not authorize live migration.
+- The provider inventory measures algorithm availability. Peer verification, recovery, forward secrecy, calls and production activation have separate gates.
+- The [controlled services](../deploy/controlled/README.md) expose the read-only public directory snapshot and separate mailbox endpoints on controlled links. Keep the offline authority separate. The standalone mailbox storage library has no network listener.
+- See the [acceptance ledger](../docs/v3/COMPLETION_LEDGER.md) for current test results, evidence limits and external dependencies.
