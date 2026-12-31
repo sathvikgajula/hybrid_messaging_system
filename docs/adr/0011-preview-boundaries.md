@@ -62,7 +62,7 @@ History reads join the existing dispatch row by message and peer, omit encrypted
 
 ## Offline retry across clients
 
-Opening an older preview vault upgrades the two local stores to schema 11. Use the updated client thereafter. The history-only backup format stays at version 1. The upgrade preserves older messages without inferring pending work from an unconfirmed status. A readable queue file without a matching encrypted record holds that recipient for review. Other verified queues can drain. A malformed queue or conflicting binding still pauses the entire queue.
+Opening an older preview vault upgrades the two local stores to schema 12. [Superseded receive windows](../v3/D2B_PROTOCOL_SPEC.md#53-simultaneous-initiation-tie-breaker) start empty on upgrade and remain outside history backups. Use the updated client thereafter. The history-only backup format stays at version 1. The upgrade preserves older messages without inferring pending work from an unconfirmed status. A readable queue file without a matching encrypted record holds that recipient for review. Other verified queues can drain. A malformed queue or conflicting binding still pauses the entire queue.
 
 The active SQLCipher vault records new mailbox handoffs in the same transaction as the message and session. Desktop mailbox receives retain the exact pending ACK until the queue takes custody. Mobile exports and the explicit Qt spool stay outside automatic mailbox recovery. The CLI file handoff remains eligible. An index selects batches of eight pending rows per peer independently of display history. A full queue leaves the remaining rows pending. A fresh desktop send cannot overtake them.
 

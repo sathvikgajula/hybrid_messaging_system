@@ -1,5 +1,7 @@
 # Migration status
 
+**30 December 2026 · Local verification.** [Schema 12 and isolated two-engine MLS](v3/COMPLETION_LEDGER.md#qualification-update--30-december-2026) are local only. #191 awaits a hosted macOS ARM64 runner. No activation or qualification status changed. [Evidence and commands](../native/bench/2026-12-30/README.md).
+
 **29 December 2026 · Local acceptance update.** [Current ledger](v3/COMPLETION_LEDGER.md#acceptance-update--29-december-2026) and [reproduction record](../native/bench/2026-12-29/README.md). Protected main ends at #190. #191 awaits its required macOS check. The following client work is local. Release passed 88 of 89 and ASan/UBSan passed 86 of 87, each with one codec skip. The Swift host, browser fixture, Android policy and research tests have separate scopes. The application, hardware and independent review gates remain open.
 
 **29 December 2026 · #78 · Local queue and acknowledgement.** The CLI and both desktop views show [local dispatch state](adr/0011-preview-boundaries.md#local-queue-status-and-acknowledgement) alongside recipient acknowledgement. A late acknowledgement preserves local cancellation. A stale Cancel after a successful upload or acknowledgement removes the leftover file and preserves the original decision. Synthetic tests cover adjacent messages beyond 250 records, key changes, missing files, legacy vaults and both lost-reply paths. The mobile ABI and mailbox daemon are unchanged. Physical-device and independent-host acceptance remain open.

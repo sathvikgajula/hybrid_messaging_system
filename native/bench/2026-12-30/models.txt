@@ -1,0 +1,22 @@
+PASS: gate_d_d2b.pv (8/8 assertions verified)
+PASS: gate_d_d2b_fs.pv (4/4 assertions verified)
+PASS: gate_d_d2b_pcs.pv (4/4 assertions verified)
+PASS: gate_d_d2b_kci.pv (2/2 assertions verified)
+PASS: guarded_recovery_veto.pv (5/5 assertions verified)
+PASS: guarded_recovery_veto_weak.pv (1/1 assertions verified)
+PASS: committee_epoch_separation.pv (3/3 assertions verified)
+RESULT inj-event(Drained(p_1,s_1,e_1,i_1,m_1)) ==> inj-event(Issued(p_1,s_1,e_1,i_1,m_1)) is true.
+RESULT event(Drained(p_1,s_1,e_1,i_1,m_1)) ==> event(Reopened(s_1)) is true.
+RESULT not event(Delivered) is false.
+PASS: superseded_receive.pv (3/3 assertions verified)
+ALL 30 PROVERIF FORMAL ASSERTIONS ACROSS 8 SEALED V3 MODELS PASSED.
+PASS: bounds.cpp exhaustive finite checks match bounds.csv
+PASS: RecoveryObserved (6 lemmas checked; expected falsification: none)
+PASS: RecoveryRelaxed (7 lemmas checked; expected falsification: none)
+PASS: RecoveryAccountHead (7 lemmas checked; expected falsification: none)
+PASS: PreviewBoundary (6 lemmas checked; expected falsification: none)
+PASS: NegativePreviewBoundary (6 lemmas checked; expected falsification: confirmed_and_verified_first)
+PASS: NegativeStaleCopy (1 lemmas checked; expected falsification: mutual_exclusion_veto_apply)
+PASS: CheckerVeto (6 lemmas checked; expected falsification: none)
+PASS: SupersededReceive (6 lemmas checked; expected falsification: none)
+ALL 8 TAMARIN FORMAL MODELS (45 LEMMAS: 43 VERIFIED + 2 EXPECTED NEGATIVE CONTROLS) VERIFIED.
