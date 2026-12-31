@@ -92,14 +92,18 @@ impl Disk {
         let wire = self.committed();
         let (nonce, body) = wire.split_at(c.aead_nonce_size());
         let authentic = |key: &[u8]| c.aead_open(key, body, Some(&self.aad), nonce).is_ok();
-        match (
+        let selected = match (
             authentic(self.current.as_ref()),
             authentic(self.next.as_ref()),
         ) {
             (true, false) => 0,
             (false, true) => 1,
             _ => std::process::exit(INVALID),
-        }
+        };
+        // If the writer died just after rename, finish the directory sync
+        // before telling the supervisor to erase the other wrapping key.
+        File::open(".").unwrap().sync_all().unwrap();
+        selected
     }
 
     pub fn read(&self) -> Record {
@@ -187,10 +191,25 @@ impl Disk {
     }
 
     fn publish(&self, plain: &[u8], fault: &str) {
-        assert!(matches!(
-            fault,
-            "ok" | "before-rename" | "after-rename" | "after-sync"
-        ));
+        let stop = |boundary: &str| {
+            if fault == boundary {
+                std::process::exit(71);
+            }
+            if fault.strip_prefix("kill-") == Some(boundary) {
+                // Test-only rendezvous over a separate pipe. No operation
+                // result or secret is sent. Bound the wait if the parent dies.
+                std::io::stderr().write_all(b"K").unwrap();
+                std::thread::sleep(std::time::Duration::from_secs(30));
+                std::process::exit(77);
+            }
+        };
+        assert!(
+            fault == "ok"
+                || matches!(
+                    fault.strip_prefix("kill-").unwrap_or(fault),
+                    "before-rename" | "after-rename" | "after-sync"
+                )
+        );
         let c = suite();
         assert_eq!(c.aead_key_size(), self.next.len());
         let nonce = c.random_bytes_vec(c.aead_nonce_size()).unwrap();
@@ -208,16 +227,10 @@ impl Disk {
         tmp.write_all(&wire).unwrap();
         tmp.sync_all().unwrap();
         drop(tmp);
-        if fault == "before-rename" {
-            std::process::exit(71);
-        }
+        stop("before-rename");
         fs::rename(PENDING, STATE).unwrap();
-        if fault == "after-rename" {
-            std::process::exit(71);
-        }
+        stop("after-rename");
         File::open(".").unwrap().sync_all().unwrap();
-        if fault == "after-sync" {
-            std::process::exit(71);
-        }
+        stop("after-sync");
     }
 }

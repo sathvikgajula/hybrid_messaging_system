@@ -11,6 +11,7 @@ use mls_rs_core::crypto::SignatureSecretKey;
 use snapshot::{Disk, PENDING, STATE};
 use std::{
     io::{self, Read},
+    os::unix::process::ExitStatusExt,
     path::Path,
 };
 
@@ -284,11 +285,17 @@ impl Supervisor {
         fault: &str,
         expected: i32,
     ) -> Option<Vec<u8>> {
+        let kill = fault.starts_with("kill-");
         let mut child = Command::new(std::env::current_exe().unwrap())
             .current_dir(&self.admin.dir)
             .args(["--bound-worker", op, fault])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            .stderr(if kill {
+                Stdio::piped()
+            } else {
+                Stdio::inherit()
+            })
             .spawn()
             .unwrap();
         let mut input = child.stdin.take().unwrap();
@@ -312,22 +319,42 @@ impl Supervisor {
             send(&mut input, bytes).unwrap();
         }
         drop(input);
+        if kill {
+            let mut ready = [0];
+            child
+                .stderr
+                .as_mut()
+                .unwrap()
+                .read_exact(&mut ready)
+                .unwrap();
+            assert_eq!(ready, *b"K");
+            child.kill().unwrap();
+        }
         let result = child.wait_with_output().unwrap();
-        assert_eq!(
-            result.status.code(),
-            Some(expected),
-            "worker {op} at {fault}"
-        );
         let mutating = matches!(
             op,
             "join" | "advance" | "prefer-admin" | "confirm" | "stage" | "remove" | "app" | "send"
         );
-        if mutating && matches!(result.status.code(), Some(0 | 71)) {
+        // Reconcile using the encrypted file, independently of the worker's
+        // exit status. Check the test oracle only after key selection.
+        if mutating {
             let published = self.published(&next);
             if published {
                 self.key = next;
             }
-            assert_eq!(published, fault != "before-rename", "publication boundary");
+            let changed = matches!(expected, 0 | 71) && !fault.ends_with("before-rename");
+            assert_eq!(published, changed, "publication boundary");
+        }
+        if kill {
+            assert_eq!(expected, 71);
+            assert_eq!(result.status.signal(), Some(9));
+            assert!(result.stderr.is_empty());
+        } else {
+            assert_eq!(
+                result.status.code(),
+                Some(expected),
+                "worker {op} at {fault}"
+            );
         }
         if result.stdout.is_empty() {
             return None;
@@ -358,7 +385,7 @@ impl Supervisor {
     fn interrupt(&mut self, op: &str, wire: Option<&[u8]>, point: &str) {
         let before = fs::read(self.file()).unwrap();
         assert!(self.request(op, wire, point, 71).is_none());
-        let earlier = point == "before-rename";
+        let earlier = point.ends_with("before-rename");
         assert_eq!(earlier, before == fs::read(self.file()).unwrap());
         assert_eq!(earlier, self.admin.dir.join(PENDING).try_exists().unwrap());
     }
@@ -446,6 +473,16 @@ pub(crate) fn run(path: &str) {
     s.status(4, 1);
     s.refuse("expired", Some(&b), 0);
     s.admin.unchanged("refuse", &expired);
+    // Actual OS termination after writing the temporary file, after the
+    // rename and after directory sync. No worker returns ciphertext.
+    for boundary in ["kill-before-rename", "kill-after-rename", "kill-after-sync"] {
+        let before = fs::read(s.file()).unwrap();
+        s.interrupt("send", None, boundary);
+        s.status(4, 1);
+        if boundary != "kill-before-rename" {
+            s.stale_copy(&before);
+        }
+    }
     let current = s.ask("send");
     s.admin.call("receive", Some(&current), 0);
     let current = s.admin.one("send", None);
