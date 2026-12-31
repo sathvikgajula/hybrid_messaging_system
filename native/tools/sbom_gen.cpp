@@ -3,11 +3,12 @@
 //
 // Parses checked-in manifests & lockfiles:
 //   - .github/workflows/test.yml (pinned OpenSSL 3.5.10 & SQLCipher 4.21.0 commits)
-//   - native/CMakeLists.txt (product vs optional/research dependency graph)
+//   - native/CMakeLists.txt (manifest hash)
 //   - native/research/tink_helper/CMakeLists.txt (pinned tink-cc v2.4.0 URL & SHA-256)
 //   - native/research/openmls/Cargo.lock (locked research-only Rust crates & checksums)
 //   - native/research/pq_zk_admission/Cargo.lock (locked research-only Winterfell STARK crates)
-//   - Optional --build-dir CMakeCache.txt (actual configured nghttp2/nghttp3/Qt6/libopus versions)
+//   - Optional --build-dir CMakeCache.txt (Opus target profile and available dependency versions)
+// This inventories selected native inputs, not the finished application bundle.
 //
 // Enforces architectural license boundary: exits non-zero if any required or optional
 // product component declares a prohibited copyleft license (AGPL / GPL-2 / GPL-3).
@@ -149,7 +150,8 @@ std::map<std::string, std::string> parse_cmake_cache(const fs::path& build_dir) 
   std::ifstream in(cache);
   std::string line;
   while (std::getline(in, line)) {
-    for (const char* prefix : {"NGHTTP2_VERSION:", "NGHTTP3_VERSION:", "Qt6_VERSION:", "Qt6Widgets_VERSION:", "OPUS_VERSION:"}) {
+    for (const char* prefix : {"NGHTTP2_VERSION:", "NGHTTP3_VERSION:", "Qt6_VERSION:", "Qt6Widgets_VERSION:",
+                               "OPUS_VERSION:", "SEALED_SBOM_OPUS_PROFILE:INTERNAL="}) {
       if (line.rfind(prefix, 0) == 0) {
         const auto eq = line.find('=');
         const auto colon = line.find(':');
@@ -158,7 +160,8 @@ std::map<std::string, std::string> parse_cmake_cache(const fs::path& build_dir) 
           while (!val.empty() && (val.back() == '\r' || val.back() == '\n' || val.back() == ' ')) {
             val.pop_back();
           }
-          out[line.substr(0, colon)] = val;
+          if (!out.emplace(line.substr(0, colon), val).second)
+            throw std::runtime_error("duplicate dependency entry in CMake cache");
         }
       }
     }
@@ -372,6 +375,35 @@ int main(int argc, char** argv) {
       product.push_back(std::move(c));
     }
 
+    std::vector<Component> excluded;
+    {
+      // OPUS_VERSION may survive reconfiguration with media disabled. Only
+      // the current CMake target profile authorizes use of a discovered version.
+      const auto profile = get_cache("SEALED_SBOM_OPUS_PROFILE", "");
+      const bool preview = profile == "bridge" || profile == "bridge-and-qt";
+      const bool research = profile == "research";
+      if (!build_dir.empty() && !preview && !research &&
+          profile != "disabled" && profile != "unavailable") {
+        throw std::runtime_error("missing or invalid Opus profile; reconfigure --build-dir");
+      }
+      Component c;
+      c.name = "libopus";
+      c.version = (preview || research) ? get_cache("OPUS_VERSION", "unknown") : "unknown";
+      c.license_id = "BSD-3-Clause";
+      c.purl = "pkg:github/xiph/opus";
+      if (preview || build_dir.empty()) {
+        c.scope = "optional";
+        c.props = {{"sealed:role", "preview-media-call-pipeline"},
+                   {"sealed:product_linkage", preview ? "configured-" + profile : "unspecified"}};
+        product.push_back(std::move(c));
+      } else {
+        c.scope = "excluded";
+        c.props = {{"sealed:role", "media-call-pipeline"},
+                   {"sealed:product_linkage", research ? "research-only" : "not-configured"}};
+        excluded.push_back(std::move(c));
+      }
+    }
+
     // Enforce product license boundary: reject prohibited copyleft (AGPL/GPL) in product targets.
     for (const auto& c : product) {
       for (const char* banned : {"AGPL", "GPL-2", "GPL-3"}) {
@@ -388,7 +420,6 @@ int main(int argc, char** argv) {
     const auto stark_cargo = parse_cargo_lock(stark_cargo_path, "research-only-pq-stark",
                                               "native/research/pq_zk_admission/Cargo.lock",
                                               "sealed_pq_zk_admission");
-    std::vector<Component> excluded_tools;
     if (wf_pins.count("proverif")) {
       const auto& pv = wf_pins.at("proverif");
       Component c;
@@ -402,20 +433,7 @@ int main(int argc, char** argv) {
           {"sealed:role", "ci-formal-verifier-not-shipped"},
           {"sealed:product_linkage", "none"},
       };
-      excluded_tools.push_back(std::move(c));
-    }
-    {
-      Component c;
-      c.name = "libopus";
-      c.version = get_cache("OPUS_VERSION", "optional-research-only");
-      c.scope = "excluded";
-      c.license_id = "BSD-3-Clause";
-      c.purl = "pkg:github/xiph/opus";
-      c.props = {
-          {"sealed:role", "research-only-media-call-pipeline"},
-          {"sealed:product_linkage", "none"},
-      };
-      excluded_tools.push_back(std::move(c));
+      excluded.push_back(std::move(c));
     }
 
     std::map<std::string, std::string> manifest_hashes{
@@ -429,7 +447,7 @@ int main(int argc, char** argv) {
     }
 
     std::vector<Component> all = product;
-    all.insert(all.end(), excluded_tools.begin(), excluded_tools.end());
+    all.insert(all.end(), excluded.begin(), excluded.end());
     all.insert(all.end(), cargo.begin(), cargo.end());
     all.insert(all.end(), stark_cargo.begin(), stark_cargo.end());
 
@@ -444,7 +462,7 @@ int main(int argc, char** argv) {
     out << "  \"metadata\": {\n";
     out << "    \"timestamp\": \"" << utc_now_iso8601() << "\",\n";
     out << "    \"tools\": [\n";
-    out << "      {\"vendor\": \"Sealed\", \"name\": \"native/tools/sbom_gen.cpp\", \"version\": \"3.0.0\"}\n";
+    out << "      {\"vendor\": \"Sealed\", \"name\": \"native/tools/sbom_gen.cpp\", \"version\": \"3.1.0\"}\n";
     out << "    ],\n";
     out << "    \"component\": {\n";
     out << "      \"type\": \"application\",\n";
@@ -457,6 +475,8 @@ int main(int argc, char** argv) {
     for (const auto& [k, v] : manifest_hashes) {
       mprops.push_back({"sealed:manifest_sha256:" + k, v});
     }
+    mprops.push_back({"sealed:inventory_scope", "selected-native-manifests"});
+    mprops.push_back({"sealed:opus_profile", get_cache("SEALED_SBOM_OPUS_PROFILE", "unspecified")});
     mprops.push_back({"sealed:product_component_count", std::to_string(product.size())});
     mprops.push_back({"sealed:research_openmls_crate_count", std::to_string(cargo.size())});
     mprops.push_back({"sealed:research_pq_stark_crate_count", std::to_string(stark_cargo.size())});
