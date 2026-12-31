@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -558,6 +559,42 @@ int main(int argc, char** argv) {
       auto dl_out = root / "dl-recovered.bin";
       (void)dl.finalize_and_open(dl_out, opts);
       check(hash_file_streaming(dl_out) == src_hash, "resumable download recovered exact plaintext");
+    }
+
+    // The user may choose an occupied name after a download has completed.
+    // A refused export must leave the verified shards reusable after reopening.
+    const auto exports = root / "dl-exports";
+    fs::create_directory(exports);
+    const auto occupied = exports / "existing.bin";
+    write_pattern_file(occupied, 123, 77);
+    const auto original = read_all_bytes(occupied);
+    const auto checkpoint = read_all_bytes(dl_dir / "download.ckpt");
+    const auto export_count = [&] {
+      return std::distance(fs::directory_iterator(exports), fs::directory_iterator{});
+    };
+    {
+      auto dl = ResumableEncryptedDownload::open_or_create(dl_dir, manifest, key);
+      bool refused = false;
+      try {
+        (void)dl.finalize_and_open(occupied, opts);
+      } catch (const Error& e) {
+        refused = std::string_view(e.what()).find("NoClobber") != std::string_view::npos;
+      }
+      check(refused && read_all_bytes(occupied) == original && export_count() == 1,
+            "occupied export refused without modifying the file or leaving staging files");
+      check(read_all_bytes(dl_dir / "download.ckpt") == checkpoint,
+            "refused export preserves the download checkpoint");
+    }
+    {
+      auto dl = ResumableEncryptedDownload::open_or_create(dl_dir, manifest, key);
+      check(dl.verified_shard_count() == 3 && dl.shard_verified(0) && dl.shard_verified(2) &&
+                dl.shard_verified(4) && export_count() == 1,
+            "reopen retains the three verified shards without exporting");
+      const auto fresh = exports / "chosen.bin";
+      (void)dl.finalize_and_open(fresh, opts);
+      check(hash_file_streaming(fresh) == src_hash && read_all_bytes(occupied) == original &&
+                export_count() == 2,
+            "explicit export to a fresh name succeeds without downloading again");
     }
 
     // Tampered download.ckpt fails closed!
