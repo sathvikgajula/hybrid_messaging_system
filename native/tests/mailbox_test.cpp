@@ -91,6 +91,46 @@ bool same_receipt(const Receipt& a, const Receipt& b) {
          a.auth_tag == b.auth_tag && a.node_signature == b.node_signature;
 }
 
+// Controlled single-issuer grants. Revocation denies use immediately while the
+// row still consumes capacity until its expiry is collected exactly once.
+void revoked_grant_capacity(const fs::path& dir) {
+  const auto issuer = node_id(4);
+  const auto object = object_id(11);
+  const auto wire = framed(0x56);
+  const Limits limits{.max_capabilities = 2};
+  constexpr auto read = static_cast<std::uint8_t>(Scope::get) |
+                        static_cast<std::uint8_t>(Scope::receipt);
+  auto issue_reader = [&](Node& node) { return node.issue(object, read, 60, 0, 0, 1); };
+  Capability retired{}, active{}, replacement{};
+  Receipt original{};
+  {
+    auto node = Node::provision(dir, issuer, limits);
+    node.set_clock(100);
+    active = node.issue(object, read | static_cast<std::uint8_t>(Scope::put), 120, wire.size(), 1, 2);
+    original = node.put(active, object, wire);
+    retired = issue_reader(node);
+    const auto id = sealed::crypto::sha256(retired.token);
+    expect(node.revoke(id) && !node.revoke(id), "one durable revocation transition");
+  }
+  {
+    auto node = Node::reopen(dir, issuer, limits);
+    node.set_clock(159);
+    expect(denied([&] { node.get(retired, object); }) && node.get(active, object) == wire &&
+               node.gc_expired() == 0 && denied([&] { issue_reader(node); }),
+           "revocation persists without releasing capacity or revoking other readers");
+    node.set_clock(160);
+    expect(node.gc_expired() == 1 && node.gc_expired() == 0, "exact expiry releases one slot once");
+    replacement = issue_reader(node);
+  }
+  auto node = Node::reopen(dir, issuer, limits);
+  node.set_clock(161);
+  const auto current = node.receipt(active, object);
+  expect(denied([&] { issue_reader(node); }) && denied([&] { node.get(retired, object); }) &&
+             node.get(replacement, object) == wire && denied([&] { node.get(replacement, object); }) &&
+             current && same_receipt(original, *current) && verify_receipt(*current, node.verify_key()),
+         "replacement consumes one reserved slot and one read without rewriting the receipt");
+}
+
 void retention_boundary(const fs::path& dir) {
   const auto issuer = node_id(3);
   const auto object = object_id(9);
@@ -182,6 +222,7 @@ int main(int argc, char** argv) {
   fs::remove_all(root);
   fs::create_directories(root);
   retention_boundary(root / "retention");
+  revoked_grant_capacity(root / "revoked");
 
   auto alice_id = node_id(1);
   auto bob_id = node_id(2);
