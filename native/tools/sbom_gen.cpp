@@ -18,7 +18,9 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
@@ -80,15 +82,26 @@ std::string json_escape(std::string_view s) {
 }
 
 std::string utc_now_iso8601() {
-  const std::time_t now = std::time(nullptr);
+  std::time_t now = std::time(nullptr);
+  if (const char* env = std::getenv("SOURCE_DATE_EPOCH")) {
+    const std::string_view text(env);
+    std::uint64_t seconds{};
+    const auto [end, ec] = std::from_chars(text.data(), text.data()+text.size(), seconds);
+    // UTC 9999-12-31T23:59:59Z. Also reject platform-specific time_t overflow.
+    if (ec != std::errc{} || end != text.data()+text.size() || seconds > 253402300799ULL ||
+        static_cast<std::uint64_t>(static_cast<std::time_t>(seconds)) != seconds)
+      throw std::runtime_error("invalid SOURCE_DATE_EPOCH");
+    now = static_cast<std::time_t>(seconds);
+  }
   std::tm tm_utc{};
 #ifdef _WIN32
-  gmtime_s(&tm_utc, &now);
+  if (gmtime_s(&tm_utc, &now) != 0) throw std::runtime_error("unsupported UTC timestamp");
 #else
-  gmtime_r(&now, &tm_utc);
+  if (!gmtime_r(&now, &tm_utc)) throw std::runtime_error("unsupported UTC timestamp");
 #endif
   char buf[32];
-  std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
+  if (std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm_utc) != 20)
+    throw std::runtime_error("unsupported timestamp format");
   return std::string(buf);
 }
 
@@ -451,6 +464,7 @@ int main(int argc, char** argv) {
     all.insert(all.end(), cargo.begin(), cargo.end());
     all.insert(all.end(), stark_cargo.begin(), stark_cargo.end());
 
+    const auto timestamp = utc_now_iso8601();
     if (output_path.has_parent_path()) fs::create_directories(output_path.parent_path());
     std::ofstream out(output_path, std::ios::binary | std::ios::trunc);
     if (!out) throw std::runtime_error("cannot write output: " + output_path.string());
@@ -460,7 +474,7 @@ int main(int argc, char** argv) {
     out << "  \"specVersion\": \"1.5\",\n";
     out << "  \"version\": 1,\n";
     out << "  \"metadata\": {\n";
-    out << "    \"timestamp\": \"" << utc_now_iso8601() << "\",\n";
+    out << "    \"timestamp\": \"" << timestamp << "\",\n";
     out << "    \"tools\": [\n";
     out << "      {\"vendor\": \"Sealed\", \"name\": \"native/tools/sbom_gen.cpp\", \"version\": \"3.1.0\"}\n";
     out << "    ],\n";

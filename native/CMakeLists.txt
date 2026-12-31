@@ -918,6 +918,11 @@ if(BUILD_TESTING)
            --output "${CMAKE_BINARY_DIR}/sbom-test.json"
            --build-dir "${CMAKE_BINARY_DIR}" --verify)
   set_tests_properties(sbom-generator-verify PROPERTIES TIMEOUT 30)
+  add_test(NAME sbom-source-epoch COMMAND "${CMAKE_COMMAND}"
+           "-DGENERATOR=$<TARGET_FILE:sealed-sbom-gen>"
+           "-DREPO_ROOT=${CMAKE_CURRENT_SOURCE_DIR}/.."
+           "-DWORK=${CMAKE_BINARY_DIR}/sbom-source-epoch"
+           -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/sbom_epoch.cmake")
   add_test(NAME sbom-media-profiles COMMAND "${CMAKE_COMMAND}"
            "-DGENERATOR=$<TARGET_FILE:sealed-sbom-gen>"
            "-DREPO_ROOT=${CMAKE_CURRENT_SOURCE_DIR}/.."

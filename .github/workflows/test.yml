@@ -55,7 +55,9 @@ jobs:
       with:
         node-version: '22'
     - name: Test transport evidence acceptance and rejection
-      run: node --test native/tests/transport_evidence_test.mjs
+      run: |
+        node --test native/tests/transport_evidence_test.mjs
+        node --test native/research/pq_zk_admission/quota.test.mjs native/bench/2026-12-31-integration/verify.test.mjs
     - name: Assert zero tracked Python files in active repository
       run: |
         py_files="$(git ls-files '*.py')"
@@ -118,6 +120,15 @@ jobs:
         evidence=$(node native/tools/transport_evidence.mjs begin product)
         SEALED_CI_TRACE="${evidence%%:*}" ctest --test-dir build/product -C Release --output-on-failure --no-tests=error
         node native/tools/transport_evidence.mjs check product "$evidence"
+    - name: Independently compare two unsigned native installs and SBOMs
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo apt-get install -y --no-install-recommends qt6-base-dev qt6-multimedia-dev libopus-dev diffoscope
+        command -v diffoscope
+        export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)" OPENSSL_ROOT_DIR="$PWD/build/provider" SEALED_SQLCIPHER_DIR="$PWD/build/vault-dep"
+        bash native/tools/double_build.sh "$RUNNER_TEMP/compare"
+        cat "$RUNNER_TEMP/compare/a.sha256"
     - name: Upload product transport evidence
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
@@ -195,7 +206,7 @@ jobs:
         if [[ "$RUNNER_OS" == Linux ]]; then
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
           sudo apt-get update
-          sudo apt-get install -y libnghttp2-dev libnghttp3-dev libopus-dev pkg-config libsodium-dev libtss2-dev libtpms-dev qt6-base-dev qt6-multimedia-dev
+          sudo apt-get install -y libnghttp2-dev libnghttp3-dev libopus-dev pkg-config libsodium-dev libtss2-dev libtpms-dev qt6-base-dev qt6-multimedia-dev swtpm tpm2-tools libtpm2-pkcs11-1 libtss2-tcti-swtpm0t64 softhsm2 opensc openjdk-17-jdk-headless
         elif [[ "$RUNNER_OS" == macOS ]]; then
           brew list nghttp2 >/dev/null 2>&1 || brew install nghttp2
           brew list libnghttp3 >/dev/null 2>&1 || brew install libnghttp3
@@ -381,6 +392,15 @@ jobs:
         sudo env SEALED_CI_TRACE="${evidence%%:*}" bash deploy/controlled/netns_blackout_check.sh --require-loss "$PWD/build/native" /tmp/sealed-ci-netns | tee build/ci-artifacts/linux-x64/netns_blackout.log
         node native/tools/transport_evidence.mjs check netem "$evidence"
         bash deploy/controlled/p1_volatile_audit.sh "$PWD/build/native" | tee build/ci-artifacts/linux-x64/p1_volatile_audit.log
+    - name: Require P1 PTY, partition recovery and isolated token trials
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+        dir=build/ci-artifacts/linux-x64
+        bash deploy/controlled/qualified_namespace.sh "$PWD/build/native" | tee "$dir/p1-required.log"
+        sudo unshare --mount --propagation private --fork -- bash deploy/controlled/partition_trial.sh "$PWD/build/native" | tee "$dir/partition.log"
+        bash native/research/custody/trial.sh | tee "$dir/custody.log"
     - name: Build & test React 19 UI + hardened Tauri 2 host (macOS 15)
       if: runner.os == 'macOS'
       run: |
@@ -536,6 +556,17 @@ jobs:
           OTHER_CFLAGS="-I$GITHUB_WORKSPACE/native/mobile/include" \
           CODE_SIGNING_ALLOWED=NO
 
+    - name: Get pinned ios simulator provider source
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        repository: openssl/openssl
+        ref: 938b2b47eb2a7c2d12fd0f23aa14b560249883ca
+        path: build/ios-sim-provider
+        persist-credentials: false
+    - name: Run isolated ios offline mobile trial
+      shell: bash
+      run: bash native/tools/ios_trial.sh
+
   android-apk-build:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -644,3 +675,13 @@ jobs:
         name: sealed-android-arm64-apk
         path: build/ci-artifacts/android-arm64/
         retention-days: 14
+    - name: Get pinned android simulator provider source
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        repository: openssl/openssl
+        ref: 938b2b47eb2a7c2d12fd0f23aa14b560249883ca
+        path: build/android-sim-provider
+        persist-credentials: false
+    - name: Run isolated android offline mobile trial
+      shell: bash
+      run: bash native/tools/android_trial.sh
