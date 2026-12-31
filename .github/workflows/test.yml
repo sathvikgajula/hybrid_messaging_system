@@ -616,6 +616,13 @@ jobs:
         fi
         apk="native/mobile/android/app/build/outputs/apk/debug/app-debug.apk"
         test -f "$apk"
+        java native/tools/CheckAndroidManifest.java --self-test native/mobile/android/app/src/main/AndroidManifest.xml
+        analyzer="$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer"
+        if [[ ! -x "$analyzer" ]]; then analyzer=apkanalyzer; fi
+        if ! "$analyzer" manifest print "$apk" 2>/dev/null | java native/tools/CheckAndroidManifest.java --apk; then
+          echo "FAIL: Could not verify the APK's offline manifest policy" >&2
+          exit 1
+        fi
         ls -lh "$apk"
         sha256sum "$apk"
         unzip -l "$apk" | grep -E 'classes\.dex|AndroidManifest\.xml|lib/arm64-v8a/libsealed-mobile-jni\.so'
@@ -623,7 +630,7 @@ jobs:
         mkdir -p build/ci-artifacts/android-arm64
         cp "$apk" build/ci-artifacts/android-arm64/sealed-android-arm64-debug.apk
         (cd build/ci-artifacts/android-arm64 && sha256sum sealed-android-arm64-debug.apk > SHA256SUMS.txt)
-        echo "PASS: Verified Android arm64-v8a APK with native C++23 PQ+SQLCipher JNI library"
+        echo "PASS: Verified Android arm64-v8a APK with offline manifest policy and native C++23 PQ+SQLCipher JNI library"
     - name: Upload Android arm64-v8a APK artifact
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
