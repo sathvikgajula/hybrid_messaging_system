@@ -19,7 +19,7 @@ printf 'directories.tokendir = %s/tokens\n' "$d" > "$SOFTHSM2_CONF"
 softhsm2-util --module "$SOFTHSM_MODULE" --init-token --free --label sealedTrial \
   --so-pin "$(openssl rand -hex 12)" --pin "$FIXTURE_PIN"
 "${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -I"$SOFTHSM_INCLUDE" \
-   "$src/provider.cpp" "$SOFTHSM_MODULE" -o "$SEALED_TRIAL_PROVIDER"
+   "$src/provider.cpp" "-Wl,-rpath,$(dirname "$SOFTHSM_MODULE")" "$SOFTHSM_MODULE" -o "$SEALED_TRIAL_PROVIDER"
 "$1" --token-reciprocal "$2"
 "$SEALED_TRIAL_PROVIDER" empty </dev/null
 echo 'PASS no token secret keys after the group fixture exits'

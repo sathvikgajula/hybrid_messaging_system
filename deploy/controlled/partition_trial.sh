@@ -39,6 +39,9 @@ done
 fixture="$bin/sealed-blackout-acceptance-test"
 "${as_user[@]}" "$fixture" --gen-pki "$dir/b/pki"
 "${as_user[@]}" cp "$dir/b/pki"/{ca,mailbox}.crt "$dir/a"
+# After issuance neither network node needs the fixture authority secret.
+"${as_user[@]}" rm -- "$dir/b/pki"/ca.{key,crt}
+[[ ! -e "$dir/b/pki/ca.key" ]]
 make_trial_root "$dir/root-a" "$dir/a" "$SUDO_UID" "$SUDO_GID" no "$fixture"
 make_trial_root "$dir/root-b" "$dir/b" "$SUDO_UID" "$SUDO_GID" no "$bin/sealed-mailbox-node"
 [[ $(stat -c %d "$dir/root-a") != "$(stat -c %d "$dir/root-b")" ]]

@@ -5,9 +5,17 @@ umask 077
 [[ $(uname -s) == Linux && ! -e /dev/tpm0 && ! -e /dev/tpmrm0 ]]
 if [[ ${1:-} != --fixture ]]; then
   [[ $EUID != 0 && ${GITHUB_ACTIONS:-} == true ]]
-  exec sudo unshare --net --fork -- bash "$0" --fixture "$(id -u)" "$(id -g)" "$(readlink /proc/self/ns/net)"
+  exec sudo unshare --net --mount --propagation private --fork -- bash "$0" --fixture \
+    "$(id -u)" "$(id -g)" "$(readlink /proc/self/ns/net)" "$(readlink /proc/self/ns/mnt)"
 fi
-[[ $(readlink /proc/self/ns/net) != "$4" && $2 != 0 ]]
+[[ $# == 5 && $EUID == 0 && $2 =~ ^[1-9][0-9]*$ && $3 =~ ^[1-9][0-9]*$ ]]
+[[ $(readlink /proc/self/ns/net) != "$4" && $(readlink /proc/self/ns/mnt) != "$5" ]]
+[[ $(findmnt -no PROPAGATION --target /tmp) == private ]]
+# The packaged Ubuntu swtpm profile grants locking under /tmp. Use a fresh
+# mount in this namespace, never a persistent token directory on the runner.
+prior=$(stat -c %d /tmp)
+mount -t tmpfs -o size=192m,nosuid,nodev,noswap,mode=1777 tmpfs /tmp
+[[ $(stat -f -c %T /tmp) == tmpfs && $(stat -c %d /tmp) != "$prior" ]]
 ip link set lo up
 [[ $(ip -o link | wc -l) == 1 ]]
 src=$(cd "$(dirname "$0")" && pwd)

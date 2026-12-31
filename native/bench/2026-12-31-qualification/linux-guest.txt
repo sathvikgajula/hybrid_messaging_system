@@ -1,0 +1,92 @@
+Linux (none) 6.8.0-31-generic #31-Ubuntu SMP PREEMPT_DYNAMIC Sat Apr 20 00:40:06 UTC 2024 x86_64 GNU/Linux
+Test isolated link
+Build terminal harness
+Run P1 audit
+Locked memory limit (KiB): 262144
+Active swap entries: 0
+--- P1 STRUCTURED VERDICT ---
+STARTUP_CONTROLS: PASS
+INTERACTIVE_SESSION: PASS
+APP_STORAGE_AUDIT: PASS
+MODE_0555_STARTUP: PASS
+RO_MOUNT_EXECUTION: NOT_EXERCISED
+PLATFORM_HARDENING: UNVERIFIED
+PHYSICAL_P1_QUALIFICATION: UNAVAILABLE
+OK fresh P1 process set 1, isolated loopback, read-only executable mount, empty volatile scratch
+Locked memory limit (KiB): 262144
+Active swap entries: 0
+--- P1 STRUCTURED VERDICT ---
+STARTUP_CONTROLS: PASS
+INTERACTIVE_SESSION: PASS
+APP_STORAGE_AUDIT: PASS
+MODE_0555_STARTUP: PASS
+RO_MOUNT_EXECUTION: NOT_EXERCISED
+PLATFORM_HARDENING: UNVERIFIED
+PHYSICAL_P1_QUALIFICATION: UNAVAILABLE
+OK fresh P1 process set 2, isolated loopback, read-only executable mount, empty volatile scratch
+RO_MOUNT_PTY_SESSIONS: PASS (2)
+PRIVATE_ROOT_PTY: PASS (fresh devpts and empty scratch)
+P1_RESULT=0
+Check tokens
+nv-index: 0x1500016
+WARNING: Cannot prepare version query: no such table: schema
+Using slot with index 0 (0x1)
+Token successfully initialized
+Using slot with index 0 (0x1)
+User PIN successfully initialized
+Using slot with index 0 (0x1)
+TPM2 PKCS11 login and reopen OK
+Slot 0 has a free/uninitialized token.
+fresh NV counter
+   0   0   0   0   0   0   0   1
+advanced NV counter
+   0   0   0   0   0   0   0   2
+PASS tpm2 and token primitive checks
+TOKEN_RESULT=0
+vm done
+Corrected release
+100% tests passed, 0 tests failed out of 90
+Total Test time (real) = 196.99 sec
+	  5 - media-codec-only (Skipped)
+Corrected san
+100% tests passed, 0 tests failed out of 88
+Total Test time (real) = 310.51 sec
+	  5 - media-codec-only (Skipped)
+Provider lookup and reciprocal mls
+1/7 Test  #4: research-mls-exact-suite .............   Passed    0.02 sec
+2/7 Test  #5: research-mls-fork ....................   Passed    0.02 sec
+3/7 Test  #6: research-mls-independent-interop .....   Passed    0.12 sec
+4/7 Test  #7: research-mls-isolated-interop ........   Passed    0.33 sec
+5/7 Test  #8: research-mls-durable-adapter .........   Passed    1.08 sec
+6/7 Test  #9: research-mls-cross-engine-restarts ...   Passed    0.40 sec
+7/7 Test #10: research-mls-reciprocal-recovery .....   Passed    1.51 sec
+100% tests passed, 0 tests failed out of 7
+Total Test time (real) =   3.49 sec
+PASS reciprocal suite=0x0021 both_stores=true pending_restored=true retired_epoch=5
+PASS reciprocal workers with token-held wrapping keys
+PASS no token secret keys after the group fixture exits
+Provider lookup and reciprocal mlssan
+1/7 Test  #4: research-mls-exact-suite .............   Passed    0.13 sec
+2/7 Test  #5: research-mls-fork ....................   Passed    0.07 sec
+3/7 Test  #6: research-mls-independent-interop .....   Passed    0.10 sec
+4/7 Test  #7: research-mls-isolated-interop ........   Passed    0.30 sec
+5/7 Test  #8: research-mls-durable-adapter .........   Passed    2.11 sec
+6/7 Test  #9: research-mls-cross-engine-restarts ...   Passed    1.54 sec
+7/7 Test #10: research-mls-reciprocal-recovery .....   Passed    2.80 sec
+100% tests passed, 0 tests failed out of 7
+Total Test time (real) =   7.07 sec
+PASS reciprocal suite=0x0021 both_stores=true pending_restored=true retired_epoch=5
+PASS reciprocal workers with token-held wrapping keys
+PASS no token secret keys after the group fixture exits
+Ubuntu guest, Java record driver with swtpm NV and private tmpfs
+TPM2 PKCS11 login and reopen OK
+token-encrypt-ok
+token-reopen-ok
+token-stale-refused
+PASS no token secret keys after version trial
+TOKEN_RESULT=0
+macOS host, offline verifier and synthetic controls
+ℹ tests 25
+ℹ pass 25
+ℹ fail 0
+ℹ skipped 0

@@ -5,6 +5,7 @@ set -euo pipefail
 [[ $# == 3 && "$1" == /* && "$2" == /* && "$3" == /* && ! -e "$3" ]]
 root=$1 stage=$2 out=$3
 mkdir "$out"
+export SYFT_FILE_METADATA_SELECTION=all
 export SYFT_CHECK_FOR_APP_UPDATE=false SYFT_GOLANG_SEARCH_LOCAL_MOD_CACHE_LICENSES=false
 export SYFT_GOLANG_SEARCH_REMOTE_LICENSES=false SYFT_JAVA_USE_NETWORK=false
 tmp=$(mktemp -d "$out/scan.XXXXXXXX")
@@ -27,11 +28,19 @@ syft version > "$out/scanner.txt"
 syft scan dir:inventory --source-name sealed-qualification --source-version "${SOURCE_DATE_EPOCH:?}" \
   --parallelism 2 -o "spdx-json=$out/dependencies.spdx.json" \
   -o "cyclonedx-json=$out/dependencies.cdx.json" -o "syft-json=$tmp/raw.json"
-node --input-type=module - "$out" <<'JS'
+node --input-type=module - "$out" "$root" <<'JS'
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
 const dir=process.argv[2];
 const read=p=>JSON.parse(fs.readFileSync(p,'utf8'));
+const {pathToFileURL}=await import('node:url');
+const root=process.argv[3];
+const {verifyInventory,sha256}=await import(pathToFileURL(root+'/native/tools/verify_inventory.mjs'));
+const installed=fs.readdirSync('inventory/installed',{recursive:true})
+  .filter(f=>fs.lstatSync('inventory/installed/'+f).isFile())
+  .map(f=>[f,sha256(fs.readFileSync('inventory/installed/'+f))]);
+verifyInventory(f=>fs.readFileSync(root+'/'+f),installed,f=>read(dir+'/'+f));
+console.log('Inventory digests verified for',installed.length,'installed files and eight source inputs');
 const native=read(dir+'/native.cdx.json').components;
 const packages=read('raw.json').artifacts;
 assert(native.length && packages.length);

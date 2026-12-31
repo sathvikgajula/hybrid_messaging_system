@@ -48,3 +48,28 @@ The [classical interoperability comparator](../../research/pq_zk_admission/class
 ### Volatile Linux
 
 The two PTY audits still run with mandatory session checks. Another session runs from a read-only tmpfs root with private devpts. The partition trial uses a separate read-only tmpfs root per side, distinct no-exec data mounts, a private veth pair, no default routes and unprivileged processes. No external service or user identity is provisioned. Results here cannot establish independent power, kernel, clock, administrator, operator or physical erasure boundaries.
+
+## Reproduction and correction log
+
+The first Linux job [164228746443](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53036576771/job/164228746443) also failed. The subprocess reported permission denied opening the swtpm NVRAM lock under /dev/shm. Ubuntu Noble’s packaged swtpm profile grants locking under /tmp. The corrected test mounts a new noswap tmpfs there in a private mount namespace and checks the active filesystem and device change. No AppArmor rules changed. The same job had already exercised the two PTY sessions, eight drops during the partitioned RPC, recovery of the original object before a fresh H2 exchange, and both 4 GiB transfers. The [Mac trial](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53036576771/job/164228746253) received 18,000 video frames and 30,000 audio units in each direction. There was one audio overrun. These are diagnostic observations only.
+
+[Run 53039277938](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53039277938) used test merge `d6173b6c4024a3869562d0fa44e7ef407bace2d0`. The Android emulator, iOS simulator and Windows jobs passed. This revision still used the old lock location. A successor must pass every required job and provenance check independently.
+
+| PR #195 revision | Change |
+|---|---|
+| `270304da9225aaeb5361621a861c4ffa43f3021c` | Epochs, slot publication and admission accounting |
+| `a9870fb1d9f1c20c0a8114683d3f7bd3542c67b4` | Volatile clients, partition, media |
+| `dee00bcaeb21d8f225683dfa2977ab53afa54699` | Token and mobile fixtures |
+| `240a9b97bccfa549e231aea1c23e7070a23d4b59` | Double build and inventories |
+| `e3297f4dfed2c3f8aea8a41db84cf1997d016acb` | Acceptance register and first review instructions |
+| `c6863c5240b631a24747e48b0825fd79502a0b0d` | Simulator, Windows, custody, partition roots, blinded issuance comparator |
+
+### Local reproduction
+
+[Guest and host excerpts](linux-guest.txt) record controlled experiments. QEMU x86-64 TCG ran Ubuntu 24.04 userspace and kernel 6.8.0-31 in RAM on the Mac with two virtual CPUs, no disk and no external NIC. The earlier main Linux artifact 18320292573 supplied the unchanged terminal (executable SHA-256 `cc3d7227aa72feb5df092ff2ef7b9961a322f4f5664ab2bfff624a7546ab48cf`). The PTY test was compiled in the guest. The inner terminal’s verdict omits the outer mount checks. The harness separately confirmed two isolated sessions and a private read-only root with its own devpts. No physical platform claim follows.
+
+The first successful token primitive run used the packaged library path instead of dpkg discovery and a 96-byte round trip through the provider instead of the Java driver. It showed fresh and advanced NV values 1 and 2. A prior attempt could not locate the SoftHSM library at runtime. Both test helper links now name their trusted module directory in the runtime search path. The full native Mac rerun passed 89 Release cases in 196.99 s and 87 sanitizer cases in 310.51 s with one codec skip each. Both MLS suites passed all seven cases, with successful token-backed reciprocal worker recovery and empty-token checks in both builds.
+
+The original Syft defaults reported placeholder SHA-1 values for six installed binaries. The updated scan selects all file metadata. The verifier checked the actual SHA-256 values of 58 installed files, six lockfiles and two mobile manifests in both SBOM formats, plus five source digests in the native SBOM. The 59th installed file is the separately verified native SBOM. Ten inventory controls, twelve provenance checks and three quota checks passed. Reported license gaps are unchanged.
+
+A follow-up guest run used OpenJDK 17 with the same record driver precompiled for Java 17, the resolved TPM module path and a new private /tmp mount. It passed encryption, reopen after mismatched associated data, refusal after NV advancement and final key removal. A first attempt at this run exceeded the initramfs capacity and an intermediate version misread two stacked mounts. The final test verifies the active tmpfs and the changed device ID. The guest did not load the runner’s AppArmor policy. The hosted step still has to exercise that policy, dpkg discovery and javac.
