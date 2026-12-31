@@ -2,13 +2,18 @@ cmake_minimum_required(VERSION 3.25)
 file(MAKE_DIRECTORY "${WORK}")
 set(dest "${WORK}/epoch.json")
 function(generate epoch result)
-  execute_process(COMMAND "${CMAKE_COMMAND}" -E env "SOURCE_DATE_EPOCH=${epoch}"
+  execute_process(COMMAND "${CMAKE_COMMAND}" -E env "SEALED_REQUIRE_SOURCE_DATE_EPOCH=1" "SOURCE_DATE_EPOCH=${epoch}"
     "${GENERATOR}" --repo-root "${REPO_ROOT}" --verify --output "${dest}"
     RESULT_VARIABLE code ERROR_VARIABLE error)
   if(NOT code STREQUAL "${result}")
     message(FATAL_ERROR "unexpected exit for epoch '${epoch}': ${code} ${error}")
   endif()
 endfunction()
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env --unset=SOURCE_DATE_EPOCH "SEALED_REQUIRE_SOURCE_DATE_EPOCH=1"
+  "${GENERATOR}" --repo-root "${REPO_ROOT}" --verify --output "${dest}" RESULT_VARIABLE absent)
+if(NOT absent STREQUAL "1")
+  message(FATAL_ERROR "required build timestamp is absent")
+endif()
 generate(0 0)
 file(READ "${dest}" data)
 string(JSON value GET "${data}" metadata timestamp)

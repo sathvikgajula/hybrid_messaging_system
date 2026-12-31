@@ -13,6 +13,7 @@ cd "$tmp"
 mkdir -p inventory
 for f in native/apps/desktop-tauri/Cargo.lock native/apps/react-ui/package-lock.json \
     native/research/{openmls,openmls/interop,pq_zk_admission}/Cargo.lock \
+    native/research/pq_zk_admission/classical_comparison/package-lock.json \
     native/mobile/android/app/build.gradle.kts native/mobile/ios/Package.swift;do
   mkdir -p "inventory/$(dirname "$f")"
   cp "$root/$f" "inventory/$f"
@@ -35,7 +36,7 @@ const native=read(dir+'/native.cdx.json').components;
 const packages=read('raw.json').artifacts;
 assert(native.length && packages.length);
 const manifests=fs.readdirSync('inventory',{recursive:true}).filter(x=>x.endsWith('Cargo.lock')||x.endsWith('package-lock.json'));
-assert.equal(manifests.length,5);
+assert.equal(manifests.length,6);
 for(const path of manifests)assert(packages.some(p=>p.locations.some(l=>l.path.endsWith(path))),path);
 assert(read(dir+'/dependencies.spdx.json').packages.length>0);
 assert(read(dir+'/dependencies.cdx.json').components.length>0);

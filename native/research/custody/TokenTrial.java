@@ -1,17 +1,14 @@
-// Isolated SoftHSM / swtpm acceptance fixture. No product or account data.
-// The process receives an opaque AES handle, not its encoded value.
+// Test-only state driver. The native helper performs AES-GCM in the token.
+// Only the synthetic test plaintext, authenticated public version and opaque
+// object ID are passed to the helper. The version source must be explicit.
+import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.channels.FileChannel;
-import java.security.KeyStore;
-import java.security.Provider;
-import java.security.Security;
 import java.util.Arrays;
-import javax.crypto.Cipher;
-import javax.crypto.KeyGenerator;
-import javax.crypto.SecretKey;
-import javax.crypto.spec.GCMParameterSpec;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
 import static java.nio.file.StandardOpenOption.*;
 
 final class TokenTrial {
@@ -26,58 +23,63 @@ final class TokenTrial {
         check(p.waitFor() == 0 && bytes.length == 8);
         return ByteBuffer.wrap(bytes).getLong();
     }
+    private static byte[] invoke(String operation, byte[] id, int expected, byte[]... payload) throws Exception {
+        var proc = new ProcessBuilder(System.getenv("SEALED_TRIAL_PROVIDER"), operation)
+                .redirectError(ProcessBuilder.Redirect.INHERIT).start();
+        try(var pipe=proc.getOutputStream()) {
+            pipe.write(id);
+            for (byte[] part:payload) pipe.write(part);
+        } catch (IOException e) {
+            proc.destroyForcibly();
+            throw e;
+        }
+        byte[] bytes=proc.getInputStream().readNBytes(1025);
+        check(bytes.length<=1024 && proc.waitFor()==expected && (expected==0 || bytes.length==0));
+        return bytes;
+    }
+    private static byte[] aad(long epoch, byte[] id) throws Exception {
+        var hash=MessageDigest.getInstance("SHA-256");
+        hash.update(ByteBuffer.allocate(8).putLong(epoch).array());
+        return hash.digest(id);
+    }
     public static void main(String[] args) throws Exception {
-        check(args.length == 1 && "isolated".equals(System.getenv("SEALED_TEST_TOKEN")));
-        Provider provider = Security.getProvider("SunPKCS11").configure("softhsm.cfg");
-        KeyStore store = KeyStore.getInstance("PKCS11", provider);
-        store.load(null, System.getenv("FIXTURE_PIN").toCharArray());
-        long epoch = counter();
-        check(epoch > 0);
-        String name = "trial-" + Long.toUnsignedString(epoch);
-        byte[] message = new byte[96];
-        Arrays.fill(message, (byte)42);
-        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding", provider);
+        check(args.length==1 && "isolated".equals(System.getenv("SEALED_TEST_TOKEN")));
+        long epoch=counter();
+        check(epoch>0);
+        byte[] message=new byte[96], id=new byte[32];
+        Arrays.fill(message,(byte)42);
         if (args[0].equals("create")) {
-            check(!store.containsAlias(name) && !Files.exists(RECORD));
-            var generator = KeyGenerator.getInstance("AES",provider);
-            generator.init(256);
-            var key = generator.generateKey();
-            check(key.getEncoded() == null);
-            store.setEntry(name,new KeyStore.SecretKeyEntry(key),null);
-            byte[] nonce = new byte[12];
-            new java.security.SecureRandom().nextBytes(nonce);
-            cipher.init(Cipher.ENCRYPT_MODE,key,new GCMParameterSpec(128,nonce));
-            cipher.updateAAD(ByteBuffer.allocate(8).putLong(epoch).array());
-            byte[] body = cipher.doFinal(message);
-            byte[] iv = cipher.getIV();
-            check(iv.length == 12 && body.length == message.length + 16);
-            var data = ByteBuffer.allocate(8+iv.length+body.length).putLong(epoch).put(iv).put(body);
-            data.flip();
-            try (var file = FileChannel.open(RECORD,WRITE,CREATE_NEW)) {
-                while (data.hasRemaining()) file.write(data);
+            check(!Files.exists(RECORD));
+            new SecureRandom().nextBytes(id);
+            invoke("create",id,0);
+            byte[] body=invoke("seal",id,0,aad(epoch,id),message);
+            check(body.length==124 && counter()==epoch);
+            var data=ByteBuffer.allocate(164).putLong(epoch).put(id).put(body).flip();
+            try (var file=FileChannel.open(RECORD,WRITE,CREATE_NEW)) {
+                while(data.hasRemaining()) file.write(data);
                 file.force(true);
             }
-            try (var directory = FileChannel.open(Path.of("."),READ)) { directory.force(true); }
+            try (var directory=FileChannel.open(Path.of("."),READ)) {directory.force(true);}
             System.out.println("token-encrypt-ok");
             return;
         }
-        check(Files.size(RECORD) == 132);
-        var data = ByteBuffer.wrap(Files.readAllBytes(RECORD));
-        long recorded = data.getLong();
-        if (recorded != epoch) {
-            check(recorded < epoch && args[0].equals("stale"));
+        check(Files.size(RECORD)==164);
+        var data=ByteBuffer.wrap(Files.readAllBytes(RECORD));
+        long recorded=data.getLong();
+        data.get(id);
+        if(recorded!=epoch) {
+            check(recorded<epoch && args[0].equals("stale"));
             System.out.println("token-stale-refused");
+            // Final teardown in this disposable fixture only.
+            invoke("retire",id,0);
             return;
         }
         check(args[0].equals("open"));
-        var key = (SecretKey)store.getKey(name,null);
-        check(key != null && key.getEncoded() == null);
-        byte[] iv = new byte[12], body = new byte[data.remaining()-12];
-        data.get(iv).get(body);
-        cipher.init(Cipher.DECRYPT_MODE,key,new GCMParameterSpec(128,iv));
-        cipher.updateAAD(ByteBuffer.allocate(8).putLong(epoch).array());
-        check(Arrays.equals(message,cipher.doFinal(body)));
-        check(counter() == epoch);
+        byte[] body=new byte[124];
+        data.get(body);
+        invoke("open",id,4,aad(epoch+1,id),body);
+        check(Arrays.equals(message,invoke("open",id,0,aad(epoch,id),body)));
+        check(counter()==epoch);
         System.out.println("token-reopen-ok");
     }
 }

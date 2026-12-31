@@ -1,5 +1,6 @@
 01e607e57aa6c579ce946de67c685b9e99126abcda81ef829734054c63984cb2  ./include/sealed/guarded_recovery.hpp
 08806c12483cf809a84073ae5846a0efeff3eb65a16924e07ad9d21462218905  ./include/sealed/http2.hpp
+091285623308c58b44e14406b84c1a4ee1e94282b4bdeecac8de3c2755087b82  ./bin/sealed-desktop
 0dcbb0b2caaf8017a9c6f2d733a85ef748ca362e59761c38a52052880a7f0c23  ./lib/libsealed-framing.a
 1c1b2ef2a6317718805edc300cc1ead81d2c9a8e133002576af24169650ba210  ./include/sealed/recovery.hpp
 1c9ef7db446f00d16fa3010177c78e3d7469b4f0f454fe7534729531db9e262a  ./lib/libsealed-crypto.a
@@ -27,10 +28,8 @@
 7b9bc545a9b6e2ecaf45190c19896fadc07e2f9cd4dd3a3cd5d64ac5d319d2e3  ./include/sealed/vault.hpp
 7d538e5b56addaf38c4de5e59ad8ba6fde1154a3e87c3aefdb12f58d9e4d0195  ./include/sealed/quic.hpp
 8069a6d99a68f34694d7a7c25ca0f39211cba8d6dec5a2a3218ac55f30c995e1  ./lib/libsealed-vault.a
-871d955778332e1f788fa37fc6cc7b6af5a82bebfb36d9b1f5ac07203509ae08  ./bin/sealed-desktop
 888c584282b724b538fc7080eff29e56ad7805c866f391abea607ae95833facf  ./lib/libsealed-platform.a
 893a93c78012a03ffaae011a7eec5a90e2d9052d188381d008ee137e3d02a020  ./include/sealed/fs_atomic.hpp
-96cb5120b4492b3669d508d18dd63e1c80e45dc48f1fd05091b3d414699da2e9  ./native.cdx.json
 9afa2b4bae1d1a107ff190fd2a8741d9def3559f04513be86645ce4070c9223c  ./include/sealed/preview_inbox.hpp
 9ed3609dbbd65b970bcb72d03618937f1aeabb9f057efd9e409d4bb2a85060ad  ./lib/libsealed-quic.a
 a19e4579d811f8b5ece033261bef9628b952234208846524044e25dbc7a87cd6  ./include/sealed/preview_transport.hpp
@@ -44,6 +43,7 @@ bbbda4a51003d13c7ac8f202c9db93a0c9e837d98c31ae47e362a7167d0ee79a  ./lib/libseale
 bc1c5389b53f1fcc927fc013a9e326db1e6ed07a630c6356a16872a5e1a08019  ./include/sealed/crypto.hpp
 be5b5a21d5cf266a7eb8c8860fabd6f5fdf7fd089b1808a0f46e5b61a03b06c2  ./include/sealed/media_call.hpp
 c0f182b15d0d24936b9f31e929c9b6d62afc2ded067ecdc8259424f12773c827  ./include/sealed/preview_dispatch.hpp
+c3dc76fadc53c88c786d82c941207ebe13fa3b54d5b03ae8ef5346ed24a30749  ./native.cdx.json
 cfa9029f7149b9a925312180178fa76c0901354de52030fa224950635f3a0329  ./bin/sealed-cli
 cfe706aaa20e654ffb033c8c6947289f1450931280efb36e95edbc8aee22ac79  ./lib/libsealed-services.a
 d293e346574283af674f1cad00b3e29697d5f4feb8ae5120bd62921000e127ea  ./lib/libsealed-mobile.a

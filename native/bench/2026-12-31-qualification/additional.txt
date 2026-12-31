@@ -1,0 +1,62 @@
+First candidate release
+ 5/90 Test  #5: media-codec-only .........................***Skipped   0.04 sec
+100% tests passed, 0 tests failed out of 90
+Total Test time (real) = 222.85 sec
+	  5 - media-codec-only (Skipped)
+First candidate san
+ 5/88 Test  #5: media-codec-only .........................***Skipped   0.21 sec
+100% tests passed, 0 tests failed out of 88
+Total Test time (real) = 286.55 sec
+	  5 - media-codec-only (Skipped)
+Windows timestamp correction, local checks
+1/4 Test #87: sbom-generator-verify ............   Passed    0.17 sec
+2/4 Test #88: sbom-source-epoch ................   Passed    0.18 sec
+3/4 Test #89: sbom-media-profiles ..............   Passed    0.22 sec
+4/4 Test #90: packaging-install-audit ..........   Passed    1.23 sec
+100% tests passed, 0 tests failed out of 4
+Rebuilt mls
+1/7 Test  #4: research-mls-exact-suite .............   Passed    0.04 sec
+2/7 Test  #5: research-mls-fork ....................   Passed    0.03 sec
+3/7 Test  #6: research-mls-independent-interop .....   Passed    0.70 sec
+4/7 Test  #7: research-mls-isolated-interop ........   Passed    0.42 sec
+5/7 Test  #8: research-mls-durable-adapter .........   Passed    1.33 sec
+6/7 Test  #9: research-mls-cross-engine-restarts ...   Passed    0.51 sec
+7/7 Test #10: research-mls-reciprocal-recovery .....   Passed    1.80 sec
+100% tests passed, 0 tests failed out of 7
+Total Test time (real) =   4.82 sec
+PASS reciprocal suite=0x0021 both_stores=true pending_restored=true retired_epoch=5
+PASS reciprocal workers with token-held wrapping keys
+PASS no token secret keys after the group fixture exits
+Rebuilt mlssan
+1/7 Test  #4: research-mls-exact-suite .............   Passed    0.69 sec
+2/7 Test  #5: research-mls-fork ....................   Passed    0.09 sec
+3/7 Test  #6: research-mls-independent-interop .....   Passed    0.14 sec
+4/7 Test  #7: research-mls-isolated-interop ........   Passed    0.37 sec
+5/7 Test  #8: research-mls-durable-adapter .........   Passed    2.41 sec
+6/7 Test  #9: research-mls-cross-engine-restarts ...   Passed    1.66 sec
+7/7 Test #10: research-mls-reciprocal-recovery .....   Passed    2.92 sec
+100% tests passed, 0 tests failed out of 7
+Total Test time (real) =   8.29 sec
+PASS reciprocal suite=0x0021 both_stores=true pending_restored=true retired_epoch=5
+PASS reciprocal workers with token-held wrapping keys
+PASS no token secret keys after the group fixture exits
+Offline npm ci, Node 25.9.0
+classical VOPRF fixture {"request":52,"response":145,"credential":146,"issueAndFinalize8Ms":2666.21,"verifyAndRecord6Ms":245.03}
+✔ RFC 9578 private verification, separate issuance and durable spend (3438.793792ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 1
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 3620.265834
+Mach-O relinks using identical input objects, comparison within each flag set
+link-reproducible
+   3 51641706767b8a6d8f83f4c211721c3452710b0570d2ee94a02741565c3bee08  trial-desktop
+   3 69174e8198b5cea6d0c33bdaa1afbae28175d870487da4b6c93ab393903fd417  trial-desktop
+stable-objc_stubs_small
+  32 2a02aef9e195da893fbd04b6405ebcde3f96f0f42f7b0938d87107b7ce6f9860  trial-desktop
+Unsigned macOS stage manifests
+f6b7f7f797bcd192cce6fca03ca9bd2036df8e0364a8a9bcfa122e9f99163c4a  a.sha256
+f6b7f7f797bcd192cce6fca03ca9bd2036df8e0364a8a9bcfa122e9f99163c4a  b.sha256

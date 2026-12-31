@@ -12,6 +12,7 @@ fi
 [[ $EUID == 0 && $2 =~ ^[1-9][0-9]*$ && $3 =~ ^[0-9]+$ ]]
 [[ $(readlink /proc/self/ns/net) != "$5" && $(readlink /proc/self/ns/mnt) != "$6" ]]
 uid=$2 gid=$3 bin=$4
+source deploy/controlled/volatile_root.sh
 ip link set lo up
 [[ $(ip -o link | wc -l) == 1 && -z $(ip route show default) && -z $(ip -6 route show default) ]]
 ulimit -c 0
@@ -24,6 +25,8 @@ mkdir "$base/work"
 mount -t tmpfs -o size=32m,noswap,nosuid,nodev,noexec,mode=700,uid="$uid",gid="$gid" tmpfs "$base/work"
 install -m 0555 "$bin"/sealed-{volatile-terminal,terminal-test} "$base/run/"
 install -m 0444 deploy/controlled/p1_volatile_audit.sh "$base/run/"
+make_trial_root "$base/session" "$base/work" "$uid" "$gid" yes "$bin"/sealed-{volatile-terminal,terminal-test}
+trial_command "$base/session" "$uid" "$gid"
 mount -o remount,ro,nosuid,nodev,noswap "$base"
 findmnt -n -o OPTIONS --target "$base/run" | grep -Eq '(^|,)ro(,|$)'
 cd "$base/run"
@@ -36,4 +39,9 @@ for epoch in 1 2; do
   echo "OK fresh P1 process set $epoch, isolated loopback, read-only executable mount, empty volatile scratch"
 done
 echo 'RO_MOUNT_PTY_SESSIONS: PASS (2)'
+result=$(prlimit --memlock=268435456:268435456 --core=0:0 -- \
+  "${enter[@]}" /run/sealed-terminal-test /run/sealed-volatile-terminal)
+[[ $result == volatile-terminal-ok ]]
+test -z "$(find "$base/work" -mindepth 1 -print -quit)"
+echo 'PRIVATE_ROOT_PTY: PASS (fresh devpts and empty scratch)'
 cd /

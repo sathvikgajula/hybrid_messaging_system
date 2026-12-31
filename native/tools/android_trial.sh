@@ -42,7 +42,12 @@ adb start-server
 emu=$(command -v emulator)
 run=()
 if [[ ! -w /dev/kvm ]]; then
-  run=(sudo -u "$(id -un)" -g "$(stat -c %G /dev/kvm)" env "HOME=$HOME" "ANDROID_HOME=$ANDROID_HOME" \
+  # The hosted runner authorizes non-interactive sudo only for its default
+  # target. Drop privileges BEFORE starting the emulator. Never chmod KVM.
+  kvm_gid=$(stat -c %g /dev/kvm)
+  [[ $kvm_gid -gt 0 && $(stat -c %G /dev/kvm) == kvm ]]
+  run=(sudo -n setpriv --reuid="$(id -u)" --regid="$(id -g)" --groups="$kvm_gid" --no-new-privs -- \
+    env -i "HOME=$HOME" "ANDROID_HOME=$ANDROID_HOME" "USER=$(id -un)" \
     "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" "ADB_SERVER_SOCKET=$ADB_SERVER_SOCKET" "ANDROID_ADB_SERVER_PORT=5037" "PATH=$PATH")
 fi
 "${run[@]}" "$emu" -avd sealedTest -port 5562 -no-window -no-audio -no-snapshot \
@@ -55,7 +60,10 @@ for _ in {1..120}; do
   if [[ "$(device shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]]; then break;fi
   sleep 2
 done
-[[ "$(device shell getprop sys.boot_completed | tr -d '\r')" == 1 ]]
+if [[ "$(device shell getprop sys.boot_completed | tr -d '\r')" != 1 ]]; then
+  tail -30 "$work/log" >&2
+  exit 1
+fi
 device shell svc wifi disable
 device shell svc data disable
 device shell input keyevent KEYCODE_WAKEUP

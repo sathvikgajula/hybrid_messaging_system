@@ -5,6 +5,7 @@ umask 077
 [[ $EUID == 0 && $(uname -s) == Linux && $# == 1 && ${SUDO_UID:-0} != 0 ]]
 as_user=(setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs --)
 bin=$1
+source deploy/controlled/volatile_root.sh
 a="sqa$$" b="sqb$$"
 dir=$(mktemp -d /tmp/sealed-partition.XXXXXXXX)
 chmod 0711 "$dir"
@@ -14,6 +15,7 @@ cleanup(){
   if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" || true; fi
   for ns in "${created[@]}";do ip netns del "$ns" || true;done
   for node in a b; do
+    if mountpoint -q "$dir/root-$node"; then umount -R "$dir/root-$node"; fi
     if mountpoint -q "$dir/$node"; then umount "$dir/$node"; fi
   done
   rm -rf -- "$dir"
@@ -37,23 +39,32 @@ done
 fixture="$bin/sealed-blackout-acceptance-test"
 "${as_user[@]}" "$fixture" --gen-pki "$dir/b/pki"
 "${as_user[@]}" cp "$dir/b/pki"/{ca,mailbox}.crt "$dir/a"
+make_trial_root "$dir/root-a" "$dir/a" "$SUDO_UID" "$SUDO_GID" no "$fixture"
+make_trial_root "$dir/root-b" "$dir/b" "$SUDO_UID" "$SUDO_GID" no "$bin/sealed-mailbox-node"
+[[ $(stat -c %d "$dir/root-a") != "$(stat -c %d "$dir/root-b")" ]]
+trial_command "$dir/root-a" "$SUDO_UID" "$SUDO_GID"
+client=("${enter[@]}")
+trial_command "$dir/root-b" "$SUDO_UID" "$SUDO_GID"
+server=("${enter[@]}")
+echo 'Distinct read-only tmpfs roots, independent noexec scratch and private IP namespaces'
 start(){
   rm -f "$dir/b/port"
-  ip netns exec "$b" "${as_user[@]}" "$bin/sealed-mailbox-node" --data-dir "$dir/b/store" \
-    --cert "$dir/b/pki/mailbox.crt" --key "$dir/b/pki/mailbox.key" \
+  ip netns exec "$b" "${server[@]}" /run/sealed-mailbox-node --data-dir /work/store \
+    --cert /work/pki/mailbox.crt --key /work/pki/mailbox.key \
     --node-id-hex "$(printf 'a%.0s' {1..64})" --bind 10.208.0.2 \
-    --h2-port 18443 --port-file "$dir/b/port" > "$dir/b/log" 2>&1 &
+    --h2-port 18443 --port-file /work/port > "$dir/b/log" 2>&1 &
   pid=$!
   for _ in {1..150}; do
     if [[ -s $dir/b/port ]]; then return 0; fi
-    kill -0 "$pid"
+    if ! kill -0 "$pid" 2>/dev/null; then break; fi
     sleep .05
   done
+  tail -8 "$dir/b/log" >&2
   return 1
 }
 exchange(){
-  ip netns exec "$a" "${as_user[@]}" "$fixture" --remote-cross-ns 10.208.0.2 18443 \
-    "$dir/a/ca.crt" "$dir/a/mailbox.crt" "$dir/a/clients" "$1" "$dir/a/receipt"
+  ip netns exec "$a" "${client[@]}" /run/sealed-blackout-acceptance-test --remote-cross-ns 10.208.0.2 18443 \
+    /work/ca.crt /work/mailbox.crt /work/clients "$1" /work/receipt
 }
 start
 exchange record

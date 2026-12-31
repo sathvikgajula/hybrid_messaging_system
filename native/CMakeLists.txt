@@ -168,6 +168,7 @@ if(SEALED_RESEARCH_MLS)
       DEPENDS "${mls_src}/interop/src/main.rs" "${mls_src}/interop/src/isolated.rs"
               "${mls_src}/interop/src/adapter.rs"
               "${mls_src}/interop/src/adapter/binding.rs"
+              "${mls_src}/interop/src/adapter/custody.rs"
               "${mls_src}/interop/src/adapter/snapshot.rs"
               "${mls_src}/interop/src/adapter/reciprocal.rs"
               "${mls_src}/interop/Cargo.toml"

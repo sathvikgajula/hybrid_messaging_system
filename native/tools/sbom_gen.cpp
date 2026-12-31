@@ -92,6 +92,9 @@ std::string utc_now_iso8601() {
         static_cast<std::uint64_t>(static_cast<std::time_t>(seconds)) != seconds)
       throw std::runtime_error("invalid SOURCE_DATE_EPOCH");
     now = static_cast<std::time_t>(seconds);
+  } else if (std::getenv("SEALED_REQUIRE_SOURCE_DATE_EPOCH")) {
+    // Some platforms normalize an empty environment value to absent.
+    throw std::runtime_error("required SOURCE_DATE_EPOCH missing");
   }
   std::tm tm_utc{};
 #ifdef _WIN32

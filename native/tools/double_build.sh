@@ -2,7 +2,7 @@
 # Two independent build directories, identical pinned inputs, no signing identity.
 set -euo pipefail
 umask 022
-export TZ=UTC LC_ALL=C ZERO_AR_DATE=1
+export TZ=UTC LC_ALL=C ZERO_AR_DATE=1 SEALED_REQUIRE_SOURCE_DATE_EPOCH=1
 : "${SOURCE_DATE_EPOCH:?supply the source commit timestamp}"
 : "${OPENSSL_ROOT_DIR:?supply the pinned OpenSSL 3.5.10 prefix}"
 : "${SEALED_SQLCIPHER_DIR:?supply the verified SQLCipher amalgamation}"
@@ -11,7 +11,13 @@ root=$(cd "$(dirname "$0")/../.." && pwd -P)
 out=$1
 mkdir "$out"
 args=()
-if [[ $(uname -s) == Darwin ]]; then args=(-DCMAKE_EXE_LINKER_FLAGS=-Wl,-reproducible); fi
+if [[ $(uname -s) == Darwin ]]; then
+  # On Apple Silicon the linker can permute fast Objective-C stubs even
+  # under -reproducible. Use the compact form and still compare every byte.
+  ldflags=-Wl,-reproducible
+  if [[ $(uname -m) == arm64 ]]; then ldflags+=,-objc_stubs_small; fi
+  args=("-DCMAKE_EXE_LINKER_FLAGS=$ldflags")
+fi
 for side in a b; do
   dir="$out/$side"
   cmake -S "$root/native" -B "$dir" -DCMAKE_BUILD_TYPE=Release "${args[@]}" \

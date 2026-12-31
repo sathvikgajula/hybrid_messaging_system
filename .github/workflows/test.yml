@@ -58,6 +58,13 @@ jobs:
       run: |
         node --test native/tests/transport_evidence_test.mjs
         node --test native/research/pq_zk_admission/quota.test.mjs native/bench/2026-12-31-integration/verify.test.mjs
+    - name: Exercise the isolated classical issuance comparator
+      run: |
+        work=$(mktemp -d "$RUNNER_TEMP/issuance.XXXXXXXX")
+        cp -R native/research/pq_zk_admission/{classical_comparison,quota.mjs} "$work/"
+        cd "$work/classical_comparison"
+        npm ci --ignore-scripts --no-audit --no-fund
+        node --test trial.test.mjs
     - name: Assert zero tracked Python files in active repository
       run: |
         py_files="$(git ls-files '*.py')"
@@ -206,7 +213,7 @@ jobs:
         if [[ "$RUNNER_OS" == Linux ]]; then
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
           sudo apt-get update
-          sudo apt-get install -y libnghttp2-dev libnghttp3-dev libopus-dev pkg-config libsodium-dev libtss2-dev libtpms-dev qt6-base-dev qt6-multimedia-dev swtpm tpm2-tools libtpm2-pkcs11-1 libtss2-tcti-swtpm0t64 softhsm2 opensc openjdk-17-jdk-headless
+          sudo apt-get install -y libnghttp2-dev libnghttp3-dev libopus-dev pkg-config libsodium-dev libtss2-dev libtpms-dev qt6-base-dev qt6-multimedia-dev swtpm tpm2-tools libtpm2-pkcs11-1 libtss2-tcti-swtpm0t64 softhsm2 libsofthsm2-dev opensc openjdk-17-jdk-headless
         elif [[ "$RUNNER_OS" == macOS ]]; then
           brew list nghttp2 >/dev/null 2>&1 || brew install nghttp2
           brew list libnghttp3 >/dev/null 2>&1 || brew install libnghttp3
