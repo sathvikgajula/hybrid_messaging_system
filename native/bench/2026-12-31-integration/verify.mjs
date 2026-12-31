@@ -11,12 +11,22 @@ const names=['android-apk-build','formal-verification-proverif','ios-mobile-buil
 const profiles=['Linux-product','Linux-native','Linux-san','Linux-netem','macOS-native'];
 const mac=names[3],linux=names[4],product=names[6];
 const files=readdirSync(here).filter(f=>/^pr-\d+\.json$/.test(f)).sort();
-assert(files.length>0);
+assert.deepEqual(files,['pr-191.json','pr-192.json','pr-193.json']);
+const expected=new Map([
+  [191,[0,52899962549,52905041149]],
+  [192,[21,52908044576,52910672918]],
+  [193,[17,52921045792,52924388036]]
+]);
 const runs=new Set();
+const producers=new Set(), reportHashes=new Set(), archives=new Set();
+let copied=0;
 let base='608e6c60a49221e8ecba9e50f4aecdf1bfb34c12',total=0;
 for(const file of files) {
   const p=JSON.parse(read(file));
   assert.equal(file,'pr-'+p.pull+'.json');
+  const [length,prRun,mainRun]=expected.get(p.pull);
+  assert.equal(p.replay?.length??0,length);
+  assert.deepEqual(p.runs.map(r=>r.run),[prRun,mainRun]);
   for(const key of ['base','head','testMerge','main','tree'])assert.match(p[key],/^[0-9a-f]{40}$/);
   assert.equal(p.base,base);
   assert.deepEqual(p.parents,p.parents.length===1?[base]:[base,p.head]);
@@ -26,16 +36,21 @@ for(const file of files) {
     assert(Number.isSafeInteger(r.run)&&r.run>0&&!runs.has(r.run));
     runs.add(r.run);
     assert.deepEqual(r.checks.map(c=>c.name).sort(),names);
+    assert(Number.isSafeInteger(r.attempt)&&r.attempt>=1);
     for(const field of ['id','producer'])assert.equal(new Set(r.checks.map(c=>c[field])).size,7);
     const one=name=>r.checks.find(c=>c.name===name);
     for(const c of r.checks) {
       assert(c.steps>0 && c.attempt>=1 && c.attempt<=r.attempt);
       assert.equal(c.attempt===r.attempt,c.producer===c.id);
+      for(const n of [c.id,c.producer,c.steps,c.attempt])assert(Number.isSafeInteger(n)&&n>0);
+      assert(!producers.has(c.producer));
+      producers.add(c.producer);
+      if(c.id!==c.producer)copied++;
       assert.equal(c.os,c.name===mac||c.name===names[2]?'macos-15':c.name===names[5]?'windows-2022':'ubuntu-24.04');
       assert(Date.parse(c.requested)<=Date.parse(c.start)&&Date.parse(c.start)<Date.parse(c.end));
     }
-    // The separate schedule check verifies all original attempts including
-    // cancelled jobs. Here we only see the actual successful producers.
+    // The separate schedule check verifies the first attempt including
+    // cancelled jobs. Here we see only the successful producers.
     const ios=one(names[2]);
     if(ios.attempt===one(names[1]).attempt)
       assert(Date.parse(ios.requested)>=Date.parse(one(names[1]).end));
@@ -46,6 +61,7 @@ for(const file of files) {
       }
     }
     assert.deepEqual(r.reports.map(x=>x.os+'-'+x.profile),profiles);
+    const byProducer=new Map();
     for(const x of r.reports) {
       const check=one(x.os==='macOS'?mac:x.profile==='product'?product:linux);
       assert.equal(x.commit,r.checkout);
@@ -54,9 +70,19 @@ for(const file of files) {
       assert.equal(x.attempt,String(check.attempt));
       assert.match(x.report,/^[0-9a-f]{64}$/);
       assert.match(x.digest,/^sha256:[0-9a-f]{64}$/);
+      assert(!reportHashes.has(x.report));
+      reportHashes.add(x.report);
+      assert(Number.isSafeInteger(x.artifact)&&x.artifact>0);
+      if(!byProducer.has(x.job)){
+        assert(!archives.has(x.artifact));
+        archives.add(x.artifact);
+        byProducer.set(x.job,[x.artifact,x.digest]);
+      }
+      assert.deepEqual(byProducer.get(x.job),[x.artifact,x.digest]);
       assert.deepEqual(x.protocols.map(v=>v.protocol),['h2','h3']);
       const loss=x.profile==='netem';
-      if(loss)assert(x.drops>0);
+      if(loss)assert(Number.isSafeInteger(x.drops)&&x.drops>0);
+      else assert.equal(x.drops,undefined);
       const budget=loss?10000:750;
       for(const v of x.protocols){
         assert(Number.isSafeInteger(v.stalledNs)&&v.stalledNs>=(budget-1)*1e6&&v.stalledNs<(budget+Math.floor(budget/4))*1e6);
@@ -78,8 +104,6 @@ for(const file of files) {
   }
   base=p.main;
 }
-console.log('Consistent records:',files.length,'integrations,',runs.size,'runs,',5*runs.size,'reports,',total,'replayed changes');
-
 const original=JSON.parse(read('first-run-193.json'));
 assert.equal(original.accepted,false);
 assert.equal(original.run,52913356001);
@@ -93,3 +117,9 @@ for (const job of original.jobs.filter(j=>j.name===linux)) {
   assert.equal(duplicated.filter(a=>Date.parse(a.created_at)>=Date.parse(job.started_at)
     &&Date.parse(a.created_at)<=Date.parse(job.completed_at)).length,1);
 }
+assert.equal(base,'9d1764420cad7e8be3162c4cd6eececa4a25ab5e');
+assert.equal(total,38);
+assert.equal(archives.size,18);
+assert.equal(reportHashes.size,30);
+console.log('Consistent records:',files.length,'integrations,',runs.size,'runs,',
+  reportHashes.size,'reports,',copied,'carried-forward checks,',total,'replayed changes');

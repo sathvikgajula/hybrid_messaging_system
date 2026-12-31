@@ -18,6 +18,32 @@
 
 ---
 
+## Protected integrations · 31 December 2026
+
+**P0 stays a controlled preview. P1 is unqualified, P2 is unavailable and Production is blocked.** This record supersedes the earlier pending-PR and local-only integration status. The [qualification checklist](#p0-multi-host-evidence-and-separate-p1-qualification) and issue exit criteria still apply. No production accounts were migrated. No owner signing or deployment occurred.
+
+### Protected revisions
+
+Each listed PR and resulting main push passed all seven required checks and the full five-report transport verifier. The two run columns link to GitHub and give the final attempt in parentheses. Each merged tree matched its independently checked PR test merge. The prior topic was removed only after main verification. GitHub ruleset 30774755 remained active with a PR requirement, seven GitHub Actions contexts, zero required approvals and protection against deletion and force pushes. No reviews were pending. This workflow does not constitute an independent review.
+
+| PR | Head SHA | Merged main SHA | PR run | Main run | Receipts |
+|---|---|---|---|---|---|
+| [#191](https://github.com/sathvikgajula/hybrid_messaging_system/pull/191) | `302bb0c16e6882e5187b275135c4aee1e27dbf15` | [`9fcacc6d10135dda0fb3943fcb926edec1f424aa`](https://github.com/sathvikgajula/hybrid_messaging_system/commit/9fcacc6d10135dda0fb3943fcb926edec1f424aa) | [52899962549 (2)](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/52899962549) | [52905041149 (1)](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/52905041149) | [Details](../../native/bench/2026-12-31-integration/pr-191.json) |
+| [#192](https://github.com/sathvikgajula/hybrid_messaging_system/pull/192) | `af21f08e407f0cbe9cd869d63005f939ccfb1e37` | [`46ad4b014767b1cb3bf36dfb46de7ac894c16cbf`](https://github.com/sathvikgajula/hybrid_messaging_system/commit/46ad4b014767b1cb3bf36dfb46de7ac894c16cbf) | [52908044576 (1)](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/52908044576) | [52910672918 (1)](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/52910672918) | [Details](../../native/bench/2026-12-31-integration/pr-192.json) |
+| [#193](https://github.com/sathvikgajula/hybrid_messaging_system/pull/193) | `ee7b2490c8c5497f292c3a301dc173b90982dfff` | [`9d1764420cad7e8be3162c4cd6eececa4a25ab5e`](https://github.com/sathvikgajula/hybrid_messaging_system/commit/9d1764420cad7e8be3162c4cd6eececa4a25ab5e) | [52921045792 (1)](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/52921045792) | [52924388036 (2)](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/52924388036) | [Details](../../native/bench/2026-12-31-integration/pr-193.json) |
+
+- **#191** covers lost HTTP/2 and HTTP/3 upload replies and staged runner scheduling. The original eleven acquisition failures had zero executed steps. Native macOS still failed once after iOS had already finished. The isolated retry acquired a runner in three seconds. The dependency order prevents intra-run overlap. GitHub cannot be assumed to supply a worker within a fixed time.
+- **#192** preserved all 21 commits from the first series as separate GitHub commits. The final tree is `8f97698fe77447cbb421d7d0d2f2b852bfe251a3`. Cancellation and acknowledgement remain distinct, expired grants and undeleted storage stay accounted for, and mobile and desktop preview safeguards are tested within their stated scope.
+- **#193** replayed changes 22–33 and 35–39. Change 34 was already present through #191. The [initial CI run](../../native/bench/2026-12-31-integration/DIAGNOSTICS.md) remained disqualified after an iOS retry reran native jobs and produced duplicate Linux artifacts. The workflow now separates incomplete diagnostics from acceptance archives. The final engineering tree is `759609bf917a2210020dac923ce484625d346ff1`. The [mapping](../../native/bench/2026-12-31-integration/pr-193.json) links local checkpoint 4670473 to GitHub 68a7cc8, supervisor-held encrypted worker recovery to bc4333a and the forced-termination test to 0a2fedd. Retired direct sessions retain only the approved receive material. An unseen first KEM turn is refused.
+
+### Scope of evidence
+
+[Six verified runs](../../native/bench/2026-12-31-integration/README.md) account for 42 required check results and 30 transport reports. Of the 42 results, 12 were carried forward from earlier attempts on the same revision. Both the #191 PR run and the #193 main run required a native Mac retry. In each, six checks retained their original producers. Linux impairment evidence was required on every run. Redacted receipts identify each producer and archive. Independent reproduction still requires the original inputs. The protected workflow does not run the optional MLS research suite.
+
+The [local research builds](../../native/bench/2026-12-30-reciprocal/README.md) passed seven MLS cases in Release and seven with C++ sanitizers. Twenty fresh groups survived 60 abrupt sender-worker terminations. The encrypted state allows two earlier epochs under pinned primary devices, explicit order and a live supervisor. Loss of the supervisor loses the wrapping key. No power-loss durability, physical erasure or general FS/PCS proof is claimed. Native Release passed 88 cases and ASan/UBSan passed 86, each with one VideoToolbox skip. Keychain and hardware video subchecks were unavailable.
+
+The earlier snapshots below are a chronological record. Their local SHAs identify the immutable review material. Use the real commit mappings above for GitHub. The evidence-only update carrying this record requires its own protected PR and main checks.
+
 ## Qualification update · 30 December 2026
 
 **P0 remains a controlled development preview. P1 is unqualified. P2 is unavailable. Production is blocked.** All eleven milestone issues #72–82 remain open. This entry supersedes older descriptions of local session recovery, group interoperability and CI status. The detailed issue and module exit criteria below still apply.
@@ -76,7 +102,8 @@ The synthetic supervisor remains alive and holds the current wrapping key in mem
 ### P0 multi-host evidence and separate P1 qualification
 
 - [x] One-host controlled tests, synthetic crash boundaries, local models, independent wire trials, reciprocal enrollment checks and encrypted worker restarts recorded. These checks grant no promotion.
-- [ ] Integrate the candidates in order. Verify the actual PR and main revisions, seven successful jobs and complete H2/H3 report sets, including verified Linux loss. Retain reproducible builds and independently review dependency and distribution terms.
+- [x] Integrated the three engineering PRs in order and verified their exact main revisions, seven checks and five H2/H3 reports including measured Linux loss.
+- [ ] Reproduce builds independently and review dependency and distribution terms.
 - [ ] On independently administered private hosts, record versions, role isolation, routes, pins, monotonic timing and redacted evidence. Exercise bidirectional reconnect, pin rotation, verified packet loss, partition and restart. Require no downgrade, duplicate delivery or revival of cancelled sends. Check recovery within 10 seconds under loss and the 750 ms controlled loopback target separately.
 - [ ] Reconcile mailbox objects, receipts, expiry, quotas and failed deletion under independent storage failures. Exercise queue recovery, file transfer and witness/guardian operations across failures. Record outage, tail latency, resource limits and recovery without public egress. Do not substitute two local processes for separate failure domains.
 - [ ] For **P1**, boot isolated Linux endpoints and require actual pairing and bidirectional text under the [volatile audit](../VOLATILE_TERMINAL.md). Verify locked memory, no swap, dumps or persistent client data, read-only boot, operator logs and restart with fresh identities. Keep session evidence separate from host inspection. No P0 vault, disk-backed MLS state or silent fallback in P1.
