@@ -8,7 +8,7 @@ use std::process::{Child, Command, Stdio};
 
 const LIMIT: usize = 1024 * 1024;
 
-fn send(mut out: impl Write, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn send(mut out: impl Write, bytes: &[u8]) -> io::Result<()> {
     if !(1..=LIMIT).contains(&bytes.len()) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -17,7 +17,7 @@ fn send(mut out: impl Write, bytes: &[u8]) -> io::Result<()> {
     out.flush()
 }
 
-fn receive(mut input: impl Read) -> io::Result<Vec<u8>> {
+pub(super) fn receive(mut input: impl Read) -> io::Result<Vec<u8>> {
     let mut header = [0; 4];
     input.read_exact(&mut header)?;
     let size = u32::from_be_bytes(header) as usize;
@@ -29,7 +29,7 @@ fn receive(mut input: impl Read) -> io::Result<Vec<u8>> {
     Ok(frame)
 }
 
-fn eof(mut input: impl Read) {
+pub(super) fn eof(mut input: impl Read) {
     assert_eq!(
         input.read(&mut [0]).unwrap(),
         0,
@@ -94,7 +94,7 @@ impl Drop for Peer {
     }
 }
 
-fn reload_rs<C: MlsConfig>(
+pub(super) fn reload_rs<C: MlsConfig>(
     client: &Client<C>,
     mut group: Group<C>,
     epoch: u64,
@@ -140,7 +140,7 @@ fn get() -> MlsMessage {
     decode_rs(&receive(io::stdin().lock()).unwrap())
 }
 
-fn accept<C: MlsConfig>(g: &mut Group<C>, msg: MlsMessage, expected: &[u8]) {
+pub(super) fn accept<C: MlsConfig>(g: &mut Group<C>, msg: MlsMessage, expected: &[u8]) {
     let ReceivedMessage::ApplicationMessage(m) = g.process_incoming_message(msg).unwrap() else {
         panic!("expected application message")
     };
@@ -148,7 +148,7 @@ fn accept<C: MlsConfig>(g: &mut Group<C>, msg: MlsMessage, expected: &[u8]) {
     assert_eq!(m.data(), expected);
 }
 
-fn advance<C: MlsConfig>(g: &mut Group<C>, msg: MlsMessage) {
+pub(super) fn advance<C: MlsConfig>(g: &mut Group<C>, msg: MlsMessage) {
     let ReceivedMessage::Commit(c) = g.process_incoming_message(msg).unwrap() else {
         panic!("expected reference commit")
     };

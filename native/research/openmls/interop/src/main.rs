@@ -1,5 +1,5 @@
-// Isolated draft 0x0021 interoperability test. Only serialized MLS messages
-// cross the engine boundary. BasicCredentials and payloads are synthetic.
+// Isolated draft 0x0021 interoperability test. Credentials and payloads are
+// synthetic. The optional adapter supervisor also manages test-only setup.
 use mls_rs::{
     client_builder::{MlsConfig, PaddingMode},
     group::{CommitEffect, ReceivedMessage},
@@ -17,19 +17,25 @@ use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::OpenMlsRustCrypto;
 use tls_codec::{Deserialize, Serialize};
 
+#[cfg(unix)]
+mod adapter;
 mod isolated;
 
 const OPEN: Ciphersuite = Ciphersuite::MLS_192_MLKEM768_AES256GCM_SHA384_MLDSA65;
 const RS: CipherSuite = CipherSuite::MLKEM768_AES256_MLDSA65;
 
 fn reference(name: &[u8]) -> Client<impl MlsConfig> {
+    reference_with(&mut |_| name.to_vec())
+}
+
+fn reference_with(binding: &mut dyn FnMut(&[u8]) -> Vec<u8>) -> Client<impl MlsConfig> {
     use mls_rs::storage_provider::in_memory::InMemoryGroupStateStorage;
     let provider = AwsLcCryptoProvider::new();
     let suite = provider
         .cipher_suite_provider(RS)
         .expect("AWS-LC draft suite");
     let (sk, pk) = suite.signature_key_generate().expect("reference identity");
-    let cred = RsCredential::new(name.to_vec()).into_credential();
+    let cred = RsCredential::new(binding(pk.as_ref())).into_credential();
     let policy = DefaultMlsRules::default()
         .with_encryption_options(EncryptionOptions::new(true, PaddingMode::None));
     Client::builder()
@@ -282,6 +288,8 @@ fn main() {
         [] => (),
         [mode] if mode == "--isolated" => return isolated::run(),
         [mode, role] if mode == "--reference-worker" => return isolated::worker(role),
+        #[cfg(unix)]
+        [mode, path] if mode == "--adapter" => return adapter::run(path),
         _ => panic!("expected no arguments or --isolated"),
     }
     for creator in [true, false] {

@@ -166,6 +166,7 @@ if(SEALED_RESEARCH_MLS)
       COMMAND "${SEALED_CARGO}" build --manifest-path "${mls_src}/interop/Cargo.toml"
               --release --locked --target-dir "${interop_target}"
       DEPENDS "${mls_src}/interop/src/main.rs" "${mls_src}/interop/src/isolated.rs"
+              "${mls_src}/interop/src/adapter.rs"
               "${mls_src}/interop/Cargo.toml"
               "${mls_src}/interop/Cargo.lock" VERBATIM)
     add_custom_target(sealed-mls-interop ALL DEPENDS "${interop_exe}")
@@ -251,6 +252,15 @@ if(SEALED_SQLCIPHER_DIR)
     add_test(NAME research-mls-durable-adapter COMMAND sealed-mls-durable-test
              --work-dir "${CMAKE_BINARY_DIR}/mls-durable-run")
     set_tests_properties(research-mls-durable-adapter PROPERTIES TIMEOUT 120)
+    if(SEALED_RESEARCH_MLS_INTEROP AND UNIX)
+      add_executable(sealed-mls-interop-adapter-test research/openmls/interop_adapter_test.cpp)
+      target_link_libraries(sealed-mls-interop-adapter-test PRIVATE sealed-mls-durable)
+      add_dependencies(sealed-mls-interop-adapter-test sealed-mls-interop)
+      add_dependencies(sealed-mls-durable-test sealed-mls-interop-adapter-test)
+      add_test(NAME research-mls-cross-engine-restarts COMMAND "${interop_exe}" --adapter
+               $<TARGET_FILE:sealed-mls-interop-adapter-test>)
+      set_tests_properties(research-mls-cross-engine-restarts PROPERTIES TIMEOUT 120)
+    endif()
   endif()
   if(SEALED_HAVE_NGHTTP2)
     add_library(sealed-services STATIC src/services.cpp)
