@@ -217,6 +217,8 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
         className="flex h-full shrink-0 flex-col border-r"
         style={{
           width: listWidth,
+          // Keep space for the peer identity and call controls at the minimum window size.
+          maxWidth: inspectorOpen ? "max(230px, calc(100% - 616px))" : undefined,
           backgroundColor: "var(--bg-panel)",
           borderColor: "var(--border-subtle)",
         }}
@@ -368,7 +370,7 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
       />
 
       {/* Main Conversation Canvas */}
-      <section className="flex h-full min-h-0 min-w-0 flex-1 flex-col" style={{ backgroundColor: "var(--bg-canvas)" }}>
+      <section className="@container flex h-full min-h-0 min-w-0 flex-1 flex-col" style={{ backgroundColor: "var(--bg-canvas)" }}>
         {!selectedContact ? (
           <div className="flex h-full flex-col items-center justify-center px-8 text-center">
             <div className="max-w-sm">
@@ -407,7 +409,7 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
           <>
             {/* Calm Peer Header (zero raw diagnostic strings) */}
             <header
-              className="flex h-13 shrink-0 items-center justify-between gap-3 border-b px-5"
+              className="flex min-h-13 shrink-0 items-center justify-between gap-3 border-b px-5 py-1.5 @max-[460px]:gap-2 @max-[460px]:px-3"
               style={{
                 backgroundColor: "var(--bg-surface)",
                 borderColor: "var(--border-subtle)",
@@ -415,20 +417,20 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
             >
               <div className="flex min-w-0 items-center gap-3">
                 <div
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-xs font-semibold"
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-xs font-semibold @max-[460px]:hidden"
                   style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent)" }}
                 >
                   {initials(selectedContact.label)}
                 </div>
                 <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <h2 className="truncate text-[14px] font-semibold tracking-tight">
+                  <div className="flex items-center gap-2 @max-[460px]:flex-col @max-[460px]:items-start @max-[460px]:gap-0.5">
+                    <h2 title={selectedContact.label} className="max-w-full truncate text-[14px] font-semibold tracking-tight">
                       {selectedContact.label}
                     </h2>
                     <button
                       type="button"
                       onClick={() => onOpenVerify(selectedContact.peer_hex)}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium"
+                      className="inline-flex max-w-full shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium"
                       style={
                         selectedContact.trust === "verified"
                           ? {
@@ -519,7 +521,7 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
             {selectedContact.trust === "key_changed" && (
               <div
                 role="alert"
-                className="flex items-center justify-between gap-3 border-b px-5 py-2.5 text-xs"
+                className="flex flex-wrap items-center justify-between gap-3 border-b px-5 py-2.5 text-xs [overflow-wrap:anywhere]"
                 style={{
                   backgroundColor: "var(--warn-soft)",
                   borderColor: "var(--warn-border)",
@@ -547,7 +549,7 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
             {outbox.notice && <p role="status" className="px-5 py-2 text-xs">{outbox.notice}</p>}
             {(pendingOutboxForPeer > 0 || outbox.phase === "unavailable") && (
               <div
-                className="flex items-center justify-between gap-2 border-b px-5 py-2 text-xs"
+                className="flex flex-wrap items-center justify-between gap-2 border-b px-5 py-2 text-xs"
                 style={{
                   backgroundColor: "var(--bg-panel)",
                   borderColor: "var(--border-subtle)",
@@ -797,11 +799,13 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
                   rows={1}
                   placeholder={
                     state.preview_mode
-                      ? `Message ${selectedContact.label} (Enter to send, Shift+Enter for newline)`
+                      ? `Message ${selectedContact.label}`
                       : "Production Gate D closed — enable isolated preview profile to send"
                   }
                   aria-label="Message composer"
-                  className="max-h-32 min-h-[34px] w-full resize-none bg-transparent py-1.5 text-[13.5px] leading-snug outline-none"
+                  title="Enter to send, Shift+Enter for newline"
+                  aria-description="Enter to send, Shift+Enter for newline"
+                  className="max-h-32 min-h-[34px] min-w-0 w-full resize-none bg-transparent py-1.5 text-[13.5px] leading-snug outline-none placeholder:truncate"
                   style={{ color: "var(--ink-primary)" }}
                 />
                 <button
@@ -855,7 +859,7 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
             >
               {initials(selectedContact.label)}
             </div>
-            <h3 className="mt-3 text-base font-semibold">{selectedContact.label}</h3>
+            <h3 className="mt-3 max-w-full text-base font-semibold [overflow-wrap:anywhere]">{selectedContact.label}</h3>
             <span
               className="mt-1 inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium"
               style={
