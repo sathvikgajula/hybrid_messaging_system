@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <set>
@@ -114,6 +115,78 @@ inline void check_bound_files(const client::Core& core,
 
 inline auto check_bindings(const client::Core& core) {
   return [&core](const auto& entries) { check_bound_files(core, entries); };
+}
+
+// Read the conversation, when requested, before releasing the same queue
+// lock used to validate every active peer, sequence and encrypted file.
+inline std::vector<outbox::PendingOutboxEntry> validated_outbox(
+    const client::Core& core, const std::filesystem::path& dir,
+    std::set<client::DeviceId>* held = nullptr, const std::function<void()>& on_snapshot = {}) {
+  std::vector<bool> retired;
+  auto entries = outbox::PendingWireOutbox::list_entries(
+      dir, std::nullopt, [&](const auto& snapshot) {
+        check_bound_files(core, snapshot);
+        if (on_snapshot) on_snapshot();
+        std::set<client::DeviceId> checked;
+        for (const auto& entry : snapshot) {
+          const auto state = core.outbox_state(entry.peer, entry.seq, entry.wire);
+          if (held && state != storage::OutboxState::retired &&
+              (state == storage::OutboxState::held ||
+               (checked.insert(entry.peer).second && core.peer_key_changed(entry.peer))))
+            held->insert(entry.peer);
+          retired.push_back(state == storage::OutboxState::retired);
+        }
+      });
+  for (std::size_t i = entries.size(); i-- > 0;)
+    if (retired[i]) entries.erase(entries.begin() + static_cast<std::ptrdiff_t>(i));
+  return entries;
+}
+
+struct ConversationSnapshot {
+  std::vector<client::DirectMessage> messages;
+  std::optional<outbox::OutboxUsage> usage;
+  bool held = false;
+
+  std::string_view local_status(const client::DirectMessage& m) const {
+    using State = storage::MessageDispatch::State;
+    if (m.dispatch.state == State::cancelled) return "cancelled";
+    if (!usage) return "unavailable";
+    switch (m.dispatch.state) {
+      case State::pending: return "pending";
+      case State::bound: return held ? "held" : "queued";
+      case State::retired: return "not_queued";
+      default: return "unknown";
+    }
+  }
+};
+
+inline ConversationSnapshot conversation_snapshot(const client::Core& core,
+    const std::filesystem::path& dir, const client::DeviceId& peer,
+    std::size_t limit = 200, bool recovery_blocked = false) {
+  ConversationSnapshot result;
+  if (!recovery_blocked) {
+    try {
+      std::set<client::DeviceId> held;
+      const auto entries = validated_outbox(core, dir, &held, [&] {
+        result.messages = core.d2b_conversation_messages(peer, limit);
+      });
+      // An absent directory has no lock and a concurrent ACK can retire a
+      // slot. Only report a binding present in the validated snapshot.
+      std::set<std::uint64_t> verified_sequences;
+      for (const auto& entry : entries)
+        if (entry.peer == peer) verified_sequences.insert(entry.seq);
+      for (const auto& m : result.messages)
+        if (m.dispatch.state == storage::MessageDispatch::State::bound &&
+            !verified_sequences.contains(m.dispatch.seq)) return result;
+      result.usage = outbox::PendingWireOutbox::summarize(entries, peer);
+      result.held = held.contains(peer);
+      return result;
+    } catch (const std::exception&) {
+      // Queue failure must not suppress readable history or imply delivery.
+    }
+  }
+  result.messages = core.d2b_conversation_messages(peer, limit);
+  return result;
 }
 
 class DesktopDispatch {

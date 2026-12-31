@@ -194,6 +194,14 @@ int run(std::string_view action,const fs::path& dir) {
         } else if(action=="inbox-check") {
             check(progress && progress->next==252 && progress->gaps==std::vector<std::uint64_t>{248,249,250});
             check(v.pending_handoffs(peer).empty() && v.list_d2b_messages(peer).front().status==1);
+            const Bytes original(32,0x22);
+            check(!v.retire_outbox(peer,original,false));
+            check(!v.retire_outbox(peer,original,true));
+            const auto recent=v.list_d2b_messages(peer,1,Vault::MessageWindow::recent_conversation);
+            check(recent.size()==1 && recent.front().dispatch.state==MessageDispatch::State::retired);
+            bool conflict=false;
+            try { v.retire_outbox({},original,true); } catch (const std::runtime_error&) { conflict=true; }
+            check(conflict);
         } else if(action=="inbox-repeat") {
             (void)v.mark_d2b_message_acked(peer,sid,0,0,InboxSlot{peer,252,252});
         } else if(action=="inbox-oversize") {
@@ -211,6 +219,9 @@ int run(std::string_view action,const fs::path& dir) {
             message.pending_receipt=Bytes(103,0x45);
             v.store_d2b_session_atomic(*session,&message,std::nullopt,InboxSlot{peer,252,249});
         } else if(action=="inbox-final") {
+            const auto recent=v.list_d2b_messages(peer,1,Vault::MessageWindow::recent_conversation);
+            check(recent.size()==1 && recent[0].direction==1 &&
+                  recent[0].dispatch.state==MessageDispatch::State::unknown);
             check(progress && progress->next==252 && progress->gaps==std::vector<std::uint64_t>{248,250});
             check(v.pending_handoffs(peer).size()==1 && v.list_d2b_messages(peer).size()==2);
             check(v.load_d2b_session(peer)->revision==2);
@@ -235,16 +246,22 @@ int run(std::string_view action,const fs::path& dir) {
             return 0;
         }
         check(history.size()==1 && history.front().wire_blob==original);
+        const auto recent=v.list_d2b_messages(peer,1,Vault::MessageWindow::recent_conversation);
+        check(recent.size()==1 && recent[0].wire_blob.empty());
+        const auto dispatch=recent[0].dispatch;
         if(action=="dispatch-legacy") {
+            check(dispatch.state==MessageDispatch::State::unknown);
             Inspector active(dir/"active.db",1), archive(dir/"history.db",2);
             check(active.number("PRAGMA user_version")==11 && archive.number("PRAGMA user_version")==11);
             check(!v.pending_handoff_id(peer,original) && v.pending_handoffs(peer).empty());
             check(v.outbox_state(peer,0,original)==OutboxState::held);
         } else if(action=="dispatch-bind") {
+            check(dispatch.state==MessageDispatch::State::pending);
             check(!v.mark_d2b_message_acked(peer,{},0,0));
             check(v.pending_handoffs(peer).size()==1 && v.pending_handoff_id(peer,original)==history[0].msg_id);
             v.bind_outbox(peer,17,original,false);
         } else if(action=="dispatch-cancel") {
+            check(dispatch.state==MessageDispatch::State::bound && dispatch.seq==17);
             check(v.outbox_state(peer,17,original)==OutboxState::queued);
             v.require_outbox_files({{peer,17,original}});
             bool refused=false;
@@ -252,6 +269,11 @@ int run(std::string_view action,const fs::path& dir) {
             check(refused);
             v.retire_outbox(peer,original,true);
         } else if(action=="dispatch-cancelled") {
+            check(dispatch.state==MessageDispatch::State::cancelled);
+            check(!v.retire_outbox(peer,original,true));
+            bool refused=false;
+            try { v.retire_outbox(peer,original,false); } catch (const std::runtime_error&) { refused=true; }
+            check(refused);
             v.require_outbox_files({});
             check(v.outbox_state(peer,17,original)==OutboxState::retired &&
                   v.outbox_state(peer,18,original)==OutboxState::retired);

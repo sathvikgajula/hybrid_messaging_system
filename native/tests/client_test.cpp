@@ -263,6 +263,62 @@ int main(int argc, char** argv) {
     expect(dest.search_history("no-such-phrase", 50).empty(), "search_history miss");
   }
 
+  // The crossing is deterministic: neither side can see the other initiation until
+  // both outgoing records have committed. Check both vaults again after reopening.
+  {
+    using namespace sealed::client;
+    const auto left = root / "cross-left", right = root / "cross-right";
+    auto a = Core::create_with_passphrase(left, pass, "left");
+    auto b = Core::create_with_passphrase(right, pass, "right");
+    const auto aid = a.account().device, bid = b.account().device;
+    a.pin_peer_identity(bid, b.export_root_verify_key(), "right");
+    b.pin_peer_identity(aid, a.export_root_verify_key(), "left");
+    const auto akeys = a.d2b_export_prekey_bundle(), bkeys = b.d2b_export_prekey_bundle();
+    const Bytes first{1, 2}, second{3, 4}, reply{5, 6};
+    const auto ab = a.d2b_send_message(bid, first, bkeys);
+    const auto ba = b.d2b_send_message(aid, second, akeys);
+    const auto winner = aid < bid ? ab.session_id : ba.session_id;
+    expect(ab.initiated_new_session && ba.initiated_new_session && ab.session_id != ba.session_id,
+           "two independent outbound setups");
+    const auto to_a = a.d2b_receive_wire(ba.wire);
+    const auto to_b = b.d2b_receive_wire(ab.wire);
+    expect(to_a.session_id == ba.session_id && to_b.session_id == ab.session_id &&
+               !to_a.ack_wire.empty() && !to_b.ack_wire.empty(),
+           "each DM0 produces its own receipt");
+    a.lock();
+    b.lock();
+    a = Core::open_with_passphrase(left, pass);
+    b = Core::open_with_passphrase(right, pass);
+    auto check_side = [&](Core& side, const DeviceId& other, const DirectSendResult& out,
+                          const Bytes& own, const Bytes& received) {
+      const auto sessions = side.d2b_sessions();
+      const auto pending = side.d2b_pending_outgoing_wires(other);
+      const auto rows = side.d2b_conversation_messages(other);
+      expect(sessions.size() == 1 && sessions[0].peer_device == other &&
+                 sessions[0].session_id == winner && sessions[0].is_initiator == (out.session_id == winner),
+             "crossed setups converge across restart");
+      expect(pending.size() == 1 && pending[0].msg_id == out.msg_id && pending[0].wire == out.wire &&
+                 rows.size() == 2 && rows[0].msg_id == out.msg_id &&
+                 rows[0].direction == DirectMessageDirection::outgoing &&
+                 rows[1].direction == DirectMessageDirection::incoming &&
+                 sealed::crypto::ct_equal(rows[0].body.view(), own) &&
+                 sealed::crypto::ct_equal(rows[1].body.view(), received),
+             "both DM0 records and exact unacknowledged outbound bytes survive");
+      expect(!side.can_send_direct() && !side.can_send_group(), "crossed setup cannot activate messaging");
+    };
+    check_side(a, bid, ab, first, second);
+    check_side(b, aid, ba, second, first);
+    auto& responder = aid < bid ? b : a;
+    auto& initiator = aid < bid ? a : b;
+    const auto follow = responder.d2b_send_message(initiator.account().device, reply);
+    const auto delivered = initiator.d2b_receive_wire(follow.wire);
+    expect(!follow.initiated_new_session && follow.session_id == winner &&
+               delivered.session_id == winner && sealed::crypto::ct_equal(delivered.plaintext.view(), reply) &&
+               throws_any([&] { (void)initiator.d2b_receive_wire(follow.wire); }) &&
+               initiator.d2b_conversation_messages(responder.account().device).size() == 3,
+           "canonical reply after reopen delivered once");
+  }
+
   // History is portable. Preview sessions, pins, messages and retry bytes are device-local.
   {
     using sealed::client::Core;

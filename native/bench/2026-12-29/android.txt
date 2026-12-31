@@ -1,0 +1,2 @@
+PASS Android manifest fixtures: 3 accepted, 26 rejected
+PASS Android source manifest

@@ -1,4 +1,5 @@
 #include "sealed/client.hpp"
+#include "sealed/preview_dispatch.hpp"
 #include "sealed/call_signal.hpp"
 #include "sealed/platform.hpp"
 #include "sealed/recovery.hpp"
@@ -725,6 +726,7 @@ int main(int argc, char** argv) {
     std::atomic<bool> file_cancel{false};
     QTimer* dm_poll_timer = nullptr;
     const auto outbox_dir = root / "preview-outbox";
+    bool queue_blocked = false;
 #if defined(SEALED_HAVE_SERVICES)
     std::uint64_t inbox_round = sealed::preview_transport::first_inbox_round();
     std::unique_ptr<sealed::services::ServiceClient> cached_mb_cli;
@@ -1335,6 +1337,7 @@ int main(int argc, char** argv) {
         selected_peer_label.clear();
         unread_counts.clear();
         last_timeline_sig_by_peer.clear();
+        queue_blocked = false;
         cached_contacts.clear();
         shell->composer->clear();
         shell->timeline->clear_messages();
@@ -1985,17 +1988,16 @@ int main(int argc, char** argv) {
 
     auto refresh_dm_timeline = [&](const sealed::client::DeviceId& peer, bool force = false) {
       const auto peer_hex = device_hex64(peer);
-      const auto msgs = core->d2b_conversation_messages(peer);
-      std::size_t acked_count = 0;
-      std::size_t total_bytes = 0;
+      const auto view = sealed::preview_transport::conversation_snapshot(*core, outbox_dir, peer, 200, queue_blocked);
+      const auto& msgs = view.messages;
+      std::string sig_key;
       for (const auto& m : msgs) {
-        if (m.status == sealed::client::DirectMessageStatus::acked) ++acked_count;
-        total_bytes += m.body.view().size();
+        sig_key += full_hex(m.msg_id);
+        sig_key += static_cast<char>(m.status);
+        if (m.direction == sealed::client::DirectMessageDirection::outgoing)
+          sig_key += view.local_status(m);
+        sig_key += ';';
       }
-      const std::string sig_key =
-          std::to_string(msgs.size()) + ":" + std::to_string(acked_count) + ":" +
-          std::to_string(total_bytes) + ":" +
-          (msgs.empty() ? std::string{} : full_hex(msgs.back().msg_id));
       if (!force && last_timeline_sig_by_peer[peer_hex] == sig_key) {
         return;
       }
@@ -2020,6 +2022,9 @@ int main(int argc, char** argv) {
             dm_timeline->add_date(day_lbl);
           }
         }
+        const bool out = m.direction == sealed::client::DirectMessageDirection::outgoing;
+        const auto status_badge = out ? sealed::messenger::outgoing_status(
+            m.status == sealed::client::DirectMessageStatus::acked, view.local_status(m)) : QString();
         auto v = m.body.view();
         const QString time_str =
             m.timestamp_s > 0
@@ -2028,7 +2033,6 @@ int main(int argc, char** argv) {
                 : QString();
 #if defined(SEALED_HAVE_MEDIA_CALL) && defined(SEALED_HAVE_QT_MULTIMEDIA)
         if (auto sig = sealed::preview_call::decode_signal(v)) {
-          const bool out = m.direction == sealed::client::DirectMessageDirection::outgoing;
           QString ev;
           using SK = sealed::preview_call::SignalKind;
           if (sig->kind == SK::offer) ev = out ? QStringLiteral("Outgoing call") : QStringLiteral("Incoming call");
@@ -2037,18 +2041,12 @@ int main(int argc, char** argv) {
           else ev = QStringLiteral("Call ended");
           if (sig->video) ev += QStringLiteral(" · video");
           if (!time_str.isEmpty()) ev += QStringLiteral(" · ") + time_str;
+          if (out) ev += QStringLiteral(" · ") + status_badge;
           dm_timeline->add_call_event(ev);
           continue;
         }
 #endif
         std::string body(reinterpret_cast<const char*>(v.data()), v.size());
-        const bool out = m.direction == sealed::client::DirectMessageDirection::outgoing;
-        QString status_badge;
-        if (out) {
-          status_badge = m.status == sealed::client::DirectMessageStatus::acked
-                             ? QStringLiteral("✓✓")
-                             : QStringLiteral("✓");
-        }
         dm_timeline->add_bubble(out, QString::fromUtf8(body.data(), static_cast<int>(body.size())),
                                 time_str, status_badge);
       }
@@ -2511,15 +2509,26 @@ int main(int argc, char** argv) {
 
 #if defined(SEALED_HAVE_SERVICES)
       if (prefer_mailbox && mailbox_endpoint().has_value()) {
+        auto update_queue_status = [&](bool blocked, bool changed) {
+          const bool refresh_needed = changed || queue_blocked != blocked;
+          queue_blocked = blocked;
+          if (refresh_needed && selected_peer_hex.size() == 64) {
+            try { refresh_dm_timeline(selected_peer()); }
+            catch (const std::exception&) { dm_spool_status->setText(QStringLiteral("History unavailable")); }
+          }
+        };
+        std::size_t recovered = 0;
         try {
-          sealed::preview_transport::DesktopDispatch(*core, root).recover();
+          recovered = sealed::preview_transport::DesktopDispatch(*core, root).recover();
         } catch (const std::exception&) {
+          update_queue_status(true, false);
           dm_spool_status->setText(QStringLiteral("Outbox status unavailable"));
           return;
         }
         // Flush any encrypted outbound messages or ACKs queued while offline/reconnecting.
         {
           const auto fr = flush_pending_outbox();
+          update_queue_status(fr.unavailable, recovered > 0 || fr.flushed > 0);
           if (fr.unavailable) {
             dm_spool_status->setText(QStringLiteral("Outbox status unavailable"));
             return;

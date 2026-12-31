@@ -250,6 +250,7 @@ struct DirectMessage {
   DirectMessageStatus status = DirectMessageStatus::queued;
   std::int64_t timestamp_s = 0;
   crypto::Secret body{0};
+  storage::MessageDispatch dispatch;
 };
 
 // Exact encrypted outbound wire committed atomically with the D2b ratchet inside SQLCipher.
@@ -441,7 +442,9 @@ public:
   void require_outbox_files(const std::vector<storage::OutboxFile>& files) const;
   std::optional<std::uint64_t> recorded_outbox_seq(const DeviceId& peer, View wire) const;
   storage::OutboxState outbox_state(const DeviceId& peer, std::uint64_t seq, View wire) const;
-  void retire_outbox(const DeviceId& peer, View wire, bool cancelled);
+  // True only when this call records the terminal decision.
+  bool retire_outbox(const DeviceId& peer, View wire, bool cancelled,
+                     std::optional<std::uint64_t> expected_slot = std::nullopt);
 
   // Production messaging paths remain false while independent Gate D/G reviews remain open.
   bool can_send_direct() const noexcept;

@@ -1,0 +1,6 @@
+mechanism,source,wire_bytes,prover_or_sign_us,verifier_us,pq_transparent,unlinkable
+commitment_capability_sha256,measured_local,32,0.41,0.41,yes,no
+merkle20_inclusion_sha256,measured_local,672,8.21,8.21,yes,no
+mldsa65_checkpoint,measured_local,3309,748.44,114.78,yes,no
+byzantine_quorum_3of4_mldsa65,measured_local,9927,2245.33,344.33,yes,no
+batch1000_merkle20_direct,measured_local,672000,5519.92,5519.92,yes,no

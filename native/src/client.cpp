@@ -1946,6 +1946,7 @@ std::vector<DirectMessage> Core::d2b_conversation_messages(const DeviceId& peer_
         .status = static_cast<DirectMessageStatus>(r.status),
         .timestamp_s = r.timestamp_s,
         .body = std::move(r.body),
+        .dispatch = r.dispatch,
     });
   }
   return out;
@@ -2006,9 +2007,10 @@ storage::OutboxState Core::outbox_state(const DeviceId& peer, std::uint64_t seq,
   return impl_->vault->outbox_state(peer, seq, wire);
 }
 
-void Core::retire_outbox(const DeviceId& peer, View wire, bool cancelled) {
+bool Core::retire_outbox(const DeviceId& peer, View wire, bool cancelled,
+                         std::optional<std::uint64_t> expected_slot) {
   impl_->require_activated();
-  impl_->vault->retire_outbox(peer, wire, cancelled);
+  return impl_->vault->retire_outbox(peer, wire, cancelled, expected_slot);
 }
 
 std::vector<Id> Core::d2b_acknowledged_ids(const std::vector<Id>& candidates) const {

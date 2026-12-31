@@ -1,5 +1,7 @@
 # Sealed V3 — Exact Remaining Work (Mathematical, Software, and Hardware)
 
+Use the [29 December ledger](v3/COMPLETION_LEDGER.md#acceptance-update--29-december-2026) for current issue status, qualified observations and pass conditions. The research questions here remain distinct from P0 acceptance.
+
 ## 1. Exact Remaining Mathematical & Cryptographic Research Challenges
 1. **Post-quantum OPRF, VSS & malicious MPC for Module B4:** Replacing Ristretto255 OPRF, Pedersen commitments, Pedersen-VSS, and Chaum–Pedersen multiplication proofs with practical, peer-reviewed lattice-based equivalents (MLWE/MSIS commitments + lattice ZK consistency proofs).
 2. **Transparent succinct polynomial commitments for Module A3:** Achieving Hu et al.'s $O(\lambda n^2 \log n)$ optimistic and $O(\lambda n^3)$ worst-case communication bounds (eliminating our explicit coefficient commitments and extra $n'(t'+1)$ `repair` backup polynomials) using audited transparent (and ideally PQ) polynomial/vector commitments and signature aggregation.

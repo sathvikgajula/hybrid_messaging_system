@@ -40,6 +40,26 @@ Settings shows **Status unavailable** when the queue cannot be loaded. It hides 
 
 An empty queue or a local cancellation cannot establish delivery. A send can report its own relay acceptance. History shows unconfirmed delivery until a specific acknowledgement is recorded. The queue lock coordinates cooperating processes. It does not make the vault, local files and remote mailbox one transaction. Cross-store recovery remains a separate acceptance requirement.
 
+## Local queue status and acknowledgement
+
+The CLI and desktop conversation views answer two questions about each outgoing message. Is there a local retry pending? Has the recipient acknowledged the message? The CLI prints `out [unconfirmed] [local=queued]` for a verified queued message. A late acknowledgement after cancellation changes the same row to `out [acked] [local=cancelled]`. Incoming history keeps `in [received]` even when an outgoing receipt is pending.
+
+The desktop bridge keeps `messages_list.status` for acknowledgement and adds `local_status` only to outgoing rows. The CLI uses the same local values. Acknowledgement and local status can change independently.
+
+The first completed local decision stands. If cancellation commits first, a later ACK still confirms receipt. If the PUT completed or an ACK retired the entry first, Cancel can remove its stale file without changing history. The bridge reports `cancelled: false` with `already_retired: true` when it finds a matching terminal record. A failed unlink adds `cleanup_pending: true` without reversing a committed decision. A missing file alone cannot confirm a previous decision. The vault checks the peer, ciphertext digest and any recorded slot in the same write transaction, including retired bindings. A mismatch blocks removal.
+
+| Local value | Meaning |
+|---|---|
+| `pending` | The vault retains a message for handoff to the outbox. |
+| `queued` | The vault binding and the encrypted file match for this recipient and slot. |
+| `held` | The queued file matches, but delivery for the recipient is paused for review. |
+| `cancelled` | The vault recorded a local cancellation. A copy already committed to a relay may still arrive. |
+| `not_queued` | No active retry remains for this record. This also covers external handoff. |
+| `unknown` | A readable history row lacks a matching dispatch record, as can happen after an upgrade. |
+| `unavailable` | The client cannot verify the whole queue. History and durable cancellations remain visible. |
+
+History reads join the existing dispatch row by message and peer, omit encrypted wires from the history query and validate the queue separately under its lock. They never stage, retry or cancel a message. The display uses the current vault schema. Mobile ABI output and the network protocol are unchanged.
+
 ## Offline retry across clients
 
 Opening an older preview vault upgrades the two local stores to schema 11. Use the updated client thereafter. The history-only backup format stays at version 1. The upgrade preserves older messages without inferring pending work from an unconfirmed status. A readable queue file without a matching encrypted record holds that recipient for review. Other verified queues can drain. A malformed queue or conflicting binding still pauses the entire queue.
@@ -54,7 +74,9 @@ The desktop keeps up to 2,048 dispatch IDs. When full, it checks the IDs against
 
 `cross-client-offline-retry` starts with a mobile prekey and one CLI send. `cross-client-staged-retry` also covers the gap after writing the queue file but before writing the sequence and dispatch ID. Both exit the sender process after a real SQLite mailbox commit and before removing the queued file. A fresh process retries the original bytes at the same object ID. The relay records one acceptance and one retry. History remains unconfirmed until the mobile ACK arrives. Replaying the delivery after mobile restart yields no output, and processing the same ACK twice leaves one acknowledged message.
 
-`cross-client-backlog-retry` stages 252 real encrypted messages across four process restarts, cancels sequence 250, restores stale files and checks the other 251 submissions by sequence and bytes. It also tests a duplicate binding, a missing cursor, dispatch ledger loss and a recipient hold. `cross-client-receipt-retry` interrupts ACK staging, recovers the original bytes and slot, restarts and checks the sender's acknowledgement.
+`cross-client-backlog-retry` stages 252 real encrypted messages across four process restarts, cancels sequence 250, restores stale files and checks the other 251 submissions by sequence and bytes. It also tests a duplicate binding, a missing cursor, dispatch ledger loss and a recipient hold.
+
+`cross-client-receipt-retry` interrupts ACK staging, recovers the original bytes and slot, and checks two orderings. An ACK during an earlier recipient’s upload keeps the acknowledged entry out of the next PUT. An ACK during the entry’s own PUT allows that upload to finish cleanup exactly once. A fresh CLI process must show both messages as acknowledged with no local retry.
 
 ### Receiving across a missing mailbox slot
 

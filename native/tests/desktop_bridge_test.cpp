@@ -483,6 +483,7 @@ int main(int argc, char** argv) {
 
     const auto before_ack = invoke(alice, "messages_list", a_tok2, "{\"peer_hex\":\"" + b_hex + "\"}");
     check(before_ack.find("\"status\":\"unconfirmed\"") != std::string::npos &&
+              before_ack.find("\"local_status\":\"not_queued\"") != std::string::npos &&
               before_ack.find("\"status\":\"relay_accepted\"") == std::string::npos,
           "queue absence is not a per-message receipt");
     const auto damaged = v_bob / "preview-outbox" / "unreadable.wire";
@@ -499,6 +500,7 @@ int main(int argc, char** argv) {
           "Bob received both text messages with zero false call_event triggers");
     const auto b_msgs1 = invoke(bob, "messages_list", b_tok2, "{\"peer_hex\":\"" + a_hex + "\"}");
     check(b_msgs1.find("\"kind\":\"text\"") != std::string::npos &&
+              b_msgs1.find("\"local_status\"") == std::string::npos &&
               b_msgs1.find("\"body\":\"SCALL1\"") != std::string::npos &&
               b_msgs1.find("నమస్కారం Bob! 🔐") != std::string::npos,
           "Bob renders literal 'SCALL1' and Telugu/emoji verbatim as typed text");

@@ -314,6 +314,45 @@ int main(int argc, char** argv) {
              "late veto returns explicit late_veto_after_finalization status");
       expect(gate.state() == Gate::State::applied, "late veto does not revert applied state");
 
+      // Approvals can precede delivery during a partition. Duplicates neither
+      // complete the recipient quorum nor move the veto deadline.
+      for (const bool too_late : {false, true}) {
+        Gate delayed(peer_pin, policy, proposal, 2000);
+        std::map<Digest, Bytes> pending;
+        delayed.notify(route, [&](const Digest& d, View w) {
+          pending[d] = Bytes(w.begin(), w.end());
+          return true;
+        }, 2001);
+        delayed.submit(Decision::approve, 0, g1.sign(delayed.challenge(), approve), 2001);
+        delayed.submit(Decision::approve, 1, g2.sign(delayed.challenge(), approve), 2001);
+        delayed.submit(Decision::anchor, 0, token.sign(delayed.challenge(), decision_context(Decision::anchor)), 2001);
+        const auto da = a.first.peer_device_id(), db = b.first.peer_device_id();
+        const auto first = deliver_and_receipt(da, pending.at(da), delayed, 2002);
+        delayed.record_authenticated_receipt(first, 2002);
+        delayed.record_authenticated_receipt(first, 2003);
+        expect(delayed.accepted_receipt_count() == 1 && delayed.window_started_at() == 0 &&
+               delayed.state() == Gate::State::notifying, "delivery quorum counts distinct recipients");
+        const std::uint64_t arrival = 2000 + 3 * 86400 + (too_late ? 1 : 0);
+        TestClock::time += std::chrono::seconds(arrival - 2003);
+        const auto last = deliver_and_receipt(db, pending.at(db), delayed, arrival);
+        if (too_late) {
+          expect_throw([&] { delayed.record_authenticated_receipt(last, arrival); },
+                       "late delivery cannot shorten the seven-day veto");
+          expect(delayed.state() == Gate::State::expired && !delayed.window_started_at(),
+                 "insufficient remaining time closes the attempt");
+          continue;
+        }
+        delayed.record_authenticated_receipt(last, arrival);
+        delayed.record_authenticated_receipt(last, arrival + 1);
+        expect(delayed.window_started_at() == arrival && delayed.earliest_apply_at() == arrival + 604800,
+               "last required delivery sets the full veto window exactly once");
+        TestClock::time += std::chrono::seconds(604799);
+        expect_throw([&] { delayed.apply(arrival + 604799); }, "no credit for time spent waiting on delivery");
+        TestClock::time += std::chrono::seconds(1);
+        delayed.apply(arrival + 604800);
+        expect(delayed.state() == Gate::State::applied, "exact remaining veto interval is sufficient");
+      }
+
       // 3b. Access clauses (2-of-2 family AND neighbor AND anchor)
       auto restricted = policy;
       restricted.clauses = {{2, {{0, 1}, {1, 1}}}, {3, {{2, 3}}}};

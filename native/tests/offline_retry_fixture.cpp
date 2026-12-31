@@ -56,7 +56,8 @@ std::string field(const std::string& json, const std::string& name) {
 void desktop(const fs::path& root, const std::string& pass, const std::string& bob,
              std::string_view phase, const std::string& endpoint = {}) {
   const bool queued = phase == "crash" || phase == "retry" || phase == "cancel";
-  const bool confirmed = phase == "confirmed";
+  const bool confirmed = phase == "confirmed" || phase == "confirmed-cancelled";
+  const bool cancelled = phase.ends_with("-cancelled");
   const auto dir = root / "alice";
   std::unique_ptr<SealedDesktopBridge, decltype(&sealed_bridge_destroy)> bridge(
       sealed_bridge_create(dir.c_str(), nullptr, (root / "preview").c_str()), sealed_bridge_destroy);
@@ -94,6 +95,9 @@ void desktop(const fs::path& root, const std::string& pass, const std::string& b
     return;
   }
   if (phase == "damaged" || phase == "missing") {
+    const auto history = invoke(bridge.get(), "messages_list", token, "{\"peer_hex\":\"" + bob + "\"}");
+    require(field(history, "local_status") == "unavailable" && field(history, "status") == "unconfirmed" &&
+                field(history, "body") == "offline-retry", "queue failure hid or confirmed history");
     require(boot.find("\"outbox\":{\"available\":false") != std::string::npos,
             "incomplete queue must pause recovery");
     for (auto cmd : {"outbox_list", "message_retry_outbox", "message_cancel_outbox"}) {
@@ -108,6 +112,7 @@ void desktop(const fs::path& root, const std::string& pass, const std::string& b
   const auto history = invoke(bridge.get(), "messages_list", token, "{\"peer_hex\":\"" + bob + "\"}");
   require(field(history, "body") == "offline-retry" && field(history, "direction") == "outgoing" &&
               field(history, "status") == (confirmed ? "acked" : "unconfirmed") &&
+              field(history, "local_status") == (queued ? "queued" : cancelled ? "cancelled" : "not_queued") &&
               history.find("\"msg_id\"") == history.rfind("\"msg_id\""), "desktop history");
   const auto mid = field(history, "msg_id");
   const auto id_path = root / "message-id";
@@ -132,12 +137,46 @@ void desktop(const fs::path& root, const std::string& pass, const std::string& b
     require(before.find("\"entries\":[]") != std::string::npos && entries.empty(),
             "restart requeued a previously dispatched wire");
   }
+  if (!queued) {
+    // A PUT, ACK or earlier cancellation won. Simulate a stale file and a
+    // Settings action still targeting that slot after the last queue read.
+    const auto peer = preview_transport::parse_hex_fixed<32>(bob);
+    const auto original = fs_atomic::read_file_bounded_no_symlink(root / "cli.wire");
+    const auto queue = dir / "preview-outbox";
+    if (confirmed) {
+      for (const auto slot : {0u, 1u}) {
+        auto wire = original;
+        if (slot == 0) wire.back() ^= 1;
+        Queue::enqueue(queue, peer, slot, wire);
+        const auto conflict = "{\"peer_hex\":\"" + bob + "\",\"seq\":" + std::to_string(slot) + "}";
+        (void)invoke(bridge.get(), "message_cancel_outbox", token, conflict, false);
+        const auto retained = Queue::list_entries(queue);
+        require(retained.size() == 1 && retained[0].wire == wire && retained[0].seq == slot,
+                "cancellation removed mismatched evidence");
+        require(fs::remove(queue / Queue::entry_filename(peer, slot)), "remove conflict fixture");
+      }
+    }
+    Queue::enqueue(queue, peer, 0, original);
+    const auto args = "{\"peer_hex\":\"" + bob + "\",\"seq\":0}";
+    const auto result = invoke(bridge.get(), "message_cancel_outbox", token, args);
+    const auto after = invoke(bridge.get(), "messages_list", token, args);
+    require(Queue::list_entries(dir / "preview-outbox").empty(), "stale file survived cleanup");
+    require(field(after, "msg_id") == mid && field(after, "status") == field(history, "status") &&
+                field(after, "local_status") == field(history, "local_status"),
+            "stale cancellation changed a completed dispatch");
+    require(result.find("\"cancelled\":false") != std::string::npos &&
+                result.find("\"already_retired\":true") != std::string::npos,
+            "stale file cleanup reported a new cancellation");
+  }
   if (phase == "cancel") {
     const auto args = "{\"peer_hex\":\"" + bob + "\",\"seq\":0}";
     for (auto expected : {"\"cancelled\":true", "\"cancelled\":false"})
       require(invoke(bridge.get(), "message_cancel_outbox", token, args).find(expected)
                   != std::string::npos, "expected exactly one cancellation");
     require(Queue::list_entries(dir / "preview-outbox").empty(), "cancel left a queue entry");
+    const auto removed = invoke(bridge.get(), "messages_list", token, args);
+    require(field(removed, "status") == "unconfirmed" && field(removed, "local_status") == "cancelled",
+            "cancellation must be visible before restart");
     // Reproduce an interrupted unlink after the vault committed cancellation.
     Queue::enqueue(dir / "preview-outbox", entries[0].peer, 0, entries[0].wire);
   }
@@ -206,7 +245,7 @@ void lost_reply(const fs::path& root, const std::string& pass, const std::string
   }
 
   const bool retry = !first && !again && !cancelled;
-  const auto stage = first ? "crash" : retry ? "retry" : "unconfirmed";
+  const auto stage = first ? "crash" : retry ? "retry" : cancelled ? "unconfirmed-cancelled" : "unconfirmed";
   const auto dir = root / "alice";
   const auto queue = dir / "preview-outbox";
   if (cancelled && !again) {
@@ -340,6 +379,31 @@ void ack_during_flush(const fs::path& root, const std::string& pass, const std::
           "a later queued message was retried after its acknowledgement");
 }
 
+void ack_during_put(const fs::path& root, const std::string& pass, const std::string& bob) {
+  const auto dir = root / "alice";
+  const auto queue = dir / "preview-outbox";
+  auto sender = client::Core::open_with_passphrase(dir, bytes(pass));
+  auto recipient = client::Core::open_with_passphrase(root / "bob", bytes(pass));
+  const auto peer = preview_transport::parse_hex_fixed<32>(bob);
+  const auto sent = sender.d2b_send_message(peer, bytes("ack-during-put"));
+  require(preview_transport::DesktopDispatch(sender, dir).recover() == 1, "stage follow-up message");
+  // A receipt for this exact entry can retire it before the PUT callback returns.
+  int puts = 0;
+  const auto result = Queue::flush(queue, sender, [&](const auto& target, View wire) {
+    ++puts;
+    require(target == preview_transport::dm_oid(peer, sender.account().device, 1) &&
+                crypto::ct_equal(wire, sent.wire), "wrong in-flight entry");
+    const auto rx = recipient.d2b_receive_wire(wire);
+    const auto ack = sender.d2b_receive_wire(rx.ack_wire);
+    require(ack.kind == client::DirectWireEvent::received_ack && ack.msg_index == sent.msg_index &&
+                sender.outbox_state(peer, 1, wire) == storage::OutboxState::retired,
+            "ACK did not retire the in-flight entry");
+  });
+  require(puts == 1 && result.flushed == 1 && !result.remaining && !result.unavailable &&
+              Queue::list_entries(queue).empty() && !preview_transport::DesktopDispatch(sender, dir).recover(),
+          "in-flight ACK prevented cleanup or triggered another send");
+}
+
 void backlog(const fs::path& root, const std::string& pass, const std::string& bob,
              const std::string& phase) {
   const auto dir = root / "alice";
@@ -376,12 +440,26 @@ void backlog(const fs::path& root, const std::string& pass, const std::string& b
     if (start == 192) {
       const auto token = field(boot, "profile_token");
       const auto args = "{\"peer_hex\":\"" + bob + "\",\"seq\":250}";
+      const auto check_recent = [&](std::string_view local250, std::string_view local251) {
+        const auto history = invoke(bridge.get(), "messages_list", token,
+                                    "{\"peer_hex\":\"" + bob + "\",\"limit\":2}");
+        const auto next = history.rfind("{\"msg_id\"");
+        require(next != std::string::npos, "missing final conversation row");
+        const auto first = history.substr(0, next);
+        const auto last = history.substr(next);
+        require(field(first, "body") == "backlog-250" && field(first, "local_status") == local250 &&
+                    field(last, "body") == "backlog-251" && field(last, "local_status") == local251 &&
+                    field(first, "status") == "unconfirmed" && field(last, "status") == "unconfirmed",
+                "adjacent messages lost their individual dispatch states");
+      };
+      check_recent("queued", "queued");
       // A readable queue with the right number of files can still be incomplete.
       const auto last = queue / Queue::entry_filename(peer, 251);
       fs::rename(last, root / "saved-wire");
       Queue::enqueue(queue, peer, 251, bytes("untracked-replacement"));
       require(invoke(bridge.get(), "bootstrap_state", "").find("\"outbox\":{\"available\":false")
                   != std::string::npos, "replacement hid missing wire");
+      check_recent("unavailable", "unavailable");
       for (auto cmd : {"outbox_list", "message_cancel_outbox", "message_retry_outbox"})
         (void)invoke(bridge.get(), cmd, token, args, false);
       (void)invoke(bridge.get(), "message_send", token,
@@ -394,6 +472,11 @@ void backlog(const fs::path& root, const std::string& pass, const std::string& b
                     != std::string::npos, "cancel outcome");
       // Recreate a file left behind by an interrupted unlink after cancellation.
       Queue::enqueue(queue, peer, 250, entries.at(250 - start).wire);
+      check_recent("cancelled", "queued");
+      Queue::enqueue(queue, peer, 999, bytes("untracked"));
+      check_recent("cancelled", "held");
+      require(Queue::cancel(queue, peer, 999), "remove untracked test file");
+      check_recent("cancelled", "queued");
     }
   }
   auto core = client::Core::open_with_passphrase(dir, bytes(pass));
@@ -425,8 +508,21 @@ void backlog(const fs::path& root, const std::string& pass, const std::string& b
             "incomplete queue allowed delivery to another peer");
     fs::rename(root / "missing-bound", held);
     const auto cancelled = Queue::stage(queue, cursor / "other.out", core, other, bytes("SLD2A-cancelled"));
-    require(Queue::cancel(queue, other, cancelled, std::nullopt,
-                         [&](View wire) { core.retire_outbox(other, wire, true); }) &&
+    // Simulate a failed unlink after commit without relying on user permissions.
+    const auto target = queue / Queue::entry_filename(other, cancelled);
+    const auto saved = root / "cancelled-receipt";
+    bool committed = false;
+    const bool removed = Queue::cancel(queue, other, cancelled, std::nullopt, [&](View wire) {
+      committed = core.retire_outbox(other, wire, true, cancelled);
+      fs::rename(target, saved);
+      fs::create_directories(target / "busy");
+    });
+    require(committed && !removed && fs::remove(target / "busy") && fs::remove(target),
+            "unlink failure obscured the durable decision");
+    fs::rename(saved, target);
+    require(Queue::cancel(queue, other, cancelled, std::nullopt, [&](View wire) {
+              require(!core.retire_outbox(other, wire, true, cancelled), "duplicate cancellation");
+            }) &&
                 Queue::stage(queue, cursor / "other.out", core, other, bytes("SLD2A-cancelled")) == cancelled &&
                 !fs::exists(queue / Queue::entry_filename(other, cancelled)),
             "late receipt stage recreated a cancelled record");
@@ -648,6 +744,8 @@ int main(int argc, char** argv) {
       receive_backlog(root, pass, argv[3], phase);
     } else if (phase == "ack-during-flush") {
       ack_during_flush(root, pass, argv[4]);
+    } else if (phase == "ack-during-put") {
+      ack_during_put(root, pass, argv[4]);
     } else if (phase.starts_with("receipt-")) {
       receipt_retry(root, pass, phase);
     } else if (phase == "seed" || phase.starts_with("batch-") || phase == "drained") {
@@ -662,6 +760,7 @@ int main(int argc, char** argv) {
       require(pending.size() == 1, "one committed outgoing wire");
       Queue::enqueue(root / "alice/preview-outbox", peer, 0, pending.front().wire);
     } else if (phase == "crash" || phase == "retry" || phase == "unconfirmed" || phase == "missing" ||
+               phase == "confirmed-cancelled" || phase == "unconfirmed-cancelled" ||
                phase == "confirmed" || phase == "damaged" || phase == "full" || phase == "space") {
       desktop(root, pass, argv[4], phase);
       if (phase == "crash" || phase == "retry")

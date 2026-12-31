@@ -1,10 +1,10 @@
 # Gate D decision: Option D2b selected for development & verification (production activation remains gated)
 
-**Gate D status:**
-- **Protocol direction:** **OWNER-SELECTED — Option D2b** (`sealed.v3.d2b.v1`, pure-PQ `ML-DSA-65` session setup + `ML-KEM-768` SPK/OPK + continuous `ML-KEM-768` PCS ratchet + symmetric-only `AES-256-GCM` ordinary DMs). Preserves **P1–P7** strictly; explicitly scopes out **P8** (handshake-participation deniability).
-- **Production activation:** **REMAINS GATED** pending independent external cryptographic/systems review and explicit production release authorization. Implementation and E2E verification proceed under explicit development-candidate isolation.
+The owner selected **D2b** (`sealed.v3.d2b.v1`) for development and verification. The candidate uses `ML-DSA-65` for session setup, `ML-KEM-768` prekeys and ratchet contributions, and symmetric `AES-256-GCM` for ordinary direct messages. **P1–P7 are targets.** The signed setup excludes P8 (handshake-participation deniability).
 
-> **Authoritative V3 Specification:** See [../v3/D2B_PROTOCOL_SPEC.md](../v3/D2B_PROTOCOL_SPEC.md) for the complete wire-exact D2b specification and [GATE_D_OWNER_DOSSIER.md](GATE_D_OWNER_DOSSIER.md) for the comparative P1–P8 analysis and measured primitive benchmarks (`native/bench/v2-05-gate-d-feasibility-macos-arm64.csv`). Symbolic ProVerif verification (`gate_d_d2b.pv`, `gate_d_d2b_pcs.pv`, `gate_d_d2b_kci.pv`) is executed automatically in CI. No hybrid/classical fallback, stateless signed DM envelope, or two-party MLS substitute is used.
+**Production remains gated.** [`Core::can_send_direct()`](../../native/src/client.cpp) returns false. Preview integration and symbolic checks provide development evidence. Independent cryptographic and systems review and explicit production authorization are still required.
+
+See the [V3 specification](../v3/D2B_PROTOCOL_SPEC.md), [formal verification log](../v3/FORMAL_VERIFICATION_LOG.md) and [original comparison and benchmarks](GATE_D_OWNER_DOSSIER.md). No hybrid/classical fallback, stateless signed DM envelope or two-party MLS substitute is authorized.
 
 ---
 
@@ -27,15 +27,12 @@ Signed `SLCR1` device credentials are public evidence of *account-to-device auth
 
 ---
 
-## 2. Reconciling Owner C13 against strict Gate D
+## 2. Scope of the decision
 
 - **Owner C13 objective** specifies explicit public-key authentication at session establishment (binding verified `SLCR1` device keys) combined with symmetric per-message authentication and deniability for ordinary DMs (**P1–P7**).
-- **Strict Gate D ([DECISIONS.md](DECISIONS.md))** currently requires **P1–P7 AND P8** ("reviewed pure-PQ mutually authenticated deniable key establishment" excluding handshake-level third-party proof).
+- The earlier strict interpretation of [Gate D](DECISIONS.md) included P8. The owner accepted the loss of handshake-participation deniability for the D2b development candidate.
 
-This distinction between **P7** and **P8** is the exact technical reason Gate D remains blocked:
-
-1. **Under P1–P8 (strict handshake deniability required):** No peer-reviewed, standardized, permissively licensed pure-PQ `ML-KEM-768` asynchronous deniable AKE + continuous PQ ratchet implementation exists today. Every existing P8-capable pure-PQ handshake either requires non-standard primitives (designated-verifier KEM/signatures, split-KEM modifications to ML-KEM, or RingXKEM) without a reviewed complete AKE-to-ratchet implementation, or falls back to hybrid classical DH (PQXDH) under AGPL-3.0.
-2. **Under P1–P7 (C13 scope — explicit `ML-DSA-65` session setup, or implicit-auth KEM-only AKE without non-standard split-KEM, plus pure-PQ KEM ratchet):** Technically achievable using finalized FIPS 203 (`ML-KEM-768`) and FIPS 204 (`ML-DSA-65`) without modifying NIST primitives or adopting AGPL-3.0 code — **but** still requires selecting one exact protocol specification, formal verification (e.g., ProVerif/Tamarin) of the AKE-to-ratchet composition and simultaneous-initiation rules, independent cryptographic review, and explicit owner authorization of the exact P8 trade-off.
+The selection resolves the scope question. Review of the exact composition, key confirmation, simultaneous initiation, failure recovery and deniability claims remains open. The comparison below records the alternatives considered at selection time.
 
 ---
 
@@ -48,7 +45,7 @@ This distinction between **P7** and **P8** is the exact technical reason Gate D 
 | **Katsumata et al. / RingXKEM** ([ePrint 2025/1090](https://eprint.iacr.org/2025/1090)) | Ring-signature + KEM deniability taxonomy (standard & relaxed deniability) | Pure-PQ | Yes | AKE analysis only | Yes (with ratchet) | Yes (relaxed/standard depending on judge model) | No reviewed persistent native session library identified | **Not selectable.** Academic security-game analysis without standardized category-3 implementation or reviewed ratchet composition. |
 | **Signal PQXDH rev. 3 + Double Ratchet + SPQR / ML-KEM Braid rev. 1** ([PQXDH](https://signal.org/docs/specifications/pqxdh/), [Double Ratchet](https://signal.org/docs/specifications/doubleratchet/), [ML-KEM Braid](https://signal.org/docs/specifications/mlkembraid/), [libsignal](https://github.com/signalapp/libsignal/tree/10415b1cce9e96880e6c0161d0380ec133790efc), [SparsePostQuantumRatchet](https://github.com/signalapp/SparsePostQuantumRatchet/tree/3a69df8f01179fce970693f072b710a8ab8dc6c2)) | X25519/XEdDSA + ML-KEM-1024 prekey AKE + hybrid Triple Ratchet (classical DH + sparse ML-KEM Braid) | **Hybrid** (retains discrete-log X25519 mutual auth!) | Yes (with last-resort prekey nuance) | Yes (formally verified SPQR Rust component) | Yes | Classical-dependent (broken by active quantum adversary) | Production Rust (`libsignal`, `SPQR`), **AGPL-3.0** | **Not selectable under current policy.** Fails pure-PQ authentication against an active quantum attacker (P1), fails pure-PQ P8, and introduces **AGPL-3.0** licensing conflict. |
 | **Implicit-Auth Pure-PQ KEM-AKE + Pure-PQ Continuous KEM Ratchet** (e.g., long-term `ML-KEM-768` identity keys + medium/one-time `ML-KEM-768` prekeys per Hashimoto et al. / Cremers-Dax-Medinger KEM-only AKE + clean-room sparse `ML-KEM-768` PQ ratchet) | Implicit mutual auth via long-term + ephemeral `ML-KEM-768` encapsulations (recipient bundle certified by `SLCR1`) | **Pure-PQ** (FIPS 203 + FIPS 204 cert binding) | Yes (note: offline initiator authenticity requires responder-to-initiator KEM confirmation on reply, or 1-RTT interactive mutual auth) | Yes (pure-PQ FS + PCS) | Yes (P6 + P7) | **Offline deniable** (no initiator handshake signature over peer ID; formal online-judge / KCI / replay analysis still required) | No maintained permissively licensed C++/Rust implementation yet | **Leading pure-PQ research candidate** if owner commissions formal specification & independent review (Option D2a). |
-| **Explicit-Auth Pure-PQ AKE + Pure-PQ Continuous KEM Ratchet** (literal Owner C13 scope) | Initiator signs session-setup transcript with `SLCR1`-bound `ML-DSA-65` + encapsulates to responder's signed `ML-KEM-768` prekeys; ratchet uses symmetric AEAD + fresh `ML-KEM-768` epochs | **Pure-PQ** (FIPS 203 + FIPS 204) | Yes (immediate 0-RTT initiator authentication against active quantum MITM) | Yes (pure-PQ FS + PCS) | Yes (P6 + P7 strictly preserved for ordinary DMs) | **No** (handshake transcript proves Alice initiated a session; does NOT prove ordinary DM contents) | No pinned off-the-shelf library; clean-room spec + review required | **Simplest C13-aligned pure-PQ path** if owner explicitly accepts handshake non-deniability while preserving P6/P7 for ordinary DMs (Option D2b). |
+| **Explicit-Auth Pure-PQ AKE + Pure-PQ Continuous KEM Ratchet** (D2b) | Signed session setup bound to `SLCR1`, `ML-KEM-768` prekeys and fresh KEM contributions, symmetric AEAD | **Pure-PQ** (FIPS 203 + FIPS 204) | Yes, confirmation on reply | FS and PCS targets subject to review | Symmetric messages with P7 subject to review | **No** (signed initiation) | [Development implementation](../../native/src/direct_session.cpp) | **Selected for development.** Production review remains open. |
 | **Two-party MLS (`0x0021`)** | RFC 9420 TreeKEM + `ML-DSA-65` | Pure-PQ (draft `-08`) | Partial (KeyPackage welcome) | Yes | **No** (every ordinary message is `ML-DSA-65`-signed) | **No** | OpenMLS (experimental, draft identifiers) | **Explicitly excluded for DMs.** Violates P6 & P7; heavy overhead for 1:1. |
 | **V1 `ratchetkit` / Stateless signed envelopes** ([SESSION_LIBRARY_EVAL.md](../SESSION_LIBRARY_EVAL.md)) | Python V1 classical/hybrid or stateless envelopes | Not native V2 pure-PQ | — | Incomplete / none | Violates P6–P7 if signed | No | Python V1 legacy only | **Explicitly excluded.** |
 
@@ -62,14 +59,14 @@ This verifies the local transactional storage boundary required by any future pr
 
 ---
 
-## 5. Explicit owner decision options to unblock Gate D
+## 5. Historical alternatives
 
-Because selecting between **P1–P8** and **P1–P7** alters a stated security objective (and adopting AGPL-3.0 or hybrid auth violates repository policy), engineering will **not** silently choose or invent a direct-session protocol. Gate D stays **CLOSED** until the owner selects one of the following options and its required external review completes:
+Only D2b was selected for development. The alternatives below record the original options and their intended properties. None grants production approval.
 
-1. **Option D1 — Retain strict P1–P8 (status quo):** Keep Gate D closed and direct messaging disabled until a peer-reviewed, standardized, permissively licensed pure-PQ asynchronous deniable AKE (satisfying P8 against an active quantum adversary) + pure-PQ ratchet implementation exists.
+1. **Option D1 — Retain strict P1–P8.** Keep Gate D closed and direct messaging disabled until a peer-reviewed, standardized, permissively licensed pure-PQ asynchronous deniable AKE (satisfying P8 against an active quantum adversary) + pure-PQ ratchet implementation exists.
 2. **Option D2 — Commission formal specification & independent cryptographic review of a pure-PQ `ML-KEM-768` AKE + pure-PQ KEM ratchet (recommended path to close Gate D without hybrid downgrade or AGPL-3.0):**
    - **D2a (Implicit-Auth KEM-Only AKE + Pure-PQ KEM Ratchet):** Uses `SLCR1`-certified long-term `ML-KEM-768` identity keys + prekeys for implicit mutual authentication (achieving P1–P7 and offline handshake deniability without non-standard split-KEMs, while accepting explicit 1-RTT initiator authentication confirmation on first reply).
-   - **D2b (Explicit `ML-DSA-65` Session Setup + Pure-PQ KEM Ratchet — literal C13):** Achieves immediate 0-RTT pure-PQ mutual authentication (P1–P7) with zero signatures on ordinary DMs (preserving P6 & P7), while explicitly documenting in the threat model that the initial handshake transcript is non-deniable (scoping out P8).
+   - **D2b (selected)** signs the initial setup transcript and authenticates ordinary messages symmetrically. The first message can be sent offline. Responder key confirmation requires a reply.
    - Under either D2a or D2b, activation requires: (a) written formal specification (transcript, credential/role binding, key confirmation, prekey exhaustion/consumption, simultaneous-initiation tie-breaking, bounded skipped keys, recovery rate limits), (b) symbolic/computational review (ProVerif/Tamarin + external applied cryptographer), (c) deterministic cross-implementation test vectors and crash/replay/out-of-order/healing tests, and (d) explicit owner sign-off.
 3. **Option D3 — Policy & license override for hybrid PQXDH + SPQR (`libsignal` AGPL-3.0):** Explicitly **not recommended**; documented only for completeness because it requires both relaxing pure-PQ authentication (P1) to hybrid discrete-log AND granting explicit AGPL-3.0 compliance approval.
 
@@ -84,4 +81,4 @@ Before Gate D can open under any approved option:
 - Measure PCS healing only **after fresh uncompromised PQ contributions** across bidirectional, one-way, idle, loss, and reorder schedules (unbounded delivery delays rule out universal time-to-heal claims).
 - Verify that decryption failure never silently resets identity or session trust.
 
-Keep [V2-05](https://github.com/sathvikgajula/hybrid_messaging_system/issues/73), [COR-45 (FS)](https://github.com/sathvikgajula/hybrid_messaging_system/issues/45), and [COR-46 (PCS)](https://github.com/sathvikgajula/hybrid_messaging_system/issues/46) open.
+Track direct-session acceptance in [#73](https://github.com/sathvikgajula/hybrid_messaging_system/issues/73). The [retirement record](../LEGACY_RETIREMENT.md) carries the forward secrecy and post-compromise requirements of #45 and #46 into #73 and the corresponding group review in [#74](https://github.com/sathvikgajula/hybrid_messaging_system/issues/74).

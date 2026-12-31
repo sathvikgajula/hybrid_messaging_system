@@ -9,6 +9,7 @@ type Snapshot = {
 };
 
 type RetryResult = { flushed: number; remaining: number; corrupted: number; last_error: string };
+type CancelResult = { cancelled: boolean; already_retired?: boolean; cleanup_pending?: boolean };
 const loading: Snapshot = { phase: "loading", entries: [] };
 const count = (n: number) => Number.isSafeInteger(n) && n >= 0;
 
@@ -37,13 +38,16 @@ export function useOutbox(bridge: BridgeTransport, token: string) {
     };
   }, [token, bridge]);
 
-  const unavailable = useCallback(() => {
+  const unavailable = useCallback((notice?: string) => {
     if (!token || token !== session.current) return;
     ++generation.current;
-    setSnapshot({ phase: "unavailable", entries: [] });
+    setSnapshot(previous => ({
+      phase: "unavailable", entries: [],
+      notice: notice ?? (previous.phase === "unavailable" ? previous.notice : undefined),
+    }));
   }, [token]);
 
-  const read = useCallback(async (notice?: string) => {
+  const read = useCallback(async (notice?: string, committedNotice?: string) => {
     if (!token || token !== session.current || updating.current) return;
     const id = ++generation.current;
     setSnapshot(loading);
@@ -51,12 +55,12 @@ export function useOutbox(bridge: BridgeTransport, token: string) {
       const { entries } = await bridge.call<{ entries: OutboxEntryItem[] }>("outbox_list", token);
       if (id !== generation.current) return;
       if (!Array.isArray(entries) || entries.length > 256 || !entries.every(validEntry)) {
-        unavailable();
+        unavailable(committedNotice);
         return;
       }
       setSnapshot({ phase: "ready", entries, notice });
     } catch {
-      if (id === generation.current) unavailable();
+      if (id === generation.current) unavailable(committedNotice);
     }
   }, [bridge, token, unavailable]);
 
@@ -77,14 +81,22 @@ export function useOutbox(bridge: BridgeTransport, token: string) {
     const id = ++generation.current;
     setSnapshot({ phase: "updating", entries: snapshot.entries });
     let notice = "Operation unconfirmed. Check the refreshed queue.";
+    let committedNotice: string | undefined;
     try {
       if (target) {
-        const result = await bridge.call<{ cancelled: boolean }>("message_cancel_outbox", token, {
+        const result = await bridge.call<CancelResult>("message_cancel_outbox", token, {
           peer_hex: target.peer_hex, seq: target.seq,
         });
-        notice = result.cancelled === true
-          ? "Removed from the local queue."
-          : "Cancellation unconfirmed. The queue may have changed.";
+        if (result.cancelled === true && !result.already_retired) {
+          notice = "Local retries stopped. A stored copy may still arrive.";
+        } else if (result.cancelled === false && result.already_retired === true) {
+          notice = "Already off the local queue.";
+        } else {
+          notice = "Cancellation unconfirmed. The queue may have changed.";
+        }
+        if (result.cleanup_pending === true) notice += " Queue file cleanup is pending.";
+        // An unreadable follow-up snapshot must not erase the known decision.
+        if (result.cancelled === true || result.already_retired === true) committedNotice = notice;
       } else {
         const r = await bridge.call<RetryResult>("message_retry_outbox", token);
         if (count(r.flushed) && count(r.remaining) && count(r.corrupted) && typeof r.last_error === "string") {
@@ -98,7 +110,7 @@ export function useOutbox(bridge: BridgeTransport, token: string) {
     } finally {
       if (token === session.current) {
         updating.current = false;
-        if (id === generation.current) await read(notice);
+        if (id === generation.current) await read(notice, committedNotice);
       }
     }
   };

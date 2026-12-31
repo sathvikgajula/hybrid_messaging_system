@@ -1,5 +1,7 @@
+import Darwin
 import Foundation
 import SealedMobile
+import SwiftUI
 
 func check(_ ok: Bool, _ label: String) throws {
     if !ok {
@@ -10,15 +12,60 @@ func check(_ ok: Bool, _ label: String) throws {
 
 @main
 struct SealedMobileSmokeMain {
+    @MainActor
+    private static func checkSceneLock(_ root: URL) throws {
+        let pass = "synthetic-scene-lock-pass"
+        let model = SealedAppModel(vaultRoot: root.appendingPathComponent("scene").path, monitorSystem: false)
+        model.unlockOrCreate(passphrase: pass)
+        model.addContact(peerHex64: String(repeating: "b", count: 64), label: "Synthetic")
+        let identity = model.status
+        let contacts = model.contacts
+        let devices = model.devices
+        try check(model.isUnlocked && identity != nil && contacts.count == 1 && !devices.isEmpty,
+                  "swift scene has populated synthetic account")
+
+        for phase in [ScenePhase.inactive, .background] {
+            model.lastError = "old session"
+            model.handleScenePhase(phase)
+            // No yield here. Lock and redaction must finish before the callback returns.
+            try check(!model.isUnlocked && model.status == nil && model.contacts.isEmpty &&
+                      model.devices.isEmpty, "swift \(phase) locks synchronously")
+            try check(model.lastError == nil, "swift \(phase) clears previous errors")
+            model.handleScenePhase(phase)
+            model.handleScenePhase(.active)
+            model.refresh()
+            try check(!model.isUnlocked && model.status == nil && model.contacts.isEmpty &&
+                      model.devices.isEmpty, "swift \(phase) stays locked after resume and native refresh")
+            model.unlockOrCreate(passphrase: "incorrect")
+            try check(!model.isUnlocked && model.lastError != nil && model.status == nil,
+                      "swift \(phase) requires reauthentication")
+            model.unlockOrCreate(passphrase: pass)
+            try check(model.isUnlocked && model.status == identity && model.contacts == contacts &&
+                      model.devices == devices && model.lastError == nil,
+                      "swift \(phase) restores only after explicit unlock")
+        }
+        model.lockVault()
+    }
+
+    @MainActor
     static func main() {
         do {
             let fm = FileManager.default
             let baseDir = CommandLine.arguments.count > 1
-                ? URL(fileURLWithPath: CommandLine.arguments[1]).resolvingSymlinksInPath()
-                : fm.temporaryDirectory.resolvingSymlinksInPath()
-            let root = baseDir.appendingPathComponent("sealed-swift-smoke-\(UUID().uuidString)")
-            try fm.createDirectory(at: root, withIntermediateDirectories: true)
-            defer { try? fm.removeItem(at: root) }
+                ? URL(fileURLWithPath: CommandLine.arguments[1])
+                : fm.temporaryDirectory
+            let scratch = baseDir.appendingPathComponent("sealed-swift-smoke-\(UUID().uuidString)")
+            try fm.createDirectory(at: scratch, withIntermediateDirectories: true,
+                                   attributes: [.posixPermissions: 0o700])
+            defer { try? fm.removeItem(at: scratch) }
+            // Foundation can shorten /private/var to the /var symlink even after
+            // resolvingSymlinksInPath(). Keep SQLCipher's NOFOLLOW policy intact.
+            guard let physical = realpath(scratch.path, nil) else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            defer { free(physical) }
+            let root = URL(fileURLWithPath: String(cString: physical), isDirectory: true)
+            try checkSceneLock(root)
 
             let pass = Data("swiftpm-production-argon2id-pass".utf8)
             let bpass = Data("swiftpm-backup-pass-99".utf8)

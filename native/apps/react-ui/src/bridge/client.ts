@@ -113,6 +113,7 @@ export class SyntheticFixtureBridge implements BridgeTransport {
         epoch: 1,
         msg_index: 0,
         status: "acked",
+        local_status: "not_queued",
         timestamp_s: 1797338460,
         body: "Confirmed. All 60 digits of our ML-DSA-65 safety number match out of band.",
       },
@@ -123,6 +124,7 @@ export class SyntheticFixtureBridge implements BridgeTransport {
         epoch: 1,
         msg_index: 1,
         status: "acked",
+        local_status: "not_queued",
         timestamp_s: 1797338490,
         body: "",
         call_event: {
@@ -419,7 +421,8 @@ export class SyntheticFixtureBridge implements BridgeTransport {
           direction: "outgoing",
           epoch: 1,
           msg_index: list.length,
-          status: "relay_accepted",
+          status: "unconfirmed",
+          local_status: "not_queued",
           timestamp_s: Math.floor(Date.now() / 1000),
           body,
         };

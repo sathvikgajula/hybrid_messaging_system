@@ -3,9 +3,11 @@
 // and multi-process (1, 4, 8 workers) concurrent read/write throughput on a real SQLite WAL node.
 
 #include "sealed/mailbox.hpp"
+#include "../tests/soak_workspace.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -89,9 +91,9 @@ Stats summarize(std::vector<double> samples) {
   double sum = 0.0;
   for (double v : samples) sum += v;
   const double mean = sum / static_cast<double>(samples.size());
-  const double p50 = samples[samples.size() / 2];
-  const std::size_t idx95 = std::min(samples.size() - 1, (samples.size() * 95) / 100);
-  const double p95 = samples[idx95];
+  const auto n = samples.size();
+  const double p50 = (samples[(n - 1) / 2] + samples[n / 2]) / 2;
+  const double p95 = samples[n - 1 - n / 20];  // nearest rank ceil(0.95 * n)
   return Stats{p50, p95, mean, mean > 0.0 ? 1000.0 / mean : 0.0};
 }
 
@@ -101,20 +103,55 @@ std::uint64_t file_size_or_zero(const fs::path& p) {
   return ec ? 0 : sz;
 }
 
+constexpr std::uint32_t puts_per_worker = 40;
+constexpr std::uint32_t gets_per_worker = 2 * puts_per_worker;
+constexpr std::uint32_t rcpts_per_worker = puts_per_worker;
+constexpr std::uint32_t per_worker = puts_per_worker + gets_per_worker + rcpts_per_worker;
+
 struct WorkerResult {
   std::uint32_t ops_ok = 0;
   std::uint32_t errors = 0;
   double put_mean_ms = 0.0;
   double get_mean_ms = 0.0;
   double rcpt_mean_ms = 0.0;
-  double p95_ms = 0.0;
+  std::array<double, per_worker> latency_ms{};
 };
+
+Stats mixed_stats(const std::vector<WorkerResult>& workers, double wall_ms) {
+  if (workers.empty() || !(wall_ms > 0)) throw std::runtime_error("invalid mixed run");
+  std::vector<double> pooled;
+  pooled.reserve(workers.size() * per_worker);
+  for (const auto& wr : workers) {
+    if (wr.errors || wr.ops_ok != per_worker) throw std::runtime_error("incomplete mixed run");
+    pooled.insert(pooled.end(), wr.latency_ms.begin(), wr.latency_ms.end());
+  }
+  auto result = summarize(std::move(pooled));
+  result.ops_per_s = static_cast<double>(workers.size() * per_worker) * 1000.0 / wall_ms;
+  return result;
+}
+
+int check_stats() {
+  // Two workers with disjoint latency ranges. Neither worker's p95 is the pooled p95.
+  std::vector<WorkerResult> fixture(2);
+  unsigned value = 0;
+  for (auto& wr : fixture) {
+    wr.ops_ok = per_worker;
+    for (auto& ms : wr.latency_ms) ms = ++value;
+  }
+  const auto result = mixed_stats(fixture, 2000);
+  if (result.p50_ms != 160.5 || result.p95_ms != 304 || result.mean_ms != 160.5 ||
+      result.ops_per_s != 160) return 1;
+  --fixture.front().ops_ok;
+  try { (void)mixed_stats(fixture, 2000); } catch (const std::runtime_error&) { return 0; }
+  return 1;
+}
 
 void write_all(int fd, const void* buf, std::size_t len) {
   const auto* p = static_cast<const Byte*>(buf);
   std::size_t off = 0;
   while (off < len) {
     ssize_t n = ::write(fd, p + off, len - off);
+    if (n < 0 && errno == EINTR) continue;
     if (n <= 0) break;
     off += static_cast<std::size_t>(n);
   }
@@ -125,6 +162,7 @@ bool read_all(int fd, void* buf, std::size_t len) {
   std::size_t off = 0;
   while (off < len) {
     ssize_t n = ::read(fd, p + off, len - off);
+    if (n < 0 && errno == EINTR) continue;
     if (n <= 0) return false;
     off += static_cast<std::size_t>(n);
   }
@@ -133,10 +171,11 @@ bool read_all(int fd, void* buf, std::size_t len) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
-  fs::path work_dir = fs::temp_directory_path() / "sealed-mailbox-cap-bench";
+int main(int argc, char** argv) try {
+  if (argc == 2 && std::string_view(argv[1]) == "--self-test") return check_stats();
+  fs::path parent = fs::temp_directory_path();
   std::string label = "run";
-  fs::path csv_path;
+  fs::path csv_path, mixed_path;
   std::vector<std::uint32_t> checkpoints = {1000, 10000, 50000};
   std::uint32_t sample_ops = 100;
   std::size_t payload_bytes = 1024;
@@ -145,11 +184,13 @@ int main(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) {
     std::string_view a(argv[i]);
     if (a == "--work-dir" && i + 1 < argc) {
-      work_dir = argv[++i];
+      parent = argv[++i];
     } else if (a == "--label" && i + 1 < argc) {
       label = argv[++i];
     } else if (a == "--csv" && i + 1 < argc) {
       csv_path = argv[++i];
+    } else if (a == "--mixed-csv" && i + 1 < argc) {
+      mixed_path = argv[++i];
     } else if (a == "--sample-ops" && i + 1 < argc) {
       sample_ops = static_cast<std::uint32_t>(std::stoul(argv[++i]));
     } else if (a == "--max-count" && i + 1 < argc) {
@@ -163,13 +204,21 @@ int main(int argc, char** argv) {
       skip_scale = true;
     } else {
       std::cerr << "usage: sealed-mailbox-capacity-bench [--work-dir <dir>] [--label <tag>] "
-                   "[--csv <file>] [--sample-ops <n>] [--max-count <n>] [--skip-scale]\n";
+                   "[--csv <file>] [--mixed-csv <new-file>] [--sample-ops <n>] [--max-count <n>] [--skip-scale]\n";
       return 64;
     }
   }
 
-  std::ofstream csv;
+  if (!sample_ops || !checkpoints.front()) return 64;
+  std::ofstream csv, mixed;
+  if (!mixed_path.empty()) {
+    if (mixed_path == csv_path || fs::exists(mixed_path)) return 64;
+    mixed.exceptions(std::ios::badbit | std::ios::failbit);
+    mixed.open(mixed_path, std::ios::app);
+    mixed << "workers,worker,operation_index,operation,ms\n";
+  }
   if (!csv_path.empty()) {
+    csv.exceptions(std::ios::badbit | std::ios::failbit);
     bool write_hdr = !fs::exists(csv_path);
     csv.open(csv_path, std::ios::app);
     if (write_hdr) {
@@ -196,8 +245,8 @@ int main(int argc, char** argv) {
   };
 
   std::error_code ec;
-  fs::remove_all(work_dir, ec);
-  fs::create_directories(work_dir);
+  sealed::soak::Workspace work(parent);
+  const auto& work_dir = work.path();
 
   NodeId nid{};
   nid.fill(0x55);
@@ -275,7 +324,7 @@ int main(int argc, char** argv) {
           t0 = Clock::now();
           auto got = node.get(cap, oid);
           t_get.push_back(elapsed_ms(t0));
-          if (got.size() != fixed_wire.size()) throw std::runtime_error("get mismatch");
+          if (got != fixed_wire) throw std::runtime_error("get mismatch");
 
           t0 = Clock::now();
           auto r = node.receipt(cap, oid);
@@ -305,15 +354,13 @@ int main(int argc, char** argv) {
       emit("scale", target, "visibility", sample_ops, summarize(t_vis), db2, wal2);
     }
     fs::remove_all(scale_dir, ec);
+    if (aborted) return 1;
   }
 
   // ---------------------------------------------------------------------------
   // Part 2: Multi-process concurrency (1, 4, 8 workers against 5,000-object DB)
   // ---------------------------------------------------------------------------
   const std::uint32_t base_objects = 5000;
-  const std::uint32_t puts_per_worker = 40;
-  const std::uint32_t gets_per_worker = 80;
-  const std::uint32_t rcpts_per_worker = 40;
   const std::size_t conc_payload_bytes = 16384;  // 16 KiB realistic ciphertext objects
   const Bytes conc_wire = make_payload(99, conc_payload_bytes);
 
@@ -366,6 +413,7 @@ int main(int argc, char** argv) {
       int rpipe[2]{-1, -1};
       if (::pipe(rpipe) != 0) throw std::runtime_error("rpipe failed");
       pid_t pid = ::fork();
+      if (pid < 0) throw std::runtime_error("worker creation failed");
       if (pid == 0) {
         ::close(start_pipe[1]);
         ::close(rpipe[0]);
@@ -373,11 +421,10 @@ int main(int argc, char** argv) {
           if (fd >= 0) ::close(fd);
         }
         char go = 0;
-        (void)::read(start_pipe[0], &go, 1);
+        if (!read_all(start_pipe[0], &go, 1) || go != 'G') ::_exit(1);
         ::close(start_pipe[0]);
 
         WorkerResult wr{};
-        std::vector<double> all_lat;
         try {
           auto node = Node::reopen(cdir, nid, lim);
           node.set_clock(1000);
@@ -387,8 +434,7 @@ int main(int argc, char** argv) {
             (void)node.put(batches[w].put_caps[k].second, batches[w].put_caps[k].first, conc_wire);
             const double dt = elapsed_ms(t0);
             put_sum += dt;
-            all_lat.push_back(dt);
-            ++wr.ops_ok;
+            wr.latency_ms[wr.ops_ok++] = dt;
 
             // Interleave 2 gets and 1 receipt per put to create realistic read/write contention!
             for (int g = 0; g < 2; ++g) {
@@ -396,10 +442,9 @@ int main(int argc, char** argv) {
               t0 = Clock::now();
               auto bytes = node.get(rd.second, rd.first);
               const double dtg = elapsed_ms(t0);
-              if (bytes.size() != conc_payload_bytes) ++wr.errors;
+              if (bytes != conc_wire) ++wr.errors;
               get_sum += dtg;
-              all_lat.push_back(dtg);
-              ++wr.ops_ok;
+              wr.latency_ms[wr.ops_ok++] = dtg;
             }
             const auto& rd = batches[w].read_caps[k];
             t0 = Clock::now();
@@ -407,13 +452,11 @@ int main(int argc, char** argv) {
             const double dtr = elapsed_ms(t0);
             if (!r.has_value()) ++wr.errors;
             rcpt_sum += dtr;
-            all_lat.push_back(dtr);
-            ++wr.ops_ok;
+            wr.latency_ms[wr.ops_ok++] = dtr;
           }
           wr.put_mean_ms = put_sum / puts_per_worker;
           wr.get_mean_ms = get_sum / gets_per_worker;
           wr.rcpt_mean_ms = rcpt_sum / rcpts_per_worker;
-          wr.p95_ms = summarize(all_lat).p95_ms;
         } catch (...) {
           ++wr.errors;
         }
@@ -433,39 +476,48 @@ int main(int argc, char** argv) {
     ::close(start_pipe[1]);
 
     std::uint32_t total_ok = 0, total_err = 0;
-    double sum_put = 0.0, sum_get = 0.0, sum_rcpt = 0.0, max_p95 = 0.0;
+    double sum_put = 0.0, sum_get = 0.0, sum_rcpt = 0.0;
+    std::vector<WorkerResult> results(workers);
     for (std::uint32_t w = 0; w < workers; ++w) {
-      WorkerResult wr{};
-      if (!read_all(res_fds[w], &wr, sizeof(wr))) ++total_err;
+      auto& wr = results[w];
+      if (!read_all(res_fds[w], &wr, sizeof(wr))) ++wr.errors;
       ::close(res_fds[w]);
       int st = 0;
-      ::waitpid(pids[w], &st, 0);
+      pid_t waited;
+      do { waited = ::waitpid(pids[w], &st, 0); } while (waited < 0 && errno == EINTR);
+      if (waited != pids[w] || !WIFEXITED(st) || WEXITSTATUS(st) != 0) ++wr.errors;
       total_ok += wr.ops_ok;
       total_err += wr.errors;
       sum_put += wr.put_mean_ms;
       sum_get += wr.get_mean_ms;
       sum_rcpt += wr.rcpt_mean_ms;
-      max_p95 = std::max(max_p95, wr.p95_ms);
     }
     const double wall_ms = elapsed_ms(t_conc0);
     const double db_mib = static_cast<double>(file_size_or_zero(cdir / "mailbox.db")) / (1024.0 * 1024.0);
     const double wal_mib = static_cast<double>(file_size_or_zero(cdir / "mailbox.db-wal")) / (1024.0 * 1024.0);
 
-    Stats agg{};
-    agg.mean_ms = wall_ms / std::max(1U, total_ok);
-    agg.p50_ms = sum_put / workers;   // report avg put mean in p50 slot for conc summary
-    agg.p95_ms = max_p95;
-    agg.ops_per_s = (static_cast<double>(total_ok) * 1000.0) / std::max(0.001, wall_ms);
+    const auto agg = mixed_stats(results, wall_ms);
+    if (mixed.is_open()) {
+      constexpr std::array names{"put", "get", "get", "receipt"};
+      for (std::uint32_t w = 0; w < workers; ++w)
+        for (std::uint32_t k = 0; k < per_worker; ++k)
+          mixed << workers << ',' << w << ',' << k << ',' << names[k % names.size()] << ','
+                << std::setprecision(17) << results[w].latency_ms[k] << '\n';
+      mixed.flush();
+    }
     std::ostringstream note;
     note << "errors=" << total_err << ";put_mean=" << std::fixed << std::setprecision(2)
          << (sum_put / workers) << "ms;get_mean=" << (sum_get / workers)
          << "ms;rcpt_mean=" << (sum_rcpt / workers) << "ms;wall=" << wall_ms << "ms";
-    emit("multiproc_mixed_5k", workers, "mixed_put_get_rcpt", total_ok, agg, db_mib, wal_mib,
+    emit("multiproc_pooled_5k", workers, "mixed_put_get_rcpt", total_ok, agg, db_mib, wal_mib,
          note.str());
 
     fs::remove_all(cdir, ec);
   }
 
-  fs::remove_all(work_dir, ec);
+  work.cleanup();
   return 0;
+} catch (const std::exception& e) {
+  std::cerr << "mailbox benchmark failed: " << e.what() << '\n';
+  return 1;
 }

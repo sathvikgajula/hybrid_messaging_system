@@ -4,7 +4,6 @@ import type { OutboxControls } from "../useOutbox";
 import {
   AlertTriangle,
   ArrowDown,
-  Check,
   CheckCheck,
   Clock,
   Info,
@@ -21,7 +20,36 @@ import {
   Video,
   X,
 } from "lucide-react";
-import type { BootstrapState, ChatMessage, ContactItem } from "../types/bridge";
+import type { BootstrapState, ChatMessage, ContactItem, LocalMessageStatus } from "../types/bridge";
+
+const queueLabels: Record<LocalMessageStatus, string> = {
+  pending: "Pending handoff",
+  queued: "Queued locally",
+  held: "Queued · Held for review",
+  cancelled: "Cancelled locally",
+  not_queued: "Not queued",
+  unknown: "Queue unknown",
+  unavailable: "Queue status unavailable",
+};
+
+export function OutgoingStatus({ message, phase }: { message: ChatMessage; phase: OutboxControls["phase"] }) {
+  if (message.direction !== "outgoing") return null;
+  const local = message.local_status ?? "unknown";
+  const acked = message.status === "acked";
+  const label = local === "cancelled" || phase === "ready" ? queueLabels[local]
+    : phase === "unavailable" ? queueLabels.unavailable : "Checking queue…";
+  return (
+    <span className="inline-flex flex-wrap items-center justify-end gap-x-1.5 gap-y-0.5">
+      <span title={local === "cancelled" ? "Local retries stopped. A stored copy may still arrive." : undefined}>
+        {label}
+      </span>
+      <span className="inline-flex items-center gap-1">
+        {acked ? <CheckCheck size={12} /> : <Clock size={11} />}
+        {acked ? "Acknowledged" : "Unconfirmed"}
+      </span>
+    </span>
+  );
+}
 
 interface ConversationsWorkspaceProps {
   state: BootstrapState;
@@ -189,6 +217,8 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
         className="flex h-full shrink-0 flex-col border-r"
         style={{
           width: listWidth,
+          // Keep space for the peer identity and call controls at the minimum window size.
+          maxWidth: inspectorOpen ? "max(230px, calc(100% - 616px))" : undefined,
           backgroundColor: "var(--bg-panel)",
           borderColor: "var(--border-subtle)",
         }}
@@ -340,7 +370,7 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
       />
 
       {/* Main Conversation Canvas */}
-      <section className="flex h-full min-h-0 min-w-0 flex-1 flex-col" style={{ backgroundColor: "var(--bg-canvas)" }}>
+      <section className="@container flex h-full min-h-0 min-w-0 flex-1 flex-col" style={{ backgroundColor: "var(--bg-canvas)" }}>
         {!selectedContact ? (
           <div className="flex h-full flex-col items-center justify-center px-8 text-center">
             <div className="max-w-sm">
@@ -379,7 +409,7 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
           <>
             {/* Calm Peer Header (zero raw diagnostic strings) */}
             <header
-              className="flex h-13 shrink-0 items-center justify-between gap-3 border-b px-5"
+              className="flex min-h-13 shrink-0 items-center justify-between gap-3 border-b px-5 py-1.5 @max-[460px]:gap-2 @max-[460px]:px-3"
               style={{
                 backgroundColor: "var(--bg-surface)",
                 borderColor: "var(--border-subtle)",
@@ -387,20 +417,20 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
             >
               <div className="flex min-w-0 items-center gap-3">
                 <div
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-xs font-semibold"
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-xs font-semibold @max-[460px]:hidden"
                   style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent)" }}
                 >
                   {initials(selectedContact.label)}
                 </div>
                 <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <h2 className="truncate text-[14px] font-semibold tracking-tight">
+                  <div className="flex items-center gap-2 @max-[460px]:flex-col @max-[460px]:items-start @max-[460px]:gap-0.5">
+                    <h2 title={selectedContact.label} className="max-w-full truncate text-[14px] font-semibold tracking-tight">
                       {selectedContact.label}
                     </h2>
                     <button
                       type="button"
                       onClick={() => onOpenVerify(selectedContact.peer_hex)}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium"
+                      className="inline-flex max-w-full shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium"
                       style={
                         selectedContact.trust === "verified"
                           ? {
@@ -491,7 +521,7 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
             {selectedContact.trust === "key_changed" && (
               <div
                 role="alert"
-                className="flex items-center justify-between gap-3 border-b px-5 py-2.5 text-xs"
+                className="flex flex-wrap items-center justify-between gap-3 border-b px-5 py-2.5 text-xs [overflow-wrap:anywhere]"
                 style={{
                   backgroundColor: "var(--warn-soft)",
                   borderColor: "var(--warn-border)",
@@ -519,7 +549,7 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
             {outbox.notice && <p role="status" className="px-5 py-2 text-xs">{outbox.notice}</p>}
             {(pendingOutboxForPeer > 0 || outbox.phase === "unavailable") && (
               <div
-                className="flex items-center justify-between gap-2 border-b px-5 py-2 text-xs"
+                className="flex flex-wrap items-center justify-between gap-2 border-b px-5 py-2 text-xs"
                 style={{
                   backgroundColor: "var(--bg-panel)",
                   borderColor: "var(--border-subtle)",
@@ -548,12 +578,13 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
               </div>
             )}
 
-            {/* Virtualized Message Timeline (10k+ message smooth scroll, zero clipping) */}
+            {/* The scroll area needs its own tab stop even when every message is text. */}
             <div className="relative flex min-h-0 flex-1 flex-col">
               <div
                 ref={scrollRef}
                 role="region"
                 aria-label="Conversation history"
+                tabIndex={0}
                 onScroll={() => {
                   const el = scrollRef.current;
                   if (!el) return;
@@ -561,6 +592,7 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
                   setIsNearBottom(dist < 96);
                 }}
                 className="min-h-0 flex-1 overflow-y-auto px-6"
+                style={{ outlineOffset: -2 }}
               >
                 {messages.length === 0 ? (
                   <div className="flex h-full flex-col items-center justify-center text-center">
@@ -620,7 +652,7 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
                           {kind === "call_event" ? (
                             <div className="my-1 flex justify-center">
                               <div
-                                className="inline-flex items-center gap-2 rounded-full border px-3 py-1 text-[11.5px]"
+                                className="inline-flex flex-wrap items-center justify-center gap-2 rounded-2xl border px-3 py-1 text-[11.5px]"
                                 style={{
                                   backgroundColor: "var(--bg-surface)",
                                   borderColor: "var(--border-subtle)",
@@ -635,6 +667,7 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
                                 <span>
                                   {m.call_event?.summary ?? "Encrypted call event"}
                                 </span>
+                                <OutgoingStatus message={m} phase={outbox.phase} />
                                 <span
                                   className="font-mono-code text-[10.5px]"
                                   style={{ color: "var(--ink-muted)" }}
@@ -646,7 +679,7 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
                           ) : kind === "unsupported_binary" ? (
                             <div className="my-1 flex justify-center">
                               <div
-                                className="inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px]"
+                                className="inline-flex flex-wrap items-center justify-center gap-1.5 rounded-2xl border px-3 py-1 text-[11px]"
                                 style={{
                                   backgroundColor: "var(--warn-soft)",
                                   borderColor: "var(--warn-border)",
@@ -658,6 +691,7 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
                                   Unsupported binary payload ({m.byte_length ?? 0} B
                                   {m.diagnostic_reason ? ` · ${m.diagnostic_reason}` : ""})
                                 </span>
+                                <OutgoingStatus message={m} phase={outbox.phase} />
                               </div>
                             </div>
                           ) : (
@@ -683,40 +717,13 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
                                   {m.body}
                                 </p>
                                 <div
-                                  className="font-mono-code mt-1.5 flex items-center justify-end gap-1.5 text-[10.5px]"
+                                  className="font-mono-code mt-1.5 flex flex-wrap items-center justify-end gap-1.5 text-[10.5px]"
                                   style={{
                                     color: outgoing ? "var(--bubble-out-meta)" : "var(--bubble-in-meta)",
                                   }}
                                 >
                                   <span>{formatShortTime(m.timestamp_s)}</span>
-                                  {outgoing && (
-                                    <span
-                                      className="inline-flex items-center gap-0.5"
-                                      title={
-                                        m.status === "acked"
-                                          ? "Recipient authenticated SLD2A HMAC ACK"
-                                          : m.status === "relay_accepted"
-                                          ? "Accepted by local pure-PQ mailbox"
-                                          : m.status === "queued" ? "Queued locally in durable outbox"
-                                          : m.status === "failed" ? "Send failed" : "Delivery unconfirmed"
-                                      }
-                                    >
-                                      {m.status === "acked" ? (
-                                        <>
-                                          <CheckCheck size={12} /> ACK
-                                        </>
-                                      ) : m.status === "relay_accepted" ? (
-                                        <>
-                                          <Check size={12} /> Relay
-                                        </>
-                                      ) : (
-                                        <>
-                                          <Clock size={11} /> {m.status === "queued" ? "Queued" :
-                                            m.status === "failed" ? "Failed" : "Unconfirmed"}
-                                        </>
-                                      )}
-                                    </span>
-                                  )}
+                                  <OutgoingStatus message={m} phase={outbox.phase} />
                                 </div>
                               </div>
                             </div>
@@ -792,11 +799,13 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
                   rows={1}
                   placeholder={
                     state.preview_mode
-                      ? `Message ${selectedContact.label} (Enter to send, Shift+Enter for newline)`
+                      ? `Message ${selectedContact.label}`
                       : "Production Gate D closed — enable isolated preview profile to send"
                   }
                   aria-label="Message composer"
-                  className="max-h-32 min-h-[34px] w-full resize-none bg-transparent py-1.5 text-[13.5px] leading-snug outline-none"
+                  title="Enter to send, Shift+Enter for newline"
+                  aria-description="Enter to send, Shift+Enter for newline"
+                  className="max-h-32 min-h-[34px] min-w-0 w-full resize-none bg-transparent py-1.5 text-[13.5px] leading-snug outline-none placeholder:truncate"
                   style={{ color: "var(--ink-primary)" }}
                 />
                 <button
@@ -850,7 +859,7 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
             >
               {initials(selectedContact.label)}
             </div>
-            <h3 className="mt-3 text-base font-semibold">{selectedContact.label}</h3>
+            <h3 className="mt-3 max-w-full text-base font-semibold [overflow-wrap:anywhere]">{selectedContact.label}</h3>
             <span
               className="mt-1 inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium"
               style={

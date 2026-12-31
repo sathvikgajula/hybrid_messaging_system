@@ -1,6 +1,8 @@
 # System and release acceptance (V2-14)
 
-Checklist for independently executable verification. Items marked **done** have integrated evidence on `main`; others remain **partial**, **open**, or **blocked** on external/owner gates. **No production activation, public WAN deployment, or live user migration is authorized** while Gates D and G, permissionless admission, mobile hardware/Android SDK verification, signed release update infrastructure, and independent external security review remain unmet.
+The matrix records V2 and V2.1 milestones. Versions, test counts and platform coverage describe those runs. The Gate D and release verifier entries below reflect the V3 design. For later work see the [completion ledger](../v3/COMPLETION_LEDGER.md), [migration status](../MIGRATION_STATUS.md) and [dependency assurance scope](../v3/SBOM_AND_DEPENDENCY_ASSURANCE.md).
+
+**No production activation, public WAN deployment, or live user migration is authorized.** Gates D and G, permissionless admission, mobile hardware verification, signed release infrastructure and independent external security review remain prerequisites.
 
 ## 1. End-to-end verification matrix
 
@@ -15,7 +17,7 @@ Checklist for independently executable verification. Items marked **done** have 
 | Tink streaming files + 3-of-5 striped RS + 4 GiB network soak | **partial** | V2-09 PRs #110/#116/#118 (`streaming-files-engine`, TOCTOU-free `"STNR"` `tink-cc` v2.4.0 helper cached in Ubuntu CI, HMAC `SLCP` v2 / `SLDC` v1, default `NoClobber`, genuine 4 GiB local soak 108.81 s / 14.38 MiB RSS, AND **5-node multi-process pure-PQ HTTP/2 4 GiB network soak** 121.88 s / 323.28 MiB/s up / 263.36 MiB/s down / 9.78 MiB max daemon RSS / 41.53 MiB total max RSS with `SIGKILL` + 2-node loss recovery); WAN soak open |
 | CLI & Qt 6 Desktop parity | **partial** | V2-10 PR #121 + V2.1 P07 (`shared-client-core`, `cli-passphrase-smoke`, `desktop-offscreen-smoke`: encrypted settings, loopback endpoint pins, streaming file seal/repair/open, device revocation, live SPKI-pinned H2 health, anti-confusable `handle-check`, `SLRA1` `recovery-anchor-verify`); messaging send disabled while Gates D/G closed |
 | Native iOS (SwiftPM/SwiftUI) & Android (JNI/Gradle/Compose) | **partial** | V2-11 PR #122 + V2.1 P07 (`mobile-abi` 34/34 adding `sealed_mobile_normalize_handle`, `sealed_mobile_safety_number`, `sealed_mobile_verify_recovery_anchor`, SwiftPM `SealedMobile` + `SealedMobileSmoke` 15/15 linked against native C++ via Swift 6.1.2, complete Android Gradle/NDK/JNI/Compose project with `FLAG_SECURE`/`allowBackup=false`/`ProcessLifecycleOwner`); Android APK compilation (SDK/NDK absent locally), physical Secure Enclave / StrongBox, and battery/push measurements open |
-| Direct session (Gate D) | **blocked** | V2-05 PR #119 (`DIRECT_GATE.md` P1–P8 reconciliation & owner options D1/D2a/D2b/D3); awaiting owner scope decision & independent review |
+| Direct session (Gate D) | **blocked for production** | The owner selected [D2b](DIRECT_GATE.md) for development and verification with P1–P7 as targets. P8 is outside scope. Independent review and production authorization remain open. |
 | Group MLS `0x0021` (Gate G) | **blocked** | V2-06 PR #120 (isolated durable OpenMLS adapter: AES-256-GCM disk state `SLGS1`, `SLCR1`+`SLML1` checks, 3-epoch offline catch-up, PCS exclusion, fork recovery, non-circular `ML-KEM-768` + 3-of-5 RS bulk transport); awaiting IETF finalization, second-implementation interop, authenticated ordering & independent review |
 | SFrame media research (V2-12) | **partial / blocked** | V2-12 PR #123 (bidirectional byte-for-byte `cisco/sframe` `6a37f061` interop + `MLSContext`, multi-process loopback UDP SFU relay with zero keys + `JitterBuffer` + rekey + 2/6/25/50 fan-out CSV); real codecs/WebRTC/RTP-over-QUIC, WAN calls & PQ call keying blocked on Gates D/G |
 | Privacy routing & permissionless admission (V2-13) | **blocked** | V2-13 PR #124 (anti-collusion operator-diversity route selection + pure-PQ 1/2/3-hop overhead CSV + OHTTP/MASQUE/Outfox evaluation); `AdmissionPolicy.permissionless == false`; PQ blind signatures / PQ-RLN blocked |
@@ -25,26 +27,44 @@ Checklist for independently executable verification. Items marked **done** have 
 | V1 Python archival baseline | **archived** | Immutable tag `archive/v1-python-baseline` (`2aed3d5170a63a21445666f528d7fee2fc51d50c`, verified `300 passed, 6 subtests passed`); retired from active `main` in V2.1 P01 ([PYTHON_RETIREMENT_PARITY.md](PYTHON_RETIREMENT_PARITY.md)) |
 | FIPS 205 `SLH-DSA-SHAKE-192s` offline account recovery, handle hygiene & witness diversity | **done** | V2.1 P04/P07 (`identity-recovery-freshness` 27/27 + `cli-passphrase-smoke` + `mobile-abi` 34/34 across Linux, macOS, and Windows MSVC; `SLRA1`/`SLRR1`, `normalize_handle`, 60-digit safety numbers, `WitnessQuorum::verify_operator_diversity`) |
 | Single-use capability consolidation & race verification | **done** | V2.1 P09 (`SINGLE_USE_CAPABILITIES.md`, `single-use-capabilities` 16/16 including 8-way concurrent `get_budget=1` race & `SLRQ1` idempotent/expiry verification; offline disk-clone boundary explicitly documented) |
-| PQ TUF-style release update manifest & anti-rollback verifier | **partial** | V2.1 P14 (`sealed-update-manifest`, `release-update-manifest-verify` 9/9 across Linux, macOS, and Windows MSVC: offline `SLH-DSA-SHAKE-192s` Root `SLUR1` + delegated `ML-DSA-65` Targets `SLUT1` & Timestamp `SLUM1` + SHA-384 + atomic `SLUS1` anti-rollback + root rotation); production signing keys & distribution CDN require owner authorization |
+| PQ TUF-style release update manifest & anti-rollback verifier | **partial** | Section 3 covers the four-role verifier and local file staging. Production signing, installer integration and distribution remain gated. |
 | Advanced cryptographic research evaluations (zk-STARK, PIR/PSI, vFHE, Obfuscation/OTP) | **research-only (not adopted)** | V2.1 P10–P13 ([ZK_STARK_RESEARCH.md](ZK_STARK_RESEARCH.md), [PRIVATE_CONTACT_DISCOVERY.md](PRIVATE_CONTACT_DISCOVERY.md), [VERIFIABLE_FHE_RESEARCH.md](VERIFIABLE_FHE_RESEARCH.md), [OBFUSCATION_OTP_RESEARCH.md](OBFUSCATION_OTP_RESEARCH.md)); strictly isolated (`OFF` by default) with measured baseline CSVs; zero operational activation |
 | Independent external crypto & systems security review | **open** | External prerequisite; review dossier provided below; must not be claimed until performed |
-| Formal verification of selected messaging protocols | **blocked** | Awaiting Gate D / Gate G finalized protocol selection |
+| Formal verification of selected messaging protocols | **partial** | [D2b symbolic results](../v3/FORMAL_VERIFICATION_LOG.md) cover selected properties in idealized models. Source correspondence, independent review and Gate G remain open. |
 | Public WAN deployment / live user migration | **forbidden without owner authorization** | Controlled loopback only |
 
-## 2. CI platform transparency matrix
+## 2. Historical V2 CI platform matrix
 
 CMake prints an explicit `Sealed V2 component matrix` on every configure so CI logs never obscure platform scope:
 - **Ubuntu 24.04 (`ubuntu-24.04`)**: OpenSSL 3.5.10 (static), SQLCipher 4.21.0, `libnghttp2`, `libnghttp3`, cached `tink-cc` v2.4.0 OpenSSL helper, Rust 1.96.1 OpenMLS research adapter, `packaging-install-audit`, plus Clang Debug ASan/UBSan + dual 50k libFuzzer job.
 - **macOS 15 (`macos-15`)**: OpenSSL 3.5.10 (static), SQLCipher 4.21.0, `libnghttp2`, `libnghttp3`, Qt 6 `sealed-desktop` offscreen smoke, `packaging-install-audit`.
 - **Windows 2022 (`windows-2022`)**: OpenSSL 3.5.10 (static) — explicitly reports `SQLCipher stack: OFF (primitives/transport/network/streaming-files only)`, `HTTP/2: OFF`, `HTTP/3: OFF`, `Qt 6 desktop: OFF`, exercising core PQ crypto, framing, transport/QUIC, directory wire logic, FIPS 205 `SLH-DSA-SHAKE-192s` recovery, cross-platform Win32 `fs_atomic::write_file_atomic`, privacy-routing math, native C++23 `sealed-sbom-gen`, and streaming-files engine under MSVC. Full Windows SQLCipher + Qt desktop packaging requires shipping prebuilt Windows SQLCipher + `nghttp2`/`nghttp3` artifacts (explicitly tracked as remaining Windows packaging work).
 
-## 3. PQ TUF-style update-manifest verification (implemented & tested in V2.1 P14; unactivated for distribution)
+## 3. Four-role release verification and local staging
 
-`sealed-update-manifest` (`native/include/sealed/update_manifest.hpp`, `native/src/update_manifest.cpp`, CTest `release-update-manifest-verify` on Linux, macOS, and Windows MSVC) implements role-separated pure-PQ update verification:
-- **Role separation:** Offline **Root** (`SLUR1`, FIPS 205 `SLH-DSA-SHAKE-192s`, supports signed root key rotation) delegates distinct online **Targets** (`SLUT1`, FIPS 204 `ML-DSA-65`) and **Timestamp** (`SLUM1`, FIPS 204 `ML-DSA-65`) keys. Identical Targets/Timestamp keys and cross-role signatures fail closed.
-- **Anti-rollback & freeze defense:** Monotonic `(root_version, targets_version, timestamp_version, pinned_root_vk)` state (`SLUS1`) is persisted atomically via `sealed::fs_atomic::write_file_atomic` only after full verification; any version downgrade or expired timestamp fails closed.
-- **Zero-trust artifact integrity:** Release binaries are verified against exact byte size and SHA-384 digest pinned in `SLUT1` independent of transport/CDN trust.
-- **Activation boundary:** Library and tests are verified; **production release keys, signed cross-platform installers, and distribution hosting require explicit owner authorization.**
+The [verifier](../../native/src/update_manifest.cpp) uses a [project-specific signed format](../../native/include/sealed/update_manifest.hpp) inspired by TUF. The caller provisions the initial trust anchors. Root starts at version 1. Each rotation advances exactly one version and needs both the pinned and the incoming signature thresholds.
+
+| Role | Signed commitment |
+|---|---|
+| Offline Root (`SLUR2`) | A threshold of SLH-DSA-SHAKE-192s keys authorizes the root key set, threshold and three distinct ML-DSA-65 role keys. |
+| Timestamp (`SLUM2`) | Snapshot version and SHA-384 of the exact Snapshot bytes |
+| Snapshot (`SLUN2`) | Targets version and SHA-384 of the exact Targets bytes |
+| Targets (`SLUT2`) | Artifact name, platform, byte size and SHA-384 |
+
+Every role has an inclusive deadline (`now_s <= expires_at`). The caller must supply trustworthy time and stop installation if it is unavailable. The library accepts an unsigned second count. It cannot detect a missing or rolled-back clock. Retaining trustworthy local state also matters. `SLUS2` stores the root keys and threshold plus all four versions and metadata digests. The verifier reloads newer persisted state before comparison, rejects older versions and requires exact digest equality for a repeated version. Restoring an entire old installation can also restore these local pins.
+
+`verify_and_stage_release_file` reads the candidate once, verifies those bytes, saves verifier state and then stages those same bytes. State and staging use separate atomic writes. A staging I/O error after verification can leave advanced state without a new staged file.
+
+In a configured native test build, run the [synthetic fixture](../../native/tests/update_manifest_test.cpp) with
+
+```sh
+cmake --build build/v3-work --target sealed-update-manifest-test
+ctest --test-dir build/v3-work --output-on-failure --no-tests=error -R '^release-update-manifest-verify$'
+```
+
+For each role independently the fixture checks a signed rotation at the deadline and one second later, starting from identical version 1 installations. Acceptance must persist all four version 2 pins and stage the exact candidate. Expiry must leave the version 1 state and staged file intact. Both paths compare memory with disk and preserve the download. The test uses ephemeral keys and simulated timestamps.
+
+**Distribution remains disabled.** Production key custody, signing, cross-platform installers and hosting require explicit owner authorization. The synthetic tests do not satisfy the independent review gate.
 
 ## 4. Independent cryptographic & systems review dossier
 

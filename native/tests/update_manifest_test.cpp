@@ -4,6 +4,7 @@
 #include "sealed/fs_atomic.hpp"
 #include "sealed/update_manifest.hpp"
 
+#include <cstdint>
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
@@ -15,7 +16,7 @@ using namespace sealed::release_update;
 
 namespace {
 
-void expect(bool ok, const char* msg) {
+void expect(bool ok, const std::string& msg) {
   if (!ok) throw std::runtime_error(std::string("FAIL: ") + msg);
   std::cout << "ok " << msg << '\n';
 }
@@ -178,6 +179,62 @@ int main(int argc, char** argv) {
     const auto snap2_wire = encode_snapshot_metadata(snap2);
     const auto ts2 = sign_timestamp_metadata(2, 15000, 2, snap2_wire, ts_sk);
     const auto ts2_wire = encode_timestamp_metadata(ts2);
+
+    // Isolate one deadline at a time. Re-sign every dependent role so the same rotation
+    // succeeds at its deadline and fails one second later from an independent v1 install.
+    const auto prior = fs_atomic::read_file_bounded_no_symlink(state_path);
+    for (const std::string role : {"Root", "Timestamp", "Snapshot", "Targets"}) {
+      const std::uint64_t deadline = role == "Root" ? root2.expires_at : 15000;
+      const auto targets = encode_targets_metadata(
+          sign_targets_metadata(2, role == "Targets" ? deadline : 100000, {art2}, tgt_sk));
+      const auto snapshot = encode_snapshot_metadata(
+          sign_snapshot_metadata(2, role == "Snapshot" ? deadline : 100000, 2, targets, snap_sk));
+      const auto timestamp = encode_timestamp_metadata(
+          sign_timestamp_metadata(2, role == "Timestamp" ? deadline : 100000, 2, snapshot, ts_sk));
+      for (const bool expired : {false, true}) {
+        const auto dir = work / (role + (expired ? "-after" : "-at"));
+        fs::create_directory(dir);
+        const auto disk = dir / "state.slus2";
+        const auto staged = dir / "staged.bin";
+        const auto download = dir / "download.bin";
+        fs_atomic::write_file_atomic(disk, prior);
+        fs_atomic::write_file_atomic(staged, bin_v1);
+        fs_atomic::write_file_atomic(download, bin_v2);
+        auto candidate = load_verifier_state(disk);
+        bool refused = false;
+        try {
+          (void)verify_and_stage_release_file(candidate, disk, root2_wire, timestamp, snapshot,
+                                              targets, "sealed-cli", "linux-x86_64", download,
+                                              staged, expired ? deadline + 1 : deadline);
+        } catch (const Error& e) {
+          if (!expired || !std::string(e.what()).starts_with(role + " metadata expired")) throw;
+          refused = true;
+        }
+        const auto memory = dir / "memory.slus2";
+        save_verifier_state(memory, candidate);
+        const auto persisted = fs_atomic::read_file_bounded_no_symlink(disk);
+        expect(fs_atomic::read_file_bounded_no_symlink(memory) == persisted &&
+                   fs_atomic::read_file_bounded_no_symlink(download) == bin_v2,
+               role + (expired ? " after expiry" : " at expiry") +
+                   " keeps memory and disk consistent and preserves download");
+        if (expired) {
+          expect(refused && persisted == prior &&
+                     fs_atomic::read_file_bounded_no_symlink(staged) == bin_v1,
+                 role + " one second past expiry rejected without advancing or staging");
+        } else {
+          const auto saved = load_verifier_state(disk);
+          expect(saved.root_version == 2 && saved.timestamp_version == 2 &&
+                     saved.snapshot_version == 2 && saved.targets_version == 2 &&
+                     saved.root_threshold == 2 && saved.pinned_root_vks == root_v2_vks &&
+                     saved.last_root_sha384 == compute_sha384(root2_wire) &&
+                     saved.last_timestamp_sha384 == compute_sha384(timestamp) &&
+                     saved.last_snapshot_sha384 == compute_sha384(snapshot) &&
+                     saved.last_targets_sha384 == compute_sha384(targets) &&
+                     fs_atomic::read_file_bounded_no_symlink(staged) == bin_v2,
+                 role + " accepted at inclusive expiry with rotated pins and exact staged bytes");
+        }
+      }
+    }
 
     (void)verify_release_artifact(st, state_path, root2_wire, ts2_wire, snap2_wire, tgt2_wire,
                                   "sealed-cli", "linux-x86_64", bin_v2, 10200);

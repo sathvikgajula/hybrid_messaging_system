@@ -1,6 +1,6 @@
 # Sealed V3 — Implementation Status Matrix
 
-**Current evidence** · [December 21 checkpoint](v3/HANDOVER_2026-12-21.md). Historical platform counts below refer to earlier builds. The macOS P0 preview supports H.264 or JPEG. [Call measurements](MEDIA_QUALITY_ACCEPTANCE.md) separate packet, decoder and UI results.
+**Current evidence** · [December 29 ledger](v3/COMPLETION_LEDGER.md#acceptance-update--29-december-2026). Historical platform counts below refer to earlier builds. The macOS P0 preview has H.264 and JPEG paths. VideoToolbox was unavailable in this run. [Call measurements](MEDIA_QUALITY_ACCEPTANCE.md) separate packet, decoder and UI results.
 
 **Taxonomy:** `Designed` · `Implemented` · `Integrated` · `Tested` · `Benchmarked` · `Verified` · `Hardware pending` · `Research pending` · `Complete`
 

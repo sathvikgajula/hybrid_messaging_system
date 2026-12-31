@@ -1,0 +1,4 @@
+publishers slots=50 workers=1 packets=12500 first_ms=12.0518 work_p95_ms=13.0856 max_ms=13.2891 over_20ms=0
+publishers slots=50 workers=2 packets=12500 first_ms=6.18217 work_p95_ms=6.8335 max_ms=6.89767 over_20ms=0
+publishers slots=50 workers=2 packets=12500 first_ms=6.08942 work_p95_ms=6.82383 max_ms=6.934 over_20ms=0
+publishers slots=50 workers=1 packets=12500 first_ms=11.9085 work_p95_ms=13.0689 max_ms=13.6724 over_20ms=0

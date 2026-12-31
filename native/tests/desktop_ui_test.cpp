@@ -194,6 +194,15 @@ void test_command_palette_and_shell_accessibility() {
   check(pal.trigger_first() && ran, "command palette executes matched action");
 
   MainShell shell;
+  MessageBubble cancelled(true, QStringLiteral("Text"), QStringLiteral("12:00"),
+                          outgoing_status(true, "cancelled"));
+  const auto* meta = cancelled.findChild<QLabel*>(QStringLiteral("bubbleMetaOut"));
+  check(meta && meta->wordWrap() && meta->text().contains(QStringLiteral("Cancelled locally · Acknowledged")),
+        "a later acknowledgement preserves local cancellation");
+  check(outgoing_status(false, "not_queued") == QStringLiteral("Not queued · Unconfirmed") &&
+        outgoing_status(false, "queued") == QStringLiteral("Queued locally · Unconfirmed") &&
+        outgoing_status(false, "unavailable") == QStringLiteral("Queue status unavailable · Unconfirmed"),
+        "local queue changes do not confirm recipient delivery");
   const auto peer = QStringLiteral("@test-peer");
   shell.set_conversation_trust(peer, true, false);
   check(shell.header_trust_pill->objectName() == QStringLiteral("pillSuccess") &&

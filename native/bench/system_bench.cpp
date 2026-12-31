@@ -5,6 +5,7 @@
 #include "sealed/streaming_files.hpp"
 #include "sealed/transport.hpp"
 #include "sealed/vault.hpp"
+#include "../tests/soak_workspace.hpp"
 
 #ifdef SEALED_HAVE_NGHTTP2
 #include "sealed/http2.hpp"
@@ -114,11 +115,8 @@ auto issue_cert(EVP_PKEY* subject_key, EVP_PKEY* signer, X509* issuer, const cha
 }  // namespace
 
 int main(int argc, char** argv) {
-  const fs::path root =
-      (argc > 1) ? fs::path(argv[1]) : fs::temp_directory_path() / "sealed-system-bench-run";
-  std::error_code ec;
-  fs::remove_all(root, ec);
-  fs::create_directories(root);
+  sealed::soak::Workspace work(argc > 1 ? fs::path(argv[1]) : fs::temp_directory_path());
+  const auto& root = work.path();
 
   std::cerr << "openssl=" << OpenSSL_version(OPENSSL_VERSION) << '\n';
   std::cout << "benchmark,payload_bytes,sample,ns\n";
@@ -329,6 +327,6 @@ int main(int argc, char** argv) {
               << " p95_us=" << s.p95_us << " p99_us=" << s.p99_us << '\n';
   }
 
-  fs::remove_all(root, ec);
+  work.cleanup();
   return 0;
 }

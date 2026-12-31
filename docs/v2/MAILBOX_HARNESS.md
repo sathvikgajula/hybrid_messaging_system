@@ -10,6 +10,25 @@ Access checks enforce expiry even when the node is idle between requests. Mailbo
 
 `controlled-mailbox-startup` and `controlled-mailbox-lifetime` cover legacy refusal, identity, limits, time and slot reuse. `mailbox-harness` and `mailbox-restarts` exercise blocked deletion, concurrent handles and subprocess crashes. `controlled-network-services` exercises stalled RPCs and expiry across live connections and restart. These synthetic checks leave multi-host soak, cross-store consistency and independent review open.
 
+### Duplicate suppression and expiry
+
+`mailbox-harness` advances a synthetic clock on a local `Node` with space for one object. The original 60-second grant expires well before the default 14-day retention deadline. A second grant spans that deadline and allows one new PUT and two reads.
+
+| Point in the test | Expected result |
+|---|---|
+| One second before expiry | An identical PUT returns every field of the original receipt. The deadline stays fixed and the second grant keeps its admission budget. GET returns the original bytes. |
+| At expiry, before collection | GET and the identical PUT fail. Receipt lookup returns no record. The committed totals still include the expired object. |
+| After a failed unlink and restart | Committed totals drop to zero. The object ID remains unavailable and another object cannot claim the reserved capacity. |
+| After cleanup and reopening | The same ID and bytes can be admitted again using the unspent budget. A new receipt records the second admission and a new deadline. |
+| After another restart | An identical PUT returns the second receipt even with no admission budget left. GET succeeds. Two admissions, two retries and two reads have left one stored object. |
+
+The collection counter includes one expired grant and one removed object. The original signature still verifies after removal. It proves historical acceptance only. A client cannot infer current availability, recipient acknowledgement or permanent duplicate suppression from that signature. The test controls sweep timing directly and makes no claim about HTTP scheduling or physical erasure.
+
+```sh
+cmake --build build/v3-work --target sealed-mailbox-test
+ctest --test-dir build/v3-work --no-tests=error --output-on-failure -R '^mailbox-harness$'
+```
+
 ## Lost upload replies
 
 Two different interruptions exercise a committed upload whose caller never gets a receipt.
@@ -44,7 +63,7 @@ The four `cross-client-lost-reply` cases use a fresh pair of synthetic vaults. T
 | Retry the same encrypted message | 1 | 1 | 1 | 2 | 1 |
 | Cancel locally and restore a stale queue file | 1 | 0 | 1 | 2 | 1 |
 
-**Cancellation stops a local retry. It cannot recall an upload that already committed.** The cancellation test repeats the command, restores the original file to simulate an interrupted unlink and verifies the retired vault record before the desktop reopens. Recovery clears the file without another upload. Until acknowledgement, CLI history shows `queued` and desktop history shows `unconfirmed` in both cases. The tests check the actual outbox and relay counters separately.
+**Cancellation stops a local retry. It cannot recall an upload that already committed.** The cancellation test repeats the command, restores the original file to simulate an interrupted unlink and verifies the retired vault record before the desktop reopens. Recovery clears the file without another upload. Both histories show unconfirmed delivery until acknowledgement. The [local status](../adr/0011-preview-boundaries.md#local-queue-status-and-acknowledgement) remains `cancelled` after a late acknowledgement, while the retry case shows `not_queued`. The tests check the actual outbox and relay counters separately.
 
 Each read uses a fresh grant for the same slot. The mobile ABI receives the first copy and returns one acknowledgement. After restart the second copy must leave both output buffers untouched with zero returned lengths and one history row. The ABI groups several errors together, so the test also reopens the vault and requires the core to raise `ReplayError`. Importing the same acknowledgement twice through the CLI leaves one acknowledged message with its original identifier and no queued send.
 
@@ -70,6 +89,10 @@ Development-only opaque mailboxes with **explicitly provisioned** ML-DSA-65 node
 **Transactional durability, schema v2 O(1) counters & lock minimization.** All capability budgets, revocations, object states (`staged` / `committed` / `deleting`), quotas, and operator counters live in transactional SQLite WAL (`PRAGMA synchronous=FULL`, `BEGIN IMMEDIATE`, `SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_NOFOLLOW`, `PRAGMA max_page_count=524288` = 2 GiB safety ceiling). Schema v2 (auto-migrating v1 DBs on reopen) maintains `active_objects`, `active_bytes`, `committed_objects`, `committed_bytes`, and `capability_count` transactionally in `node_meta` (reconciled from ground truth on `recover_exclusive()`), eliminating O(N) full scans across 3,309-byte ML-DSA-65 receipt rows on `put()`, `issue()`, and `visibility()`. `get()`, `receipt()`, and exact-byte `put()` retries run ciphertext disk I/O and SHA-256 verification outside SQLite write locks while preserving linearizable `BEGIN IMMEDIATE` budget/revocation commits. Exact-byte retries are authenticated and recovered **before** new-admission budget checks, so retries after the final put/byte budget succeed without double-charging. Startup reconciliation uses non-blocking exclusive `flock` (`LOCK_EX | LOCK_NB` -> reconcile -> downgrade to `LOCK_SH`), ensuring crash recovery cleans up orphaned staged/deleting rows and files while never touching another live writer's in-flight files. Retention TTL defaults to 14 days (max 30 days); `gc_expired()` reclaims both expired capabilities and expired objects.
 
 **Capacity & multi-process concurrency profile (`sealed-mailbox-capacity-bench`).**
+
+**Measurement correction · 29 December 2026.** The historical mixed rows below used mean PUT latency in the p50 column, the slowest worker's p95 in the p95 column and elapsed wall time divided by total operations in the mean column. Do not compare those columns as pooled percentiles. The [new measurement](../../native/bench/2026-12-29/README.md) pools actual operation latencies, rejects incomplete results, keeps throughput on the wall clock and optionally saves each operation with `--mixed-csv`. The caller owns the parent of each benchmark workspace. Cleanup is limited to the newly created child.
+
+**Expiry and contact duration.** [RFC 9171 §5.5](https://www.rfc-editor.org/rfc/rfc9171.html#section-5.5) and [RFC 7252 §4.5](https://www.rfc-editor.org/rfc/rfc7252.html#section-4.5) give useful precedents for expiring stored work and bounding duplicate state. [Le, Computer Communications 249 (2026)](https://www.sciencedirect.com/science/article/abs/pii/S0140366426000228) motivates measuring the remaining contact interval, capacity and remaining lifetime together. These are comparison points. No Bundle Protocol or CoAP interoperation is claimed. The local test explicitly permits a new admission after purge. A revoked controlled grant cannot be used, but retains its quota slot through restart until expiry collection. Anonymous spending across operators remains separate.
 Host: Apple M1, macOS 15.5 arm64, Apple Clang 17 Release, SQLCipher 4.21.0 WAL. Raw CSV: [`native/bench/v2-08-mailbox-capacity-macos-arm64.csv`](../../native/bench/v2-08-mailbox-capacity-macos-arm64.csv).
 
 | Scale / Workload | Before (schema v1 O(N) scan) | After (schema v2 O(1) + lock-minimized) | Change |

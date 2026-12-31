@@ -1,6 +1,28 @@
 # Sealed V3 — SBOM, Linked Binary Audit, and Dependency Assurance
 
-This document records the authoritative dependency, SBOM, license-boundary, and linked-artifact audit for Sealed V3 (`native/bench/sbom-cyclonedx.json`, `native/tools/sbom_gen.cpp`, and `native/tools/verify_packaging.sh`).
+The native generator inventories selected manifests. The [checked-in example](../../native/bench/sbom-cyclonedx.json) is a 9 December 2026 snapshot from generator 3.0.0. Its blanket exclusion of Opus is obsolete. Release evidence requires fresh output from the selected build and inspection of the packaged binaries.
+
+### Native media profiles · 29 December 2026
+
+Generator 3.1.0 reads the effective consumer recorded on each CMake configure. Discovery values such as `OPUS_VERSION` can survive a later configure with media disabled. Use the same build directory for configuration, generation and linkage checks. A supplied cache with a missing or unknown profile requires reconfiguration.
+
+| `sealed:opus_profile` | Libopus scope | What the report establishes |
+|---|---|---|
+| `bridge-and-qt` or `bridge` | optional | The preview bridge and any configured Qt desktop target depend on Opus through the native call pipeline. |
+| `research` | excluded | The media library has Opus support without a native desktop consumer. |
+| `disabled` or `unavailable` | excluded | CMake disabled media or did not find Opus. The report ignores old version values. |
+| `unspecified` | optional | No build directory was supplied. Actual usage is unknown. |
+
+From the project root, after configuring a native test build, regenerate and check the inventory.
+
+```sh
+cmake --build build/v3-work --target sealed-sbom-gen
+ctest --test-dir build/v3-work --no-tests=error --output-on-failure -R '^sbom-'
+```
+
+`sbom-generator-verify` writes `sbom-test.json` under the build directory. `sbom-media-profiles` checks synthetic caches including a disabled build with a stale version. The generator checks the declared licenses for the product entries it lists. Its native manifest counts include optional dependencies. Other declared pins, such as the workflow's OpenSSL revision, do not identify an installed library. The timestamp varies.
+
+For each shipped configuration, record hashes and inspect linked libraries independently. For example, compare `otool -L` on the Qt executable and the packaged macOS executable with the selected build. Tauri's separate Rust build script can request Opus independently of CMake. This report does not enumerate Tauri or React transitive dependencies, bundled assets, static linkage or installers. Those require separate inventories, provenance and license review.
 
 ## 1. SBOM Tooling Assessment: Native `sealed-sbom-gen` vs Syft
 
@@ -11,13 +33,13 @@ Sealed V3 preserves the zero-Python native C++23 CycloneDX 1.5 generator (`nativ
 | Zero-Python / cross-platform CI parity | Runs identically on Linux, macOS, and Windows MSVC as part of `ctest` (`sbom-generator-verify`) with zero external binary download | Requires downloading/pinning external Go release binary per runner OS |
 | Source-pin fidelity | Parses exact `.github/workflows/test.yml` Git SHAs (OpenSSL 3.5.10, SQLCipher 4.21.0, ProVerif 2.05 SHA-256), `native/research/tink_helper/CMakeLists.txt` SHA-256, `CMakeCache.txt` configured versions, and both `Cargo.lock` files (OpenMLS + Winterfell) | Excels at scanning finished filesystem layers, OCI images, Android APKs, and OS package databases, but does not automatically extract custom CMake/GitHub Actions SHA pins |
 | License policy gate | Built-in fail-closed check rejecting `AGPL`, `GPL-2`, `GPL-3` on every `product` component | Requires separate policy engine (e.g., Grype / OPA / license scanner) |
-| Role in Sealed V3 | **Primary deterministic manifest-derived SBOM & CTest license gate** (`native/bench/sbom-cyclonedx.json`, 296 components) | **Recommended release-pipeline complement** when scanning signed container images, `.deb`/`.rpm`/`.dmg`/`.msi` installers, and release APKs during Phase 7 signed distribution |
+| Role in Sealed V3 | Selected native manifests and a CTest license check | Complementary scan of finished installers and packages |
 
 ## 2. Actual Linked Binary Audit
 
 A manifest parser alone does not prove binary isolation. Sealed V3 enforces dynamic-library auditing in both automated CI (`packaging-install-audit` via `native/tools/verify_packaging.sh` on Linux and macOS) and direct inspection of built artifacts.
 
-### 2.1 macOS arm64 Product Binaries (`otool -L build/native-v3/*`)
+### 2.1 Historical macOS arm64 sample (`otool -L build/native-v3/*`)
 
 Verified on Apple M1, macOS 15.5 arm64, OpenSSL 3.6.2, SQLCipher 4.21.0 (statically linked), `libnghttp2` 1.69.0, `libnghttp3` 1.15.0, Qt 6.9.3:
 
@@ -29,15 +51,15 @@ Verified on Apple M1, macOS 15.5 arm64, OpenSSL 3.6.2, SQLCipher 4.21.0 (statica
 
 ### 2.2 Linux x86_64 CI Product Binaries (`packaging-install-audit`)
 
-Every Ubuntu 24.04 CI run executes `cmake --install` followed by `native/tools/verify_packaging.sh`, which inspects every staged binary with `ldd` and fails closed if any binary links `libpython`, `libsealed_mls`, `libopus`, or `libboringssl`, generates a deterministic SHA-256 staging manifest, and verifies clean uninstallation.
+The [packaging check](../../native/tools/verify_packaging.sh) stages selected binaries, searches their dynamic dependency listings for `libpython`, `sealed_mls_trial`, `libsframe` and `tink`, writes SHA-256 hashes and removes its temporary staging directory. It permits Opus. A successful run alone does not establish the full dependency set.
 
 ### 2.3 Android arm64-v8a APK (`android-apk-build` CI job)
 
 - Verified APK artifact: `app-debug.apk` (~17 MiB) containing `lib/arm64-v8a/libsealed-mobile-jni.so` (9,104,512 B), statically linking pinned OpenSSL 3.5.10 (`android-arm64`, API 26), SQLCipher 4.21.0, and the full C++23 `sealed-mobile` + `sealed-client` + `sealed-direct-session` + `sealed-vault` + `sealed-streaming-files` + `sealed-crypto` stack with zero Python, zero Rust, and zero AGPL code.
 
-## 3. Complete Component & License Matrix (`native/bench/sbom-cyclonedx.json`)
+## 3. Native component catalog
 
-Total components tracked in `native/bench/sbom-cyclonedx.json`: **296** (`6` product/optional-product + `2` excluded research/CI tools + `250` OpenMLS research crates + `38` Winterfell PQ STARK research crates).
+The historical example contains 296 entries. With the same pins and a media-enabled desktop, Opus moves into the product count, increasing that count from six to seven without adding another component.
 
 | Component | Scope | Pin / Version | License | Linkage / Boundary |
 |---|---|---|---|---|
@@ -47,9 +69,9 @@ Total components tracked in `native/bench/sbom-cyclonedx.json`: **296** (`6` pro
 | `nghttp3` | `optional` | System pkg-config (`1.15.0` macOS / Ubuntu apt) | `MIT` | POSIX HTTP/3 framing (`sealed-http3`) |
 | `qt6-widgets` | `optional` | System Qt 6 (`6.9.3` macOS) | `LGPL-3.0-only` | **Dynamically linked** into `sealed-desktop` only |
 | `tink-cc` | `optional` | `v2.4.0` (SHA-256 pinned in `tink_helper/CMakeLists.txt`) | `Apache-2.0` | Separate process-isolated helper (`sealed-tink-stream-helper`), built against OpenSSL (zero BoringSSL) |
-| `libopus` | `excluded` | `1.6.1` macOS / Ubuntu `libopus-dev` | `BSD-3-Clause` | Opt-in `SEALED_RESEARCH_MEDIA=ON` only; never linked into default product targets |
+| `libopus` | profile-dependent | Configured version if enabled and detected | `BSD-3-Clause` | Native preview or isolated media library, as detailed above |
 | `proverif` | `excluded` | `2.05` (SHA-256 `4871f53c...9ceabc4`) | `GPL-2.0-or-later` | CI formal verification tool only; never linked or shipped |
-| `openmls` crates (250) | `excluded` | Locked `native/research/openmls/Cargo.lock` | Permissive (`MIT` / `Apache-2.0`) | Opt-in `SEALED_RESEARCH_MLS=ON` only; never linked into product |
+| `openmls` crates (250) | `excluded` | Locked `native/research/openmls/Cargo.lock` | Per-crate review required, including [HPKE dependencies](../v2/GROUP_GATE.md) | Isolated `SEALED_RESEARCH_MLS=ON` trial |
 | `winterfell` crates (38) | `excluded` | Locked `native/research/pq_zk_admission/Cargo.lock` (`winterfell 0.13.1`) | `MIT` / `Apache-2.0` | Isolated `cargo` crate only; never built by CMake or linked into product |
 
 ## 4. Honest Inventory of External Classical Trust Dependencies

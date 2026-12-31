@@ -101,8 +101,8 @@ option(SEALED_RESEARCH_TINK "Fetch tink-cc and build sealed-tink-stream-helper a
 if(SEALED_RESEARCH_TINK)
   add_subdirectory(research/tink_helper)
 endif()
-# Research-only SFrame (RFC 9605) harness & PQ-keyed Opus/Video call pipeline. Off by default in product builds; see docs/v2/MEDIA_GATE.md.
-option(SEALED_RESEARCH_MEDIA "Build the isolated RFC 9605 SFrame research harness" OFF)
+# Also enables the P0 call pipeline when a desktop target is configured.
+option(SEALED_RESEARCH_MEDIA "Build the RFC 9605 trials and preview media support" OFF)
 set(SEALED_HAVE_OPUS OFF)
 if(SEALED_RESEARCH_MEDIA)
   add_library(sealed-media STATIC src/media.cpp)
@@ -388,6 +388,9 @@ if(SEALED_SQLCIPHER_DIR)
     target_link_libraries(sealed-system-bench PRIVATE sealed-vault sealed-mailbox sealed-transport sealed-streaming-files)
     add_executable(sealed-mailbox-capacity-bench bench/mailbox_capacity_bench.cpp)
     target_link_libraries(sealed-mailbox-capacity-bench PRIVATE sealed-mailbox)
+    if(BUILD_TESTING)
+      add_test(NAME mailbox-capacity-statistics COMMAND sealed-mailbox-capacity-bench --self-test)
+    endif()
     if(SEALED_HAVE_NGHTTP2)
       target_link_libraries(sealed-system-bench PRIVATE sealed-http2)
       target_compile_definitions(sealed-system-bench PRIVATE SEALED_HAVE_NGHTTP2=1)
@@ -758,6 +761,12 @@ if(BUILD_TESTING)
     add_test(NAME volatile-terminal COMMAND sealed-terminal-test $<TARGET_FILE:sealed-volatile-terminal>)
     set_tests_properties(volatile-terminal PROPERTIES TIMEOUT 45 SKIP_RETURN_CODE 77)
   endif()
+  if(UNIX AND NOT ANDROID)
+    add_test(NAME p1-audit-verdicts COMMAND bash
+             "${CMAKE_CURRENT_SOURCE_DIR}/tests/p1_volatile_audit_test.sh"
+             "${CMAKE_CURRENT_SOURCE_DIR}/../deploy/controlled/p1_volatile_audit.sh")
+    set_tests_properties(p1-audit-verdicts PROPERTIES TIMEOUT 30)
+  endif()
   set_tests_properties(direct-session-e2e PROPERTIES TIMEOUT 120)
   add_executable(sealed-privacy-routing-bench research/privacy_routing/privacy_routing_bench.cpp)
   target_link_libraries(sealed-privacy-routing-bench PRIVATE sealed-network sealed-crypto)
@@ -842,6 +851,22 @@ if(BUILD_TESTING)
     endif()
   endif()
 endif()
+# pkg-config discovery can stay cached after disabling media. Record the
+# effective consumer on every configure, including builds without a vault.
+set(opus_profile disabled)
+if(SEALED_RESEARCH_MEDIA)
+  if(NOT SEALED_HAVE_OPUS)
+    set(opus_profile unavailable)
+  elseif(TARGET sealed-desktop)
+    set(opus_profile bridge-and-qt)
+  elseif(TARGET sealed-desktop-bridge)
+    set(opus_profile bridge)
+  else()
+    set(opus_profile research)
+  endif()
+endif()
+set(SEALED_SBOM_OPUS_PROFILE "${opus_profile}" CACHE INTERNAL "Configured native Opus usage")
+
 add_executable(sealed-sbom-gen tools/sbom_gen.cpp)
 target_link_libraries(sealed-sbom-gen PRIVATE sealed-crypto)
 if(BUILD_TESTING)
@@ -857,6 +882,12 @@ if(BUILD_TESTING)
            --output "${CMAKE_BINARY_DIR}/sbom-test.json"
            --build-dir "${CMAKE_BINARY_DIR}" --verify)
   set_tests_properties(sbom-generator-verify PROPERTIES TIMEOUT 30)
+  add_test(NAME sbom-media-profiles COMMAND "${CMAKE_COMMAND}"
+           "-DGENERATOR=$<TARGET_FILE:sealed-sbom-gen>"
+           "-DREPO_ROOT=${CMAKE_CURRENT_SOURCE_DIR}/.."
+           "-DWORK=${CMAKE_BINARY_DIR}/sbom-media-profiles"
+           -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/sbom_media.cmake")
+  set_tests_properties(sbom-media-profiles PROPERTIES TIMEOUT 60)
 endif()
 
 # Standard install rules for native product binaries, libraries, and public headers.
