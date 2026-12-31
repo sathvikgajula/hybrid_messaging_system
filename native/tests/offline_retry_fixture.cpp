@@ -1,15 +1,18 @@
-// Synthetic P0 subprocess fixture. Only the transport callback is local.
+// Synthetic P0 subprocess fixture. Lost-reply cases use pinned loopback.
 // The CLI, desktop IPC, outbox, SQLite mailbox and mobile ABI use product code.
 #include "sealed/preview_transport.hpp"
 #include "sealed_desktop_bridge.h"
 #include "sealed_mobile_abi.h"
 
 #include <algorithm>
+#include <csignal>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <iomanip>
 #include <iostream>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -51,8 +54,8 @@ std::string field(const std::string& json, const std::string& name) {
 }
 
 void desktop(const fs::path& root, const std::string& pass, const std::string& bob,
-             std::string_view phase) {
-  const bool queued = phase == "crash" || phase == "retry";
+             std::string_view phase, const std::string& endpoint = {}) {
+  const bool queued = phase == "crash" || phase == "retry" || phase == "cancel";
   const bool confirmed = phase == "confirmed";
   const auto dir = root / "alice";
   std::unique_ptr<SealedDesktopBridge, decltype(&sealed_bridge_destroy)> bridge(
@@ -129,6 +132,132 @@ void desktop(const fs::path& root, const std::string& pass, const std::string& b
     require(before.find("\"entries\":[]") != std::string::npos && entries.empty(),
             "restart requeued a previously dispatched wire");
   }
+  if (phase == "cancel") {
+    const auto args = "{\"peer_hex\":\"" + bob + "\",\"seq\":0}";
+    for (auto expected : {"\"cancelled\":true", "\"cancelled\":false"})
+      require(invoke(bridge.get(), "message_cancel_outbox", token, args).find(expected)
+                  != std::string::npos, "expected exactly one cancellation");
+    require(Queue::list_entries(dir / "preview-outbox").empty(), "cancel left a queue entry");
+    // Reproduce an interrupted unlink after the vault committed cancellation.
+    Queue::enqueue(dir / "preview-outbox", entries[0].peer, 0, entries[0].wire);
+  }
+  if (!endpoint.empty()) {
+    // Configure after unlock and detach before leaving. Keep automatic key
+    // publication out of the one-object test and use the real bridge retry.
+    invoke(bridge.get(), "network_configure", token, endpoint);
+    const auto result = invoke(bridge.get(), "message_retry_outbox", token);
+    invoke(bridge.get(), "network_remove", token);
+    const auto expected = phase == "crash" ?
+        R"("flushed":0,"remaining":1,"corrupted":0,"last_error":"Retry incomplete")" :
+        phase == "retry" ? R"("flushed":1,"remaining":0,"corrupted":0,"last_error":"")" :
+                           R"("flushed":0,"remaining":0,"corrupted":0,"last_error":"")";
+    require(result.find(expected) != std::string::npos, "unexpected desktop network retry result");
+  }
+}
+
+// This observation client never uploads. It checks the service independently
+// of the sender's IPC response and fetches the actual bytes for the mobile ABI.
+void lost_reply(const fs::path& root, const std::string& pass, const std::string& alice,
+                const std::string& bob, const std::string& phase) {
+  using namespace preview_transport;
+  const bool first = phase.starts_with("lost-");
+  const bool again = phase.starts_with("refetch-");
+  const bool cancelled = phase.find("-cancel-") != std::string::npos;
+  const bool h3 = phase.ends_with("-h3");
+  const auto sender = parse_hex_fixed<32>(alice);
+  const auto peer = parse_hex_fixed<32>(bob);
+  const auto oid = dm_oid(peer, sender, 0);
+  const auto wire = fs_atomic::read_file_bounded_no_symlink(root / "cli.wire");
+  const auto ca = root / "ca.crt";
+  const auto pin = services::spki_sha256_pem(root / "leaf.crt");
+  std::uint16_t tcp = 0, udp = 0;
+  require(services::read_port_file(root / (first ? "initial.ports" : "reopened.ports"), &tcp, &udp)
+              && (h3 ? udp : tcp), "missing mailbox port");
+  const auto protocol = h3 ? services::Protocol::Http3 : services::Protocol::Http2;
+  services::ServiceClient observer(protocol, h3 ? udp : tcp, ca, pin, kRequestTimeout);
+  transport::Negotiated negotiated;
+  require(observer.ensure_connected(&negotiated) && negotiated.peer_spki_sha256 == pin &&
+              transport::acceptable(negotiated, h3 ? "h3" : "h2"), "unexpected mailbox connection");
+  const auto info = observer.mailbox_info();
+  const auto check_relay = [&](unsigned retries, unsigned reads) {
+    const auto counts = observer.mailbox_visibility();
+    require(counts.objects == 1 && counts.stored_bytes == wire.size() &&
+                counts.puts_accepted == 1 && counts.retries == retries && counts.rejects == 0 &&
+                counts.gets_served == reads, "unexpected relay counts");
+    const auto cap = observer.mailbox_issue(oid, static_cast<std::uint8_t>(mailbox::Scope::receipt),
+                                            kOperationTtlSeconds, 0, 0, 0);
+    const auto receipt = observer.mailbox_receipt(cap, oid);
+    require(receipt && receipt->issuer == info.node_id && receipt->object == oid &&
+                receipt->wire_digest == crypto::sha256(wire) && receipt->size == wire.size() &&
+                mailbox::verify_receipt(*receipt, info.mailbox_verify_key) &&
+                services::encode_receipt_wire(*receipt) ==
+                    fs_atomic::read_file_bounded_no_symlink(root / "unsent.bin", 4096),
+            "receipt does not match the withheld response");
+  };
+  const auto id = services::to_hex(info.node_id);
+  if (first) {
+    fs_atomic::write_file_atomic(root / "relay-id", bytes(id));
+    fs_atomic::write_file_atomic(root / "relay-vk", info.mailbox_verify_key);
+  } else {
+    require(crypto::ct_equal(fs_atomic::read_file_bounded_no_symlink(root / "relay-id"), bytes(id)) &&
+                fs_atomic::read_file_bounded_no_symlink(root / "relay-vk") == info.mailbox_verify_key,
+            "mailbox identity changed during restart");
+    check_relay(again && !cancelled ? 1 : 0, again ? 1 : 0);
+  }
+
+  const bool retry = !first && !again && !cancelled;
+  const auto stage = first ? "crash" : retry ? "retry" : "unconfirmed";
+  const auto dir = root / "alice";
+  const auto queue = dir / "preview-outbox";
+  if (cancelled && !again) {
+    const auto stale = Queue::list_entries(queue);
+    const auto core = client::Core::open_with_passphrase(dir, bytes(pass));
+    require(stale.size() == 1 && stale[0].peer == peer && stale[0].seq == 0 &&
+                stale[0].wire == wire && core.outbox_state(peer, 0, wire) == storage::OutboxState::retired,
+            "expected a stale queue file and a durable cancellation before recovery");
+  }
+  if (!h3) {
+    std::ostringstream endpoint;
+    endpoint << R"({"role":"mailbox","h2_port":)" << tcp << R"(,"ca_cert_path":)"
+             << std::quoted(ca.string()) << R"(,"spki_pin_hex":")" << services::to_hex(pin) << "\"}";
+    desktop(root, pass, bob, stage, endpoint.str());
+  } else {
+    // The desktop bridge selects H2. Exercise H3 via the same bound queue.
+    desktop(root, pass, bob, stage);
+    auto core = client::Core::open_with_passphrase(dir, bytes(pass));
+    services::ServiceClient tx(protocol, udp, ca, pin, kRequestTimeout);
+    DispatchReceipt result{oid};
+    unsigned attempts = 0;
+    const auto fr = Queue::flush(queue, core, [&](const auto& target, View body) {
+      ++attempts;
+      require(target == oid && crypto::ct_equal(body, wire), "dispatch changed object or payload");
+      mailbox_put_bytes(tx, target, body);
+    }, std::nullopt, &result);
+    require(attempts == unsigned(first || retry) && !fr.unavailable && fr.corrupted == 0 &&
+                fr.flushed == unsigned(retry) && fr.remaining == unsigned(first) &&
+                fr.last_error.empty() == !first && result.accepted == retry,
+            "unexpected H3 dispatch outcome");
+  }
+  auto core = client::Core::open_with_passphrase(dir, bytes(pass));
+  const auto entries = Queue::list_entries(queue);
+  require(core.account().device == sender && core.next_outbox_seq(peer) == 1 &&
+              load_seq(dir / "preview-seq" / (bob + ".out")) == 1 &&
+              core.recorded_outbox_seq(peer, wire) == 0 && core.pending_handoffs(peer).empty() &&
+              core.outbox_state(peer, 0, wire) ==
+                  (first ? storage::OutboxState::queued : storage::OutboxState::retired),
+          "unexpected durable dispatch state");
+  if (first) {
+    require(entries.size() == 1 && entries[0].peer == peer && entries[0].seq == 0 &&
+                entries[0].wire == wire && fs::is_regular_file(root / "unsent.bin"),
+            "lost reply did not retain the original queue record");
+    return;
+  }
+  require(entries.empty(), "unexpected pending send");
+  check_relay(cancelled ? 0 : 1, again ? 1 : 0);
+  const auto fetched = mailbox_fetch(observer, oid);
+  require(fetched.status == FetchStatus::ok && fetched.bytes == wire, "stored copy unavailable");
+  check_relay(cancelled ? 0 : 1, again ? 2 : 1);
+  fs_atomic::write_file_atomic(root / "delivery", fetched.bytes);
 }
 
 void receipt_retry(const fs::path& root, const std::string& pass, std::string_view phase) {
@@ -475,7 +604,7 @@ void mobile(const fs::path& root, const std::string& pass, const std::string& al
   const int rc = sealed_mobile_vault_dm_recv(raw, delivered.data(), delivered.size(), body.data(),
                                              body.size(), &n, ack.data(), ack.size(), &m);
   if (replay) {
-    require(rc != SEALED_MOBILE_OK && n == 0 && m == 0 &&
+    require(rc == SEALED_MOBILE_ERR_INTERNAL && n == 0 && m == 0 &&
                 body == Bytes(64, 0xa5) && ack == Bytes(256, 0xa5), "duplicate released output");
   } else {
     require(rc == SEALED_MOBILE_OK && n <= body.size() && m && m <= ack.size() &&
@@ -483,6 +612,18 @@ void mobile(const fs::path& root, const std::string& pass, const std::string& al
     fs_atomic::write_file_atomic(root / "ack", View(ack).first(m));
   }
   require(history() == single, "expected a single incoming message");
+  if (replay) {
+    // The ABI groups replay and other errors together. Check the typed
+    // result independently against the same wire and reopened vault.
+    vault.reset();
+    auto core = client::Core::open_with_passphrase(root / "bob", bytes(pass));
+    try {
+      (void)core.d2b_receive_wire(delivered);
+    } catch (const direct::ReplayError&) {
+      return;
+    }
+    throw std::runtime_error("expected replay rejection after reopening");
+  }
 }
 }  // namespace
 
@@ -493,7 +634,17 @@ int main(int argc, char** argv) {
     std::string pass;
     require(static_cast<bool>(std::getline(std::cin, pass)), "missing fixture passphrase");
     const fs::path root = argv[2];
-    if (phase.starts_with("inbox-")) {
+    if (phase == "relay-setup") {
+      services::generate_ca_files(root / "ca.crt", root / "ca.key", "synthetic-retry-ca");
+      services::issue_node_cert_files(root / "ca.crt", root / "ca.key", root / "leaf.crt",
+                                      root / "leaf.key", "synthetic-retry", 10);
+    } else if (phase.starts_with("lost-") || phase.starts_with("resume-") ||
+               phase.starts_with("refetch-")) {
+      std::signal(SIGPIPE, SIG_IGN);
+      lost_reply(root, pass, argv[3], argv[4], phase);
+    } else if (phase == "cancel") {
+      desktop(root, pass, argv[4], phase);
+    } else if (phase.starts_with("inbox-")) {
       receive_backlog(root, pass, argv[3], phase);
     } else if (phase == "ack-during-flush") {
       ack_during_flush(root, pass, argv[4]);

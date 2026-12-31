@@ -35,6 +35,30 @@ ctest --test-dir build/v3-work --output-on-failure --no-tests=error -R '^(mailbo
 
 All three tests passed on macOS arm64 on 29 December 2026. Confirm that CTest lists both protocols. HTTP/3 is conditional on build support. The new tests simulate process exit on one host. They establish receipt continuity and one admission for the tested retries while the object exists. They cannot establish power-loss durability, independent-host recovery, recipient acknowledgement or delivery exactly once after deletion or expiry.
 
+### Client recovery after a lost reply
+
+The four `cross-client-lost-reply` cases use a fresh pair of synthetic vaults. The CLI creates an encrypted message. The desktop recovers that exact wire at sequence zero. The test server commits the upload and exits before returning its signed response. The sender must retain the original queue entry. A separate client checks the reopened daemon's identity, receipt, object and counters before recovery and after each operation.
+
+| Sender action after the interruption | Accepted PUTs | Retries | Objects | Successful reads | Incoming history rows |
+|---|---:|---:|---:|---:|---:|
+| Retry the same encrypted message | 1 | 1 | 1 | 2 | 1 |
+| Cancel locally and restore a stale queue file | 1 | 0 | 1 | 2 | 1 |
+
+**Cancellation stops a local retry. It cannot recall an upload that already committed.** The cancellation test repeats the command, restores the original file to simulate an interrupted unlink and verifies the retired vault record before the desktop reopens. Recovery clears the file without another upload. Until acknowledgement, CLI history shows `queued` and desktop history shows `unconfirmed` in both cases. The tests check the actual outbox and relay counters separately.
+
+Each read uses a fresh grant for the same slot. The mobile ABI receives the first copy and returns one acknowledgement. After restart the second copy must leave both output buffers untouched with zero returned lengths and one history row. The ABI groups several errors together, so the test also reopens the vault and requires the core to raise `ReplayError`. Importing the same acknowledgement twice through the CLI leaves one acknowledged message with its original identifier and no queued send.
+
+HTTP/2 uses the desktop bridge's network retry command. HTTP/3 uses the same bound outbox with an explicitly selected HTTP/3 client. The desktop bridge itself selects HTTP/2. The read client passes the fetched bytes to the mobile ABI on the host. This setup does not exercise a phone's network stack, independent hosts, expiry or deletion.
+
+With the POSIX build described above, run both protocols and both outcomes.
+
+```sh
+cmake --build build/v3-work --target sealed-offline-retry-fixture
+ctest --test-dir build/v3-work --output-on-failure --no-tests=error -R '^cross-client-lost-reply-'
+```
+
+All four cases passed on macOS arm64 on 29 December 2026 as part of a 16-test run covering mailbox storage, restart, lifetime, startup, RPC, network services and cross-client recovery. A build without HTTP/3 runs only the two HTTP/2 cases.
+
 ## Storage model
 
 Development-only opaque mailboxes with **explicitly provisioned** ML-DSA-65 node identities, **transactional SQLite WAL** metadata (`mailbox.db`), and **resource-scoped** expiring capabilities. This is not anonymous permissionless admission, Outfox/OHTTP privacy routing, key transparency, or a public network.

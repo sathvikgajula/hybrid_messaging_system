@@ -466,6 +466,7 @@ if(SEALED_SQLCIPHER_DIR)
       add_executable(sealed-services-e2e-test tests/services_e2e_test.cpp)
       target_link_libraries(sealed-services-e2e-test PRIVATE sealed-services sealed-streaming-files sealed-client)
       add_dependencies(sealed-services-e2e-test sealed-mailbox-node)
+      add_dependencies(sealed-offline-retry-fixture sealed-services-e2e-test)
       foreach(proto IN ITEMS h2 h3)
         if(proto STREQUAL "h3" AND NOT SEALED_HAVE_NGHTTP3)
           continue()
@@ -474,6 +475,14 @@ if(SEALED_SQLCIPHER_DIR)
                  --lost-reply ${proto} "${CMAKE_BINARY_DIR}/mailbox-lost-reply-${proto}"
                  "$<TARGET_FILE:sealed-mailbox-node>")
         set_tests_properties(controlled-mailbox-lost-reply-${proto} PROPERTIES TIMEOUT 60)
+        foreach(outcome IN ITEMS retry cancel)
+          add_test(NAME cross-client-lost-reply-${outcome}-${proto} COMMAND bash
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/offline_retry.sh"
+                   "$<TARGET_FILE:sealed-cli>" "$<TARGET_FILE:sealed-offline-retry-fixture>"
+                   --lost-reply "${proto}" "${outcome}" "$<TARGET_FILE:sealed-services-e2e-test>"
+                   "$<TARGET_FILE:sealed-mailbox-node>")
+          set_tests_properties(cross-client-lost-reply-${outcome}-${proto} PROPERTIES TIMEOUT 90)
+        endforeach()
       endforeach()
       add_test(NAME controlled-network-services COMMAND sealed-services-e2e-test
                "${CMAKE_BINARY_DIR}/services-e2e-run"

@@ -127,6 +127,10 @@ jobs:
         retention-days: 14
 
   native-profile:
+    # Keep the seven original contexts and GITHUB_JOB for the evidence verifier.
+    # Never request the native Arm runner alongside iOS in the same run.
+    needs: [formal-verification-proverif, python-free-product-verify, android-apk-build, ios-mobile-build]
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -449,6 +453,9 @@ jobs:
         retention-days: 14
 
   ios-mobile-build:
+    # Start with Linux work only. Ordinary test failures still run both Mac checks.
+    needs: [formal-verification-proverif]
+    if: ${{ !cancelled() }}
     runs-on: macos-15
     timeout-minutes: 45
     steps:
