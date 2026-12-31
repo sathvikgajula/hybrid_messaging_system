@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SealedMobile
 import SwiftUI
@@ -51,11 +52,19 @@ struct SealedMobileSmokeMain {
         do {
             let fm = FileManager.default
             let baseDir = CommandLine.arguments.count > 1
-                ? URL(fileURLWithPath: CommandLine.arguments[1]).resolvingSymlinksInPath()
-                : fm.temporaryDirectory.resolvingSymlinksInPath()
-            let root = baseDir.appendingPathComponent("sealed-swift-smoke-\(UUID().uuidString)")
-            try fm.createDirectory(at: root, withIntermediateDirectories: true)
-            defer { try? fm.removeItem(at: root) }
+                ? URL(fileURLWithPath: CommandLine.arguments[1])
+                : fm.temporaryDirectory
+            let scratch = baseDir.appendingPathComponent("sealed-swift-smoke-\(UUID().uuidString)")
+            try fm.createDirectory(at: scratch, withIntermediateDirectories: true,
+                                   attributes: [.posixPermissions: 0o700])
+            defer { try? fm.removeItem(at: scratch) }
+            // Foundation can shorten /private/var to the /var symlink even after
+            // resolvingSymlinksInPath(). Keep SQLCipher's NOFOLLOW policy intact.
+            guard let physical = realpath(scratch.path, nil) else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            defer { free(physical) }
+            let root = URL(fileURLWithPath: String(cString: physical), isDirectory: true)
             try checkSceneLock(root)
 
             let pass = Data("swiftpm-production-argon2id-pass".utf8)

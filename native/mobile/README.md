@@ -27,6 +27,8 @@ smoke_root="$(mktemp -d)"
 native/mobile/ios/.build/debug/SealedMobileSmoke "$smoke_root"
 ```
 
+The smoke fixture uses a private UUID directory and resolves its physical path before creating any account. On macOS, Foundation can shorten `/private/var` to the `/var` symlink even after URL resolution. The vault refuses that alias. Keep the production no-follow policy. The [arm64 host procedure](../bench/2026-12-29/swift-host.sh) checks the same 30 assertions under the project build directory and the system temporary directory. These are two runs of one suite.
+
 ## Honest verification limits (open hardware prerequisites)
 
 - CI compiles for the generic iOS Simulator SDK. Real simulator launch, Secure Enclave and Keychain behavior, store signing and background delivery need separate evidence.
