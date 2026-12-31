@@ -1,0 +1,263 @@
+// Isolated draft 0x0021 interoperability test. Only serialized MLS messages
+// cross the engine boundary. BasicCredentials and payloads are synthetic.
+use mls_rs::{
+    client_builder::{MlsConfig, PaddingMode},
+    group::{CommitEffect, ReceivedMessage},
+    identity::{
+        basic::{BasicCredential as RsCredential, BasicIdentityProvider},
+        SigningIdentity,
+    },
+    mls_rules::{DefaultMlsRules, EncryptionOptions},
+    Client, Group, MlsMessage,
+};
+use mls_rs_core::crypto::{CipherSuite, CipherSuiteProvider, CryptoProvider};
+use mls_rs_crypto_awslc::AwsLcCryptoProvider;
+use openmls::prelude::*;
+use openmls_basic_credential::SignatureKeyPair;
+use openmls_rust_crypto::OpenMlsRustCrypto;
+use tls_codec::{Deserialize, Serialize};
+
+const OPEN: Ciphersuite = Ciphersuite::MLS_192_MLKEM768_AES256GCM_SHA384_MLDSA65;
+const RS: CipherSuite = CipherSuite::MLKEM768_AES256_MLDSA65;
+
+fn reference() -> Client<impl MlsConfig> {
+    let provider = AwsLcCryptoProvider::new();
+    let suite = provider
+        .cipher_suite_provider(RS)
+        .expect("AWS-LC draft suite");
+    let (sk, pk) = suite.signature_key_generate().expect("reference identity");
+    let cred = RsCredential::new(b"reference".to_vec()).into_credential();
+    let policy = DefaultMlsRules::default()
+        .with_encryption_options(EncryptionOptions::new(true, PaddingMode::None));
+    Client::builder()
+        .identity_provider(BasicIdentityProvider)
+        .crypto_provider(provider)
+        .mls_rules(policy)
+        .signing_identity(SigningIdentity::new(cred, pk), sk, RS)
+        .build()
+}
+
+fn read_open(msg: &MlsMessage) -> MlsMessageIn {
+    let bytes = msg.to_bytes().unwrap();
+    MlsMessageIn::tls_deserialize_exact(bytes).expect("OpenMLS decode")
+}
+
+fn read_rs(msg: MlsMessageOut) -> MlsMessage {
+    let bytes = msg.tls_serialize_detached().unwrap();
+    let m = MlsMessage::from_bytes(&bytes).expect("reference decode");
+    assert!(m.to_bytes().unwrap() == bytes, "noncanonical encoding");
+    m
+}
+
+fn check<C: MlsConfig>(p: &OpenMlsRustCrypto, o: &MlsGroup, r: &Group<C>, epoch: u64) {
+    assert!(o.is_active() && o.ciphersuite() == OPEN && r.cipher_suite() == RS);
+    assert_eq!(o.epoch().as_u64(), epoch);
+    assert_eq!(r.current_epoch(), epoch);
+    assert_eq!(o.group_id().as_slice(), r.group_id());
+    assert_eq!(o.members().count(), 2);
+    assert!(
+        o.epoch_authenticator().as_slice() == r.epoch_authenticator().unwrap().as_bytes(),
+        "epoch disagreement"
+    );
+    let os = o
+        .export_secret(p.crypto(), "sealed-interop", b"fixture", 32)
+        .unwrap();
+    let rs = r.export_secret(b"sealed-interop", b"fixture", 32).unwrap();
+    assert!(os.as_slice() == rs.as_bytes(), "exporter disagreement");
+}
+
+fn exchange<C: MlsConfig>(
+    p: &OpenMlsRustCrypto,
+    key: &SignatureKeyPair,
+    o: &mut MlsGroup,
+    r: &mut Group<C>,
+) {
+    let to_r = read_rs(
+        o.create_message(p, &key.signer(p.crypto()), b"from OpenMLS")
+            .unwrap(),
+    );
+    let ReceivedMessage::ApplicationMessage(m) = r.process_incoming_message(to_r.clone()).unwrap()
+    else {
+        panic!("reference app")
+    };
+    assert_eq!(m.data(), b"from OpenMLS");
+    assert!(
+        r.process_incoming_message(to_r).is_err(),
+        "reference accepted replay"
+    );
+    let to_o = r
+        .encrypt_application_message(b"from mls-rs", vec![])
+        .unwrap();
+    let incoming = || read_open(&to_o).try_into_protocol_message().unwrap();
+    let ProcessedMessageContent::ApplicationMessage(m) =
+        o.process_message(p, incoming()).unwrap().into_content()
+    else {
+        panic!("OpenMLS app")
+    };
+    assert_eq!(m.into_bytes(), b"from mls-rs");
+    assert!(
+        o.process_message(p, incoming()).is_err(),
+        "OpenMLS accepted replay"
+    );
+}
+
+fn apply_open(o: &mut MlsGroup, p: &OpenMlsRustCrypto, wire: &MlsMessage) {
+    let msg = read_open(wire).try_into_protocol_message().unwrap();
+    let ProcessedMessageContent::StagedCommitMessage(c) = o
+        .process_message(p, msg)
+        .expect("OpenMLS commit")
+        .into_content()
+    else {
+        panic!("expected Commit")
+    };
+    o.merge_staged_commit(p, *c).unwrap();
+}
+
+fn lifecycle(open_creates: bool, open_wins: bool) {
+    let p = OpenMlsRustCrypto::default();
+    let key = SignatureKeyPair::generate(p.crypto(), OPEN.signature_algorithm()).unwrap();
+    let signer = key.signer(p.crypto());
+    let cred = CredentialWithKey {
+        credential: BasicCredential::new(b"openmls".to_vec()).into(),
+        signature_key: key.to_public_vec().into(),
+    };
+    let caps = Capabilities::new(
+        None,
+        Some(&[OPEN]),
+        None,
+        None,
+        Some(&[CredentialType::Basic]),
+    );
+    let cfg = MlsGroupCreateConfig::builder()
+        .ciphersuite(OPEN)
+        .capabilities(caps.clone())
+        .use_ratchet_tree_extension(true)
+        .build();
+    let client = reference();
+    let (mut o, mut r) = if open_creates {
+        let mut o = MlsGroup::new(&p, &signer, &cfg, cred).unwrap();
+        let kp = client
+            .generate_key_package_message(Default::default(), Default::default(), None)
+            .unwrap();
+        let MlsMessageBodyIn::KeyPackage(k) = read_open(&kp).extract() else {
+            panic!("expected reference KeyPackage")
+        };
+        let checked = k
+            .validate(p.crypto(), ProtocolVersion::Mls10)
+            .expect("reference KeyPackage validation");
+        assert_eq!(checked.ciphersuite(), OPEN);
+        let (_, welcome, _) = o.add_members(&p, &signer, &[checked]).unwrap();
+        o.merge_pending_commit(&p).unwrap();
+        let (r, _) = client
+            .join_group(None, &read_rs(welcome), None)
+            .expect("reference join");
+        (o, r)
+    } else {
+        let mut r = client.group_builder().unwrap().build().unwrap();
+        let kp = KeyPackage::builder()
+            .leaf_node_capabilities(caps)
+            .build(OPEN, &p, &signer, cred)
+            .unwrap();
+        let c = r
+            .commit_builder()
+            .add_member(read_rs(kp.into()))
+            .expect("OpenMLS KeyPackage validation")
+            .build()
+            .unwrap();
+        r.apply_pending_commit().unwrap();
+        let MlsMessageBodyIn::Welcome(w) = read_open(&c.welcome_messages[0]).extract() else {
+            panic!("expected reference Welcome")
+        };
+        let o = StagedWelcome::new_from_welcome(&p, cfg.join_config(), w, None)
+            .expect("OpenMLS join")
+            .into_group(&p)
+            .unwrap();
+        (o, r)
+    };
+    check(&p, &o, &r, 1);
+    exchange(&p, &key, &mut o, &mut r);
+    // Each engine independently rotates its leaf using an UpdatePath.
+    let first = read_rs(
+        o.self_update(&p, &signer, LeafNodeParameters::default())
+            .unwrap()
+            .into_commit(),
+    );
+    o.merge_pending_commit(&p).unwrap();
+    assert!(matches!(
+        r.process_incoming_message(first).unwrap(),
+        ReceivedMessage::Commit(_)
+    ));
+    check(&p, &o, &r, 2);
+    let second = r.commit_builder().build().unwrap().commit_message;
+    r.apply_pending_commit().unwrap();
+    apply_open(&mut o, &p, &second);
+    check(&p, &o, &r, 3);
+    // Both proposals share one parent. The fixture supplies a total order,
+    // never an assumption that a delivery service actually supplies consensus.
+    let a = read_rs(
+        o.self_update(&p, &signer, LeafNodeParameters::default())
+            .unwrap()
+            .into_commit(),
+    );
+    let b = r.commit_builder().build().unwrap().commit_message;
+    if open_wins {
+        r.clear_pending_commit();
+        o.merge_pending_commit(&p).unwrap();
+        assert!(matches!(
+            r.process_incoming_message(a).unwrap(),
+            ReceivedMessage::Commit(_)
+        ));
+        assert!(o
+            .process_message(&p, read_open(&b).try_into_protocol_message().unwrap())
+            .is_err());
+    } else {
+        o.clear_pending_commit(p.storage()).unwrap();
+        r.apply_pending_commit().unwrap();
+        apply_open(&mut o, &p, &b);
+        assert!(r.process_incoming_message(a).is_err());
+    }
+    check(&p, &o, &r, 4);
+    exchange(&p, &key, &mut o, &mut r);
+    if open_creates {
+        let (c, _, _) = o
+            .remove_members(&p, &signer, &[LeafNodeIndex::new(r.current_member_index())])
+            .unwrap();
+        o.merge_pending_commit(&p).unwrap();
+        let ReceivedMessage::Commit(out) = r.process_incoming_message(read_rs(c)).unwrap() else {
+            panic!("expected removal")
+        };
+        assert!(matches!(out.effect, CommitEffect::Removed { .. }));
+        assert_eq!(o.epoch().as_u64(), 5);
+        assert_eq!(o.members().count(), 1);
+        let post = read_rs(o.create_message(&p, &signer, b"after removal").unwrap());
+        assert!(r.process_incoming_message(post).is_err());
+    } else {
+        let c = r
+            .commit_builder()
+            .remove_member(o.own_leaf_index().u32())
+            .unwrap()
+            .build()
+            .unwrap();
+        r.apply_pending_commit().unwrap();
+        apply_open(&mut o, &p, &c.commit_message);
+        assert!(!o.is_active());
+        assert_eq!(r.current_epoch(), 5);
+        let post = r
+            .encrypt_application_message(b"after removal", vec![])
+            .unwrap();
+        assert!(o
+            .process_message(&p, read_open(&post).try_into_protocol_message().unwrap())
+            .is_err());
+    }
+    println!("PASS suite=0x0021 openmls_creator={open_creates} openmls_commit_first={open_wins} final_epoch=5");
+}
+
+fn main() {
+    assert_eq!(u16::from(OPEN), 0x0021);
+    assert_eq!(RS.raw_value(), 0x0021);
+    for creator in [true, false] {
+        for winner in [true, false] {
+            lifecycle(creator, winner);
+        }
+    }
+}
