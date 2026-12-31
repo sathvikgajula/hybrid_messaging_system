@@ -687,7 +687,8 @@ int run_blackout_suite(const fs::path& root, const fs::path& mailbox_bin) {
 }
 
 int run_cross_ns_client(const std::string& host, std::uint16_t port, const fs::path& ca_cert,
-                        const fs::path& mb_cert, const fs::path& work_dir) {
+                        const fs::path& mb_cert, const fs::path& work_dir,
+                        std::string_view operation = {}, const fs::path& checkpoint = {}) {
   OPENSSL_init_ssl(0, nullptr);
   std::signal(SIGPIPE, SIG_IGN);
 
@@ -705,10 +706,25 @@ int run_cross_ns_client(const std::string& host, std::uint16_t port, const fs::p
 
   ServiceClient cli(Protocol::Http2, port, ca_cert, mb_spki, std::chrono::milliseconds(5000), host);
   sealed::transport::Negotiated neg{};
+  if (operation == "partition") {
+    expect(!cli.health(), "mailbox health unavailable during partition");
+    return 0;
+  }
   expect(cli.ensure_connected(&neg), "cross-ns pure-PQ TLS 1.3 HTTP/2 handshake succeeded");
   expect(sealed::transport::acceptable(neg, "h2"),
          "cross-ns TLS negotiated pure-PQ MLKEM768 + mldsa65 + ALPN h2");
   expect(cli.health(), "cross-ns remote mailbox health OK over private veth");
+  if (operation == "recover") {
+    sealed::mailbox::ObjectId oid{};
+    sealed::mailbox::Digest expected{};
+    std::ifstream in(checkpoint, std::ios::binary);
+    in.read(reinterpret_cast<char*>(oid.data()), oid.size());
+    in.read(reinterpret_cast<char*>(expected.data()), expected.size());
+    expect(in.good() && in.peek() == EOF, "exact prior checkpoint length");
+    const auto prior = mailbox_fetch(cli, oid);
+    expect(prior.status == FetchStatus::ok && sealed::crypto::sha256(prior.bytes) == expected,
+           "original encrypted object recovered before new uploads");
+  }
 
   auto alice = sealed::client::Core::create_with_passphrase(work_dir / "alice",
                                                             as_view("cross-ns-alice-2026"), "alice");
@@ -735,6 +751,15 @@ int run_cross_ns_client(const std::string& host, std::uint16_t port, const fs::p
          "cross-ns D2b wire hides plaintext before crossing veth");
 
   mailbox_put_bytes(cli, dm_oid(b_dev, a_dev, 0), send1.wire);
+  if (operation == "record") {
+    const auto oid = dm_oid(b_dev, a_dev, 0);
+    const auto hash = sealed::crypto::sha256(send1.wire);
+    std::ofstream out(checkpoint, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(oid.data()), oid.size());
+    out.write(reinterpret_cast<const char*>(hash.data()), hash.size());
+    out.close();
+    expect(out.good(), "client retained opaque object id and digest");
+  }
   auto got1 = mailbox_fetch(cli, dm_oid(b_dev, a_dev, 0));
   expect(got1.status == FetchStatus::ok && got1.bytes == send1.wire,
          "cross-ns Bob fetched encrypted D2b wire from remote namespace mailbox");
@@ -770,9 +795,14 @@ int main(int argc, char** argv) {
                             pki_dir / "mailbox.key", "sealed-cross-ns-mailbox", 201);
       return 0;
     }
-    if (argc >= 7 && std::string_view(argv[1]) == "--remote-cross-ns") {
+    if (argc >= 2 && std::string_view(argv[1]) == "--remote-cross-ns") {
+      if (argc != 7 && argc != 9) return 64;
+      if (argc == 9) {
+        const std::string_view op(argv[7]);
+        if ((op != "record" && op != "partition" && op != "recover") || !*argv[8]) return 64;
+      }
       return run_cross_ns_client(argv[2], static_cast<std::uint16_t>(std::stoul(argv[3])), argv[4],
-                                 argv[5], argv[6]);
+                                 argv[5], argv[6], argc == 9 ? argv[7] : "", argc == 9 ? argv[8] : "");
     }
     if (argc < 3) {
       std::cerr << "usage: sealed-blackout-acceptance-test <work_dir> <mailbox_bin>\n"
