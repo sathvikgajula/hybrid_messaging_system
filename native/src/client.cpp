@@ -1777,6 +1777,7 @@ DirectReceiveResult Core::d2b_receive_wire(View wire, std::int64_t now_s_overrid
     auto existing = impl_->vault->load_d2b_session(peer_dev);
     need(!slot || slot->seq >= slot->next || !existing, "late setup cannot replace a session");
     direct::DirectSession stored_sess = acc.session;
+    std::optional<storage::D2bSessionRecord> retired;
     std::int64_t next_rev = 1;
     if (existing.has_value()) {
       auto existing_sess = direct::DirectSession::deserialize(existing->state_blob.view());
@@ -1784,9 +1785,13 @@ DirectReceiveResult Core::d2b_receive_wire(View wire, std::int64_t now_s_overrid
       if (existing_sess.is_initiator() && !existing_sess.is_terminated()) {
         const bool keep_existing =
             direct::DirectSession::resolve_simultaneous_initiation(existing_sess, acc.session);
-        if (keep_existing) {
-          stored_sess = existing_sess;
-        }
+        const auto& loser = keep_existing ? acc.session : existing_sess;
+        retired.emplace();
+        retired->peer_device_id = peer_dev;
+        retired->session_id = loser.session_id();
+        retired->draining = true;
+        retired->state_blob = loser.serialize();
+        if (keep_existing) stored_sess = existing_sess;
       }
     }
 
@@ -1807,7 +1812,8 @@ DirectReceiveResult Core::d2b_receive_wire(View wire, std::int64_t now_s_overrid
     mrec.body = preview_call::history_body(acc.dm0_plaintext.view());
     if (receipts == DirectDelivery::preview_mailbox) mrec.pending_receipt = acc.ack_wire;
 
-    impl_->vault->store_d2b_session_atomic(srec, &mrec, updated_ks.view(), slot, ks_blob->view());
+    impl_->vault->store_d2b_session_atomic(srec, &mrec, updated_ks.view(), slot, ks_blob->view(),
+                                           retired ? &*retired : nullptr, acc.session.is_superseded());
     return DirectReceiveResult{
         .kind = DirectWireEvent::received_init,
         .peer_device = peer_dev,
@@ -1818,6 +1824,7 @@ DirectReceiveResult Core::d2b_receive_wire(View wire, std::int64_t now_s_overrid
         .ack_wire = std::move(acc.ack_wire),
         .key_confirmed_now = true,
         .kem_ratcheted_now = false,
+        .superseded = acc.session.is_superseded(),
     };
   }
 
@@ -1825,7 +1832,7 @@ DirectReceiveResult Core::d2b_receive_wire(View wire, std::int64_t now_s_overrid
     need(wire.size() >= 5 + 1 + 2 + 1 + 32, "truncated SLD2M");
     direct::SessionId sid{};
     std::copy_n(wire.begin() + 9, 32, sid.begin());
-    auto srec_opt = impl_->vault->load_d2b_session_by_id(sid);
+    auto srec_opt = impl_->vault->load_d2b_session_by_id(sid, now_s);
     need(srec_opt.has_value(), "SLD2M for unknown session_id");
     need(!slot || slot->peer == srec_opt->peer_device_id, "mailbox sender mismatch");
 
@@ -1843,6 +1850,9 @@ DirectReceiveResult Core::d2b_receive_wire(View wire, std::int64_t now_s_overrid
     }
 
     auto sess = direct::DirectSession::deserialize(srec_opt->state_blob.view());
+    need(sess.session_id() == sid && sess.peer_device_id() == srec_opt->peer_device_id &&
+             sess.local_device_id() == account().device && sess.is_superseded() == srec_opt->draining,
+         "inconsistent receive session");
     auto dec = sess.decrypt_message(wire);
     output.require(dec.plaintext.view().size(), dec.ack_wire.size());
 
@@ -1851,6 +1861,7 @@ DirectReceiveResult Core::d2b_receive_wire(View wire, std::int64_t now_s_overrid
     updated.session_id = sess.session_id();
     updated.state_blob = sess.serialize();
     updated.revision = srec_opt->revision + 1;
+    updated.draining = srec_opt->draining;
 
     storage::D2bMessageRecord mrec{};
     mrec.msg_id = random_id<16>();
@@ -1874,6 +1885,7 @@ DirectReceiveResult Core::d2b_receive_wire(View wire, std::int64_t now_s_overrid
         .ack_wire = std::move(dec.ack_wire),
         .key_confirmed_now = dec.key_confirmed_now,
         .kem_ratcheted_now = dec.kem_ratcheted_now,
+        .superseded = sess.is_superseded(),
     };
   }
 
@@ -1881,14 +1893,18 @@ DirectReceiveResult Core::d2b_receive_wire(View wire, std::int64_t now_s_overrid
     need(wire.size() >= 5 + 1 + 32, "truncated SLD2A");
     direct::SessionId sid{};
     std::copy_n(wire.begin() + 6, 32, sid.begin());
-    auto srec_opt = impl_->vault->load_d2b_session_by_id(sid);
+    auto srec_opt = impl_->vault->load_d2b_session_by_id(sid, now_s);
     need(srec_opt.has_value(), "SLD2A for unknown session_id");
     need(!slot || slot->peer == srec_opt->peer_device_id, "mailbox sender mismatch");
     auto sess = direct::DirectSession::deserialize(srec_opt->state_blob.view());
+    need(sess.session_id() == sid && sess.peer_device_id() == srec_opt->peer_device_id &&
+             sess.local_device_id() == account().device && sess.is_superseded() == srec_opt->draining,
+         "inconsistent receive session");
     auto ack = sess.verify_ack(wire);
     need(ack.acked_dir == (sess.is_initiator() ? 0 : 1), "wrong ACK direction");
     (void)impl_->vault->mark_d2b_message_acked(srec_opt->peer_device_id, ack.session_id,
-                                               ack.acked_epoch, ack.acked_index, slot);
+                                               ack.acked_epoch, ack.acked_index, slot,
+                                               srec_opt->draining ? srec_opt->revision : 0, now_s);
     return DirectReceiveResult{
         .kind = DirectWireEvent::received_ack,
         .peer_device = srec_opt->peer_device_id,
@@ -1899,6 +1915,7 @@ DirectReceiveResult Core::d2b_receive_wire(View wire, std::int64_t now_s_overrid
         .ack_wire = {},
         .key_confirmed_now = false,
         .kem_ratcheted_now = false,
+        .superseded = sess.is_superseded(),
     };
   }
 

@@ -844,7 +844,7 @@ int main(int argc, char** argv) {
       if (shell->profile_qr_btn) shell->profile_qr_btn->setEnabled(true);
       if (shell->top_lock_btn) shell->top_lock_btn->setText(QStringLiteral("Lock"));
       lock_btn->setText(QStringLiteral("Lock vault"));
-      lock_state->setText(QStringLiteral("State: UNLOCKED (SLWK v2 Argon2id + SQLCipher schema 11)"));
+      lock_state->setText(QStringLiteral("State: UNLOCKED (SLWK v2 Argon2id + SQLCipher schema 12)"));
 
       contacts_list->clear();
       cached_contacts = core->contacts();
@@ -2308,7 +2308,12 @@ int main(int argc, char** argv) {
       auto res = core->d2b_receive_wire(wire, 0, {}, receipts, slot);
       deliver_ack(res.peer_device, res.ack_wire);
       bool was_call_signal = false;
-      if (!res.plaintext.view().empty()) {
+      if (res.superseded) {
+        if (auto sig = sealed::preview_call::decode_signal(res.plaintext.view())) {
+          sig->cleanse();
+          was_call_signal = true;
+        }
+      } else if (!res.plaintext.view().empty()) {
         was_call_signal =
             handle_inbound_plaintext(res.peer_device, res.plaintext.view(), slot && slot->seq < slot->next);
       }

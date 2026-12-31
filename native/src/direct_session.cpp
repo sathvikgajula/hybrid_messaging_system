@@ -987,6 +987,7 @@ DirectSession::AcceptResult DirectSession::accept(const DeviceId& local_device_i
 }
 
 std::size_t DirectSession::encrypted_message_size(std::size_t plaintext_size) const {
+  if (superseded_) throw Error("superseded session is receive-only");
   if (terminated_) throw Error("session is terminated");
   if (plaintext_size > kMaxPlaintextBytes) {
     throw Error("plaintext exceeds 1 MiB DM bound");
@@ -1143,17 +1144,20 @@ DecryptOutput DirectSession::decrypt_message(View wire) {
   const SkippedKeyId skid{epoch, sender_dir, msg_idx};
   auto skipped_it = next.skipped_keys_.find(skid);
   if (skipped_it != next.skipped_keys_.end()) {
+    if (next.superseded_ && flags != 0) throw Error("retired ratchet cannot advance");
     const auto nonce = derive_dm_nonce(skipped_it->second, next.session_id_, epoch, msg_idx,
                                        sender_dir);
     auto pt = crypto::open(skipped_it->second, nonce, aad, ct, tag);
     OPENSSL_cleanse(skipped_it->second.data(), skipped_it->second.size());
     next.skipped_keys_.erase(skipped_it);
     auto ack = next.make_ack(sender_dir, epoch, msg_idx);
+    cleanse_all();
     *this = std::move(next);
     return {std::move(pt), std::move(ack), epoch, msg_idx, false, false};
   }
 
   // 2. Reject replays / already-passed epochs or indices.
+  if (next.superseded_) throw ReplayError("outside frozen receive window");
   if (epoch < next.recv_epoch_) {
     throw ReplayError("SLD2M replay or evicted old epoch");
   }
@@ -1338,6 +1342,42 @@ DeliveryAck DirectSession::verify_ack(View ack_wire) const {
   return out;
 }
 
+// Freeze a finite set of one-use receive keys. Never persist a root, chain,
+// KEM private key or confirmation key for a retired session. An unconfirmed
+// initiator can still verify receipts, but cannot process a new KEM turn.
+void DirectSession::freeze_receive_window() {
+  if (terminated_ || superseded_) throw Error("cannot freeze an inactive session");
+  superseded_ = true;
+  while (skipped_keys_.size() > kSupersededWindow) {
+    auto it = skipped_keys_.find(skipped_order_.front());
+    skipped_order_.pop_front();
+    if (it != skipped_keys_.end()) {
+      OPENSSL_cleanse(it->second.data(), it->second.size());
+      skipped_keys_.erase(it);
+    }
+  }
+  const auto dir = static_cast<Byte>(is_initiator_ ? 1 : 0);
+  if (!is_initiator_ || key_confirmed_) {
+    while (skipped_keys_.size() < kSupersededWindow && recv_msg_index_ < UINT64_MAX) {
+      std::array<Byte, 32> mk{};
+      std::array<Byte, 48> next{};
+      chain_step(recv_ck_, recv_epoch_, recv_msg_index_, mk, next);
+      recv_ck_ = next;
+      OPENSSL_cleanse(next.data(), next.size());
+      store_skipped_key({recv_epoch_, dir, recv_msg_index_++}, mk);
+      OPENSSL_cleanse(mk.data(), mk.size());
+    }
+  }
+  OPENSSL_cleanse(rk_.data(), rk_.size());
+  OPENSSL_cleanse(send_ck_.data(), send_ck_.size());
+  OPENSSL_cleanse(recv_ck_.data(), recv_ck_.size());
+  OPENSSL_cleanse(kc_key_.data(), kc_key_.size());
+  for (auto& k : my_kem_keys_) OPENSSL_cleanse(k.seed.data(), k.seed.size());
+  my_kem_keys_.clear();
+  peer_kem_pk_.clear();
+  kc_pending_send_ = needs_kem_ratchet_ = false;
+}
+
 bool DirectSession::resolve_simultaneous_initiation(DirectSession& initiated,
                                                     DirectSession& accepted) {
   if (!initiated.is_initiator_ || accepted.is_initiator_) {
@@ -1352,8 +1392,9 @@ bool DirectSession::resolve_simultaneous_initiation(DirectSession& initiated,
     throw Error("cannot resolve simultaneous initiation with identical device_id");
   }
   const bool initiated_is_canonical = (cmp < 0);
-  initiated.superseded_ = !initiated_is_canonical;
-  accepted.superseded_ = initiated_is_canonical;
+  if (initiated.superseded_ || accepted.superseded_ || initiated.terminated_ || accepted.terminated_)
+    throw Error("cannot resolve inactive sessions");
+  (initiated_is_canonical ? accepted : initiated).freeze_receive_window();
   return initiated_is_canonical;
 }
 
@@ -1470,6 +1511,12 @@ DirectSession DirectSession::deserialize(View blob) {
     OPENSSL_cleanse(mk.data(), mk.size());
   }
   if (off != blob.size()) throw Error("SLDS1 trailing bytes");
+  if (s.superseded_) {
+    constexpr std::array<Byte, 48> zero{};
+    if (skip_n > kSupersededWindow || kem_n || peer_pk_len || s.needs_kem_ratchet_ ||
+        s.kc_pending_send_ || s.rk_ != zero || s.send_ck_ != zero || s.recv_ck_ != zero ||
+        s.kc_key_ != zero) throw Error("invalid frozen receive window");
+  }
   return s;
 }
 

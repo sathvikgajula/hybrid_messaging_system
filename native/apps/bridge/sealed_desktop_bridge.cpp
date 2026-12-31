@@ -1322,7 +1322,7 @@ struct SealedDesktopBridge {
       ++state_version;
       hydrate_call_history_locked();
       (void)recover_committed_d2b_wires_locked();
-      log_diag("Vault unlocked cleanly (SQLCipher schema 11 / SLWK v2 Argon2id)");
+      log_diag("Vault unlocked cleanly (SQLCipher schema 12 / SLWK v2 Argon2id)");
 #if defined(SEALED_HAVE_SERVICES)
       if (preview_mode) publish_self_prekey_and_vk_locked();
 #endif
@@ -1770,8 +1770,8 @@ struct SealedDesktopBridge {
                 }
                 // Dispatch authentic binary SCALL1 control frames BEFORE chat unread logic
                 if (auto sig = sealed::preview_call::decode_signal(rx.plaintext.view())) {
-                  ++new_call_events;
-                  if (sealed::preview_call::allow_live_signal(sig->kind, late))
+                  if (!rx.superseded) ++new_call_events;
+                  if (!rx.superseded && sealed::preview_call::allow_live_signal(sig->kind, late))
                     handle_incoming_call_signal_locked(peer, label, *sig);
                   sig->cleanse();
                 } else {

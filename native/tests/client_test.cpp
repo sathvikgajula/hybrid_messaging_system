@@ -1,6 +1,7 @@
 #include "sealed/client.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -317,6 +318,77 @@ int main(int argc, char** argv) {
                throws_any([&] { (void)initiator.d2b_receive_wire(follow.wire); }) &&
                initiator.d2b_conversation_messages(responder.account().device).size() == 3,
            "canonical reply after reopen delivered once");
+  }
+
+  // Both directions have an old DM0 and identical numeric receipt coordinates.
+  // Commit additional old-session traffic before either crosses the setup.
+  {
+    using namespace sealed::client;
+    const auto path_a = root / "old-a", path_b = root / "old-b";
+    auto a = Core::create_with_passphrase(path_a, pass, "old-a");
+    auto b = Core::create_with_passphrase(path_b, pass, "old-b");
+    const bool a_wins = a.account().device < b.account().device;
+    auto& small = a_wins ? a : b;
+    auto& large = a_wins ? b : a;
+    const auto s = small.account().device, l = large.account().device;
+    small.pin_peer_identity(l, large.export_root_verify_key(), "large");
+    large.pin_peer_identity(s, small.export_root_verify_key(), "small");
+    const auto small_bundle = small.d2b_export_prekey_bundle();
+    const auto big_bundle = large.d2b_export_prekey_bundle();
+    const auto live = small.d2b_send_message(l, Bytes{1}, big_bundle);
+    const auto old = large.d2b_send_message(s, Bytes{2}, small_bundle);
+    const auto one = large.d2b_send_message(s, Bytes{3});
+    const auto two = large.d2b_send_message(s, Bytes{4});
+    const auto three = large.d2b_send_message(s, Bytes{5});
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const auto old_dm = small.d2b_receive_wire(old.wire, now);
+    const auto active_dm = large.d2b_receive_wire(live.wire, now);
+    auto reopen = [&] {
+      a.lock();
+      b.lock();
+      a = Core::open_with_passphrase(path_a, pass);
+      b = Core::open_with_passphrase(path_b, pass);
+    };
+    reopen();
+    expect(old_dm.superseded && !active_dm.superseded &&
+               large.d2b_receive_wire(old_dm.ack_wire).superseded &&
+               throws_any([&] { (void)large.d2b_receive_wire(old_dm.ack_wire); }) &&
+               small.d2b_pending_outgoing_wires(l).size() == 1,
+           "retired receipt applies once to its own setup");
+    const auto canonical = large.d2b_send_message(s, Bytes{6});
+    expect(small.d2b_receive_wire(canonical.wire).kem_ratcheted_now,
+           "winner ratchets before older traffic drains");
+    auto bad = two.wire;
+    bad.back() ^= 1;
+    const auto mailbox = DirectDelivery::preview_mailbox;
+    using sealed::storage::InboxSlot;
+    const InboxSlot ahead{l, 0, 1};
+    expect(throws_any([&] { (void)small.d2b_receive_wire(bad, 0, {}, mailbox, ahead); }) &&
+               throws_any([&] { (void)small.d2b_receive_wire(two.wire, 0, {0, 0}, mailbox, ahead); }) &&
+               !small.inbox_progress(l), "invalid or short-output receive leaves retired slot available");
+    const auto later = small.d2b_receive_wire(two.wire, 0, {}, mailbox, ahead);
+    reopen();
+    const auto earlier = small.d2b_receive_wire(one.wire, 0, {}, mailbox, InboxSlot{l, 2, 0});
+    const auto cursor = small.inbox_progress(l);
+    expect(later.superseded && earlier.superseded && earlier.session_id == old.session_id &&
+               later.plaintext.view()[0] == 4 && earlier.plaintext.view()[0] == 3 &&
+               cursor && cursor->next == 2 && cursor->gaps.empty() &&
+               small.pending_handoffs(l).size() == 3 &&
+               throws_any([&] { (void)small.d2b_receive_wire(two.wire); }),
+           "reordered drain survives restart, repairs the gap and commits receipts once");
+    expect(large.d2b_receive_wire(earlier.ack_wire).superseded &&
+               large.d2b_receive_wire(later.ack_wire).superseded &&
+               large.d2b_pending_outgoing_wires(s).size() == 2 &&
+               small.d2b_send_message(l, Bytes{7}).session_id == live.session_id,
+           "old receipt cannot acknowledge or reactivate the winning chain");
+    expect(throws_any([&] { (void)small.d2b_receive_wire(three.wire, now+300); }) &&
+               throws_any([&] { (void)small.d2b_receive_wire(three.wire, now+299); }),
+           "expiry is exclusive, durable and cannot be reversed by clock rollback");
+    reopen();
+    expect(throws_any([&] { (void)small.d2b_receive_wire(three.wire); }) &&
+               small.d2b_sessions().size() == 1 && small.d2b_sessions()[0].session_id == live.session_id,
+           "retired state stays retired after restart");
   }
 
   // History is portable. Preview sessions, pins, messages and retry bytes are device-local.

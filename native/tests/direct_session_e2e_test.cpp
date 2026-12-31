@@ -360,7 +360,22 @@ int main() {
     const bool smaller_is_gina = gina.device_id < hank.device_id;
     auto& old_receiver = smaller_is_gina ? g_acc_h : h_acc_g;
     auto& old_sender = smaller_is_gina ? h_to_g.session : g_to_h.session;
+    auto unconfirmed = old_sender;
+    auto other_setup = smaller_is_gina ? h_acc_g.session : g_acc_h.session;
+    const auto turn = old_receiver.session.encrypt_message(as_view("first turn"));
+    DirectSession::resolve_simultaneous_initiation(unconfirmed, other_setup);
+    auto frozen = DirectSession::deserialize(unconfirmed.serialize().view());
+    check(frozen.is_superseded() && frozen.skipped_key_count() == 0 &&
+              frozen.debug_export_root_key_for_compromise_test() == Digest384{},
+          "unseen turn cannot keep a root or receive chain");
+    expect_throw<Error>([&] { (void)frozen.decrypt_message(turn); }, "unseen KEM turn refused");
+    expect_throw<Error>([&] { (void)frozen.encrypt_message(as_view("no")); }, "retired sender refused");
+    check(old_sender.decrypt_message(turn).key_confirmed_now, "first turn authenticated before tie");
     const auto in_flight = old_receiver.session.encrypt_message(as_view("already sent"));
+    const auto newer = old_receiver.session.encrypt_message(as_view("newer"));
+    Bytes outside;
+    for (std::size_t i = 2; i <= kSupersededWindow; ++i)
+      outside = old_receiver.session.encrypt_message(as_view("outside"));
     const bool gina_keeps_init =
         DirectSession::resolve_simultaneous_initiation(g_to_h.session, g_acc_h.session);
     const bool hank_keeps_init =
@@ -371,7 +386,7 @@ int main() {
     DirectSession& h_canon = hank_keeps_init ? h_to_g.session : h_acc_g.session;
     check(g_canon.session_id() == h_canon.session_id(), "canonical session_id matches both sides");
     check(!g_canon.is_superseded() && !h_canon.is_superseded(), "canonical active");
-    // Explicit snapshots exercise the session library. The client vault only retains the winner.
+    // Explicit snapshots exercise the same receive-only representation as the vault.
     auto old_init = DirectSession::deserialize(old_sender.serialize().view());
     auto old_resp = DirectSession::deserialize(old_receiver.session.serialize().view());
     check(old_init.is_superseded() && old_resp.is_superseded() &&
@@ -379,6 +394,13 @@ int main() {
               old_init.session_id() != g_canon.session_id(), "superseded pair survives serialization");
     const auto old_ack = old_init.verify_ack(old_receiver.ack_wire);
     check(old_ack.acked_epoch == 0 && old_ack.acked_index == 0, "superseded DM0 acknowledgement");
+    check(old_init.skipped_key_count() == kSupersededWindow &&
+              old_init.debug_export_root_key_for_compromise_test() == Digest384{} &&
+              old_resp.debug_export_root_key_for_compromise_test() == Digest384{},
+          "frozen receive limits and root erasure");
+    expect_throw<ReplayError>([&] { (void)old_init.decrypt_message(outside); }, "receive bound");
+    check(as_str(old_init.decrypt_message(newer).plaintext.view()) == "newer", "later slot first");
+    old_init = DirectSession::deserialize(old_init.serialize().view());
     const auto late = old_init.decrypt_message(in_flight);
     check(as_str(late.plaintext.view()) == "already sent" && old_init.is_superseded() &&
               old_resp.verify_ack(late.ack_wire).acked_index == late.msg_index,

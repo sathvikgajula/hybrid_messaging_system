@@ -302,6 +302,27 @@ int main(int argc, char** argv) {
     }
 
     {
+      const auto cap = fresh_root(work, "drain-cap");
+      run_op(fixture, "init", cap);
+      run_op(fixture, "global-drain-cap", cap);
+      for (const std::string mode : {"crash", "backward", "bound"}) {
+        const auto root = fresh_root(work, "drain-" + mode);
+        run_op(fixture, "init", root);
+        run_op(fixture, "peer-send", root);
+        run_op(fixture, "drain-setup", root, 71, "drain-before-setup-commit");
+        run_op(fixture, "drain-setup", root);
+        if (mode == "crash") {
+          run_op(fixture, "drain-deliver", root, 71, "drain-before-message-commit");
+          run_op(fixture, "drain-deliver", root, 71, "drain-after-message-commit");
+          run_op(fixture, "drain-ack", root, 71, "drain-before-ack-commit");
+          run_op(fixture, "drain-ack", root);
+          run_op(fixture, "drain-revoke", root);
+        } else run_op(fixture, "drain-" + mode, root);
+        run_op(fixture, "drain-gone", root);
+      }
+      std::cout << "ok superseded slot commits, rollback, bounds and retirement\n";
+    }
+    {
       const auto root = fresh_root(work, "dispatch");
       run_op(fixture, "init", root);
       run_op(fixture, "peer-send", root, 71, "dispatch-before-send-commit");
@@ -309,6 +330,7 @@ int main(int argc, char** argv) {
       run_op(fixture, "peer-send", root);
       run_op(fixture, "dispatch-bind", root);
       run_op(fixture, "v11-without-queue-index", root);
+      run_op(fixture, "dispatch-cancel", root, 71, "drain-before-upgrade-commit");
       run_op(fixture, "dispatch-cancel", root, 71, "dispatch-after-cancel-commit");
       run_op(fixture, "dispatch-cancelled", root);
       run_op(fixture, "v9-fixture", root);

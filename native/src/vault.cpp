@@ -1,5 +1,6 @@
 #include "sealed/vault.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -366,7 +367,21 @@ void migrate(sqlite3* db, int role) {
         exec(db, "PRAGMA user_version=11");
         version = 11;
     }
-    need(version == 11, "unsupported vault schema");
+    if (version == 11) {
+        if (role == active_role) {
+            exec(db, "CREATE TABLE d2b_drains("
+                     " peer BLOB PRIMARY KEY REFERENCES d2b_sessions(peer_device_id),"
+                     " sid BLOB NOT NULL UNIQUE CHECK(length(sid)=32),"
+                     " state BLOB NOT NULL CHECK(length(state) BETWEEN 1 AND 2048),"
+                     " issued INTEGER NOT NULL CHECK(issued>0),"
+                     " observed INTEGER NOT NULL CHECK(observed>=issued AND observed-issued<300),"
+                     " revision INTEGER NOT NULL CHECK(revision BETWEEN 1 AND 33)) WITHOUT ROWID;");
+            fault("drain-before-upgrade-commit");
+        }
+        exec(db, "PRAGMA user_version=12");
+        version = 12;
+    }
+    need(version == 12, "unsupported vault schema");
     // Also install on existing v11 stores. Polling must not scan retired history.
     if (role == active_role)
         exec(db, "CREATE INDEX IF NOT EXISTS d2b_queued ON d2b_dispatch(peer,queue_seq) WHERE state=1");
@@ -381,6 +396,33 @@ bool has_peer_conflict(sqlite3* db, View peer) {
     Query q(db, "SELECT 1 FROM d2b_peer_conflicts WHERE peer_device_id=?");
     q.blob(1, peer);
     return q.row();
+}
+void discard_drain(sqlite3* db, View peer) {
+    Query q(db, "DELETE FROM d2b_drains WHERE peer=?");
+    q.blob(1, peer);
+    q.done();
+}
+// No sliding expiry. A backward clock observation invalidates the record.
+void prune_drains(sqlite3* db, std::int64_t now) {
+    Query q(db, "DELETE FROM d2b_drains WHERE ?>=issued+300 OR ?<observed OR revision>=33");
+    q.integer(1, now);
+    q.integer(2, now);
+    q.done();
+}
+void consume_drain(sqlite3* db, View peer, View sid, std::int64_t revision, std::int64_t now,
+                   std::optional<View> replacement) {
+    Query q(db, "UPDATE d2b_drains SET state=COALESCE(?,state),revision=revision+1,observed=? "
+                "WHERE peer=? AND sid=? AND revision=? AND observed<=? AND ?-issued<300 AND revision<33");
+    if (replacement) q.blob(1, *replacement);
+    q.integer(2, now);
+    q.blob(3, peer);
+    q.blob(4, sid);
+    q.integer(5, revision);
+    q.integer(6, now);
+    q.integer(7, now);
+    q.done();
+    need(sqlite3_changes(db) == 1, "retired receive state changed or expired");
+    if (revision == 32) discard_drain(db, peer);
 }
 void bounded_label(std::string_view label) { need(label.size() <= max_label_bytes, "label too long"); }
 void advance(sqlite3* db, const Id& stream, std::int64_t rev, View state) {
@@ -500,9 +542,18 @@ struct Vault::Impl {
         // Reject a future schema in either store before upgrading the other.
         for (auto* db : {active.get(), history.get()}) {
             const int version = setting(db, "PRAGMA user_version");
-            need(version >= 1 && version <= 11, "unsupported vault schema");
+            need(version >= 1 && version <= 12, "unsupported vault schema");
         }
         migrate(active.get(), active_role); migrate(history.get(), history_role);
+        const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        Tx sweep(active.get());
+        prune_drains(active.get(), now);
+        Query seen(active.get(), "UPDATE d2b_drains SET observed=? WHERE observed<?");
+        seen.integer(1, now);
+        seen.integer(2, now);
+        seen.done();
+        sweep.commit();
     }
 };
 
@@ -1640,6 +1691,7 @@ void Vault::pin_d2b_peer_root(const D2bPeerRootRecord& rec, std::string_view lab
         Query conflict(a, "INSERT INTO d2b_peer_conflicts(peer_device_id) VALUES(?) ON CONFLICT DO NOTHING");
         conflict.blob(1, rec.peer_device_id);
         conflict.done();
+        discard_drain(a, rec.peer_device_id);
         Query clear(a, "UPDATE contacts SET trust=0 WHERE peer=?");
         clear.blob(1, rec.peer_device_id);
         clear.done();
@@ -1784,14 +1836,21 @@ void Vault::store_d2b_session_atomic(const D2bSessionRecord& session,
                                      const D2bMessageRecord* msg,
                                      std::optional<View> updated_prekeys_blob,
                                      std::optional<InboxSlot> slot,
-                                     std::optional<View> previous_prekeys) {
+                                     std::optional<View> previous_prekeys,
+                                     const D2bSessionRecord* retired, bool init_is_retired) {
     bounded(session.state_blob.view());
     need(session.revision >= 1, "session revision must be >= 1");
     std::lock_guard lock(db_->mutex);
     Tx tx(db_->active.get());
     // A competing send or receive must not overwrite a newer session while
     // leaving its committed inbox cursor or retained receipt behind.
-    {
+    need(!init_is_retired || retired, "missing retired setup");
+    if (session.draining) {
+        need(msg && msg->direction == 1 && msg->status == 2 && !retired && !updated_prekeys_blob,
+             "invalid retired session operation");
+        consume_drain(db_->active.get(), session.peer_device_id, session.session_id,
+                      session.revision - 1, msg->timestamp_s, session.state_blob.view());
+    } else {
         Query revision(db_->active.get(), "SELECT revision FROM d2b_sessions WHERE peer_device_id=?");
         revision.blob(1, session.peer_device_id);
         need((revision.row() ? revision.number() : 0) == session.revision - 1, "stale direct session");
@@ -1816,7 +1875,7 @@ void Vault::store_d2b_session_atomic(const D2bSessionRecord& session,
         pq.blob(1, *updated_prekeys_blob);
         pq.done();
     }
-    {
+    if (!session.draining) {
         Query sq(db_->active.get(),
                  "INSERT INTO d2b_sessions(peer_device_id,session_id,state_blob,revision) VALUES(?,?,?,?) "
                  "ON CONFLICT(peer_device_id) DO UPDATE SET "
@@ -1826,6 +1885,29 @@ void Vault::store_d2b_session_atomic(const D2bSessionRecord& session,
         sq.blob(3, session.state_blob.view());
         sq.integer(4, session.revision);
         sq.done();
+    }
+    if (updated_prekeys_blob || !msg) discard_drain(db_->active.get(), session.peer_device_id);
+    if (retired) {
+        auto* db = db_->active.get();
+        need(updated_prekeys_blob && msg && msg->direction == 1 && msg->status == 2 &&
+             retired->peer_device_id == session.peer_device_id && retired->session_id != session.session_id &&
+             retired->draining && !has_peer_conflict(db, session.peer_device_id),
+             "invalid retired session binding");
+        Query revoked(db, "SELECT 1 FROM d2b_peer_revocations WHERE device_id=?");
+        revoked.blob(1, session.peer_device_id);
+        need(!revoked.row(), "revoked peer");
+        prune_drains(db, msg->timestamp_s);
+        // Never displace a live peer's window. A full cache rolls back the entire setup.
+        Query count(db, "SELECT count(*) FROM d2b_drains");
+        need(count.row() && count.number() < 64, "retired receive cache full");
+        Query insert(db, "INSERT INTO d2b_drains(peer,sid,state,issued,observed,revision) VALUES(?,?,?,?,?,1)");
+        insert.blob(1, retired->peer_device_id);
+        insert.blob(2, retired->session_id);
+        insert.blob(3, retired->state_blob.view());
+        insert.integer(4, msg->timestamp_s);
+        insert.integer(5, msg->timestamp_s);
+        insert.done();
+        fault("drain-before-setup-commit");
     }
     if (msg != nullptr) {
         Query mq(db_->active.get(),
@@ -1853,14 +1935,16 @@ void Vault::store_d2b_session_atomic(const D2bSessionRecord& session,
                           "VALUES(?,?,last_insert_rowid(),?,?,?)");
             handoff.blob(1, crypto::sha384(wire));
             handoff.blob(2, msg->peer_device_id);
-            handoff.blob(3, session.session_id);
+            handoff.blob(3, init_is_retired ? retired->session_id : session.session_id);
             handoff.integer(4, receipt || msg->recover_to_outbox ? 0 : 2);
             if (receipt) handoff.blob(5, wire);
             handoff.done();
             fault("dispatch-before-send-commit");
         }
     }
+    if (session.draining) fault("drain-before-message-commit");
     tx.commit();
+    if (session.draining) fault("drain-after-message-commit");
 }
 
 std::optional<D2bSessionRecord> Vault::load_d2b_session(const std::array<crypto::Byte, 32>& peer_device_id) {
@@ -1881,14 +1965,33 @@ std::optional<D2bSessionRecord> Vault::load_d2b_session(const std::array<crypto:
     return out;
 }
 
-std::optional<D2bSessionRecord> Vault::load_d2b_session_by_id(const std::array<crypto::Byte, 32>& session_id) {
+std::optional<D2bSessionRecord> Vault::load_d2b_session_by_id(const std::array<crypto::Byte, 32>& session_id,
+                                                             std::int64_t now_s) {
     std::lock_guard lock(db_->mutex);
     Query q(db_->active.get(),
             "SELECT peer_device_id,state_blob,revision FROM d2b_sessions WHERE session_id=?");
     q.blob(1, session_id);
-    if (!q.row()) return std::nullopt;
     D2bSessionRecord out{};
     out.session_id = session_id;
+    if (!q.row()) {
+        auto* db = db_->active.get();
+        Tx tx(db);
+        prune_drains(db, now_s);
+        Query r(db, "SELECT peer,state,revision FROM d2b_drains WHERE sid=?");
+        r.blob(1, session_id);
+        if (!r.row()) { tx.commit(); return std::nullopt; }
+        need(r.bytes().size() == 32, "invalid retired peer");
+        std::ranges::copy(r.bytes(), out.peer_device_id.begin());
+        out.state_blob = copy_secret(r.bytes(1));
+        out.revision = r.number(2);
+        out.draining = true;
+        Query seen(db, "UPDATE d2b_drains SET observed=? WHERE sid=?");
+        seen.integer(1, now_s);
+        seen.blob(2, session_id);
+        seen.done();
+        tx.commit();
+        return out;
+    }
     auto pd = q.bytes(0);
     auto st = q.bytes(1);
     need(pd.size() == 32, "corrupt d2b_sessions peer_device_id");
@@ -1922,9 +2025,21 @@ std::vector<D2bSessionRecord> Vault::list_d2b_sessions() {
 bool Vault::mark_d2b_message_acked(const std::array<crypto::Byte, 32>& peer_device_id,
                                    const std::array<crypto::Byte, 32>& session_id,
                                    std::uint64_t epoch, std::uint64_t msg_index,
-                                   std::optional<InboxSlot> slot) {
+                                   std::optional<InboxSlot> slot, std::int64_t drain_revision,
+                                   std::int64_t now_s) {
     std::lock_guard lock(db_->mutex);
     Tx tx(db_->active.get());
+    if (!drain_revision) {
+        // Verification may have raced a crossing. Require a fresh lookup to
+        // apply a receipt under the retired session's expiry and event budget.
+        Query active(db_->active.get(), "SELECT 1 FROM d2b_sessions WHERE peer_device_id=? AND session_id=?");
+        active.blob(1, peer_device_id);
+        active.blob(2, session_id);
+        if (!active.row()) {
+            need(!slot && !now_s, "receipt session changed");
+            return false;
+        }
+    }
     if (slot) accept_inbox_slot(db_->active.get(), peer_device_id, *slot);
     Query retire(db_->active.get(),
                  "UPDATE d2b_dispatch SET state=2 WHERE state IN(0,1) AND message_seq IN "
@@ -1945,6 +2060,11 @@ bool Vault::mark_d2b_message_acked(const std::array<crypto::Byte, 32>& peer_devi
     q.integer(3, static_cast<std::int64_t>(msg_index));
     q.done();
     const bool updated = sqlite3_changes(db_->active.get()) > 0;
+    if (drain_revision) {
+        need(updated, "unmatched or repeated retired receipt");
+        consume_drain(db_->active.get(), peer_device_id, session_id, drain_revision, now_s, std::nullopt);
+        fault("drain-before-ack-commit");
+    }
     if (slot) {
         need(updated, "unmatched or repeated mailbox receipt");
         fault("inbox-before-ack-commit");
@@ -2185,6 +2305,7 @@ void Vault::store_d2b_peer_revocation(const D2bRevocationRecord& rec) {
     q.blob(1, rec.device_id);
     q.blob(2, rec.rev_blob);
     q.done();
+    discard_drain(db_->active.get(), rec.device_id);
     tx.commit();
 }
 
