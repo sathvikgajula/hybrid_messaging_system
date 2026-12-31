@@ -758,6 +758,12 @@ if(BUILD_TESTING)
     add_test(NAME volatile-terminal COMMAND sealed-terminal-test $<TARGET_FILE:sealed-volatile-terminal>)
     set_tests_properties(volatile-terminal PROPERTIES TIMEOUT 45 SKIP_RETURN_CODE 77)
   endif()
+  if(UNIX AND NOT ANDROID)
+    add_test(NAME p1-audit-verdicts COMMAND bash
+             "${CMAKE_CURRENT_SOURCE_DIR}/tests/p1_volatile_audit_test.sh"
+             "${CMAKE_CURRENT_SOURCE_DIR}/../deploy/controlled/p1_volatile_audit.sh")
+    set_tests_properties(p1-audit-verdicts PROPERTIES TIMEOUT 30)
+  endif()
   set_tests_properties(direct-session-e2e PROPERTIES TIMEOUT 120)
   add_executable(sealed-privacy-routing-bench research/privacy_routing/privacy_routing_bench.cpp)
   target_link_libraries(sealed-privacy-routing-bench PRIVATE sealed-network sealed-crypto)

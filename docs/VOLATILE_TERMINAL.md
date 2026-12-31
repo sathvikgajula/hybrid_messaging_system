@@ -39,12 +39,12 @@ Each of the plaintext and ciphertext buffers is limited to 16 MiB. Budget separa
 [GuardedRecovery](../native/include/sealed/guarded_recovery.hpp) is a single-writer, one-attempt coordinator for an opt-in relying party. It authorizes a change of identity pin. It does not recover previous message keys.
 
 1. Enroll distinct, independently verified ML-DSA guardian keys, a separate anchor verification key, a threshold and every active owner device key. Verify ownership and custody out of band. Rebuild the attempt if the roster changes.
-2. Supply the current pin and a valid next-epoch SLRR1 transition signed with the existing offline SLH-DSA key and the replacement root. Allow more than seven days of validity for notifications. The coordinator generates a fresh nonce. Its SGR1 challenge binds the policy, account, old and new root digests, epoch, expiry and signed transition digest.
-3. Supply authenticated D2b sessions and a queue that copies the encrypted record before returning success. Keep each route on the same session across retries. The coordinator checks device IDs, retries only unqueued devices with the identical encrypted record, and starts the timer after the last successful enqueue. An enqueue does not guarantee that a person saw the warning.
-4. Signers independently check the proposed change and recompute the challenge. Submit role-separated signatures from at least the enrolled threshold and from the anchor. The current root or any enrolled owner device may veto unilaterally before application, including during notification. A veto ends the attempt.
-5. Apply only after seven days on both the supplied wall clock and the coordinator's steady clock. Wall-clock regression or expiry closes the attempt. Destroying the coordinator loses all votes and elapsed time. A new attempt needs new signatures and alerts.
+2. Supply the current pin and a signed next-epoch SLRR1 transition with time for notification and the full veto window. The SGR2 challenge binds the frozen policy, account, roots, epoch, expiry, signed transition and fresh nonce.
+3. Deliver the encrypted notices through authenticated D2b sessions. An enqueue starts no timer. Collect the required RREC1 receipts bound to the attempt, notices and devices. A receipt proves endpoint acceptance only. It cannot establish human awareness.
+4. Signers independently check the proposal. The full 604,800-second veto period begins when both the required receipts and the guardian and anchor approvals are present. The current root or any enrolled owner device may veto before application, including during notification.
+5. Require the wall and steady clocks to cover the full period. Wall-clock regression or expiry closes the attempt. To resume a signed snapshot after reboot, verify external signed elapsed-time evidence bound to the attempt and original window start before applying.
 
-The coordinator must remain trusted and available. The host must enforce a single active attempt per account, serialize vetoes and application, persist the successful pin atomically and prevent rollback. Existing peers can still accept a valid SLRR1 independently. A deployment must prevent this bypass across all relying parties before advertising a mandatory veto. The library does not attest a physical card, operate a distributed queue, bind keys to distinct humans, or supply a guardian UI.
+Use a trusted coordinator outside the volatile terminal. Supply a durable `AccountHeadStore` for veto and generation checks and for single consumption of the parent epoch. The host must still protect this state against rollback, serialize decisions and persist the successful pin atomically. All relying parties must enforce this policy before claiming a mandatory veto. Independent SLRR1 acceptance remains possible. The library cannot attest to physical custody or distinct human signers.
 
 ## Research boundaries reviewed on 2026-12-14
 
@@ -63,10 +63,14 @@ The coordinator must remain trusted and available. The host must enforce a singl
 ```sh
 cmake --build build/volatile --target sealed-terminal-test sealed-direct-session-e2e-test sealed-recovery-test sealed-streaming-files-test
 ctest --test-dir build/volatile -R '^(volatile-terminal|direct-session-e2e|identity-recovery-freshness|streaming-files-engine)$' --output-on-failure
-bash deploy/controlled/p1_volatile_audit.sh build/volatile
+bash deploy/controlled/p1_volatile_audit.sh build/volatile --require-session
 ```
 
-The Linux PTY test checks cancellation, fresh pairing and bidirectional text. Exit 77 means the startup protections were unavailable and pairing was skipped. `p1_volatile_audit.sh` additionally asserts non-TTY refusal (exit 3), invalid-argument rejection (exit 2), and zero app-owned persistent files created across `HOME`, `TMPDIR`, and `CWD`. Recovery tests use a controlled clock and two encrypted sessions. The storage tests cover authenticated reconstruction, a changed manifest, a wrong key and a damaged shard. No physical hardware or live seven-day service is exercised by these tests.
+The Linux PTY test checks cancellation, fresh pairing and bidirectional text. Exit 77 indicates startup refusal. It does not identify which protection was unavailable. The audit requires exit 0 and the test's completion marker for a session pass. A missing PTY executable or exit 77 yields `INTERACTIVE_SESSION: SKIPPED` and `APP_STORAGE_AUDIT: NOT_EXERCISED`. The command above fails on either skip. Omit `--require-session` only to collect available evidence on an unsupported Linux host.
+
+The audit checks invalid arguments, non-TTY refusal and entries remaining in isolated `HOME`, `TMPDIR` and working directories. The mode 0555 check repeats startup refusal only. It cannot establish a read-only filesystem, absence of transient writes or platform hardening. The [shell regression](../native/tests/p1_volatile_audit_test.sh) exercises these verdicts with synthetic commands and supplies no Linux session evidence.
+
+Recovery tests use a controlled clock and encrypted sessions. Storage tests cover authenticated reconstruction, a changed manifest, a wrong key and a damaged shard. No physical hardware or live seven-day service is exercised.
 
 ## ARM64 Linux VM (`Lima`) & `dm-verity` Read-Only Rootfs Recipe (Development Only)
 
