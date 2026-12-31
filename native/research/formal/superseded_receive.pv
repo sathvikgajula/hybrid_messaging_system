@@ -1,0 +1,28 @@
+(* One slot after restart. The channel may replay or reorder both envelopes.
+   The ideal authenticated context binds peer, session, epoch and index.
+   Linear storage, crashes and expiry are checked separately in Tamarin. *)
+free net: channel.
+type key.
+fun seal(key,bitstring,bitstring): bitstring.
+reduc forall k:key, ctx:bitstring, m:bitstring;
+  openbox(k,ctx,seal(k,ctx,m))=m.
+event Issued(bitstring,bitstring,bitstring,bitstring,bitstring).
+event Drained(bitstring,bitstring,bitstring,bitstring,bitstring).
+event Reopened(bitstring).
+event Delivered().
+query p:bitstring,s:bitstring,e:bitstring,i:bitstring,m:bitstring;
+  inj-event(Drained(p,s,e,i,m)) ==> inj-event(Issued(p,s,e,i,m)).
+query p:bitstring,s:bitstring,e:bitstring,i:bitstring,m:bitstring;
+  event(Drained(p,s,e,i,m)) ==> event(Reopened(s)).
+query event(Delivered()).
+process
+  new k:key; new p:bitstring; new s:bitstring; new winner:bitstring;
+  new e:bitstring; new i:bitstring; new m:bitstring; new other:bitstring;
+  event Issued(p,s,e,i,m);
+  out(net,seal(k,(p,s,e,i),m));
+  out(net,seal(k,(p,winner,e,i),other));
+  event Reopened(s);
+  in(net,x:bitstring);
+  let msg=openbox(k,(p,s,e,i),x) in
+  event Drained(p,s,e,i,msg);
+  event Delivered()
