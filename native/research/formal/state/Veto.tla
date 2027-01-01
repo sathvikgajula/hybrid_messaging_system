@@ -2,7 +2,23 @@
 EXTENDS Integers
 \* One authorized attempt. Wall and monotonic time are measured from the last
 \* required notification and approval. Model the two sides of the boundary.
-VARIABLES ready, wall, elapsed, rebooted, proof, vetoed, consumed, applied
+VARIABLES
+  \* @type: Bool;
+  ready,
+  \* @type: Int;
+  wall,
+  \* @type: Int;
+  elapsed,
+  \* @type: Bool;
+  rebooted,
+  \* @type: Bool;
+  proof,
+  \* @type: Bool;
+  vetoed,
+  \* @type: Bool;
+  consumed,
+  \* @type: Bool;
+  applied
 Delay == 604800
 Init == /\ ready = FALSE /\ wall = 0 /\ elapsed = 0 /\ rebooted = FALSE
         /\ proof = FALSE /\ vetoed = FALSE /\ consumed = FALSE /\ applied = FALSE

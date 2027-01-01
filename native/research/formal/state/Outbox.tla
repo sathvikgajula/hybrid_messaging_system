@@ -2,7 +2,25 @@
 EXTENDS Integers
 \* One immutable (peer, dispatch ID, wire). Effects on a receiver are
 \* idempotent only under a durable, atomic receipt + payload transaction.
-VARIABLES durable, queued, indexed, attempts, delivered, applied, ack, lost, held
+VARIABLES
+  \* @type: Bool;
+  durable,
+  \* @type: Bool;
+  queued,
+  \* @type: Bool;
+  indexed,
+  \* @type: Int;
+  attempts,
+  \* @type: Bool;
+  delivered,
+  \* @type: Int;
+  applied,
+  \* @type: Bool;
+  ack,
+  \* @type: Bool;
+  lost,
+  \* @type: Bool;
+  held
 
 Init == /\ durable = FALSE /\ queued = FALSE /\ indexed = FALSE
         /\ attempts = 0 /\ delivered = FALSE /\ applied = 0
