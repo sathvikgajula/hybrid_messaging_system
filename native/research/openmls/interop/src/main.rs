@@ -20,6 +20,7 @@ use tls_codec::{Deserialize, Serialize};
 #[cfg(unix)]
 mod adapter;
 mod isolated;
+mod scale;
 
 const OPEN: Ciphersuite = Ciphersuite::MLS_192_MLKEM768_AES256GCM_SHA384_MLDSA65;
 const RS: CipherSuite = CipherSuite::MLKEM768_AES256_MLDSA65;
@@ -286,6 +287,7 @@ fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [] => (),
+        [mode, n] if mode == "--scale" => return scale::run(n.parse().expect("roster size")),
         [mode] if mode == "--isolated" => return isolated::run(),
         [mode, role] if mode == "--reference-worker" => return isolated::worker(role),
         #[cfg(unix)]
