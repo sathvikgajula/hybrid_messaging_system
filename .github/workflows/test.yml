@@ -243,7 +243,6 @@ jobs:
         elif [[ "$RUNNER_OS" == macOS ]]; then
           brew list nghttp2 >/dev/null 2>&1 || brew install nghttp2
           brew list libnghttp3 >/dev/null 2>&1 || brew install libnghttp3
-          brew list opus >/dev/null 2>&1 || brew install opus
           brew list qt >/dev/null 2>&1 || brew install qt
         fi
     - name: Restore cached pinned Tink C++ streaming helper (Linux)
@@ -354,6 +353,7 @@ jobs:
         grep -Fxq 'soak_backend=tink-helper-process' "$out/transfer.log"
         grep -Fxq 'file-soak-ok bytes=4294967296' "$out/transfer.log"
         grep -Fxq 'network-soak-ok bytes=4294967296 backend=tink-helper-process' "$out/transfer.log"
+        node native/tools/offline/transfer.mjs "$out/transfer.log" "$GITHUB_SHA"
         grep -Fxq preserve "$root/sentinel"
         leftovers=$(find "$root" -mindepth 1 ! -name sentinel -print)
         test -z "$leftovers"
@@ -485,8 +485,18 @@ jobs:
         export SEALED_NATIVE_LIB_DIR="$PWD/build/native"
         export SEALED_OPUS_LIB_DIR="$PWD/build/opus-install/lib"
         export SEALED_OPENSSL_LIB_DIR="$PWD/build/provider/lib"
-        (cd native/apps/desktop-tauri && cargo build --release --locked)
         (cd native/apps/desktop-tauri && cargo test --release --locked --test window_focus)
+        (cd native/apps/desktop-tauri && cargo rustc --release --locked --bin sealed-desktop-tauri -- \
+          -C "link-arg=-Wl,-map,$RUNNER_TEMP/desktop.linkmap")
+        desktop=native/apps/desktop-tauri/target/release/sealed-desktop-tauri
+        grep -F "$SEALED_OPUS_LIB_DIR/libopus.a" "$RUNNER_TEMP/desktop.linkmap" > "$RUNNER_TEMP/desktop-opus.txt"
+        grep -F '_opus_dred_decoder_create' "$RUNNER_TEMP/desktop.linkmap" > /dev/null
+        otool -L "$desktop" > "$RUNNER_TEMP/desktop-linkage.txt"
+        if grep -Eq '/libopus(\.[0-9]+)*\.dylib' "$RUNNER_TEMP/desktop-linkage.txt"; then
+          echo 'Unexpected dynamic Opus dependency' >&2
+          exit 1
+        fi
+        shasum -a 256 "$SEALED_OPUS_LIB_DIR/libopus.a"
         native/apps/desktop-tauri/target/release/sealed-desktop-tauri --smoke "$PWD/build/tauri-smoke-run"
         rm -rf "$PWD/build/tauri-smoke-run"
     - name: Stage platform build artifacts with SHA-256 checksums

@@ -2,6 +2,8 @@
 
 **1 January 2027.** [Candidate checks and limitations](../../native/bench/2027-01-01-field/README.md) cover protected base 193d1cc, mixed MLS rosters, delivery and veto models, offline forwarding, desktop trust and media timing. The 50-slot deadline failed. Production and issues #72–#82 remain blocked on the outstanding acceptance evidence.
 
+The [first Linux transfer run](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53209815886/job/164781334030) recovered 4 GiB locally and after interrupted loopback delivery. Both digests matched. All reported per-process memory values were below 32 MiB. The [iOS subscriber check](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53212312618/job/164783856096) passed with the scoped SDK. Physical trials and independent reviews remain open.
+
 [Follow-up verification](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53211561523) covers five conditional CryptoVerif queries and bounded Kani, Miri and CBMC checks. [QUIC DATAGRAM trials](../../native/research/media_relay/DATAGRAM.md) exercised paced SFrame and ciphertext parity on loopback. The Metal path requires Apple qualification. The original iOS job selected an older SDK. Use Xcode 26.3 specifically for the isolated Aware subscriber. A passing isolated run does not replace any of the seven protected checks.
 
 

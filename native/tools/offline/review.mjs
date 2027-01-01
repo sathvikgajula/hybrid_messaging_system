@@ -54,6 +54,14 @@ assert.deepEqual(e.archives.map(a=>a.name),['sealed-product-transport','sealed-u
 assert.equal(new Set(e.archives.map(a=>a.id)).size,6);
 const digest=/^[a-f0-9]{64}$/;
 for(const a of e.archives){assert.match(a.sha256,digest);assert(a.bytes>0);}
+if(e.transfer!==null){
+  assert.equal(e.transfer.bytes,4294967296);
+  assert.match(e.transfer.logSha256,digest);
+  for(const key of ['local','network']){
+    const n=e.transfer.perProcessPeakKiB[key];
+    assert(Number.isSafeInteger(n) && n>0 && n<=32768);
+  }
+}
 assert(Number.isSafeInteger(e.offline.payloadFiles)&&e.offline.payloadFiles>=4);
 assert.match(e.offline.payloadSha256,digest);
 assert.match(e.offline.image,digest);assert.match(e.offline.repeatImage,digest);

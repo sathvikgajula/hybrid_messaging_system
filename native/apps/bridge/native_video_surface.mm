@@ -1,4 +1,5 @@
 #include "native_video_surface.hpp"
+#include "presentation_guard.hpp"
 #include "native_video_render.hpp"
 
 #import <AppKit/AppKit.h>
@@ -75,13 +76,15 @@ struct NativeVideoSurface::State : std::enable_shared_from_this<State> {
     std::uint64_t epoch = 0;
     Time cutoff{}, last_display{};
     bool busy = false;
+    PresentationGuard progress;
 
     // Accessed only on the AppKit main thread.
     SealedMetalPlane* view = nil;
     std::uint64_t view_epoch = 0;
     bool watching = false;
 
-    void invalidate() {
+    void invalidate(bool expired = false) {
+      if (!expired) progress.reset();
       ++epoch;
       cutoff = Clock::now();
       latest.reset();
@@ -97,6 +100,7 @@ struct NativeVideoSurface::State : std::enable_shared_from_this<State> {
   std::mutex mu;
   Plane planes[2];
   bool active = false;
+  bool failed = false;  // Sticky for this call only.
   __weak NSView* overlay = nil;  // main thread only
   id<MTLDevice> device = nil;
   id<MTLCommandQueue> queue = nil;
@@ -156,7 +160,7 @@ struct NativeVideoSurface::State : std::enable_shared_from_this<State> {
     {
       std::lock_guard lock(mu);
       remaining = plane.last_display + kClearAfter - Clock::now();
-      if (remaining <= Clock::duration::zero()) plane.invalidate();
+      if (remaining <= Clock::duration::zero()) plane.invalidate(true);
     }
     if (remaining <= Clock::duration::zero()) {
       plane.remove_view();
@@ -221,8 +225,9 @@ struct NativeVideoSurface::State : std::enable_shared_from_this<State> {
   bool current(bool local, std::uint64_t epoch, Time origin) {
     std::lock_guard lock(mu);
     const auto& plane = planes[local];
-    return active && plane.epoch == epoch && Clock::now() - origin <= kMaxQueueAge &&
-           (!plane.latest || plane.latest->origin <= origin);
+    // New arrivals replace pending work only. An already acquired drawable
+    // must be able to finish even if rendering takes longer than a frame.
+    return active && plane.epoch == epoch && Clock::now() - origin <= kMaxQueueAge;
   }
 
   void displayed(bool local, std::uint64_t epoch, Time origin, double stamp,
@@ -239,6 +244,7 @@ struct NativeVideoSurface::State : std::enable_shared_from_this<State> {
       std::lock_guard lock(mu);
       auto& plane = planes[local];
       if (!active || plane.epoch != epoch) return;
+      plane.progress.reset();
       plane.last_display = std::max(plane.last_display, when);
     }
     if (callback) {
@@ -341,6 +347,7 @@ bool NativeVideoSurface::attach(void* handle, SurfaceRect remote, SurfaceRect lo
   const SurfaceRect rects[] = {remote, local};
   {
     std::lock_guard lock(state.mu);
+    if (state.failed) return false;
     for (int i = 0; i < 2; ++i) {
       auto& plane = state.planes[i];
       if (!state.active || state.overlay != host || plane.rect != rects[i]) plane.invalidate();
@@ -358,14 +365,26 @@ bool NativeVideoSurface::attached() const noexcept {
   return state_->active;
 }
 
+bool NativeVideoSurface::failed() const noexcept {
+  std::lock_guard lock(state_->mu);
+  return state_->failed;
+}
+
 bool NativeVideoSurface::submit(bool local, CVPixelBufferRef pixel, Time origin,
                                 Presented callback) noexcept try {
   const auto now = Clock::now();
   if (!nv12(pixel) || origin > now || origin < now - kMaxQueueAge) return false;
   auto& state = *state_;
-  std::lock_guard lock(state.mu);
+  std::unique_lock lock(state.mu);
   auto& plane = state.planes[local];
   if (!state.active || !plane.rect.width || origin <= plane.cutoff) return false;
+  if (plane.progress.stalled(now)) {
+    state.failed = true;
+    state.active = false;
+    lock.unlock();
+    detach();
+    return false;
+  }
   plane.latest = std::make_shared<State::Frame>(pixel, origin, std::move(callback));
   plane.cutoff = origin;
   state.schedule_locked(local);

@@ -9,6 +9,7 @@ import {join,resolve} from 'node:path';
 import {coordinates,producers,checkArtifact,slug} from '../../bench/2026-12-30-interop/jobs.mjs';
 import {grade} from './grade.mjs';
 import {origin} from './platform.mjs';
+import {transferReport} from './transfer.mjs';
 
 const hash=b=>createHash('sha256').update(b).digest('hex');
 const read=f=>readFileSync(f,'utf8');
@@ -80,6 +81,7 @@ function verify(){
   const names=['sealed-product-transport','sealed-ubuntu-24.04-X64','sealed-macos-15-ARM64',
     'sealed-windows-2022-X64','sealed-android-arm64-apk','sealed-offline-grade'];
   const {artifacts,total_count}=data('artifacts');
+  let transfer=null;
   assert.equal(total_count,names.length);
   assert.deepEqual(artifacts.map(x=>x.name).sort(),names.slice().sort());
   const archives=names.map((name,k)=>{
@@ -107,6 +109,14 @@ function verify(){
       count=expected.length;
       assert.deepEqual([...expected,prefix+'SHA256SUMS.txt'].sort(),files.sort());
       if(k===1){
+        const measure=jobs[1].steps.find(s=>s.name==='Measure interrupted 4 GiB transfers with the pinned Tink helper');
+        assert(measure && ['success','skipped'].includes(measure.conclusion));
+        if(measure.conclusion==='success'){
+          const log=get(prefix+'transfer.log').toString();
+          transfer=transferReport(log,checkout);
+        }else{
+          assert(!files.includes(prefix+'transfer.log') && !files.includes(prefix+'transfer.csv'));
+        }
         const pty=get(prefix+'p1_volatile_audit.log').toString();
         for(const key of ['INTERACTIVE_SESSION','STARTUP_CONTROLS','APP_STORAGE_AUDIT','MODE_0555_STARTUP'])
           assert(pty.includes('\n'+key+': PASS\n'));
@@ -183,7 +193,7 @@ function verify(){
   run('tar',['-xf','-','-C',join(work,'source')],{input:archive});
   const receipt={repository:slug,run:id,attempt,event:runInfo.event,base,head,checkout,parents,tree,
     checks:jobs.map(j=>({name:j.name,id:j.id,attempt:j.run_attempt,status:j.conclusion})),
-    archives,cases,offline,source:pin[7],reports};
+    archives,cases,offline,transfer,source:pin[7],reports};
   write(join(work,'evidence.json'),fmt(receipt));
   write(join(work,'schedule.csv'),schedule);
   copyFileSync('native/tools/offline/review.mjs',join(work,'verify.mjs'));

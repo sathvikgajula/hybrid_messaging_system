@@ -156,6 +156,7 @@ export interface CallMediaTelemetry {
   video_reference_only?: number;
   video_published?: number;
   native_surface?: boolean;
+  native_surface_failed?: boolean;
   native_remote_presented?: number;
   native_local_presented?: number;
   native_remote_p95_us?: number;

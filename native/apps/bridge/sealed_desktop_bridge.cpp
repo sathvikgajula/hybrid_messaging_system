@@ -1013,7 +1013,8 @@ struct SealedDesktopBridge {
     callback_stats("render_callback", audio.render);
 #if defined(__APPLE__)
     if (display) {
-      oss << ",\"native_surface\":" << (display->view.attached() ? "true" : "false");
+      oss << ",\"native_surface\":" << (display->view.attached() ? "true" : "false")
+          << ",\"native_surface_failed\":" << (display->view.failed() ? "true" : "false");
       std::lock_guard lk(display->timings->mu);
       for (int i = 0; i < 2; ++i) {
         const auto r = display->timings->plane[i].report();

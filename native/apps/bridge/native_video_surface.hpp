@@ -29,6 +29,7 @@ class NativeVideoSurface {
   // Do not accept a view pointer from IPC. Controls stay outside these planes.
   bool attach(void* overlay_nsview, SurfaceRect remote, SurfaceRect local);
   bool attached() const noexcept;
+  bool failed() const noexcept;
 
   // Any thread. Retains the borrowed NV12 buffer only through GPU consumption.
   // False means discarded. While attached, never retry a discard via RGBA IPC.

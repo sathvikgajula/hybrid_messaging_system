@@ -89,6 +89,19 @@ describe("native call presentation", () => {
     view.unmount();
   });
 
+  it("resumes compatibility polling after a native presentation stall", async () => {
+    const props = await callProps();
+    const view = render(<CallsWorkspace {...props} />);
+    await screen.findByText(/Native video/);
+    const snap = await props.onPollCallMedia();
+    view.rerender(<CallsWorkspace {...props} onPollCallMedia={async () => ({
+      ...snap, native_surface: false, native_surface_failed: true,
+    })} />);
+    await waitFor(() => expect(props.onPollVideoFrames).toHaveBeenCalled());
+    expect(props.onSetVideoSurface).toHaveBeenLastCalledWith("test-call", empty, empty);
+    view.unmount();
+  });
+
   it("keeps compatibility polling when the host declines", async () => {
     const props = await callProps();
     props.onSetVideoSurface.mockResolvedValue(false);

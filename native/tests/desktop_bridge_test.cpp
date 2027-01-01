@@ -3,6 +3,7 @@
 
 #include "sealed_desktop_bridge.h"
 #include "../apps/bridge/message_classifier.hpp"
+#include "../apps/bridge/presentation_guard.hpp"
 
 #include "sealed/call_signal.hpp"
 #include "sealed/client.hpp"
@@ -84,6 +85,16 @@ std::int64_t extract_json_int(const std::string& json, const std::string& key) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  {
+    using namespace std::chrono_literals;
+    const auto t = std::chrono::steady_clock::time_point{};
+    sealed::bridge_media::PresentationGuard guard;
+    check(!guard.stalled(t) && !guard.stalled(t + 500ms) && !guard.stalled(t + 1499ms) &&
+          !guard.stalled(t + 1999ms) && guard.stalled(t + 2s), "continuous presentation stall");
+    guard.reset();
+    check(!guard.stalled(t + 2100ms) && !guard.stalled(t + 3s) && !guard.stalled(t + 4s) &&
+          !guard.stalled(t + 4700ms), "presentations and camera pauses reset the timeout");
+  }
   const std::filesystem::path root =
       (argc > 1) ? std::filesystem::path(argv[1]) : (std::filesystem::temp_directory_path() / "sealed-bridge-test");
   std::error_code ec;

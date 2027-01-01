@@ -129,7 +129,8 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
   const stage = useRef<HTMLDivElement | null>(null);
   const activeCall = state.active_call;
   const useNative = state.unlocked && state.profile_token && activeCall.active && activeCall.video &&
-    activeCall.phase === "connected" && media?.video_codec !== "jpeg" && media?.tx_video_codec !== "jpeg";
+    activeCall.phase === "connected" && !media?.native_surface_failed &&
+    media?.video_codec !== "jpeg" && media?.tx_video_codec !== "jpeg";
   const output = useVideoSurface(stage, useNative ? activeCall.call_id : "", activeCall.camera_off,
                                  onSetVideoSurface);
 

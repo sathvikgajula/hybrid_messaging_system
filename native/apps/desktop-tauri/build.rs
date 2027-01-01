@@ -74,12 +74,15 @@ fn main() {
             println!("cargo:rustc-link-search=native=/opt/homebrew/opt/libnghttp3/lib");
             println!("cargo:rustc-link-lib=dylib=nghttp3");
         }
-        if let Ok(dir) = env::var("SEALED_OPUS_LIB_DIR") {
-            let archive = PathBuf::from(&dir).join("libopus.a");
+        if let Some(dir) = env::var_os("SEALED_OPUS_LIB_DIR") {
+            let archive = PathBuf::from(dir).join("libopus.a");
             assert!(archive.is_absolute() && archive.is_file(), "missing static Opus");
-            println!("cargo:rerun-if-changed={}", archive.display());
-            println!("cargo:rustc-link-search=native={dir}");
-            println!("cargo:rustc-link-lib=static=opus");
+            let archive = archive.to_str().expect("invalid Opus archive path");
+            assert!(!archive.contains(['\r', '\n']), "invalid Opus archive path");
+            println!("cargo:rerun-if-changed={archive}");
+            // A search by soname can pick up a second libopus.a from a
+            // Homebrew dependency. Pass exactly the configured file.
+            println!("cargo:rustc-link-arg={archive}");
         } else if PathBuf::from("/opt/homebrew/opt/opus/lib").exists() {
             println!("cargo:rustc-link-search=native=/opt/homebrew/opt/opus/lib");
             println!("cargo:rustc-link-lib=dylib=opus");
