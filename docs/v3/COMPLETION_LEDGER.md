@@ -1,6 +1,6 @@
 # Sealed V3 — Authoritative Product Completion Ledger
 
-**1 January 2027.** [Candidate checks and limitations](../../native/bench/2027-01-01-field/README.md) cover protected base 193d1cc, mixed MLS rosters, delivery and veto models, offline forwarding, desktop trust and media timing. The 50-slot deadline failed. Production and issues #72–#82 remain blocked on the outstanding acceptance evidence.
+**1 January 2027.** [Candidate checks and limitations](../../native/bench/2027-01-01-field/README.md) cover protected base 193d1cc, mixed MLS rosters, delivery and veto models, offline forwarding, desktop trust and media timing. The [four-worker hosted run](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53214672859) finished 22,500 synthetic 50-slot ticks under 12 ms, including 7,500 paced ticks with no late finishes. The loaded eight-worker host missed deadlines. Field performance remains unverified. Production and issues #72–#82 remain blocked on the outstanding acceptance evidence.
 
 The [first Linux transfer run](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53209815886/job/164781334030) recovered 4 GiB locally and after interrupted loopback delivery. Both digests matched. All reported per-process memory values were below 32 MiB. The [iOS subscriber check](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53212312618/job/164783856096) passed with the scoped SDK. Physical trials and independent reviews remain open.
 

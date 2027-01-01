@@ -12,6 +12,21 @@ Hosted Apple trials retain 30 separate synthetic capture, encode, protection, se
 
 The sender's 100 ms expiry counts time already consumed by capture and encode. The scheduler test exercises 60,000 grants with an active bulk floor. Separate sockets still lack a common bottleneck arbiter. The radio contract denies unsupported traffic. Run `bash native/research/bundles/check.sh` to exercise an isolated BPv7 integrity-block subset and bounded persistent retry with synthetic native D2b messages. The sparse transport fragments existing authenticated wires. It does not change the KEM, define a Braid wire format or promote a new session. Wi-Fi Aware fixtures have no shipping entitlement, network permission or physical trial.
 
+### Independent four-worker run
+
+The [isolated hosted job](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53214672859/job/164791264330) built [499e72d](https://github.com/sathvikgajula/hybrid_messaging_system/tree/499e72d503815c78d4465c2e5c225161fa1992e2) on Ubuntu 24.04 with GCC 13.3, OpenSSL 3.5.10 and Opus 1.6.1. Its [recipe](https://github.com/sathvikgajula/hybrid_messaging_system/blob/802c0f42cfc5e4296c10e32dea932710f354e902/.github/workflows/notice-review.yml) verifies the source, codec notices and compiled DRED and Deep PLC flags. The runner reported four hardware threads. The fixture chose four workers. This test measures codec, protection, delivery and mixing work in one process. It has no microphone, remote relay, jitter buffer or display.
+
+Each row covers 30 runs of 250 ticks at 50 slots. Each percentile column is the median of 30 per-run nearest-rank percentiles, in milliseconds. Max is the largest individual tick. The two full-decode trials measure work without a wall-clock schedule.
+
+| Input and mode | p50 | p90 | p95 | p99 | Max | ≥12 ms | >20 ms | Late |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| [Local, active, paced](opus-active.txt) | 16.366 | 32.104 | 43.907 | 81.117 | 430.060 | 5,561 | 2,924 | 5,885 |
+| [Hosted, active, paced](hosted-active.txt) | 4.633 | 6.403 | 6.559 | 7.762 | 10.121 | 0 | 0 | 0 |
+| [Hosted, full, clean](hosted-full.txt) | 5.182 | 7.083 | 7.200 | 7.705 | 10.176 | 0 | 0 | — |
+| [Hosted, full, 2% omission](hosted-full.txt) | 6.457 | 8.152 | 8.422 | 8.912 | 10.615 | 0 | 0 | — |
+
+Run `node native/bench/2027-01-01-field/verify-voice.mjs` to compare both hosted file digests with the job output, verify delivery counts and reproduce the table. The hosted full trials decoded 1,500,000 and 1,470,000 deliveries respectively, with 30,000 concealments in the omission trial. Only the 7,500 paced hosted ticks establish arrival relative to the 20 ms schedule. Worker count, compiler and host load differ between machines. The measurements do not isolate the effect of any single change or guarantee a field deadline.
+
 ## Verification and admission
 
 The [two-engine run](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53207889025) produced the [mixed roster measurements](mixed.csv). Reproduce on Linux with `bash native/research/openmls/scale.sh`. Each size used two active endpoints and distinct key packages for remaining roster positions. Peak memory covers one process. The 1,000-leaf add and serialization interval was 14.417 s. Whole-host restart, full fan-out, repeated tails and final IANA assignment remain open. The [upstream issue](https://github.com/awslabs/mls-rs/issues/423) concerns WebCrypto, separate from this pinned AWS-LC trial. Suite 0x0021 remains isolated.
