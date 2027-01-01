@@ -86,6 +86,7 @@ void packets() {
   }
 }
 struct Pipe final:TransportHAL::MeshPort {
+  Pipe():MeshPort(radio_limits) {}
   Pipe* peer=nullptr;
   std::mutex mutex;
   std::condition_variable ready;

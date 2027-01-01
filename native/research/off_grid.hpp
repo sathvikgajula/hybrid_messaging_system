@@ -3,6 +3,7 @@
 // Research contracts. No production driver or permissive default implementation.
 #include "committee.hpp"
 #include "sealed/guarded_recovery.hpp"
+#include "sealed/link_budget.hpp"
 #include "sealed/media_call.hpp"
 #include <chrono>
 
@@ -147,7 +148,7 @@ struct Link {
   Band band;
   Beam wavefront;
   Cell vapor;
-  Index mtu;
+  qos::Budget limits;
   bool operator==(const Link&) const = default;
 };
 enum class Flow : Byte { heartbeat=1, handoff, recovery, veto, trace, text, call_setup, audio, video, blind };
@@ -156,11 +157,15 @@ inline void check_link(const Link& l) {
   require((mesh(l.band) || l.band==Band::j220_330GHz || l.band==Band::lwir8_12um) &&
           (l.wavefront==Beam::airy || l.wavefront==Beam::bessel) &&
           (l.vapor==Cell::cesium || l.vapor==Cell::rubidium) &&
-          l.mtu>=80 && l.mtu<=4096);
+          l.limits.valid() && l.limits.mtu>=80 && l.limits.mtu<=4096 &&
+          l.limits.medium==(mesh(l.band)?qos::Medium::lora:qos::Medium::directional));
 }
 inline void check_route(Flow f,const Link& l) {
   check_link(l);
   require(f>=Flow::heartbeat && f<=Flow::blind && mesh(l.band)==(f<=Flow::trace));
+  const auto mode=l.limits.mode(l.limits.sustained_bps);
+  if (f==Flow::audio) require(l.limits.allows(qos::Traffic::opus,mode));
+  if (f==Flow::video) require(l.limits.allows(qos::Traffic::video,mode));
 }
 // Provider-owned state. Modes and keys stay below the boundary. A live lease
 // must cover both endpoints and this channel, including its QKD authentication.
@@ -189,11 +194,16 @@ class TransportHAL {
   // Concrete low-bandwidth radios implement only this packet capability.
   // They cannot create a PhysicalLease or satisfy the strict profile on their own.
   struct MeshPort {
+    const qos::Budget limits;
+    explicit MeshPort(qos::Budget b):limits(b) {
+      require(b.valid() && b.sparse() && b.mtu>=80 && b.mtu<=4096);
+    }
     virtual ~MeshPort()=default;
     virtual void send_fragment(View)=0;
     virtual std::optional<Bytes> read_fragment()=0;
   };
   virtual ~TransportHAL()=default;
+  virtual qos::Budget capabilities(Band) const noexcept=0;
   virtual bool permitted_and_isolated(const Binding&,const Link&)=0;
   // Bind a region-approved mesh or wavefront profile, session-keyed mode schedule,
   // calibrated optical cell for RF, and a fresh authenticated UV-C key handle.
@@ -274,7 +284,7 @@ class Circuit {
     const auto& b=protected_session.checked();
     try {
       require(!dm.is_terminated() && !dm.is_superseded() && dm.is_key_confirmed() && dm.session_id()==b.session && dm.peer_device_id()==b.peer &&
-              hal.permitted_and_isolated(b,link));
+              hal.capabilities(link.band)==link.limits && hal.permitted_and_isolated(b,link));
       if (!lease) lease=hal.bind(b,link);
       lease->validate(b,link);
       require(hal.current(*lease));
@@ -282,7 +292,7 @@ class Circuit {
     return *lease;
   }
   bool transmit(View wire) {
-    for (const auto& part:fragment(wire,link.mtu))
+    for (const auto& part:fragment(wire,link.limits.mtu))
       if (!hal.enqueue(active(),part)) return false;
     return true;
   }
@@ -320,7 +330,7 @@ class Circuit {
   bool poll(const Dispatch& dispatch) {
     auto f=hal.receive(active());
     if (!f) return false;
-    auto wire=inbox.put(*f,link.mtu);
+    auto wire=inbox.put(*f,link.limits.mtu);
     if (!wire) return false;
     (void)active();
     auto opened=dm.decrypt_message(*wire);

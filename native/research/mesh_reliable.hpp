@@ -186,14 +186,17 @@ class AirtimeLimiter {
   double max_window_airtime_ms_ = 0.0;
 
  public:
-  AirtimeLimiter(RegionProfile region, ModemPreset preset, double window_seconds = 3600.0)
+  AirtimeLimiter(RegionProfile region, ModemPreset preset, double window_seconds = 3600.0,
+                 std::uint16_t driver_duty = 10000)
       : region_(region), preset_(preset) {
     // EU868 1% is an ETSI sub-band duty-cycle limit (36 s / hour).
     // US915/AU915 rely on FHSS dwell time (<= 400 ms/hop) rather than a 1% cap;
     // here we apply a conservative 10% congestion fair-use ceiling unless
     // overridden by the regional hardware configuration.
     const double cap_fraction = (region_ == RegionProfile::eu868_1pct) ? 0.01 : 0.10;
-    max_window_airtime_ms_ = window_seconds * 1000.0 * cap_fraction;
+    require(driver_duty && driver_duty <= 10000 && std::isfinite(window_seconds) &&
+            window_seconds > 0 && window_seconds <= 3600);
+    max_window_airtime_ms_ = window_seconds * 1000.0 * std::min(cap_fraction, driver_duty / 10000.0);
   }
 
   bool can_send(Index frame_bytes, ControlClass cls) const {
@@ -345,6 +348,19 @@ class ReliableControlLink {
   Index total_bytes_tx_ = 0;
   double total_airtime_ms_tx_ = 0.0;
 
+  // A radio timeout can follow transmission. Debit airtime before handing
+  // bytes to the driver, even for optional progress hints. Never let an
+  // unauthenticated hint consume the emergency reserve.
+  bool send_bounded(View frame, ControlClass priority) {
+    if (frame.empty() || frame.size() > app_mtu_ || !limiter_.can_send(frame.size(), priority))
+      return false;
+    limiter_.charge(frame.size());
+    total_airtime_ms_tx_ = limiter_.used_ms();
+    port_.send_fragment(frame);
+    total_bytes_tx_ += frame.size();
+    return true;
+  }
+
   static bool is_security_control_class(ControlClass c) noexcept {
     return c == ControlClass::owner_veto || c == ControlClass::security_alert ||
            c == ControlClass::recovery_notice || c == ControlClass::guardian_approval;
@@ -488,8 +504,9 @@ class ReliableControlLink {
       : port_(port),
         dm_(session),
         urgent_dm_(urgent_veto_session),
-        limiter_(region, preset),
+        limiter_(region, preset, 3600.0, port.limits.duty),
         app_mtu_(mtu) {
+    require(port.limits.medium==qos::Medium::lora && mtu>=81 && mtu<=port.limits.mtu);
     require(dm_.is_key_confirmed() && !dm_.is_terminated() && !dm_.is_superseded());
     if (urgent_dm_) {
       require(urgent_dm_->is_key_confirmed() && !urgent_dm_->is_terminated() &&
@@ -662,13 +679,8 @@ class ReliableControlLink {
 
     while (!receipt_tx_queue_.empty() && sent < max_frames) {
       const auto& rf = receipt_tx_queue_.front();
-      if (!limiter_.can_send(rf.size(), ControlClass::owner_veto)) return sent;
-      port_.send_fragment(rf);
-      const double before_ms = limiter_.used_ms();
-      limiter_.charge(rf.size());
-      total_airtime_ms_tx_ += (limiter_.used_ms() - before_ms);
+      if (!send_bounded(rf, ControlClass::owner_veto)) return sent;
       receipt_bytes_tx_ += rf.size();
-      total_bytes_tx_ += rf.size();
       receipt_tx_queue_.pop_front();
       ++sent;
     }
@@ -709,12 +721,7 @@ class ReliableControlLink {
       for (Index i = 0; i < rec.fragments.size() && sent < max_frames; ++i) {
         if (rec.hint_acked[i]) continue;
         auto frame = encode_data_frame(rec.fragments[i], ftype);
-        if (!limiter_.can_send(frame.size(), rec.priority)) return sent;
-        port_.send_fragment(frame);
-        const double before_ms = limiter_.used_ms();
-        limiter_.charge(frame.size());
-        total_airtime_ms_tx_ += (limiter_.used_ms() - before_ms);
-        total_bytes_tx_ += frame.size();
+        if (!send_bounded(frame, rec.priority)) return sent;
         if (rec.retries > 0) ++retransmitted_frags_;
         any_sent = true;
         ++sent;
@@ -743,6 +750,10 @@ class ReliableControlLink {
     auto frame_opt = port_.read_fragment();
     if (!frame_opt || frame_opt->empty()) return false;
     const auto& frame = *frame_opt;
+    if (frame.size() > app_mtu_) {
+      ++auth_failures_;
+      return true;
+    }
     const Byte ftype = frame[0];
 
     // 1. SACK hint (NEVER retires outbox; bounded scheduling hint only!)
@@ -817,7 +828,7 @@ class ReliableControlLink {
     if (auto cit = cached_receipt_wires_.find(wire_id); cit != cached_receipt_wires_.end()) {
       ++duplicate_suppressed_;
       SackFrame hint{wire_id, total_frags, std::vector<bool>(total_frags, true), true};
-      port_.send_fragment(encode_sack_frame(hint));
+      (void)send_bounded(encode_sack_frame(hint), ControlClass::committee_heartbeat);
       enqueue_receipt_fragments(cit->second.first, cit->second.second);
       return true;
     }
@@ -847,7 +858,7 @@ class ReliableControlLink {
     const bool reassembled = wire_opt.has_value();
     // Send SACK strictly as a fragment-progress hint (NOT acceptance!).
     SackFrame hint{wire_id, total_frags, it->second.seen_frags, reassembled};
-    port_.send_fragment(encode_sack_frame(hint));
+    (void)send_bounded(encode_sack_frame(hint), ControlClass::committee_heartbeat);
 
     if (!reassembled) return true;
     partial_rx_.erase(it);

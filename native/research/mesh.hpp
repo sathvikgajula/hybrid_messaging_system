@@ -12,6 +12,11 @@ using Clock=std::chrono::steady_clock;
 using Deadline=Clock::time_point;
 using namespace std::chrono_literals;
 constexpr Index mtu=192;
+// Software dispatch ceilings for the fixed US915 bench profile. A full
+// 192-byte send is spaced by at least five seconds. Budget one queue
+// timeout in each direction. No claim of measured RF capacity or authority.
+inline constexpr qos::Budget radio_limits{
+    qos::Medium::lora, mtu, mtu*8/5, 60000, 10000, qos::Power::battery};
 struct Radio {
   virtual ~Radio()=default;
   virtual void write_packet(View)=0;
@@ -156,7 +161,7 @@ class Meshtastic final:public TransportHAL::MeshPort {
     return false;
   }
  public:
-  Meshtastic(Radio& port,Address a):io(port),addr(a) { addr.check(); }
+  Meshtastic(Radio& port,Address a):MeshPort(radio_limits),io(port),addr(a) { addr.check(); }
   Meshtastic(const Meshtastic&)=delete;
   void start() {
     require(!ready);
@@ -237,7 +242,8 @@ class Control {
   direct::DirectSession& dm;
   Assembly inbox{20min};
   void check() const {
-    require(dm.is_key_confirmed() && !dm.is_superseded() && !dm.is_terminated());
+    require(port.limits.medium==qos::Medium::lora && port.limits.mtu>=mtu &&
+            dm.is_key_confirmed() && !dm.is_superseded() && !dm.is_terminated());
   }
  public:
   Control(TransportHAL::MeshPort& p,direct::DirectSession& session):port(p),dm(session) { check(); }
