@@ -63,15 +63,21 @@ export function cargoRows(input,locked) {
     const files=[];
     for(const l of input.licenses){
       for(const u of l.used_by.filter(u=>u.crate.id===p.id)){
-        if(!u.path || !l.text?.trim())continue;
-        // cargo-about can return a synthesized default when the package
-        // contains no file. Require the actual local bytes for each match.
-        const file=resolve(u.path);
+        if(!l.text?.trim())continue;
+        // cargo-about aggregates identical texts. The group's source_path
+        // may belong to a different crate. Match this exact package's files.
         const dir=resolve(p.manifest_path,'..');
-        if (!file.startsWith(dir+'/'))continue;
-        const text=read(file);
-        if(text.trim().replaceAll('\r\n','\n')!==l.text.trim().replaceAll('\r\n','\n'))continue;
-        files.push({name:file.slice(dir.length+1),spdx:l.id,sha256:sha(text),text});
+        const names=new Set(readdirSync(dir).filter(f=>/^(?:licen[cs]e|copying|notice|copyright|ofl)(?:[._-].*)?$/i.test(f)));
+        for (const f of [p.license_file, u.path, l.source_path]) {
+          if(f && resolve(dir,f).startsWith(dir+'/'))names.add(resolve(dir,f).slice(dir.length+1));
+        }
+        for(const name of [...names].sort()){
+          const file=resolve(dir,name);
+          if(!lstatSync(file).isFile())continue;
+          const text=read(file);
+          if(text.trim().replaceAll('\r\n','\n')===l.text.trim().replaceAll('\r\n','\n'))
+            files.push({name,spdx:l.id,sha256:sha(text),text});
+        }
       }
     }
     rows.push({name:p.name,version:p.version,checksum:entry.sha256,license,files,

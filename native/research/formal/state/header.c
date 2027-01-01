@@ -1,13 +1,12 @@
 #include "sealed/sframe_header.h"
 #include <assert.h>
 
-extern uint8_t arbitrary_byte(void);
-extern size_t arbitrary_size(void);
 
 int main(void) {
   uint8_t data[34];
-  for (size_t i = 0; i < sizeof(data); i++) data[i] = arbitrary_byte();
-  size_t n = arbitrary_size();
+  __CPROVER_havoc_object(&data);
+  size_t n;
+  __CPROVER_havoc_object(&n);
   __CPROVER_assume(n <= sizeof(data));
   uint64_t k = 99, c = 101;
   size_t used = sealed_sframe_header(data, n, &k, &c);
