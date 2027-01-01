@@ -42,10 +42,13 @@ image=$(cat "$work/candidate")
 container=$(docker create --network none --cap-drop ALL --security-opt no-new-privileges \
   --ulimit memlock=67108864:67108864 \
   --no-healthcheck --pids-limit 512 --memory 4g --memory-swap 4g --user 10001:10001 \
-  --tmpfs /tmp:rw,nosuid,nodev,size=512m,mode=1777 "$image")
+  --tmpfs /tmp:rw,nosuid,nodev,noexec,size=512m,mode=1777 "$image")
 [[ $(docker inspect --format '{{.HostConfig.NetworkMode}} {{.HostConfig.Privileged}}' "$container") == 'none false' ]]
 # No guest output becomes a runner command.
 docker start -a "$container" >"$work/worker.log" 2>&1 || {
+  # Include early failing test names even when later cases succeed.
+  grep -E 'Test +#[0-9]+: .*\*\*\*(Failed|Timeout|Exception)' "$work/worker.log" | \
+    cut -c1-180 | sed 's/^/case | /' >&2 || :
   tail -50 "$work/worker.log" | sed 's/^/worker | /' >&2
   exit 1
 }

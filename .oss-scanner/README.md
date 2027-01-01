@@ -26,6 +26,8 @@ The build uses a Git archive of HEAD. It cannot see .git, host caches, untracked
 
 The Linux CMake profile includes SQLCipher, HTTP/2, HTTP/3, Opus, the independent software H.264 test and the enabled research tests. Its runner also invokes the audit, two symbolic state checks and local custody transaction model. It excludes privileged namespace tests, hardware providers, Apple frameworks, Windows, Qt UI, mobile SDKs, Tink, Rust MLS and separately provisioned proof binaries. Those retain distinct acceptance gates. Never use this profile to report full cross-platform execution.
 
+The 90-case Linux registry includes the libsodium-dependent research test. The build disk holds the private temporary shell fixtures for the terminal and network decision tests. The shared temporary mount stays non-executable. A missing, unexpected, repeated, failed or skipped test invalidates the grade. Review changes to the host registry before accepting a changed test suite.
+
 ## Independent check
 
 Preserve the host's SEALED_OFFLINE_RECEIPT log line separately. Authenticate the job, checkout, image and source digests and compare the grading code to a trusted revision. From that trusted checkout run

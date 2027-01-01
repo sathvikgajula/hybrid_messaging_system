@@ -34,6 +34,12 @@ bash native/research/custody/apple/test.sh --public-model
 
 The source checks passed 38 and 35 tests respectively. The historical producer tests require a separate argument. An initial combined invocation omitted this argument. Supplying the GitHub run, job and artifact JSON for run 52481163591 under its numeric subdirectory to `node native/bench/2026-12-30-interop/jobs.test.mjs DIRECTORY` passed 24 controls. Historical fixtures do not authorize a merge.
 
+## First hosted diagnostic
+
+[Run 53064786592](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53064786592) tested head `81b16c9b84f4654c77f372cda5f8e7782f8e0ad1`. The offline build compiled and CTest reported 87 successes out of 89. The two failures were netns-loss-reporting and p1-audit-verdicts. Both create executable shell fixtures in temporary storage. The real volatile-terminal case passed. The diagnostic log did not record mount options. The new worker keeps /tmp explicitly non-executable and uses a private directory under /work for CTest scratch. Both decision suites passed with a private local build directory. CMake also reported no libsodium, omitting one optional case. The revised toolchain supplies it and the host now requires exactly 90 named cases. The initial run gives no integration approval.
+
+In that same diagnostic, Linux Release and the sanitizer build passed 97 and 90 CTest cases respectively. The macOS VideoToolbox case passed in Release and separately with both sanitizers, and the private file Keychain passed three interrupted writers. Linux reported TPM lockout during repeated abrupt restarts after the partition trial. See the [restart evidence boundary](../../research/custody/RESTART.md) for the separate seven-trial design and unresolved cumulative power-loss case. The local file model passed again with the ordered checkpoint assertions. The revised offline registry matches all 90 Linux sanitizer case names. The updated local grader and configuration suite passed 18 tests.
+
 ## Scope of the remaining work
 
 | Issues | Evidence still required |

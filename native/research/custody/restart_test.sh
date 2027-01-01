@@ -8,7 +8,7 @@ restart_check() {
   local -a cmd=(java -cp . CustodyRestart "$mode")
   before=$("${cmd[@]}" init)
   [[ $before =~ ^[1-9][0-9]*\ [0-9a-f]{64}$ ]]
-  cycle_anchor
+  cycle_anchor initial
   after=$("${cmd[@]}" read)
   [[ $after == "$before" ]]
   for fault in created synced prepared advanced retired; do
@@ -17,7 +17,7 @@ restart_check() {
     rc=0
     "${cmd[@]}" advance "$fault" || rc=$?
     [[ $rc == 86 ]]
-    cycle_anchor
+    cycle_anchor "$fault"
     after=$("${cmd[@]}" read)
     [[ $after =~ ^[1-9][0-9]*\ [0-9a-f]{64}$ ]]
     if [[ $fault == advanced || $fault == retired ]]; then
@@ -34,7 +34,7 @@ restart_check() {
   after=$("${cmd[@]}" advance)
   [[ $after =~ ^[1-9][0-9]*\ [0-9a-f]{64}$ ]]
   [[ ${after%% *} == "$(( ${before%% *} + 1 ))" && ${after#* } != "${before#* }" ]]
-  cycle_anchor
+  cycle_anchor final
   before=$("${cmd[@]}" read)
   [[ $after == "$before" ]]
   active=slot$(( ${after%% *} % 2 ))
@@ -68,8 +68,10 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
   export CUSTODY_FILE_MODEL="$src/model_anchor.sh"
   printf '71\n' >model.counter
   java -m jdk.compiler/com.sun.tools.javac.Main -d . "$src/CustodyRestart.java"
-  cycle_anchor() { :; } # Model commands are already fresh processes.
+  checkpoints=()
+  cycle_anchor() { checkpoints+=("$1"); } # Model commands are already fresh processes.
   restart_check model
+  [[ ${checkpoints[*]} == 'initial created synced prepared advanced retired final' ]]
   [[ $(cat model.counter) == 74 ]]
   if compgen -G 'model.key-*' >/dev/null; then exit 1; fi
   echo "PASS file model cleared, no TPM or PKCS#11 evidence"

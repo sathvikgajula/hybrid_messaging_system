@@ -13,6 +13,10 @@ node native/research/formal/composition/check.mjs
 node native/research/pq_zk_admission/accounting/check.mjs
 bash native/research/custody/restart_test.sh
 ctest --test-dir /work/native --show-only=json-v1 >/work/results/inventory.json
-ctest --test-dir /work/native --output-on-failure --no-tests=error --timeout 240 \
+# The network and terminal decision tests execute throwaway shell fixtures.
+# Keep /tmp noexec and confine those helpers to the worker's private build disk.
+scratch=$(mktemp -d /work/ctest.XXXXXXXX)
+trap 'rm -rf -- "$scratch"' EXIT
+TMPDIR="$scratch" ctest --test-dir /work/native --output-on-failure --no-tests=error --timeout 240 \
     --output-junit /work/results/results.xml
 echo 'Sealed offline checks completed'

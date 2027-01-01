@@ -31,11 +31,27 @@ restarts. The journal writer never receives the raw data or wrapping key.
 The trusted fixture supplies the disposable login PIN again on each open.
 The TPM2 PKCS#11 login check is separate from SoftHSM's AES operation.
 
-The fixture terminates its own software TPM with SIGKILL, waits for that child
-and starts it from the same state directory seven times without reprovisioning.
-Each check starts a fresh journal process. The trial requires the expected
-version and fingerprint, checks token login again and verifies that final
-cleanup leaves no secret objects.
+The [first diagnostic](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53064786592/job/164323317398)
+returned TPM error 0x921 and CKR_PIN_LOCKED during the third abrupt restart.
+A non-orderly restart can count against the TPM dictionary-attack limit
+([TCG architecture, section 16.8](https://trustedcomputinggroup.org/wp-content/uploads/Trusted-Platform-Module-2.0-Library-Part-1-Architecture_Version-185_pub.pdf#page=149)).
+The diagnostic did not measure the internal counter. The fixture never
+resets lockout, changes device policy or retries denied logins.
+
+Seven independent trials each provision their own disposable devices once.
+Each runs the entire transaction sequence with five interrupted writers,
+seven TPM restarts and four mandatory refusals. Exactly one restart in
+each trial is abrupt, in turn after initial publication, each writer stop
+in the table below, and the final uninterrupted rotation. At the six
+control points [tpm2_shutdown --clear](https://tpm2-tools.readthedocs.io/en/latest/man/tpm2_shutdown.1/)
+requests an orderly TPM_SU_CLEAR shutdown before stopping the simulator.
+This is a shutdown type, distinct from erasing the TPM. The selected
+abrupt point omits shutdown. In both cases the fixture terminates its child
+with SIGKILL, waits for it and reopens the same state directory, NV index
+and token stores. Each check requires successful login, a new journal
+process, the correct version and fingerprint, and empty secret storage at
+the end. Any failure stops the matrix. This isolates each cut. It does
+not establish availability through repeated abrupt restarts in one lockout window.
 
 ## Commit rule
 

@@ -20,7 +20,8 @@ function sample(id, change={}) {
   return [dir,seal(dir,ctx)];
 }
 test('full nonempty evaluation',()=>{
-  const [dir,d]=sample('pass');
+  assert.equal(required.length,90);
+  const [dir,d]=sample('pass',{list:required.slice().reverse()});
   assert.equal(grade(dir,d,ctx).passed,required.length);
 });
 test('externally fixed digest and coordinates',()=>{
@@ -33,6 +34,8 @@ test('externally fixed digest and coordinates',()=>{
 });
 for(const [id,change] of Object.entries({
   missing:{list:required.slice(1)},duplicated:{list:required.concat(required[0])},
+  extraCase:{list:required.concat('unexpected')},
+  replaced:{list:required.slice(0,-1).concat('substitute')},
   incomplete:{actual:required.slice(1)}, repeated:{actual:required.slice(1).concat(required[1])},
   skip:{status:'notrun'},failed:{status:'fail'}
 })) test('refuse re-sealed '+id,()=>{

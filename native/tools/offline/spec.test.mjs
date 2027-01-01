@@ -20,6 +20,9 @@ test('separate preparation, unprivileged runtime and network-disabled compilatio
   assert.match(spec,/USER 10001:10001\nRUN --network=none cmake /);
   assert(!/^RUN (?!\-\-network=none )/m.test(spec));
   assert(!/\b(?:curl|wget|apt-get|ssh|npm)\b/.test(spec));
+  assert.match(read('run.sh'),/scratch=\$\(mktemp -d \/work\/ctest\.X+\)/);
+  assert.match(read('run.sh'),/TMPDIR="\$scratch" ctest .*--output-on-failure/);
+  assert.match(readFileSync('native/tools/offline/qualify.sh','utf8'),/--tmpfs \/tmp:rw,nosuid,nodev,noexec,/);
   assert.match(read('Toolchain'),/^FROM ubuntu@sha256:[a-f0-9]{64}$/m);
   for(const path of ['.oss-scanner/run.sh','native/tools/offline/qualify.sh'])
     execFileSync('bash',['-n',path]);

@@ -8,6 +8,8 @@ Status is controlled preview. Do not sign or deploy these materials. Begin with 
 
 ## Check a detached archive
 
+For the PR #197 integration packet, also provide a JDK 17 or newer. Authenticate the two receipt pins against the original product job logs. Each Linux JUnit report must contain exactly the 90 cases in the host registry. The independent verifier replays the receipt check, compares the source tree and commit objects, and checks the job and report records. Original runner ZIPs and job logs remain separate. Use the [transport verifier](native/bench/2026-12-30-interop/verify-run.mjs) on those inputs before relying on a recorded result. The historical private Syft and notice packet discussed below is a separate collection.
+
 Authenticate its SHA-256 independently before extraction. Use a Unix filesystem that retains executable modes. Run `node verify.mjs` from the extracted archive root with Node 22.13 or newer. This checks integrity against the enclosed manifest and source tree without installing packages or accessing the network. A digest delivered with an archive cannot authenticate its author. Independently compare the commit and tree with GitHub and review each required job and report. A local candidate is never a merged release.
 
 ## Check a source checkout

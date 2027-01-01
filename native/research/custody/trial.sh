@@ -19,5 +19,10 @@ mount -t tmpfs -o size=192m,nosuid,nodev,noswap,mode=1777 tmpfs /tmp
 ip link set lo up
 [[ $(ip -o link | wc -l) == 1 ]] || exit 64
 src=$(cd "$(dirname "$0")" && pwd)
-exec setpriv --reuid="$2" --regid="$3" --clear-groups --no-new-privs -- \
-  env -i PATH=/usr/bin:/bin SEALED_TEST_TOKEN=isolated bash "$src/token_fixture.sh"
+# Each trial provisions its own empty software devices once. Every trial must
+# finish. Never reinitialize or retry after a login or restart failure.
+for boundary in initial created synced prepared advanced retired final; do
+  setpriv --reuid="$2" --regid="$3" --clear-groups --no-new-privs -- \
+    env -i PATH=/usr/bin:/bin SEALED_TEST_TOKEN=isolated bash "$src/token_fixture.sh" "$boundary"
+done
+echo 'PASS all seven independent software TPM interruption points'

@@ -2,6 +2,8 @@
 set -euo pipefail
 umask 077
 [[ ${SEALED_TEST_TOKEN:-} == isolated && $EUID != 0 && ! -e /dev/tpm0 && ! -e /dev/tpmrm0 ]] || exit 64
+[[ $# == 1 && $1 =~ ^(initial|created|synced|prepared|advanced|retired|final)$ ]] || exit 64
+readonly boundary=$1
 [[ $(ip -o link | wc -l) == 1 && -z $(ip route show default) ]] || exit 64
 src=$(cd "$(dirname "$0")" && pwd)
 [[ $(stat -f -c %T /tmp) == tmpfs ]] || exit 64
@@ -54,10 +56,19 @@ java TokenTrial stale
 "$SEALED_TRIAL_PROVIDER" empty </dev/null
 echo "PASS no token secret keys after version trial"
 
-# No TPM shutdown, NV redefinition, token initialization or cached handles on reboot.
-# This fresh NV index and all wrapping objects belong to this second trial only.
+# The selected boundary gets no TPM shutdown. Reboot the same TPM at
+# the other boundaries after an orderly TPM2_Shutdown. Retain the NV
+# index, device policy and both stores throughout all seven restarts.
+cuts=0
+orderly=0
 cycle_anchor(){
   local status=0
+  if [[ $1 == "$boundary" ]]; then
+    cuts=$((cuts+1))
+  else
+    tpm2_shutdown --clear
+    orderly=$((orderly+1))
+  fi
   kill -KILL "$pid"
   wait "$pid" 2>/dev/null || status=$?
   pid=''
@@ -70,5 +81,6 @@ tpm2_nvdefine 0x1500017 -C o -s 8 -a 'authread|authwrite|nt=counter'
 tpm2_nvincrement -C 0x1500017 0x1500017
 javac -d . "$src/CustodyRestart.java"
 restart_check swtpm
+[[ $cuts == 1 && $orderly == 6 ]]
 "$SEALED_TRIAL_PROVIDER" empty </dev/null
-echo "PASS no token secret keys after restart trial"
+echo "PASS no token secret keys after restart trial, interrupted boundary $boundary"

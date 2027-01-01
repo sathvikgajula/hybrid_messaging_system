@@ -4,6 +4,14 @@
 
 The P1 interactive Linux session passed. The separate synthetic P2 model cannot qualify a physical terminal. Two Z3 state models checked 48 conditional safety obligations and 17 reachability controls. The 50-slot workload missed most deadlines. Full FS/PCS composition, durable hardware-backed MLS integration, reviewed PQ blind issuance, licensing, independent hosts, device tests, audits and release signing remain open. Previous skip and CI observations below concern the named historical revisions.
 
+### Verified starting point and current candidate
+
+[PR #196](https://github.com/sathvikgajula/hybrid_messaging_system/pull/196) integrated head `6b7d96a5167d17be9a93ea79d16936d4cd0482f3` onto `cac41d39ef018aaef2e89871d90463df2f66b2e7`. Its test merge `49a4907a405121f2f925f9afbaf711d8c7fbb0e6` and main `a7b5e7e94d6e93c29c024f2d6201a6d9dfe8c0d1` share tree `a96140520d6be77e1c501bad8e4499e7e640d29b`. The [PR run](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53051121565) and [main run](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53054488720) each passed all seven checks on attempt one. Independent replay matched five reports per run to producer logs and downloaded artifacts. The impaired tests measured 72 and 66 drops and H2/H3 recovery of 422.8/174.7 ms and 174.0/174.6 ms respectively.
+
+[PR #197](https://github.com/sathvikgajula/hybrid_messaging_system/pull/197) adds a separately graded offline Linux profile. The [first run](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53064786592) failed two temporary shell fixtures. Do not use it as acceptance evidence. Require the revised 90-case inventory with zero skips, original producer verification and an independent main run. Keep the final integration SHAs and run records alongside the exact archived source so recording the merge does not change the measured tree.
+
+The same initial diagnostic reached a software TPM lockout during repeated abrupt stops. [Independent restart trials](../../native/research/custody/RESTART.md) retain counter continuity within each trial. They do not establish continued availability through consecutive unclean boots. Do not reset a lockout or relax the device policy to obtain a passing run.
+
 **Single source of truth** for Sealed V3 implementation, verification, CI, benchmarks, and remaining external release gates.
 
 ## Classification Taxonomy (Exact Definitions)
