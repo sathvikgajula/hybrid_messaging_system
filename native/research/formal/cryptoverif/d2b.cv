@@ -1,0 +1,168 @@
+(* RES only. Run with the 2.13 pq library. See README.md for the exact
+   disclosure schedule, the three secret-IKM assumptions and the limits. *)
+set diffConstants = true.
+param NFS, NPCS.
+channel cfs,cpcs,cfsContext,cpcsContext.
+
+(* ML-KEM-768 target. Honest decapsulation is exact in the library. *)
+type kemseed [fixed,size512].
+type kempk [bounded].
+type kemsk [bounded].
+type ss [fixed,size256].
+type kemct [bounded].
+type encpair [bounded].
+proba Pkem.
+proba Pkeycoll.
+proba Pctcoll.
+expand IND_CCA2_KEM(kemseed,kempk,kemsk,ss,kemct,encpair,
+  pkgen,skgen,encaps,pair,decaps,injbot,Pkem,Pkeycoll,Pctcoll).
+
+(* Distinct labels stand for the separate ASCII strings in direct_session.cpp.
+   Each single-block HKDF-Expand input includes the final counter byte 01. *)
+type key [fixed,size384].
+type msgkey [fixed,size256].
+type tail [fixed,size128].
+type label [bounded].
+type sid [fixed,size256].
+type thash [fixed,size384].
+type u64 [fixed,size64].
+type direction [fixed,size8].
+const rk0label, ck0a, ck0b, ack, kc, rkstep, ckstep, mk, cknext : label.
+const e0, e1, e2: u64.
+const a2b, b2a: direction.
+type counter [fixed,size8].
+const block1: counter.
+fun initialInfo(thash,counter):bitstring.
+fun subInfo(sid,counter):bitstring.
+fun rootInfo(u64,direction,thash,counter):bitstring.
+fun epochInfo(u64,direction,counter):bitstring.
+fun chainInfo(u64,u64):bitstring.
+const salt0: key.
+fun padSalt(sid): key.
+fun hashinit(bitstring,kemct): thash.
+fun session(thash): sid.
+fun kemhash(kemct,kempk): thash.
+
+(* HKDF-Extract has public salt. The PRF key in these assumptions is a
+   hidden part of the IKM. This is additional to ordinary HMAC PRF security.
+   A single family covers both uses of each RK with zero or 32 suffix bytes. *)
+proba Pinit.
+proba Pheal.
+proba Pcarry.
+proba Phmac.
+expand PRF(ss, ss, key, extractOPK, Pinit).
+expand PRF_2(ss, key, sid, key, extractFresh, Pheal).
+type suffix [bounded].
+fun empty():suffix [data].
+fun append(ss):suffix [data].
+expand PRF_2(key,key,suffix,key,extractRoot,Pcarry).
+
+(* Ordinary secret-key HMAC and the 32-byte prefix of its 48-byte output. *)
+expand PRF_2(key, label, bitstring, key, hmac, Phmac).
+expand random_split_2(key, msgkey, tail, parts).
+
+(* Prove secrecy independently of the event annotations, then return to
+   the original game and prove the two signature correspondences. *)
+proof {
+  focus "query secret fsMessage", "query secret healedMessage", "query secret replyMessage";
+  crypto uf_cma_corrupt(sign) bob;
+  crypto uf_cma_corrupt(sign) alice;
+  success;
+  simplify;
+  auto;
+  crypto uf_cma_corrupt(sign) bob;
+  crypto uf_cma_corrupt(sign) alice;
+  success
+}
+
+(* Two disjoint ML-DSA-65 signing contexts with injective body encodings. *)
+type devseed [fixed,size256].
+type devsk [bounded].
+type devpk [bounded].
+type signature [bounded].
+type signed.
+proba Psign.
+proba Psigncoll.
+expand UF_CMA_proba_signature(devseed, devpk, devsk, signed, signature,
+  signing, vk, sign, check, Psign, Psigncoll).
+fun prekey(bitstring,kempk):signed [data].
+fun init(bitstring,kemct):signed [data].
+channel cfsBundle,cfsInit,cfsTurn.
+
+event prekeySigned(devpk,bitstring,kempk).
+event prekeyVerified(devpk,bitstring,kempk).
+event initSigned(devpk,bitstring,kemct,ss).
+event initVerified(devpk,bitstring,kemct,ss).
+query v:devpk,x:bitstring,p:kempk;
+  inj-event(prekeyVerified(v,x,p)) ==> inj-event(prekeySigned(v,x,p)).
+query v:devpk,x:bitstring,c:kemct,k:ss;
+  inj-event(initVerified(v,x,c,k)) ==> inj-event(initSigned(v,x,c,k)).
+query secret fsMessage.
+query secret healedMessage public_vars replyMessage.
+query secret replyMessage public_vars healedMessage.
+
+(* One pinned device pair, one OPK, one setup attempt per replication.
+   The network supplies the known SPK secret and the rest of the transcript.
+   The initiator and responder verify relayed signatures on public channels. *)
+let FS =
+  in(cfs, context:bitstring);
+  new opk:kemseed;
+  new bob:devseed;
+  new alice:devseed;
+  let pub = pkgen(opk) in
+  event prekeySigned(vk(bob),context,pub);
+  out(cfs,(vk(alice),vk(bob),pub,sign(prekey(context,pub),signing(bob))));
+  in(cfsBundle, (ctx:bitstring,peer:kempk,s:signature));
+  if check(prekey(ctx,peer),vk(bob),s) then
+  event prekeyVerified(vk(bob),ctx,peer);
+  let pair(kopk,ct) = encaps(peer) in
+  out(cfs,ct);
+  in(cfsContext, (spkSecret:ss, rest:bitstring));
+  let th = hashinit(rest,ct) in
+  let id = session(th) in
+  let rk = hmac(extractOPK(kopk,spkSecret),rk0label,initialInfo(th,block1)) in
+  let sub = extractRoot(rk,salt0,empty) in
+  let ck = hmac(sub,ck0a,subInfo(id,block1)) in
+  let parts(fsMessage:msgkey,_) = hmac(ck,mk,chainInfo(e0,e0)) in
+  let next = hmac(ck,cknext,chainInfo(e0,e0)) in
+  event initSigned(vk(alice),rest,ct,kopk);
+  out(cfs,sign(init(rest,ct),signing(alice)));
+  in(cfsInit, (r:bitstring,t:kemct,sig:signature));
+  if check(init(r,t),vk(alice),sig) then
+  let injbot(recovered:ss) = decaps(t,skgen(opk)) in
+  event initVerified(vk(alice),r,t,recovered);
+  out(cfs,());
+  (* Public turn contribution. Reveal both device seeds, the new root,
+     advanced sending chain, ACK, KC and reverse chain, but no retired RK0. *)
+  in(cfsTurn, (firstSS:ss,firstCt:kemct,firstPk:kempk));
+  let nextRoot = hmac(extractRoot(rk,padSalt(id),append(firstSS)),
+      rkstep,rootInfo(e1,b2a,kemhash(firstCt,firstPk),block1)) in
+  out(cfs,(alice,bob,nextRoot,next,
+      hmac(sub,ack,subInfo(id,block1)),hmac(sub,kc,subInfo(id,block1)),
+      hmac(sub,ck0b,subInfo(id,block1)))).
+
+(* Independent recovery experiment. The peer ratchet key is genuine
+   and its seed was outside the compromise. The epoch-2 KEM contribution
+   is known, so only epoch 1 introduces fresh secret entropy. *)
+let PCS =
+  in(cpcs, (prior:key, id:sid));
+  new ratchet:kemseed;
+  let pub = pkgen(ratchet) in
+  let pair(fresh,ct) = encaps(pub) in
+  out(cpcs,(pub,ct));
+  in(cpcsContext, (nextpk:kempk, exposed:ss, nextct:kemct, replypk:kempk));
+  let rk1 = hmac(extractFresh(fresh,prior,id),
+      rkstep,rootInfo(e1,b2a,kemhash(ct,nextpk),block1)) in
+  let ck1 = hmac(extractRoot(rk1,padSalt(id),empty),
+      ckstep,epochInfo(e1,b2a,block1)) in
+  let parts(healedMessage:msgkey,_) = hmac(ck1,mk,chainInfo(e1,e0)) in
+  let ckn1 = hmac(ck1,cknext,chainInfo(e1,e0)) in
+  let rk2 = hmac(extractRoot(rk1,padSalt(id),append(exposed)),
+      rkstep,rootInfo(e2,a2b,kemhash(nextct,replypk),block1)) in
+  let ck2 = hmac(extractRoot(rk2,padSalt(id),empty),
+      ckstep,epochInfo(e2,a2b,block1)) in
+  let parts(replyMessage:msgkey,_) = hmac(ck2,mk,chainInfo(e2,e0)) in
+  let ckn2 = hmac(ck2,cknext,chainInfo(e2,e0)) in
+  out(cpcs,(ckn1,ckn2)).
+
+process ((!NFS FS) | (!NPCS PCS))

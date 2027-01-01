@@ -50,8 +50,8 @@ Every signature context and KDF/MAC label is strictly disjoint:
 | Initial B→A chain key `ck_b0` HKDF info | `"sealed.v3.d2b.ck0.b2a.v1"` |
 | PCS epoch root ratchet HKDF info prefix | `"sealed.v3.d2b.rk.step.v1"` |
 | PCS epoch directional chain HKDF info prefix | `"sealed.v3.d2b.ck.step.v1"` |
-| Chain-key step HMAC input byte | `0x01` (`"sealed.v3.d2b.ck.next.v1"`) |
-| Message-key derivation HMAC input byte | `0x02` (`"sealed.v3.d2b.mk.v1"`) |
+| Chain-key step HMAC input | ASCII `sealed.v3.d2b.ck.next.v1` followed by `u64(epoch)` and `u64(msg_index)` |
+| Message-key HMAC input | ASCII `sealed.v3.d2b.mk.v1` followed by `u64(epoch)` and `u64(msg_index)`. Keep the first 32 bytes of the result. |
 | Deterministic AEAD nonce derivation info | `"sealed.v3.d2b.nonce.v1"` |
 | Delivery ACK key derivation info | `"sealed.v3.d2b.ack.key.v1"` |
 | Delivery ACK MAC prefix | `"sealed.v3.d2b.ack.mac.v1"` |

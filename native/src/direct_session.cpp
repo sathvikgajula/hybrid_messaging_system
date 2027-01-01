@@ -1,4 +1,5 @@
 #include "sealed/direct_session.hpp"
+#include "sealed/record_bounds.h"
 
 #include <openssl/crypto.h>
 
@@ -46,7 +47,7 @@ void put_bytes(Bytes& out, View v) { out.insert(out.end(), v.begin(), v.end()); 
 void put_str(Bytes& out, const char* s) { put_bytes(out, str_view(s)); }
 
 std::uint16_t get_u16(View in, std::size_t& off) {
-  if (off + 2 > in.size()) throw Error("truncated u16");
+  if (!sealed_field_fits(in.size(), off, 2)) throw Error("truncated u16");
   const auto v = static_cast<std::uint16_t>((static_cast<std::uint16_t>(in[off]) << 8) |
                                             static_cast<std::uint16_t>(in[off + 1]));
   off += 2;
@@ -54,7 +55,7 @@ std::uint16_t get_u16(View in, std::size_t& off) {
 }
 
 std::uint32_t get_u32(View in, std::size_t& off) {
-  if (off + 4 > in.size()) throw Error("truncated u32");
+  if (!sealed_field_fits(in.size(), off, 4)) throw Error("truncated u32");
   std::uint32_t v = 0;
   for (int i = 0; i < 4; ++i) {
     v = (v << 8) | static_cast<std::uint32_t>(in[off + static_cast<std::size_t>(i)]);
@@ -64,7 +65,7 @@ std::uint32_t get_u32(View in, std::size_t& off) {
 }
 
 std::uint64_t get_u64(View in, std::size_t& off) {
-  if (off + 8 > in.size()) throw Error("truncated u64");
+  if (!sealed_field_fits(in.size(), off, 8)) throw Error("truncated u64");
   std::uint64_t v = 0;
   for (int i = 0; i < 8; ++i) {
     v = (v << 8) | static_cast<std::uint64_t>(in[off + static_cast<std::size_t>(i)]);
@@ -75,7 +76,7 @@ std::uint64_t get_u64(View in, std::size_t& off) {
 
 template <std::size_t N>
 std::array<Byte, N> get_fixed(View in, std::size_t& off) {
-  if (off + N > in.size()) throw Error("truncated fixed array");
+  if (!sealed_field_fits(in.size(), off, N)) throw Error("truncated fixed array");
   std::array<Byte, N> out{};
   std::copy_n(in.begin() + static_cast<std::ptrdiff_t>(off), N, out.begin());
   off += N;
@@ -83,7 +84,7 @@ std::array<Byte, N> get_fixed(View in, std::size_t& off) {
 }
 
 Bytes get_slice(View in, std::size_t& off, std::size_t len) {
-  if (off + len > in.size()) throw Error("truncated slice");
+  if (!sealed_field_fits(in.size(), off, len)) throw Error("truncated slice");
   Bytes out(in.begin() + static_cast<std::ptrdiff_t>(off),
             in.begin() + static_cast<std::ptrdiff_t>(off + len));
   off += len;
@@ -586,18 +587,24 @@ PrekeyStore PrekeyStore::deserialize(View blob) {
   store.active_spk_id_ = get_u64(blob, off);
   const std::uint32_t spk_n = get_u32(blob, off);
   if (spk_n > 64) throw Error("SLKS1 spk count exceeds bound");
+  if (!sealed_rows_fit(blob.size(), off, spk_n, 8 + kMlKemSeedBytes))
+    throw Error("SLKS1 signed keys truncated");
   for (std::uint32_t i = 0; i < spk_n; ++i) {
     const std::uint64_t id = get_u64(blob, off);
     store.spk_seeds_[id] = get_fixed<kMlKemSeedBytes>(blob, off);
   }
   const std::uint32_t opk_n = get_u32(blob, off);
   if (opk_n > 1024) throw Error("SLKS1 opk count exceeds bound");
+  if (!sealed_rows_fit(blob.size(), off, opk_n, 8 + kMlKemSeedBytes))
+    throw Error("SLKS1 one-time keys truncated");
   for (std::uint32_t i = 0; i < opk_n; ++i) {
     const std::uint64_t id = get_u64(blob, off);
     store.opk_seeds_[id] = get_fixed<kMlKemSeedBytes>(blob, off);
   }
   const std::uint32_t cons_n = get_u32(blob, off);
   if (cons_n > 65536) throw Error("SLKS1 consumed count exceeds bound");
+  if (!sealed_rows_fit(blob.size(), off, cons_n, 8 + 32))
+    throw Error("SLKS1 consumed IDs truncated");
   for (std::uint32_t i = 0; i < cons_n; ++i) {
     const std::uint64_t id = get_u64(blob, off);
     store.consumed_opks_[id] = get_fixed<32>(blob, off);
@@ -1486,6 +1493,8 @@ DirectSession DirectSession::deserialize(View blob) {
 
   const std::uint32_t kem_n = get_u32(blob, off);
   if (kem_n > kMaxLocalKemHistory) throw Error("SLDS1 kem history exceeds bound");
+  if (!sealed_rows_fit(blob.size(), off, kem_n, kMlKemSeedBytes + kMlKemPkBytes))
+    throw Error("SLDS1 KEM history truncated");
   for (std::uint32_t i = 0; i < kem_n; ++i) {
     StoredKem k{};
     k.seed = get_fixed<kMlKemSeedBytes>(blob, off);
@@ -1500,6 +1509,8 @@ DirectSession DirectSession::deserialize(View blob) {
 
   const std::uint32_t skip_n = get_u32(blob, off);
   if (skip_n > kMaxSkippedKeysPerSession) throw Error("SLDS1 skipped key count exceeds bound");
+  if (!sealed_rows_fit(blob.size(), off, skip_n, 8 + 1 + 8 + 32))
+    throw Error("SLDS1 skipped keys truncated");
   for (std::uint32_t i = 0; i < skip_n; ++i) {
     SkippedKeyId id{};
     id.epoch = get_u64(blob, off);
