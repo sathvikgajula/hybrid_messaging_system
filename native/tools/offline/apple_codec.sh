@@ -5,7 +5,7 @@ set -euo pipefail
 dir=$(mktemp -d)
 trap 'rm -rf -- "$dir"' EXIT
 cmake -S native -B "$dir" -DCMAKE_BUILD_TYPE=Debug \
-  -DOPENSSL_USE_STATIC_LIBS=TRUE -DSEALED_RESEARCH_MEDIA=ON \
+  -DOPENSSL_USE_STATIC_LIBS=TRUE -DSEALED_RESEARCH_MEDIA=ON "-DSEALED_OPUS_PREFIX:PATH=$PWD/build/opus-install" \
   "-DOPENSSL_INCLUDE_DIR=$1/include" "-DOPENSSL_CRYPTO_LIBRARY=$1/lib/libcrypto.a" \
   "-DOPENSSL_SSL_LIBRARY=$1/lib/libssl.a" "-DSEALED_SQLCIPHER_DIR=$PWD/build/vault-dep" \
   '-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer' \

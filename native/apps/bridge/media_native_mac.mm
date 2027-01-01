@@ -19,6 +19,8 @@
 #include <cmath>
 #include <deque>
 #include <mutex>
+#include <thread>
+#include <openssl/crypto.h>
 
 namespace sealed::bridge_media {
 
@@ -612,6 +614,9 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
   CVImageBufferRef imgBuf = CMSampleBufferGetImageBuffer(sampleBuffer);
   if (!imgBuf || !self.mu) return;
 
+  // The sender clock starts at capture delivery, before compression. Never
+  // subtract a device PTS from the session's unrelated steady clock.
+  const auto captured = std::chrono::steady_clock::now();
   const int fps = self.targetFps ? self.targetFps->load(std::memory_order_relaxed) : 10;
   const auto seconds = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer));
   if (!std::isfinite(seconds)) {
@@ -633,8 +638,9 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         std::lock_guard<std::mutex> lk(*self.mu);
         send = *self.h264Cb;
       }
-      if (send) send(frame->annexb.data(), frame->annexb.size(), frame->is_keyframe,
-                     frame->width, frame->height);
+      if (send && !send(frame->annexb.data(), frame->annexb.size(), frame->is_keyframe,
+                        frame->width, frame->height, captured))
+        self.vtEnc->request_keyframe();
     } else if (self.encodeFailures) {
       ++(*self.encodeFailures);
     }
@@ -680,7 +686,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         fn = *self.cb;
       }
       if (fn) {
-        fn(static_cast<const std::uint8_t*>(jpeg.bytes), static_cast<std::size_t>(jpeg.length));
+        fn(static_cast<const std::uint8_t*>(jpeg.bytes), static_cast<std::size_t>(jpeg.length), captured);
       }
     }
   }
@@ -695,18 +701,18 @@ struct NativeCallHardware::Impl {
   AVCaptureSession* cam_session = nil;
   SealedCallCameraDelegate* cam_delegate = nil;
   dispatch_queue_t cam_queue = nullptr;
-  MicPcmCallback mic_cb;
+  std::thread mic_worker;
+  std::mutex mic_control;
   CameraJpegCallback cam_cb;
   CameraH264Callback h264_cb;
   LocalRgbaCallback local_rgba_cb;
   std::unique_ptr<VideoToolboxH264Encoder> vt_enc;
   std::atomic<int> target_fps{30};
   std::atomic<std::uint64_t> capture_drops{0}, rate_skips{0}, encode_failures{0};
-  std::array<std::int16_t, 4096> mic_ring{};
-  std::size_t mic_ring_len = 0;
-  double mic_phase = 0.0;
-  std::int16_t mic_prev_sample = 0;
+  sealed::media_call::CaptureRing mic_ring;
+  sealed::media_call::CallbackTiming capture_cost, render_cost;
   sealed::media_call::PlayoutRing playout_ring;
+  std::atomic_flag feeding{};
   std::atomic<std::uint64_t> underruns{0};
   std::atomic<bool> active{false};
 };
@@ -726,92 +732,50 @@ bool NativeCallHardware::start_audio(MicPcmCallback on_mic_frame, std::string& e
     AVAudioEngine* eng = [[AVAudioEngine alloc] init];
     AVAudioInputNode* input = [eng inputNode];
     AVAudioFormat* in_fmt = [input outputFormatForBus:0];
-    if (!in_fmt || in_fmt.channelCount == 0 || in_fmt.sampleRate <= 0) {
-      error_out = "No active microphone audio format available.";
+    if (!in_fmt || !in_fmt.channelCount || in_fmt.commonFormat != AVAudioPCMFormatFloat32 ||
+        in_fmt.isInterleaved || !std::isfinite(in_fmt.sampleRate) ||
+        in_fmt.sampleRate < 8000 || in_fmt.sampleRate > 192000 ||
+        in_fmt.sampleRate != std::round(in_fmt.sampleRate)) {
+      error_out = "Call audio needs an active planar Float32 microphone.";
       return false;
     }
-    const double in_sr = in_fmt.sampleRate;
-    const double step = in_sr / 48000.0;
-    {
-      std::lock_guard<std::mutex> lk(impl_->mu);
-      impl_->mic_cb = std::move(on_mic_frame);
-      impl_->mic_ring_len = 0;
-      impl_->mic_phase = 0.0;
-      impl_->mic_prev_sample = 0;
-      impl_->playout_ring.clear();
-      impl_->underruns.store(0);
-      impl_->active.store(true);
+    if (!on_mic_frame || impl_->audio_engine || impl_->mic_worker.joinable()) {
+      error_out = "Invalid microphone callback or audio already running.";
+      return false;
     }
+    const auto rate = static_cast<unsigned>(in_fmt.sampleRate);
     auto* impl = impl_;
-    [input installTapOnBus:0
-                bufferSize:960
-                    format:in_fmt
-                     block:^(AVAudioPCMBuffer* buffer, AVAudioTime*) {
-                       if (!impl->active.load(std::memory_order_relaxed) || !buffer ||
-                           buffer.frameLength == 0 || !buffer.floatChannelData) {
-                         return;
-                       }
-                       const float* src = buffer.floatChannelData[0];
-                       const std::size_t n = static_cast<std::size_t>(buffer.frameLength);
-                       std::array<std::array<std::int16_t, 960>, 4> ready{};
-                       std::size_t ready_count = 0;
-                       MicPcmCallback cb;
-                       {
-                         std::lock_guard<std::mutex> lk(impl->mu);
-                         cb = impl->mic_cb;
-                         if (std::abs(in_sr - 48000.0) < 1.0) {
-                           for (std::size_t i = 0; i < n; ++i) {
-                             const float clamped = std::clamp(src[i], -1.0f, 1.0f);
-                             if (impl->mic_ring_len < impl->mic_ring.size()) {
-                               impl->mic_ring[impl->mic_ring_len++] =
-                                   static_cast<std::int16_t>(clamped * 32767.0f);
-                             }
-                             if (impl->mic_ring_len >= 960 && ready_count < ready.size()) {
-                               std::copy_n(impl->mic_ring.data(), 960, ready[ready_count++].data());
-                               const std::size_t rem = impl->mic_ring_len - 960;
-                               if (rem > 0) {
-                                 std::memmove(impl->mic_ring.data(), impl->mic_ring.data() + 960,
-                                              rem * sizeof(std::int16_t));
-                               }
-                               impl->mic_ring_len = rem;
-                             }
-                           }
-                         } else {
-                           // Continuous-phase linear interpolation resampling to 48 kHz.
-                           double pos = impl->mic_phase;
-                           while (pos < static_cast<double>(n) - 1.0) {
-                             const std::size_t i0 = static_cast<std::size_t>(pos);
-                             const double frac = pos - static_cast<double>(i0);
-                             const float s = src[i0] + static_cast<float>(frac) * (src[i0 + 1] - src[i0]);
-                             const float clamped = std::clamp(s, -1.0f, 1.0f);
-                             if (impl->mic_ring_len < impl->mic_ring.size()) {
-                               impl->mic_ring[impl->mic_ring_len++] =
-                                   static_cast<std::int16_t>(clamped * 32767.0f);
-                             }
-                             if (impl->mic_ring_len >= 960 && ready_count < ready.size()) {
-                               std::copy_n(impl->mic_ring.data(), 960, ready[ready_count++].data());
-                               const std::size_t rem = impl->mic_ring_len - 960;
-                               if (rem > 0) {
-                                 std::memmove(impl->mic_ring.data(), impl->mic_ring.data() + 960,
-                                              rem * sizeof(std::int16_t));
-                               }
-                               impl->mic_ring_len = rem;
-                             }
-                             pos += step;
-                           }
-                           impl->mic_phase = std::max(0.0, pos - static_cast<double>(n));
-                         }
-                       }
-                       if (cb) {
-                         for (std::size_t f = 0; f < ready_count; ++f) cb(ready[f]);
-                       }
-                     }];
+    impl->mic_ring.clear();
+    impl->capture_cost.clear();
+    impl->render_cost.clear();
+    impl->playout_ring.clear();
+    impl->underruns.store(0);
+
+    // Use the engine's real-time input and output render threads. Never run
+    // a codec, session callback or socket write on either hardware thread.
+    using Clock = sealed::media_call::CaptureRing::Clock;
+    AVAudioSinkNode* capture = [[AVAudioSinkNode alloc]
+        initWithReceiverBlock:^OSStatus(const AudioTimeStamp*, AVAudioFrameCount frames,
+                                        const AudioBufferList* inputData) {
+          if (!impl->active.load(std::memory_order_acquire)) return noErr;
+          const auto start = Clock::now();
+          if (!inputData || !inputData->mNumberBuffers || !inputData->mBuffers[0].mData ||
+              frames > inputData->mBuffers[0].mDataByteSize / sizeof(float))
+            return kAudio_ParamError;
+          auto* src = static_cast<const float*>(inputData->mBuffers[0].mData);
+          impl->mic_ring.capture({src, frames}, rate, start);
+          impl->capture_cost.record(Clock::now() - start, frames, rate);
+          return noErr;
+        }];
+    [eng attachNode:capture];
+    [eng connect:input to:capture format:in_fmt];
 
     // Lock-free RT CoreAudio playout node for remote decrypted 48 kHz Opus PCM.
     AVAudioFormat* out_fmt = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:48000.0 channels:1];
     AVAudioSourceNode* playout = [[AVAudioSourceNode alloc]
         initWithRenderBlock:^OSStatus(BOOL*, const AudioTimeStamp*, AVAudioFrameCount frameCount,
                                       AudioBufferList* outputData) {
+          const auto start = Clock::now();
           bool had_underrun = false;
           for (AVAudioFrameCount f = 0; f < frameCount; ++f) {
             std::int16_t s16 = 0;
@@ -821,12 +785,13 @@ bool NativeCallHardware::start_audio(MicPcmCallback on_mic_frame, std::string& e
             const float sample = static_cast<float>(s16) / 32768.0f;
             for (UInt32 b = 0; b < outputData->mNumberBuffers; ++b) {
               auto* ptr = static_cast<float*>(outputData->mBuffers[b].mData);
-              if (ptr) ptr[f] = sample;
+              if (ptr && f < outputData->mBuffers[b].mDataByteSize / sizeof(float)) ptr[f] = sample;
             }
           }
           if (had_underrun && impl->active.load(std::memory_order_relaxed)) {
             impl->underruns.fetch_add(1, std::memory_order_relaxed);
           }
+          impl->render_cost.record(Clock::now() - start, frameCount, 48000);
           return noErr;
         }];
     [eng attachNode:playout];
@@ -834,20 +799,59 @@ bool NativeCallHardware::start_audio(MicPcmCallback on_mic_frame, std::string& e
 
     NSError* err = nil;
     if (![eng startAndReturnError:&err]) {
-      [input removeTapOnBus:0];
-      impl_->active.store(false);
+      [eng stop];
       error_out = err ? std::string([[err localizedDescription] UTF8String])
                       : "Failed to start AVAudioEngine call audio.";
       return false;
     }
-    std::lock_guard<std::mutex> lk(impl_->mu);
-    impl_->audio_engine = eng;
+    try {
+      impl->active.store(true, std::memory_order_release);
+      impl->mic_worker = std::thread([impl, send = std::move(on_mic_frame)] {
+        sealed::media_call::PlayoutRing::Pcm pcm{};
+        while (impl->active.load(std::memory_order_acquire)) {
+          bool ready = false;
+          {
+            // Only the worker and control thread use this gate. Finish or
+            // invalidate outstanding frames before a mute transition returns.
+            std::lock_guard lock(impl->mic_control);
+            ready = impl->mic_ring.pop(pcm, Clock::now());
+            if (ready && impl->active.load(std::memory_order_acquire)) {
+              try {
+                send(pcm);
+              } catch (...) {
+                impl->active.store(false, std::memory_order_release);
+              }
+            }
+          }
+          if (ready) OPENSSL_cleanse(pcm.data(), sizeof(pcm));
+          else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+      });
+    } catch (const std::system_error&) {
+      impl->active.store(false, std::memory_order_release);
+      [eng stop];
+      impl->mic_ring.clear();
+      error_out = "Failed to start the microphone worker.";
+      return false;
+    }
+    impl->audio_engine = eng;
   }
   return true;
 }
 
+void NativeCallHardware::set_capture_muted(bool muted) {
+  std::lock_guard lock(impl_->mic_control);
+  impl_->mic_ring.set_muted(muted);
+}
+
+NativeCallHardware::AudioMetrics NativeCallHardware::audio_metrics() const {
+  return {impl_->capture_cost.report(), impl_->render_cost.report(), impl_->mic_ring.discarded()};
+}
+
 void NativeCallHardware::enqueue_playout_pcm(const std::array<std::int16_t, 960>& pcm) {
+  if (impl_->feeding.test_and_set()) return;
   if (impl_->active.load()) (void)impl_->playout_ring.push(pcm);
+  impl_->feeding.clear();
 }
 
 std::uint64_t NativeCallHardware::playout_overflows() const noexcept {
@@ -1071,21 +1075,20 @@ void NativeCallHardware::stop_camera() {
 }
 
 void NativeCallHardware::stop_all() {
+  impl_->active.store(false);
   stop_camera();
   @autoreleasepool {
     AVAudioEngine* eng = nil;
     {
       std::lock_guard<std::mutex> lk(impl_->mu);
-      impl_->active.store(false);
       eng = impl_->audio_engine;
       impl_->audio_engine = nil;
-      impl_->mic_cb = nullptr;
-      impl_->mic_ring_len = 0;
     }
-    if (eng) {
-      [[eng inputNode] removeTapOnBus:0];
-      [eng stop];
-    }
+    if (eng) [eng stop];
+    if (impl_->mic_worker.joinable()) impl_->mic_worker.join();
+    impl_->mic_ring.clear();
+    // The remote playout worker may still be finishing a previous push.
+    while (impl_->feeding.test()) std::this_thread::yield();
     impl_->playout_ring.clear();
   }
 }

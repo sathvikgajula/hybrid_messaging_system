@@ -114,6 +114,17 @@ export interface SecurityCapabilities {
   entries: CapabilityEntry[];
 }
 
+export interface AudioCallbackTiming {
+  total: number;
+  missed: number;
+  samples: number;
+  median_ns: number;
+  p90_ns: number;
+  p95_ns: number;
+  p99_ns: number;
+  max_ns: number;
+}
+
 export interface CallMediaTelemetry {
   active: boolean;
   phase: string;
@@ -131,10 +142,16 @@ export interface CallMediaTelemetry {
   decrypt_failures: number;
   audio_plc_frames?: number;
   audio_fec_frames?: number;
+  mic_discarded?: number;
+  capture_callback?: AudioCallbackTiming;
+  render_callback?: AudioCallbackTiming;
+  playout_overflows?: number;
+  playout_underruns?: number;
   capture_drops?: number;
   rate_skips?: number;
   encode_failures?: number;
   video_queue_drops?: number;
+  video_sender_expired?: number;
   video_sync_rejected?: number;
   video_reference_only?: number;
   video_published?: number;
@@ -207,6 +224,8 @@ export interface BootstrapState {
   os_color_scheme: "dark" | "light";
   gate_d_production_open: boolean;
   gate_g_production_open: boolean;
+  directory?: { state: "unavailable" | "stale" } |
+    { state: "current"; issued_at_s: number; expires_at_s: number; max_age_s: number };
   connectivity: {
     state: "connected" | "offline" | "degraded" | "unconfigured";
     summary: string;

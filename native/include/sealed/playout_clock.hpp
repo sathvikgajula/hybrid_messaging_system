@@ -35,8 +35,9 @@ class PlayoutRing {
     return true;
   }
 
-  // Only while rendering is stopped.
+  // Only after both the producer and renderer have stopped.
   void clear() noexcept {
+    data_.fill(0);
     read_.store(write_.load(std::memory_order_acquire), std::memory_order_release);
     overflows_.store(0);
   }

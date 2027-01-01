@@ -31,6 +31,7 @@
 #include "sealed/preview_dispatch.hpp"
 #if defined(SEALED_HAVE_SERVICES)
 #include "sealed/preview_transport.hpp"
+#include "sealed/preview_witness.hpp"
 #include "sealed/services.hpp"
 #endif
 
@@ -400,6 +401,11 @@ struct SealedDesktopBridge {
     }
   }
 
+  void require_no_key_conflict(const sealed::client::DeviceId& peer) const {
+    if (core->peer_key_changed(peer))
+      throw std::runtime_error("PEER_KEY_CHANGED: Compare the original 60 digits before sending.");
+  }
+
   void require_preview_call_allowed() const {
     require_preview_messaging_allowed();
 #if !defined(SEALED_HAVE_MEDIA_CALL) || !defined(SEALED_HAVE_OPUS)
@@ -531,6 +537,7 @@ struct SealedDesktopBridge {
 
   D2bSendOutcome send_d2b_payload_locked(const sealed::client::DeviceId& peer,
                                          sealed::crypto::View payload_view) {
+    require_no_key_conflict(peer);
     if (outbox_recovery_blocked) throw std::runtime_error("Outbox status unavailable");
     std::optional<sealed::crypto::Bytes> peer_bundle;
     bool have_session = false;
@@ -620,6 +627,20 @@ struct SealedDesktopBridge {
     active_call = ActiveCallState{};
     active_call_peer = {};
     active_call_id_bytes = {};
+  }
+
+  bool stop_conflicted_call_locked() {
+    if (!active_call.active) return false;
+    try {
+      if (!core->peer_key_changed(active_call_peer)) return false;
+    } catch (...) {
+      stop_call_media_locked();
+      ++state_version;
+      throw;
+    }
+    stop_call_media_locked();
+    ++state_version;
+    return true;
   }
 
   void upsert_call_history_locked(const std::string& cid,
@@ -716,8 +737,9 @@ struct SealedDesktopBridge {
     if (call_hw.start_camera_h264(
             preferred_cam_id, call_session->target_bitrate_bps(),
             [weak_sess](const std::uint8_t* data, std::size_t len, bool is_kf,
-                        std::uint32_t, std::uint32_t) {
-              if (auto s = weak_sess.lock()) s->send_video_h264({data, len}, is_kf);
+                        std::uint32_t, std::uint32_t, auto captured) {
+              if (auto s = weak_sess.lock()) return s->send_video_h264({data, len}, is_kf, nullptr, captured);
+              return false;
             },
             [weak_sess](const std::uint8_t* rgba, std::uint32_t w, std::uint32_t h) {
               if (auto s = weak_sess.lock()) s->update_local_rgba(rgba, w, h);
@@ -727,8 +749,8 @@ struct SealedDesktopBridge {
     }
     if (!call_hw.start_camera(
             preferred_cam_id,
-            [weak_sess](const std::uint8_t* data, std::size_t len) {
-              if (auto s = weak_sess.lock()) s->send_video_jpeg({data, len});
+            [weak_sess](const std::uint8_t* data, std::size_t len, auto captured) {
+              if (auto s = weak_sess.lock()) s->send_video_jpeg({data, len}, captured);
             },
             verr)) {
       log_diag("Call camera hardware start note: " + verr);
@@ -753,6 +775,7 @@ struct SealedDesktopBridge {
             aerr)) {
       log_diag("Call audio hardware start note: " + aerr);
     }
+    call_hw.set_capture_muted(active_call.muted);
     if (want_video && !active_call.camera_off) {
       start_call_camera_locked();
     }
@@ -764,6 +787,7 @@ struct SealedDesktopBridge {
   void handle_incoming_call_signal_locked(const sealed::client::DeviceId& peer,
                                           const std::string& peer_label,
                                           const sealed::preview_call::CallSignal& sig) {
+    if (core->peer_key_changed(peer)) return;
     const auto ph = hex_encode(peer);
     const auto cid = hex_encode(sig.call_id);
     const auto now_s = unix_now_s();
@@ -901,6 +925,7 @@ struct SealedDesktopBridge {
         << ",\"rate_skips\":" << call_hw.rate_skips()
         << ",\"encode_failures\":" << call_hw.encode_failures()
         << ",\"video_queue_drops\":" << t.video_queue_drops
+        << ",\"video_sender_expired\":" << t.video_sender_expired
         << ",\"video_sync_rejected\":" << t.video_sync_rejected
         << ",\"video_reference_only\":" << t.video_reference_only
         << ",\"video_published\":" << t.video_published
@@ -918,6 +943,17 @@ struct SealedDesktopBridge {
         << ",\"video_codec\":" << json_escape(t.video_codec)
         << ",\"tx_video_codec\":" << json_escape(t.tx_video_codec)
         << ",\"local_mic_rms\":" << std::fixed << std::setprecision(4) << t.local_mic_rms;
+    const auto audio = call_hw.audio_metrics();
+    oss << ",\"mic_discarded\":" << audio.discarded;
+    auto callback_stats = [&](const char* name, const auto& data) {
+      oss << ",\"" << name << "\":{\"total\":" << data.total
+          << ",\"missed\":" << data.missed << ",\"samples\":" << data.samples
+          << ",\"median_ns\":" << data.median_ns << ",\"p90_ns\":" << data.p90_ns
+          << ",\"p95_ns\":" << data.p95_ns << ",\"p99_ns\":" << data.p99_ns
+          << ",\"max_ns\":" << data.max_ns << "}";
+    };
+    callback_stats("capture_callback", audio.capture);
+    callback_stats("render_callback", audio.render);
     if (include_frames) {
       oss << ",\"local_video_jpeg_b64\":" << json_escape(t.local_video_jpeg_b64)
           << ",\"remote_video_jpeg_b64\":" << json_escape(t.remote_video_jpeg_b64);
@@ -1070,6 +1106,22 @@ struct SealedDesktopBridge {
     }
   }
 
+  std::string witness_json() const {
+#if defined(SEALED_HAVE_SERVICES)
+    const auto now = unix_now_s();
+    if (preview_mode && is_unlocked() && now > 0) {
+      const auto status = sealed::preview::witness_status(vault_root, static_cast<std::uint64_t>(now));
+      std::ostringstream out;
+      out << "{\"state\":" << json_escape(status.state)
+          << ",\"issued_at_s\":" << status.issued_at
+          << ",\"expires_at_s\":" << status.expires_at
+          << ",\"max_age_s\":" << sealed::preview::WITNESS_MAX_AGE << "}";
+      return out.str();
+    }
+#endif
+    return R"({"state":"unavailable"})";
+  }
+
   std::string build_bootstrap_json() const {
     std::ostringstream oss;
     const bool unlocked = is_unlocked();
@@ -1085,6 +1137,7 @@ struct SealedDesktopBridge {
         << ",\"gate_g_production_open\":" << ((unlocked && core->can_send_group()) ? "true" : "false")
         << ",\"connectivity\":{\"state\":" << json_escape(connectivity_state)
         << ",\"summary\":" << json_escape(connectivity_summary) << "}"
+        << ",\"directory\":" << witness_json()
         << ",\"outbox\":{\"available\":" << (outbox_u ? "true" : "false")
         << ",\"total_entries\":" << (outbox_u ? outbox_u->total_entries : 0)
         << ",\"total_bytes\":" << (outbox_u ? outbox_u->total_bytes : 0)
@@ -1293,6 +1346,7 @@ struct SealedDesktopBridge {
       throw std::runtime_error("UNKNOWN_COMMAND: Unlisted IPC command rejected fail-closed");
     }
     if (cmd == "bootstrap_state") {
+      if (is_unlocked()) stop_conflicted_call_locked();
       return build_bootstrap_json();
     }
 
@@ -1437,6 +1491,7 @@ struct SealedDesktopBridge {
 
     // === Everything below requires unlocked vault + valid profile token ===
     require_unlocked_and_token(token);
+    if (cmd.starts_with("call_")) stop_conflicted_call_locked();
 
     if (cmd == "profile_rename") {
       const std::string lbl = args.str("label");
@@ -1525,9 +1580,14 @@ struct SealedDesktopBridge {
       const std::string uri = args.str("uri");
       const auto parsed = sealed::security::decode_pairing_uri(uri);
       // Never auto-verify from QR checksum alone (checksum detects transcription errors only).
-      core->upsert_contact(parsed.device_id,
-                           parsed.label.empty() ? "Paired Peer" : parsed.label,
-                           sealed::client::Trust::unverified);
+      try {
+        core->import_pairing_contact(parsed.device_id, parsed.account_id,
+                                     parsed.root_vk_sha256, parsed.label);
+      } catch (...) {
+        ++state_version;
+        stop_conflicted_call_locked();
+        throw;
+      }
       ++state_version;
       log_diag("Imported pairing URI for " + parsed.label + " (checksum OK; pending 60-digit verification)");
       std::ostringstream oss;
@@ -1675,6 +1735,7 @@ struct SealedDesktopBridge {
     }
 
     if (cmd == "mailbox_poll") {
+      stop_conflicted_call_locked();
       std::size_t new_messages = 0;
       std::size_t new_call_events = 0;
       std::size_t new_acks = 0;
@@ -1802,6 +1863,8 @@ struct SealedDesktopBridge {
           << ",\"new_acks\":" << new_acks
           << ",\"recovered\":" << recovered
           << ",\"flushed\":" << flushed
+          << ",\"call_active\":" << (active_call.active ? "true" : "false")
+          << ",\"directory\":" << witness_json()
           << ",\"connectivity\":{\"state\":" << json_escape(connectivity_state)
           << ",\"summary\":" << json_escape(connectivity_summary) << "}}";
       return oss.str();
@@ -1877,6 +1940,7 @@ struct SealedDesktopBridge {
     if (cmd == "attachment_pick_and_seal") {
       require_preview_messaging_allowed();
       const auto peer = parse_hex_fixed<32>(args.str("peer_hex"));
+      require_no_key_conflict(peer);
       const std::string chosen = sealed::bridge_media::pick_open_file("Select file to encrypt (3-of-5 RS)");
       if (chosen.empty()) return "{\"cancelled\":true}";
       const auto fid_sec = sealed::crypto::random_secret(16);
@@ -1927,6 +1991,7 @@ struct SealedDesktopBridge {
     if (cmd == "call_start") {
       require_preview_call_allowed();
       const auto peer = parse_hex_fixed<32>(args.str("peer_hex"));
+      require_no_key_conflict(peer);
       const bool video = args.boolean("video", false);
       const bool synthetic_media = args.boolean("synthetic_media", false);
       bool actual_video = video;
@@ -2025,6 +2090,7 @@ struct SealedDesktopBridge {
           active_call.phase != "incoming_ringing") {
         throw std::runtime_error("No incoming ringing call to accept");
       }
+      require_no_key_conflict(pending_incoming_offer->peer);
       const bool want_video = args.boolean("video", pending_incoming_offer->video);
       const bool synthetic_media = args.boolean("synthetic_media", false);
       bool actual_video = pending_incoming_offer->video && want_video;
@@ -2128,6 +2194,7 @@ struct SealedDesktopBridge {
         active_call.muted = !active_call.muted;
 #if defined(SEALED_HAVE_MEDIA_CALL)
         if (call_session) call_session->set_muted(active_call.muted);
+        call_hw.set_capture_muted(active_call.muted);
 #endif
       }
       ++state_version;
@@ -2313,6 +2380,7 @@ int sealed_bridge_invoke(SealedDesktopBridge* bridge,
     if (msg.rfind("VAULT_LOCKED:", 0) == 0) code = "VAULT_LOCKED";
     else if (msg.rfind("INVALID_PROFILE_TOKEN:", 0) == 0) code = "INVALID_PROFILE_TOKEN";
     else if (msg.rfind("GATE_D_CLOSED:", 0) == 0) code = "GATE_D_CLOSED";
+    else if (msg.rfind("PEER_KEY_CHANGED:", 0) == 0) code = "PEER_KEY_CHANGED";
     else if (msg.rfind("MEDIA_UNAVAILABLE:", 0) == 0) code = "MEDIA_UNAVAILABLE";
     else if (msg.rfind("UNKNOWN_COMMAND:", 0) == 0) code = "UNKNOWN_COMMAND";
     std::ostringstream oss;

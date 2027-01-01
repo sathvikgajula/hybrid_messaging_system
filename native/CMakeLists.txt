@@ -132,19 +132,20 @@ if(SEALED_RESEARCH_MEDIA)
       message(FATAL_ERROR "Linux codec qualification requires Node and FFmpeg with libx264")
     endif()
   endif()
-  set(SEALED_OPUS_PREFIX "" CACHE PATH "Explicit static Opus 1.5.2 install for the Windows research tests")
+  set(SEALED_OPUS_PREFIX "" CACHE PATH "Static Opus 1.6.1 with DRED and Deep PLC for media tests")
   if(SEALED_OPUS_PREFIX)
-    if(NOT WIN32 OR NOT BUILD_TESTING OR NOT IS_ABSOLUTE "${SEALED_OPUS_PREFIX}")
-      message(FATAL_ERROR "The explicit Opus prefix requires an absolute Windows test installation")
+    if(NOT BUILD_TESTING OR NOT IS_ABSOLUTE "${SEALED_OPUS_PREFIX}")
+      message(FATAL_ERROR "The explicit Opus prefix requires an absolute test installation")
     endif()
     set(Opus_DIR "${SEALED_OPUS_PREFIX}/lib/cmake/Opus")
-    find_package(Opus 1.5.2 EXACT CONFIG REQUIRED NO_DEFAULT_PATH)
+    find_package(Opus 1.6.1 EXACT CONFIG REQUIRED NO_DEFAULT_PATH)
     get_target_property(opus_type Opus::opus TYPE)
     if(NOT opus_type STREQUAL "STATIC_LIBRARY")
       message(FATAL_ERROR "Expected the static Opus test library")
     endif()
     set(OPUS_VERSION "${Opus_VERSION}" CACHE INTERNAL "Version from the pinned Opus package")
     target_link_libraries(sealed-media-call PUBLIC Opus::opus)
+    target_compile_definitions(sealed-media-call PUBLIC SEALED_OPUS_DRED=1)
     set(SEALED_HAVE_OPUS ON)
   else()
     find_package(PkgConfig QUIET)
@@ -201,7 +202,7 @@ if(SEALED_RESEARCH_MLS)
     add_custom_command(OUTPUT "${interop_exe}"
       COMMAND "${SEALED_CARGO}" build --manifest-path "${mls_src}/interop/Cargo.toml"
               --release --locked --target-dir "${interop_target}"
-      DEPENDS "${mls_src}/interop/src/main.rs" "${mls_src}/interop/src/isolated.rs"
+      DEPENDS "${mls_src}/interop/src/main.rs" "${mls_src}/interop/src/scale.rs" "${mls_src}/interop/src/isolated.rs"
               "${mls_src}/interop/src/adapter.rs"
               "${mls_src}/interop/src/adapter/binding.rs"
               "${mls_src}/interop/src/adapter/custody.rs"
