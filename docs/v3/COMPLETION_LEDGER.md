@@ -14,6 +14,8 @@ The same initial diagnostic reached a software TPM lockout during repeated abrup
 
 [Run 53068403176](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53068403176) passed 7/7, all 90 offline tests, the seven independent interruption trials and the five transport report checks. It is intermediate evidence only. The original Linux Release logs still contained a PTY skip in two builds and Windows skipped Opus capacity replay. Require actual execution of those cases before accepting the updated PR. Preserve the independent read-only and private-root P1 jobs.
 
+The [next diagnostic](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53072216376) executed all 41 Windows cases with pinned research Opus and all 75 Linux product cases with the protected PTY. Android correctly stopped before opening a trial vault when an active network remained after radio commands. The [revised controller](../../native/tools/android_trial.sh) verifies airplane mode on the disposable emulator. App instrumentation still requires no active default network. Only runs that pass every job on the same revision qualify for integration.
+
 **Single source of truth** for Sealed V3 implementation, verification, CI, benchmarks, and remaining external release gates.
 
 ## Classification Taxonomy (Exact Definitions)

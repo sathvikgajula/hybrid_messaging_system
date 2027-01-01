@@ -48,6 +48,12 @@ The diagnostic's CTest percentage excluded skipped cases. A local child with a 6
 
 The revised Windows job verifies the [Opus 1.5.2 source](https://github.com/xiph/opus/tree/ddbe48383984d56acd9e1ab6a090c54ca6b735a6), tag and COPYING file, then builds the static research dependency. Its CMake configuration must identify version 1.5.2 and a research-only profile. An enabled codec must run capacity replay. This does not qualify physical calls or imply a distribution decision. The original optional behavior for unprovisioned local CMake builds remains distinct from the hosted checks.
 
+## Android offline precondition
+
+In [run 53072216376](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53072216376/job/164342107987), both radio commands reported success. The disposable Android 35 emulator still reported an active default network after the 15-second deadline. The instrumentation rejected the run at line 30 before the synthetic vault exercise. The failure does not identify the transport. Keep this result separate from a successful run.
+
+The revised driver asks only the fresh disposable emulator to enter airplane mode and requires affirmative readback before and after one instrumentation invocation. Wi-Fi and data disablement are still mandatory. The test checks both the OS setting and the absence of an active network before key use, vault creation, reopening and completion. These observations are sampled. They cannot certify a physical radio or continuous isolation. The shipping manifest and user device settings remain untouched. The Linux driver tests cover late and missing service responses, denial, status changes and malformed output. Run `bash native/tools/android_radio_test.sh` without a device.
+
 ## Scope of the remaining work
 
 | Issues | Evidence still required |

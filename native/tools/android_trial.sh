@@ -67,12 +67,16 @@ fi
 source "$(dirname "$0")/android_radio.sh"
 disable_trial_radio wifi wifi
 disable_trial_radio data phone
+enable_trial_airplane_mode
 device shell input keyevent KEYCODE_WAKEUP
 device shell wm dismiss-keyguard
 apk=native/mobile/android/app/build/outputs/apk
 device install "$apk/debug/app-debug.apk"
 device install -t "$apk/androidTest/debug/app-debug-androidTest.apk"
+require_trial_airplane_mode
 timeout 120s adb -s "$serial" shell am instrument -w \
   app.sealed.mobile.test/app.sealed.mobile.OfflineQualification | tr -d '\r' | tee "$work/result"
 grep -Fxq 'INSTRUMENTATION_RESULT: sealed=offline-android-ok' "$work/result"
 grep -Fxq 'INSTRUMENTATION_CODE: -1' "$work/result"
+require_trial_airplane_mode
+echo 'PASS offline trial with airplane mode confirmed before and after instrumentation'
