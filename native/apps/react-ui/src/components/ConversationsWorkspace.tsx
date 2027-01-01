@@ -180,10 +180,14 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
     });
   };
 
-  useEffect(() => {
+  // At large text sizes the measured final row often grows after insertion.
+  // Follow that measurement only while the reader is already at the tail.
+  const historyHeight = rowVirtualizer.getTotalSize();
+  React.useLayoutEffect(() => {
     const switchedPeer = lastPeerRef.current !== selectedPeerHex;
     lastPeerRef.current = selectedPeerHex;
     if (messages.length > 0 && (switchedPeer || isNearBottom)) {
+      if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
       const raf = requestAnimationFrame(() => {
         if (scrollRef.current) {
           rowVirtualizer.scrollToIndex(messages.length - 1, { align: "end" });
@@ -192,7 +196,7 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
       });
       return () => cancelAnimationFrame(raf);
     }
-  }, [messages.length, latestMessageId, selectedPeerHex, isNearBottom, rowVirtualizer]);
+  }, [messages.length, latestMessageId, selectedPeerHex, isNearBottom, rowVirtualizer, historyHeight]);
 
   const handleSend = async () => {
     if (!selectedPeerHex || selectedContact?.trust === "key_changed" || !draft.trim() || sending) return;
@@ -609,7 +613,7 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
                 ) : (
                   <div
                     style={{
-                      height: `${rowVirtualizer.getTotalSize()}px`,
+                      height: `${historyHeight}px`,
                       width: "100%",
                       position: "relative",
                     }}

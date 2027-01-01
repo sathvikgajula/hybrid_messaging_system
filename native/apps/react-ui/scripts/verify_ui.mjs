@@ -188,16 +188,33 @@ try {
       size: parseFloat(getComputedStyle(el).fontSize),
       visible: el.getBoundingClientRect().bottom <= innerHeight && el.getBoundingClientRect().width > 80,
     }));
-    const layout = await message.evaluate(el => {
-      const bounds = el.getBoundingClientRect();
-      const viewport = el.closest('[role="region"]').getBoundingClientRect();
-      return {
-        direction: getComputedStyle(el).direction,
-        size: parseFloat(getComputedStyle(el).fontSize),
-        visible: bounds.top >= viewport.top - 1 && bounds.bottom <= viewport.bottom + 1 &&
+    const layout = await message.evaluate(async el => {
+      // A mounted row can still be outside its scroll region. Let font
+      // shaping, virtual measurement and keyboard focus settle. Do not
+      // scroll or resize the message on the application's behalf.
+      await document.fonts.ready;
+      const history = el.closest('[role="region"]');
+      const end = performance.now() + 2500;
+      let previous, stable = 0, snapshot;
+      do {
+        await new Promise(resolve => requestAnimationFrame(resolve));
+        const bounds = el.getBoundingClientRect();
+        const viewport = history.getBoundingClientRect();
+        const visible = el.isConnected && bounds.width > 0 && bounds.height > 0 &&
+          bounds.top >= viewport.top - 1 && bounds.bottom <= viewport.bottom + 1 &&
           bounds.left >= viewport.left - 1 && bounds.right <= viewport.right + 1 &&
-          el.scrollWidth <= el.clientWidth + 1,
-      };
+          el.scrollWidth <= el.clientWidth + 1;
+        snapshot = {
+          direction: getComputedStyle(el).direction, size: parseFloat(getComputedStyle(el).fontSize),
+          visible, bounds: bounds.toJSON(), viewport: viewport.toJSON(),
+          scrollTop: history.scrollTop, scrollWidth: el.scrollWidth, clientWidth: el.clientWidth,
+        };
+        const key = JSON.stringify(snapshot);
+        stable = visible ? (key === previous ? stable + 1 : 1) : 0;
+        previous = key;
+        if (stable === 3) return snapshot;
+      } while (performance.now() < end);
+      return { ...snapshot, visible: false, stable };
     });
     if (!metrics.keyboard || !metrics.visible || !layout.visible || layout.direction !== "rtl" ||
         metrics.size < initial * 2 - 0.1 || layout.size < initial * 2 - 0.1) {
