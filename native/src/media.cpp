@@ -1,3 +1,4 @@
+#include "sealed/sframe_header.h"
 #include "sealed/media.hpp"
 
 #include <openssl/core_names.h>
@@ -178,39 +179,11 @@ Bytes encode_header(KeyId kid, Counter ctr) {
 }
 
 ParsedHeader parse_ciphertext(View sframe_ciphertext) {
-  need(!sframe_ciphertext.empty(), "empty ciphertext");
-  const Byte config = sframe_ciphertext[0];
-  const bool x = (config & 0x80) != 0;
-  const bool y = (config & 0x08) != 0;
-  const unsigned kbits = (config >> 4) & 7u;
-  const unsigned cbits = config & 7u;
-  std::size_t off = 1;
-  KeyId kid = 0;
-  Counter ctr = 0;
-  if (!x) {
-    kid = kbits;
-  } else {
-    const std::size_t len = kbits + 1;
-    need(sframe_ciphertext.size() >= off + len, "kid truncated");
-    for (std::size_t i = 0; i < len; ++i) {
-      kid = (kid << 8) | sframe_ciphertext[off + i];
-    }
-    off += len;
-  }
-  if (!y) {
-    ctr = cbits;
-  } else {
-    const std::size_t len = cbits + 1;
-    need(sframe_ciphertext.size() >= off + len, "ctr truncated");
-    for (std::size_t i = 0; i < len; ++i) {
-      ctr = (ctr << 8) | sframe_ciphertext[off + i];
-    }
-    off += len;
-  }
-  need(sframe_ciphertext.size() > off + aead_nt, "ciphertext short");
+  static_assert(aead_nt == 16);
   ParsedHeader out;
-  out.kid = kid;
-  out.ctr = ctr;
+  const auto off = sealed_sframe_header(sframe_ciphertext.data(), sframe_ciphertext.size(),
+                                         &out.kid, &out.ctr);
+  need(off != 0, "SFrame header or ciphertext truncated");
   out.header.assign(sframe_ciphertext.begin(),
                     sframe_ciphertext.begin() + static_cast<std::ptrdiff_t>(off));
   out.ciphertext = sframe_ciphertext.subspan(off);

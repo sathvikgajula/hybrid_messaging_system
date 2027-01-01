@@ -235,6 +235,25 @@ int main() {
   auto ext = sealed::media::encode_header(300, 400);
   expect(ext.size() > 1, "extended header");
 
+  // Independently enumerate both compact and extended fields. The first
+  // legal length retains one ciphertext byte and the entire GCM tag.
+  for (unsigned cfg = 0; cfg < 256; ++cfg) {
+    const auto k = (cfg >> 4) < 8 ? 0 : (cfg >> 4) - 7;
+    const auto c = (cfg & 15) < 8 ? 0 : (cfg & 15) - 7;
+    const auto header = 1 + k + c;
+    sealed::media::Bytes sample(header + 17, 0xa5);
+    sample[0] = static_cast<unsigned char>(cfg);
+    for (std::size_t n = 0; n < sample.size(); ++n) {
+      try {
+        (void)sealed::media::parse_ciphertext(sealed::media::View(sample).first(n));
+        throw std::runtime_error("short SFrame accepted");
+      } catch (const sealed::media::MediaError&) {}
+    }
+    const auto parsed = sealed::media::parse_ciphertext(sample);
+    if (parsed.header.size() != header || parsed.ciphertext.size() != 17)
+      throw std::runtime_error("SFrame length mismatch");
+  }
+
   // Micro measure: encrypt+decrypt 1000 frames of 1 KiB.
   std::vector<sealed::crypto::Byte> payload(1024, 0xab);
   Context bench_s;
