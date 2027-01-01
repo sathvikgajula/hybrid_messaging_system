@@ -2,6 +2,7 @@ import { StrictMode } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { App } from "./App";
+import { DirectoryNotice, directoryState } from "./components/DirectoryNotice";
 import { ConversationsWorkspace, OutgoingStatus } from "./components/ConversationsWorkspace";
 import { parseVideoFrames } from "./components/CallsWorkspace";
 import type { BootstrapState } from "./types/bridge";
@@ -412,6 +413,26 @@ describe("Sealed V3 React Product UI", () => {
     expect(document.querySelectorAll("script").length).toBe(0);
   });
 
+  it("expires the signed directory window even without a mailbox poll", () => {
+    const evidence = { state: "current" as const, issued_at_s: 1000, expires_at_s: 1030, max_age_s: 300 };
+    expect(directoryState(evidence, 999)).toBe("unavailable");
+    expect(directoryState({ ...evidence, expires_at_s: 1301 }, 1000)).toBe("unavailable");
+    expect(directoryState({ ...evidence, max_age_s: 0 }, 1000)).toBe("unavailable");
+    expect(directoryState(undefined, 1000)).toBe("unavailable");
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1029999);
+      const { rerender } = render(<DirectoryNotice evidence={evidence} />);
+      expect(screen.queryByRole("status")).toBeNull();
+      act(() => { vi.advanceTimersByTime(1); });
+      expect(screen.getByRole("status")).toHaveTextContent("Directory checkpoint expired.");
+      rerender(<DirectoryNotice evidence={undefined} />);
+      expect(screen.getByRole("status")).toHaveTextContent("Directory freshness unknown.");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("holds sends and requires the original 60 digits after a key conflict", async () => {
     const fixture = new SyntheticFixtureBridge({ unlocked: true });
     render(<App bridgeOverride={fixture} />);
@@ -419,6 +440,10 @@ describe("Sealed V3 React Product UI", () => {
     fireEvent.change(screen.getByLabelText("Message composer"), { target: { value: "held" } });
     const send = screen.getByRole("button", { name: /Send encrypted message/i });
     expect(send).toBeDisabled();
+    expect(screen.getByText("Directory freshness unknown.")).toBeInTheDocument();
+    for (const name of ["Attach encrypted file", "Start audio call", "Start video call"]) {
+      expect(screen.getByRole("button", { name })).toBeDisabled();
+    }
     fireEvent.click(screen.getByRole("button", { name: "Compare 60 Digits" }));
     const entry = await screen.findByLabelText(/Enter all 60 digits/);
     const mark = screen.getByRole("button", { name: /Mark Verified Locally/i });

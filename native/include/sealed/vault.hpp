@@ -21,6 +21,11 @@ struct AccountMeta {
     std::string label;
 };
 
+struct PairingObservation {
+    std::array<crypto::Byte, 32> account_id{};
+    std::array<crypto::Byte, 32> root_vk_sha256{};
+};
+
 struct ContactRecord {
     std::array<crypto::Byte, 32> peer{};
     std::string label;
@@ -213,7 +218,8 @@ public:
     std::optional<AccountMeta> account_meta();
     void set_account_label(std::string_view label);
     void set_account_device_id(const std::array<crypto::Byte, 32>& device_id);
-    void upsert_contact(const ContactRecord& contact);
+    void upsert_contact(const ContactRecord& contact,
+                        std::optional<PairingObservation> pairing = std::nullopt);
     void remove_contact(const std::array<crypto::Byte, 32>& peer);
     std::vector<ContactRecord> contacts();
 

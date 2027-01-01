@@ -1252,12 +1252,13 @@ int main(int argc, char** argv) {
         if (QMessageBox::question(&window, QStringLiteral("Valid Pairing URI"), summary,
                                   QMessageBox::Yes | QMessageBox::No,
                                   QMessageBox::Yes) == QMessageBox::Yes) {
-          core->upsert_contact(decoded.device_id, "@" + decoded.label,
-                               sealed::client::Trust::unverified);
+          core->import_pairing_contact(decoded.device_id, decoded.account_id,
+                                       decoded.root_vk_sha256, "@" + decoded.label);
           refresh();
         }
       } catch (const std::exception& ex) {
-        QMessageBox::warning(&window, QStringLiteral("Invalid Pairing URI"),
+        refresh();  // A conflicting digest persists a warning before the import fails.
+        QMessageBox::warning(&window, QStringLiteral("Pairing refused"),
                              QString::fromUtf8(ex.what()));
       }
     };

@@ -466,7 +466,7 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
                   </div>
                   <div className="font-mono-code truncate text-[11px]" style={{ color: "var(--ink-muted)" }}>
                     {selectedContact.peer_hex.slice(0, 16)}… ·{" "}
-                    {selectedContact.session_active ? "ML-KEM-768 D2b active" : "Ready for 0-RTT init"}
+                    {selectedContact.session_active ? "ML-KEM-768 D2b active" : "Ready for initial message"}
                   </div>
                 </div>
               </div>
@@ -481,6 +481,7 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
                   }
                   title="Start encrypted audio call (preview)"
                   aria-label="Start audio call"
+                  disabled={selectedContact.trust === "key_changed"}
                   className="rounded-lg p-2 transition-colors hover:bg-[var(--bg-hover)]"
                   style={{ color: "var(--ink-secondary)" }}
                 >
@@ -495,6 +496,7 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
                   }
                   title="Start encrypted video call (preview)"
                   aria-label="Start video call"
+                  disabled={selectedContact.trust === "key_changed"}
                   className="rounded-lg p-2 transition-colors hover:bg-[var(--bg-hover)]"
                   style={{ color: "var(--ink-secondary)" }}
                 >
@@ -531,7 +533,7 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
                 <span className="flex items-center gap-2">
                   <AlertTriangle size={14} className="shrink-0" />
                   <span>
-                    A different key was rejected for {selectedContact.label}. New messages are blocked
+                    A different key was rejected for <bdi>{selectedContact.label}</bdi>. Messages and calls are paused
                     until you compare the original 60 digits with the contact.
                   </span>
                 </span>
@@ -600,7 +602,7 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
                       No messages with {selectedContact.label} yet.
                     </p>
                     <p className="mt-1 max-w-xs text-[11.5px] leading-relaxed" style={{ color: "var(--ink-muted)" }}>
-                      First contact initializes a 0-RTT ML-KEM-768 + ML-DSA-65 session (`SLD2I`) over
+                      First contact initializes an ML-KEM-768 + ML-DSA-65 session (`SLD2I`) over
                       your pinned local pure-PQ mailbox.
                     </p>
                   </div>
@@ -713,7 +715,7 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
                                 }
                               >
                                 {/* Strictly text rendering — NEVER innerHTML (XSS safe!) */}
-                                <p className="whitespace-pre-wrap break-words text-[13.5px] leading-relaxed">
+                                <p dir="auto" className="whitespace-pre-wrap break-words text-[1rem] leading-relaxed">
                                   {m.body}
                                 </p>
                                 <div
@@ -779,9 +781,11 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
               >
                 <button
                   type="button"
-                  onClick={() => onAttachFile(selectedContact.peer_hex)}
+                  onClick={() => onAttachFile(selectedContact.peer_hex).catch(e =>
+                    setSendErr(e instanceof Error ? e.message : String(e)))}
                   title="Encrypt & attach file (3-of-5 Reed-Solomon, native picker)"
                   aria-label="Attach encrypted file"
+                  disabled={selectedContact.trust === "key_changed"}
                   className="rounded-lg p-2 transition-colors hover:bg-[var(--bg-hover)]"
                   style={{ color: "var(--ink-secondary)" }}
                 >
@@ -803,9 +807,10 @@ export const ConversationsWorkspace: React.FC<ConversationsWorkspaceProps> = ({
                       : "Production Gate D closed — enable isolated preview profile to send"
                   }
                   aria-label="Message composer"
+                  dir="auto"
                   title="Enter to send, Shift+Enter for newline"
                   aria-description="Enter to send, Shift+Enter for newline"
-                  className="max-h-32 min-h-[34px] min-w-0 w-full resize-none bg-transparent py-1.5 text-[13.5px] leading-snug outline-none placeholder:truncate"
+                  className="max-h-32 min-h-[34px] min-w-0 w-full resize-none bg-transparent py-1.5 text-[1rem] leading-snug placeholder:truncate"
                   style={{ color: "var(--ink-primary)" }}
                 />
                 <button

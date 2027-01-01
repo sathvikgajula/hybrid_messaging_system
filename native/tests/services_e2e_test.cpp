@@ -1,4 +1,5 @@
 #include "sealed/preview_transport.hpp"
+#include "sealed/preview_witness.hpp"
 #include "../apps/mailbox_storage.hpp"
 #include "sealed/call_signal.hpp"
 // Multi-process controlled-network integration test (V2-07 / V2-08 / V2-13):
@@ -740,6 +741,11 @@ int run_test(int argc, char** argv) {
     auto ap = sealed::crypto::random_secret(32), bp = sealed::crypto::random_secret(32);
     auto a = sealed::client::Core::create_with_passphrase(root / "alice", ap.view(), "@alice");
     auto b = sealed::client::Core::create_with_passphrase(root / "bob", bp.view(), "@bob");
+    sealed::preview::export_witness_status(root / "alice", tracker, first_pin, ends1, wall_seconds());
+    expect(sealed::preview::witness_status(root / "alice", wall_seconds()).state == "current" &&
+               sealed::preview::witness_status(root / "alice", cp1.expires_at).state == "stale" &&
+               sealed::preview::witness_status(root / "bob", wall_seconds()).state == "unavailable",
+           "three daemon votes refresh only the pinned desktop and expire offline");
     const auto ad = a.account().device, bd = b.account().device;
     a.pin_peer_identity(bd, b.export_root_verify_key(), "@bob");
     b.pin_peer_identity(ad, a.export_root_verify_key(), "@alice");
