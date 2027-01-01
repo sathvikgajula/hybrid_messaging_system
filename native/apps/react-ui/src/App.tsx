@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useOutbox } from "./useOutbox";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import * as Popover from "@radix-ui/react-popover";
@@ -267,6 +267,8 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
     () => bridge.call<CallMediaTelemetry>("call_poll_media", token, { include_frames: false }),
     [bridge, token]
   );
+
+  const setVideoSurface = useMemo(() => bridge.setVideoSurface?.bind(bridge, token), [bridge, token]);
 
   const pollVideoFrames = useCallback(
     (lastRemoteSeq: number, lastLocalSeq: number) =>
@@ -764,6 +766,7 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
               onHangup={async () => setState(await bridge.call<BootstrapState>("call_hangup", token))}
               onPollCallMedia={pollCallMedia}
               onPollVideoFrames={pollVideoFrames}
+              onSetVideoSurface={setVideoSurface}
               onOpenAudioVideoSettings={() => {
                 setSettingsTab("audio_video");
                 setSection("settings");

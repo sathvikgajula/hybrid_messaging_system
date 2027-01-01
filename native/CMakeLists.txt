@@ -203,6 +203,7 @@ if(SEALED_RESEARCH_MLS)
       COMMAND "${SEALED_CARGO}" build --manifest-path "${mls_src}/interop/Cargo.toml"
               --release --locked --target-dir "${interop_target}"
       DEPENDS "${mls_src}/interop/src/main.rs" "${mls_src}/interop/src/scale.rs" "${mls_src}/interop/src/isolated.rs"
+              "${mls_src}/interop/src/wire.rs"
               "${mls_src}/interop/src/adapter.rs"
               "${mls_src}/interop/src/adapter/binding.rs"
               "${mls_src}/interop/src/adapter/custody.rs"
@@ -329,8 +330,8 @@ if(SEALED_SQLCIPHER_DIR)
   # zero raw key export; C++23 core remains 100% authoritative).
   set(SEALED_BRIDGE_SOURCES apps/bridge/sealed_desktop_bridge.cpp)
   if(APPLE)
-    list(APPEND SEALED_BRIDGE_SOURCES apps/bridge/media_native_mac.mm)
-    set_source_files_properties(apps/bridge/media_native_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    list(APPEND SEALED_BRIDGE_SOURCES apps/bridge/media_native_mac.mm apps/bridge/native_video_surface.mm)
+    set_source_files_properties(apps/bridge/media_native_mac.mm apps/bridge/native_video_surface.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
   else()
     list(APPEND SEALED_BRIDGE_SOURCES apps/bridge/media_native_stub.cpp)
   endif()
@@ -350,7 +351,12 @@ if(SEALED_SQLCIPHER_DIR)
     target_link_libraries(sealed-desktop-bridge PUBLIC
       "-framework Accelerate" "-framework AVFoundation" "-framework AppKit" "-framework CoreAudio"
       "-framework CoreImage" "-framework CoreMedia" "-framework CoreVideo" "-framework Foundation"
-      "-framework VideoToolbox")
+      "-framework VideoToolbox" "-framework Metal" "-framework QuartzCore" "-framework CoreGraphics")
+    if(BUILD_TESTING)
+      add_executable(sealed-native-video-surface-test tests/native_video_surface_test.mm)
+      target_compile_options(sealed-native-video-surface-test PRIVATE -fobjc-arc)
+      target_link_libraries(sealed-native-video-surface-test PRIVATE sealed-desktop-bridge)
+    endif()
   endif()
   if(TARGET sealed-media-call)
     add_executable(sealed-media-quality-test tests/media_quality_acceptance_test.cpp)

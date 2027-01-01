@@ -35,6 +35,15 @@ extern "C" {
         out_len: *mut usize,
     ) -> c_int;
     fn sealed_bridge_free_bytes(buf: *mut u8);
+    #[cfg(target_os = "macos")]
+    fn sealed_bridge_set_video_surface(
+        bridge: *mut SealedDesktopBridge,
+        profile_token: *const c_char,
+        call_id: *const c_char,
+        view: *mut std::ffi::c_void,
+        remote: *const f64,
+        local: *const f64,
+    ) -> c_int;
 }
 
 struct BridgeHolder(*mut SealedDesktopBridge);
@@ -52,6 +61,54 @@ impl Drop for BridgeHolder {
 struct AppState {
     bridge: Mutex<BridgeHolder>,
     bridge_raw: usize,
+}
+
+// Only geometry crosses IPC. The application supplies the WebView and keeps
+// its bridge alive inside the main-thread closure, including during shutdown.
+#[tauri::command]
+async fn set_video_surface(
+    window: tauri::WebviewWindow,
+    profile_token: String,
+    call_id: String,
+    remote: [f64; 4],
+    local: [f64; 4],
+) -> bool {
+    if window.label() != "main" || profile_token.len() > 128 || call_id.len() != 32 {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let (Ok(token), Ok(call)) = (CString::new(profile_token), CString::new(call_id)) else {
+            return false;
+        };
+        let app = window.app_handle().clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let scheduled = window.with_webview(move |webview| {
+            let state = app.state::<AppState>();
+            let ok = unsafe {
+                sealed_bridge_set_video_surface(
+                    state.bridge_raw as *mut SealedDesktopBridge,
+                    token.as_ptr(),
+                    call.as_ptr(),
+                    webview.inner(),
+                    remote.as_ptr(),
+                    local.as_ptr(),
+                ) == 1
+            };
+            let _ = tx.send(ok);
+        });
+        if scheduled.is_err() {
+            return false;
+        }
+        tauri::async_runtime::spawn_blocking(move || rx.recv().unwrap_or(false))
+            .await
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (remote, local);
+        false
+    }
 }
 
 #[tauri::command]
@@ -225,7 +282,8 @@ fn main() {
         .manage(state)
         .invoke_handler(tauri::generate_handler![
             sealed_invoke,
-            sealed_poll_video_frame
+            sealed_poll_video_frame,
+            set_video_surface
         ])
         .setup(move |app| {
             if let Some(win) = app.get_webview_window("main") {
