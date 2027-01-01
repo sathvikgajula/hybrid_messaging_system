@@ -1,5 +1,7 @@
 # Requirements Traceability Ledger (Canonical Photon-to-Eye + V3 + Historical V1)
 
+**31 December 2026 · Offline qualification.** [Scope and results](../native/bench/2026-12-31-offline/README.md) cover base a7b5e7e and the new local controls. P0 remains a controlled preview. P1 and P2 require independent qualification. Production remains blocked.
+
 **31 December 2026 · Qualification trials.** The [criterion register](v3/ACCEPTANCE_REGISTER.md) maps #72–#82 to exit evidence. [Local scope and exclusions](../native/bench/2026-12-31-qualification/README.md) distinguish model verdicts, simulated custody, platform trials and package comparisons from independent acceptance. Preserve all seven checks and the staged macOS runner. No profile change.
 
 **31 December 2026 · Protected main.** See [verified integrations](v3/COMPLETION_LEDGER.md#protected-integrations--31-december-2026) and [execution records](../native/bench/2026-12-31-integration/README.md). Map #191 to lost replies and scheduling, #192 to the first 21 preview changes and #193 to the direct-session and group trials. Each replay record maps local revisions to actual GitHub commits and tree IDs. Independent hardware, review, deployment and licensing gates stay open.

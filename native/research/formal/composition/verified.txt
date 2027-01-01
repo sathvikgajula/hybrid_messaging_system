@@ -1,0 +1,46 @@
+libz3 4.13.3.0
+sat initial state exists
+unsat base election
+unsat base drainBound
+unsat base groupBound
+unsat base workers
+unsat base influence
+unsat inductive step election
+unsat inductive step drainBound
+unsat inductive step groupBound
+unsat inductive step workers
+unsat inductive step influence
+unsat complementary device order agrees
+unsat equal device IDs cannot resolve
+unsat exactly one canonical initiator
+unsat losing derivation never returns
+unsat no retired key recreation
+unsat authenticated bound late delivery
+unsat deadline and clock rollback retire on lookup
+unsat event 32 retires the drain
+unsat stale concurrent direct write refused
+unsat stale group candidate refused
+unsat direct and group counters never decrease
+unsat unverified input cannot move the ratchet or debit a slot
+unsat no selected slot accepted twice
+unsat atomic crash leaves durable state unchanged
+unsat restart cannot publish staged work
+unsat worker loss invalidates both pending tickets
+unsat logical retirement on third advance
+unsat exposure after retirement cannot newly reveal a slot
+unsat a retained key is exposed by a live snapshot
+unsat past disclosure is irreversible
+unsat fresh honest contribution clears current influence
+unsat absence of fresh contribution preserves influence
+unsat subsequent epochs stay clean until re-exposure
+unsat group transitions preserve direct custody
+unsat draining preserves group custody
+sat reachable stale writers, two crashes and exact delivery at age two
+sat reachable retained exposure followed by erasure and healing
+sat reachable withdrawal at exact deadline after restart
+sat reachable exclusive event limit with a live key
+sat reachable unseen first turn refused on unestablished frozen session
+sat reachable cached key and no new derivation across restart
+sat reachable new epoch protected after temporary exposure
+SMT-LIB SHA-256 0f8e7a8ddac9d62bd255cd3b5a00a8c30db223c02c392ad4c84b95ceace981a9
+35 obligations proved, 8 witnesses checked

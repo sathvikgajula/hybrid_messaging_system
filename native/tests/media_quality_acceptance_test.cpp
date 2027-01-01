@@ -190,8 +190,7 @@ int codec_only() {
   });
   VideoToolboxH264Encoder encoder;
   if (!encoder.start(1280, 720, 30, 900000)) {
-    std::cout << "SKIP VideoToolbox encoder unavailable\n";
-    return 77;
+    throw std::runtime_error("required VideoToolbox H.264 encoder unavailable");
   }
   auto start = Clock::now();
   std::cout << "source_id,capture_to_rgba_ms,encrypted_video_bytes\n";
@@ -630,8 +629,7 @@ int main(int argc, char** argv) {
         check(binary_rgba_updates >= 20, "binary SFRG RGBA channel delivers >= 20 latest 720p frames");
         enc.stop();
       } else {
-        std::cout << "skip VideoToolbox encoder session unavailable\n";
-        if (soak) return 77;
+        throw std::runtime_error("required VideoToolbox loopback encoder unavailable");
       }
       alice.stop();
       bob.stop();

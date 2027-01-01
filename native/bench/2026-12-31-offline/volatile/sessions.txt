@@ -1,0 +1,69 @@
+[Audit script decision fixture]
+P1 audit script decisions passed 20 synthetic cases. No Linux session was exercised.
+
+[Mandatory Linux PTY session]
+Locked memory limit (KiB): 8192
+Active swap entries: 0
+--- P1 STRUCTURED VERDICT ---
+STARTUP_CONTROLS: PASS
+INTERACTIVE_SESSION: PASS
+APP_STORAGE_AUDIT: PASS
+MODE_0555_STARTUP: PASS
+RO_MOUNT_EXECUTION: NOT_EXERCISED
+PLATFORM_HARDENING: UNVERIFIED
+PHYSICAL_P1_QUALIFICATION: UNAVAILABLE
+
+[Selected output from uninstrumented Linux fixtures]
+ok synthetic 13-node P2 path passes offline ML-DSA-65 RATS/EAT appraisal
+ok every single missing node across all 13 P2 boundaries fails closed with exact name
+ok UnavailableProvider / SimulatorOnly evidence rejected fail-closed at panel_controller
+ok UnavailableProvider / SimulatorOnly evidence rejected fail-closed at panel_controller
+ok replayed or mismatched challenge nonce rejected
+ok expired EAT token rejected fail-closed
+ok tampered EAT ML-DSA-65 signature rejected at gpu_vram
+ok forged offline reference-value manifest rejected
+ok mid-session revocation list epoch 6 immediately disqualifies gpu_vram
+ok rollback to older signed revocation list epoch 5 rejected fail-closed
+ok missing hardware provenance ID rejected fail-closed at pcie_transfer
+ok stale offline endorsement manifest exceeding max_collateral_age_s rejected
+ok revoked attester key digest rejected fail-closed
+PASS: research-attestation-rats (RFC 9334/9711 offline ML-DSA-65 13-node P2 verifier)
+Module D endpoint HAL (discovery, attestation policy, strict P2 gate, secure media buffer wipe) PASS
+Estimated bare 26900 B -> 174 fragments at 155 B, excludes D2b envelope, retries and receipts
+Estimated bare 17700 B -> 115 fragments at 155 B, excludes D2b envelope, retries and receipts
+Estimated bare 11000 B -> 71 fragments at 155 B, excludes D2b envelope, retries and receipts
+Measured real D2b-encrypted ML-DSA-65 veto: sig=3309B, first-turn PCS wire=5667B (37 frags, 6.45133s ShortFast), steady-state symmetric wire=3395B (22 frags, 3.85357s ShortFast)
+Module E reliable off-grid Meshtastic control plane (authenticated RREC1 receipts, bounded SACK hints, framing, preemption, integrated GuardedRecovery) PASS
+Module F exhaustive 256-position single-flip test (d=128, t=128, fresh jobs): caught_traps=135/256, accepted_wrong=121/256 (exact single-flip theory: 128/256 = 0.5)
+Module F blind & verifiable delegation (fail-closed negotiation, hiding commitment, honest d/(d+t) single-flip math) PASS
+ALL MODULES D, E, AND F TESTS PASSED
+D2b handoff and notification, SFrame audio/video, HAL failure checks passed
+Meshtastic PTY, protobuf, D2b and signed device veto passed
+Crash-safe hardware ratchet (caller-pinned HW/PCR7, RWL2 MAC, flock writer lock, unified idempotent finalization, authority-offline pending, TPM reset quarantine & replacement) PASS
+Quantum erasure-free interfaces & classical verification predicates PASS
+ALL MODULE C CRASH-SAFE RATCHET & QUANTUM INTERFACE TESTS PASSED
+ok Opus decode_fec outputs one frame (may be concealment)
+ok Opus decodes subsequent frame cleanly after FEC
+ok Opus decode_plc generates 960-sample concealment
+ok assembler buffers EOF fragment waiting for earlier seq
+ok assembler buffers first fragment waiting for middle seq
+ok LossTolerantFrameAssembler reassembles out-of-order H.264 fragments
+ok reordered fragment counter incremented
+ok incomplete frame buffered
+ok new frame cleanly drops incomplete frame without poisoning next frame
+ok AIMD reduces bitrate on 5% packet loss
+ok AIMD respects floor and lowers target FPS to 15 under severe loss
+ok AIMD recovers to 30 fps within bounded ceiling on clean link
+ok receiver publishes framed JPEG before teardown
+ok opt-in JPEG snapshots
+ok 100-cycle rapid NativeCallSession lifecycle teardown clean
+PASS: media-quality-acceptance
+MVBA Cachin-Zanolini AUX-bit honesty, full state restoration & signed journal tamper check PASS
+BLACK-BOX INDEPENDENT-PRINCIPALS COMMITTEE TEST (no 0xFE, zero plaintext secrets, pre-lock ACSS validation, quorum finality activation) PASS
+P0.1 encrypted peer-to-peer committee handoff (n=4, t=1, full churn, ML-KEM-768+ML-DSA-65, zero relay plaintext, crash/restart, faulty-share recovery) PASS: handshake_bytes=290112, encrypted_share_bytes=129338
+P0.1 encrypted peer-to-peer committee handoff (n=7, t=2, full churn, ML-KEM-768+ML-DSA-65, zero relay plaintext, crash/restart, faulty-share recovery) PASS: handshake_bytes=792330, encrypted_share_bytes=405416
+ALL P0.1 ENCRYPTED COMMITTEE TRANSPORT TESTS PASSED (n=4,t=1 and n=7,t=2)
+whitebox-multiprocess n=4 fallback=0 bootstrap_bytes=505215 recurring_handoff_bytes=584113 total_wire_bytes=1089328 (dkg=505215 acss_core=66896 acss_repair_extra=8896 acss_priv=8496 acss_certs=274812 mvba=151560 batch_recovery=18705 finality=41276 retransmit=13472) PASS
+whitebox-multiprocess n=4 fallback=1 bootstrap_bytes=505215 recurring_handoff_bytes=1348147 total_wire_bytes=1853362 (dkg=505215 acss_core=50172 acss_repair_extra=6672 acss_priv=6372 acss_certs=206109 mvba=944478 batch_recovery=18705 finality=41276 retransmit=74363) PASS
+whitebox-multiprocess n=7 fallback=1 bootstrap_bytes=2623164 recurring_handoff_bytes=5811715 total_wire_bytes=8434879 (dkg=2623164 acss_core=160405 acss_repair_extra=50365 acss_priv=22650 acss_certs=873890 mvba=4145825 batch_recovery=62462 finality=120134 retransmit=375984) PASS
+ALL MULTI-PROCESS DISTRIBUTED COMMITTEE SCENARIOS PASSED

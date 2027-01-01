@@ -1,5 +1,9 @@
 # Sealed V3 — Authoritative Product Completion Ledger
 
+**31 December 2026 · Offline qualification.** [Scope and results](../../native/bench/2026-12-31-offline/README.md) cover base a7b5e7e and the new local controls. P0 remains a controlled preview. P1 and P2 require independent qualification. Production remains blocked.
+
+The P1 interactive Linux session passed. The separate synthetic P2 model cannot qualify a physical terminal. Two Z3 state models checked 48 conditional safety obligations and 17 reachability controls. The 50-slot workload missed most deadlines. Full FS/PCS composition, durable hardware-backed MLS integration, reviewed PQ blind issuance, licensing, independent hosts, device tests, audits and release signing remain open. Previous skip and CI observations below concern the named historical revisions.
+
 **Single source of truth** for Sealed V3 implementation, verification, CI, benchmarks, and remaining external release gates.
 
 ## Classification Taxonomy (Exact Definitions)

@@ -1,5 +1,7 @@
 # Migration status
 
+**31 December 2026 · Offline qualification.** [Scope and results](../native/bench/2026-12-31-offline/README.md) cover base a7b5e7e and the new local controls. P0 remains a controlled preview. P1 and P2 require independent qualification. Production remains blocked.
+
 **31 December 2026 · Qualification trials.** The [criterion register](v3/ACCEPTANCE_REGISTER.md) maps #72–#82 to exit evidence. [Local scope and exclusions](../native/bench/2026-12-31-qualification/README.md) distinguish model verdicts, simulated custody, platform trials and package comparisons from independent acceptance. Preserve all seven checks and the staged macOS runner. No profile change.
 
 **31 December 2026 · Protected main.** See [verified integrations](v3/COMPLETION_LEDGER.md#protected-integrations--31-december-2026) and [execution records](../native/bench/2026-12-31-integration/README.md). Merged the HTTP interruption tests and scheduling, all 21 original follow-ups, the bounded retired-session policy and the opt-in interop trials. The evidence includes 30 verified transport reports. P0 stays controlled. P1, P2 and Production remain unqualified.

@@ -1,0 +1,48 @@
+# Controlled evaluation at a7b5e7e
+
+All eleven [issues](../../../docs/v3/ACCEPTANCE_REGISTER.md) were open when reviewed. The base was a7b5e7e94d6e93c29c024f2d6201a6d9dfe8c0d1, Git tree a96140520d6be77e1c501bad8e4499e7e640d29b. The source inventory covered all 647 tracked blobs, 7,823,265 bytes, all 93 directory entries and two workflows. [Directory table](base-directories.tsv) reports 79 directories containing files directly, including the root. The counts mark paths with tests and build scripts and occurrences of explicit TODO, FIXME, NOT_IMPLEMENTED, UNIMPLEMENTED, SKIP_RETURN_CODE, NOT_EXERCISED, UNAVAILABLE and NOT_STARTED tokens. They are a navigation aid. They cannot establish semantic completeness or the absence of defects.
+
+## What ran locally
+
+The [Linux measurements](volatile/README.md) cover the required P1 terminal session, 20 script checks, 25 successful native executions, 13 synthetic attestation boundaries, delivery and voice capacity. The 50-slot Opus fixture was over its 20 ms target on 249 of 250 clean ticks in the repeat. It measures aggregate CPU work on one host. Do not treat its relay delivery totals as latency acceptance.
+
+The [epoch model](../../research/formal/composition/README.md) yielded 35 unsatisfiable safety obligations and eight satisfiable reachability controls. The [admission model](../../research/pq_zk_admission/accounting/README.md) yielded 13 obligations and nine positive witnesses. It exercised SQLite alongside 24 assignments and 192 ideal redemption decisions. Both used Z3 4.13.3. The Tamarin arithmetic comparison also passed. No general cryptographic composition, timing or computational anonymity result follows.
+
+The [journal](../../research/custody/RESTART.md) file model passed five writer interruptions, seven restart checks and four refusals under Java 21. The [Apple public model](../../research/custody/apple/README.md) passed three terminated writers, stale and future record refusal and current record reopen. Both local models use nonsecret synthetic markers. They are separate from the token and Keychain jobs.
+
+On Debian 13 x86-64, GCC 14.2, OpenSSL 3.5.10 and Node 24.24.0, reproduce the software encoder check from the repository root with
+
+```bash
+mkdir -p build/check
+g++ -std=c++23 -O2 -DNDEBUG -Inative/include native/tests/software_codec.cpp \
+    native/src/{crypto,media,media_call}.cpp -lcrypto -pthread -o build/check/codec-release
+node native/tests/software_codec.mjs build/check/codec-release /usr/bin/ffmpeg
+```
+
+Both Release and the address/undefined-only diagnostic returned 90 decoded source IDs, 90 reordered frames, 1,266 packets and three key epochs. The software fixture requires actual FFmpeg with libx264. It does not replace the Apple VideoToolbox requirement. The initial sanitizer build with -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -no-pie completed its packet checks then failed at LeakSanitizer teardown. An empty control reproduced the environment failure. The diagnostic repeated the same binary with ASAN_OPTIONS=detect_leaks=0. Keep the original failure and full CI settings. No Mac codec or native mobile result is inferred here.
+
+Run the following from the source root for offline controls
+
+```bash
+bash native/tools/audit_verify.sh
+node --test native/tests/transport_evidence_test.mjs native/bench/2026-12-30-reciprocal/schedule.test.mjs native/tools/offline/*.test.mjs
+node native/research/formal/composition/check.mjs
+node native/research/pq_zk_admission/accounting/check.mjs
+bash native/research/custody/restart_test.sh
+bash native/research/custody/apple/test.sh --public-model
+```
+
+The source checks passed 38 and 35 tests respectively. The historical producer tests require a separate argument. An initial combined invocation omitted this argument. Supplying the GitHub run, job and artifact JSON for run 52481163591 under its numeric subdirectory to `node native/bench/2026-12-30-interop/jobs.test.mjs DIRECTORY` passed 24 controls. Historical fixtures do not authorize a merge.
+
+## Scope of the remaining work
+
+| Issues | Evidence still required |
+|---|---|
+| 72, 75, 76 | Independently operated witnesses, clocks, TLS rotation and transport, private relays and storage with reconciliation under separate failures |
+| 73, 74 | Library refinement, general reviewed FS/PCS composition, secrecy after real deletion, final MLS suite and membership review, durable supervisor integration and group scaling |
+| 77, 78 | Independent transfer and repair, approved key distribution, packaged clients, accessibility and fresh trust after offline restore |
+| 79, 80 | Mobile hardware custody and background behavior, real device presentation and relay-only calls at 2/6/25/50, sender limits and SFrame rekey review |
+| 81 | Reviewed PQ blind issuance, computational unlinkability and operator diversity. The [classical comparator](../../research/pq_zk_admission/classical_comparison/README.md) is excluded. |
+| 82 | Complete license and distribution review, real upgrade and rollback rehearsal, independent audits, signed artifacts and explicit owner approval |
+
+The [offline environment](../../../.oss-scanner/README.md) is a Linux profile. Docker, CMake, Apple SDKs, swtpm and PKCS#11 modules were unavailable on this local host. Require separate runner evidence. The third-party notice review remains private. Additional source texts for 25 outstanding entries are candidates, subject to matching exact distributed copies. The debug_tree 0.4.0 declaration has no verified package-specific notice. No first-party licensing change, public scanner enrollment, external audit, production service or signing is authorized.

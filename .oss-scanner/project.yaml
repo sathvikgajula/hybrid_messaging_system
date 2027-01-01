@@ -1,0 +1,13 @@
+# Offline qualification only. No registration or delivery to any address.
+repo: https://github.com/sathvikgajula/hybrid_messaging_system
+primary_contact: disabled@example.invalid
+disabled: true
+dockerfile: .oss-scanner/Dockerfile
+threat_model: .oss-scanner/threat_model.md
+report_guidelines: .oss-scanner/report_guidelines.md
+patch_guidelines: .oss-scanner/patch_guidelines.md
+output_format:
+  email:
+    min_severity: none
+  github_security_advisory:
+    min_severity: none

@@ -1,5 +1,9 @@
 # Independent verification packet
 
+**31 December 2026 · Offline qualification.** [Scope and results](native/bench/2026-12-31-offline/README.md) cover base a7b5e7e and the new local controls. P0 remains a controlled preview. P1 and P2 require independent qualification. Production remains blocked.
+
+For this revision run the [independent Linux grader](.oss-scanner/README.md) against an externally authenticated run, retain each missing result, then repeat the [proof and restart controls](native/bench/2026-12-31-offline/README.md). Keep the five transport reports and their independent verifier mandatory. The container excludes platform-specific and privileged jobs.
+
 Status is controlled preview. Do not sign or deploy these materials. Begin with the [acceptance register](docs/v3/ACCEPTANCE_REGISTER.md), [completion ledger](docs/v3/COMPLETION_LEDGER.md) and [local measurements](native/bench/2026-12-31-qualification/README.md).
 
 ## Check a detached archive

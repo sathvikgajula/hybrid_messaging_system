@@ -1,0 +1,27 @@
+libz3 4.13.3.0
+unsat enrollment establishes the invariant
+unsat one step preserves population and per-ticket conservation
+unsat never spend or issue beyond committed debits or grant size
+unsat one charged credit and at most one redemption per chosen serial
+unsat failed transaction or restart preserves all durable state
+unsat revocation persists and excludes later issuance
+unsat observed time cannot retreat and expiry excludes debits
+unsat issued and consumed counts cannot retreat
+unsat commit without response irreversibly loses one credit
+unsat mismatch cannot charge or advance the issuer clock
+sat fresh single-credit issuance
+sat full-size grant can lose a committed response
+sat unknown validly formatted ticket advances clock without debit
+sat selected credential can complete redemption at the exact budget
+sat nonselected credential can redeem
+sat policy revocation can commit
+unsat equal initial values at the exchanged positions are symmetric
+unsat public decision agrees on each matched request
+unsat ledger relation survives every redemption or refusal
+sat actual owner differs while both requests succeed
+sat repeat request rejected in both worlds
+sat independent third position succeeds in both worlds
+SMT-LIB SHA-256 87dcb38e2ad9ec250918b78c7c4630036f0ed9e8211b6c7f1ef001f78cdfdc97
+SQLite clock, restart, lost response, repeated serial and revocation passed
+24 owner assignments, 192 ideal redemption decisions, same fixed public trace
+13 obligations proved, 9 satisfiable checks. Ideal interface only.

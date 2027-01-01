@@ -1,0 +1,14 @@
+# Networked prerequisite preparation. The context contains only the Node executable,
+# pinned OpenSSL static build and hash-verified SQLCipher amalgamation from product CI.
+FROM ubuntu@sha256:2cdbdced2e493da98397988c0b9d4da21e8d4e4294a9bda51ee17d2df95e246a
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    build-essential cmake pkg-config libnghttp2-dev libnghttp3-dev libopus-dev ffmpeg \
+    perl git ca-certificates openssl file util-linux procps iproute2 z3 openjdk-17-jdk-headless \
+    && rm -rf /var/lib/apt/lists/*
+COPY node /usr/local/bin/node
+COPY provider /opt/provider
+COPY vault-dep /opt/vault-dep
+RUN chmod 0755 /usr/local/bin/node && chmod -R a+rX /opt/provider /opt/vault-dep \
+    && command -v shasum && node --version && test -s /opt/provider/lib/libssl.a && test -s /opt/provider/lib/libcrypto.a \
+    && test -s /opt/vault-dep/sqlite3.c && mkdir -m 0755 /work && chown 10001:10001 /work \
+    && dpkg-query -W > /opt/packages.tsv
