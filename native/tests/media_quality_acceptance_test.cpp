@@ -355,7 +355,10 @@ int main(int argc, char** argv) {
       });
 
       sealed::bridge_media::VideoToolboxH264Encoder enc;
+      const auto setup_start = Clock::now();
       const bool vt_ok = enc.start(1280, 720, 30, 900000);
+      const auto setup_us = std::chrono::duration_cast<std::chrono::microseconds>(
+          Clock::now() - setup_start).count();
       if (vt_ok) {
         const auto config = enc.configuration();
         std::cout << "bench vt_h264_configuration: hardware=" << config.hardware
@@ -511,6 +514,9 @@ int main(int argc, char** argv) {
         const auto run_s = std::chrono::duration<double>(finish - run_t0).count();
         const auto tail = ms(finish - last_update);
         const auto first = ms(observations.front().polled - run_t0);
+        std::cout << "encoder_startup_us," << setup_us << ','
+                  << std::chrono::duration_cast<std::chrono::microseconds>(
+                       observations.front().polled - setup_start).count() << '\n';
         const auto worst_gap = std::max({first, max_gap, tail});
         auto p95_ms = [](std::vector<double> samples) {
           std::sort(samples.begin(), samples.end());

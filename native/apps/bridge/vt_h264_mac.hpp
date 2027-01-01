@@ -75,10 +75,45 @@ class VideoToolboxH264Encoder {
 
   bool start(int width, int height, int fps, int bitrate_bps) {
     std::lock_guard lk(mu_);
-    return configure_locked(width, height, fps, bitrate_bps);
+    if (!configure_locked(width, height, fps, bitrate_bps)) return false;
+    // Some providers defer hardware startup until the first encode, even
+    // after PrepareToEncodeFrames. Drain a private black frame before
+    // enabling camera capture. It must never enter the transport or serve
+    // as a reference for a transmitted picture.
+    if (!prime_locked()) {
+      stop_locked();
+      return false;
+    }
+    request_keyframe();
+    return true;
   }
 
  private:
+  bool prime_locked() {
+    CVPixelBufferRef pixel = nullptr;
+    if (CVPixelBufferCreate(kCFAllocatorDefault, width_, height_,
+                            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                            nullptr, &pixel) != kCVReturnSuccess || !pixel) return false;
+    struct Release {
+      CVPixelBufferRef value;
+      ~Release() { CVPixelBufferRelease(value); }
+    } release{pixel};
+    if (CVPixelBufferGetPlaneCount(pixel) != 2 ||
+        CVPixelBufferLockBaseAddress(pixel, 0) != kCVReturnSuccess) return false;
+    bool valid = true;
+    for (std::size_t plane = 0; plane < 2; ++plane) {
+      auto* base = static_cast<std::uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pixel, plane));
+      const auto rows = CVPixelBufferGetHeightOfPlane(pixel, plane);
+      const auto stride = CVPixelBufferGetBytesPerRowOfPlane(pixel, plane);
+      if (!base || !rows || !stride) { valid = false; break; }
+      for (std::size_t y = 0; y < rows; ++y)
+        std::memset(base + y * stride, plane ? 128 : 16, stride);
+    }
+    if (CVPixelBufferUnlockBaseAddress(pixel, 0) != kCVReturnSuccess || !valid) return false;
+    const auto primer = encode_locked(pixel, fps_);
+    return primer && primer->is_keyframe;
+  }
+
   bool configure_locked(int width, int height, int fps, int bitrate_bps) {
     stop_locked();
     width_ = width;
@@ -179,10 +214,16 @@ class VideoToolboxH264Encoder {
     if (w < 1 || h < 1 || w > 1920 || h > 1080) return {};
     if ((w != width_ || h != height_) && !configure_locked(w, h, target_fps, bitrate_bps_))
       return {};
+    return encode_locked(pixel_buf, target_fps);
+  }
+
+ private:
+  std::optional<EncodedH264Frame> encode_locked(CVPixelBufferRef pixel_buf, int target_fps) {
     const auto pts = clock_.advance(target_fps);
     const auto dur = CMTimeMake(1, target_fps);
     CFDictionaryRef frame_props = nullptr;
-    if (force_keyframe_.exchange(false)) {
+    const bool require_keyframe = force_keyframe_.exchange(false);
+    if (require_keyframe) {
       const void* keys[] = {kVTEncodeFrameOptionKey_ForceKeyFrame};
       const void* vals[] = {kCFBooleanTrue};
       frame_props = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 1,
@@ -202,13 +243,14 @@ class VideoToolboxH264Encoder {
     std::lock_guard output_lock(output_mu_);
     auto frame = std::move(output_);
     output_.reset();
-    if ((flags & kVTEncodeInfo_FrameDropped) || !frame) {
+    if ((flags & kVTEncodeInfo_FrameDropped) || !frame || (require_keyframe && !frame->is_keyframe)) {
       request_keyframe();
       return {};
     }
     return frame;
   }
 
+ public:
   void stop() {
     std::lock_guard lk(mu_);
     stop_locked();

@@ -1009,7 +1009,9 @@ bool NativeCallHardware::start_camera_h264(const std::string& device_id,
     impl_->capture_drops.store(0);
     impl_->rate_skips.store(0);
     impl_->encode_failures.store(0);
-    if (!vt->start(1280, 720, 30, target_bitrate_bps > 0 ? target_bitrate_bps : 900000)) {
+    const bool vga = [sess.sessionPreset isEqualToString:AVCaptureSessionPreset640x480];
+    if (!vt->start(vga ? 640 : 1280, vga ? 480 : 720, 30,
+                   target_bitrate_bps > 0 ? target_bitrate_bps : 900000)) {
       error_out = "VideoToolbox H.264 encoder unavailable.";
       return false;
     }

@@ -13,6 +13,17 @@ export function summary(samples){
     p90:at(90),p95:at(95),p99:at(99),max:sorted.at(-1)};
 }
 
+export function startup(csv){
+  const rows=csv.trim().split(/\r?\n/).map(line=>{
+    const [,setup,first]=/^encoder_startup_us,([1-9]\d*),([1-9]\d*)$/.exec(line)??[];
+    assert(+setup<+first);
+    return [+setup,+first];
+  });
+  assert(rows.length>=30);
+  return {unit:'us',encoderSetup:summary(rows.map(r=>r[0])),
+    encoderStartToFirstPoll:summary(rows.map(r=>r[1]))};
+}
+
 export function trial(csv){
   const lines=csv.trim().split(/\r?\n/);
   assert.equal(lines.shift(),'id,capture_us,input_us,encoded_us,encrypted_us,sent_us,fragments,assembled_us,dequeued_us,published_us,polled_us');
@@ -45,11 +56,16 @@ export function trial(csv){
 
 if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href){
   const paths=process.argv.slice(2);
-  assert(paths.length>=30 && new Set(paths).size===paths.length);
-  const runs=paths.map(p=>trial(readFileSync(p,'utf8')));
-  const medians=Object.fromEntries(Object.keys(runs[0].stages).map(k=>
-    [k,summary(runs.map(t=>t.stages[k].median*2))]));
-  for(const s of Object.values(medians))
-    for(const k of ['median','p90','p95','p99','max'])s[k]/=2;
-  console.log(JSON.stringify({unit:'us',endpoint:'native_poll',medians,runs}));
+  if(paths[0]==='--startup'){
+    assert.equal(paths.length,2);
+    console.log(JSON.stringify(startup(readFileSync(paths[1],'utf8'))));
+  }else{
+    assert(paths.length>=30 && new Set(paths).size===paths.length);
+    const runs=paths.map(p=>trial(readFileSync(p,'utf8')));
+    const medians=Object.fromEntries(Object.keys(runs[0].stages).map(k=>
+      [k,summary(runs.map(t=>t.stages[k].median*2))]));
+    for(const s of Object.values(medians))
+      for(const k of ['median','p90','p95','p99','max'])s[k]/=2;
+    console.log(JSON.stringify({unit:'us',endpoint:'native_poll',medians,runs}));
+  }
 }

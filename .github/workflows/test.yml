@@ -408,13 +408,16 @@ jobs:
         set -euo pipefail
         out=build/ci-artifacts/macos-arm64
         mkdir -p "$out"
+        : > "$out/encoder-startup.csv"
         for n in {01..30}; do
           build/native/sealed-media-quality-test --trace-only >build/trace.log || {
             tail -15 build/trace.log
             exit 1
           }
           awk '/^frame_trace,/{sub(/^frame_trace,/, ""); print}' build/trace.log >"$out/trace-$n.csv"
+          awk '/^encoder_startup_us,/{print; rows++} END {if(rows!=1) exit 1}' build/trace.log >> "$out/encoder-startup.csv"
         done
+        node native/tools/frame_timing.mjs --startup "$out/encoder-startup.csv" | tee "$out/encoder-startup.json"
         node native/tools/frame_timing.mjs "$out"/trace-*.csv >"$out/frame-timing.json"
         node -e 'console.log(JSON.stringify(require("./"+process.argv[1]).medians))' "$out/frame-timing.json"
     - name: Ten-minute synthetic 720p30 and duplex audio measurement
