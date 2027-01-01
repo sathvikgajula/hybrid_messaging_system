@@ -1,0 +1,21 @@
+name: Notice review
+on:
+  push:
+    branches: [v3/notice-review]
+permissions:
+  contents: read
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Confirm standalone review tool digest
+        run: |
+          curl -fsSL --retry 3 -o age.tar.gz https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-linux-amd64.tar.gz
+          echo '63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd  age.tar.gz' | sha256sum -c -
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: tool-${{ github.sha }}-${{ github.run_id }}
+          path: age.tar.gz
+          if-no-files-found: error
+          retention-days: 1
