@@ -119,14 +119,14 @@ jobs:
 
         prefix="$(cd build/provider && pwd)"
         cmake -S native -B build/product -DCMAKE_BUILD_TYPE=Release -DOPENSSL_USE_STATIC_LIBS=TRUE \
-          -DSEALED_RESEARCH_MEDIA=OFF -DSEALED_RESEARCH_MLS=OFF \
+          -DSEALED_RESEARCH_MEDIA=OFF -DSEALED_RESEARCH_MLS=OFF -DSEALED_REQUIRE_P1_SESSION:BOOL=ON \
           "-DOPENSSL_INCLUDE_DIR=$prefix/include" \
           "-DOPENSSL_CRYPTO_LIBRARY=$prefix/lib/libcrypto.a" \
           "-DOPENSSL_SSL_LIBRARY=$prefix/lib/libssl.a" \
           "-DSEALED_SQLCIPHER_DIR=$PWD/build/vault-dep"
         cmake --build build/product --config Release --parallel 3
         evidence=$(node native/tools/transport_evidence.mjs begin product)
-        SEALED_CI_TRACE="${evidence%%:*}" ctest --test-dir build/product -C Release --output-on-failure --no-tests=error
+        SEALED_CI_TRACE="${evidence%%:*}" bash native/tools/offline/linux_ctest.sh build/product
         node native/tools/transport_evidence.mjs check product "$evidence"
     - name: Independently compare two unsigned native installs and SBOMs
       shell: bash
@@ -216,6 +216,25 @@ jobs:
         xcopy /E /I /Q include\openssl ..\provider\include\openssl || exit /b 1
         copy libcrypto.lib ..\provider\lib\libcrypto.lib || exit /b 1
         copy libssl.lib ..\provider\lib\libssl.lib || exit /b 1
+    - name: Build pinned static Opus for Windows media tests
+      if: runner.os == 'Windows'
+      shell: bash
+      run: |
+        set -euo pipefail
+        # Verify both the annotated release tag and its commit before checkout.
+        git init -q build/opus-source
+        git -C build/opus-source fetch --no-tags --depth=1 https://github.com/xiph/opus.git refs/tags/v1.5.2:refs/tags/v1.5.2
+        test "$(git -C build/opus-source rev-parse refs/tags/v1.5.2)" = 5ec2f3c915d0529b94a3a302969c673531654824
+        test "$(git -C build/opus-source rev-parse 'refs/tags/v1.5.2^{commit}')" = ddbe48383984d56acd9e1ab6a090c54ca6b735a6
+        git -C build/opus-source checkout --detach refs/tags/v1.5.2
+        test "$(git -C build/opus-source cat-file blob HEAD:COPYING | sha256sum | cut -d' ' -f1)" = 01e1167d54a096d123cf6dfbbeb19587278845c6481d2d66d545669846079551
+        prefix=$(cygpath -m "$PWD/build/opus-install")
+        cmake -S build/opus-source -B build/opus-build -A x64 \
+          -DBUILD_SHARED_LIBS=OFF -DOPUS_BUILD_SHARED_LIBRARY=OFF -DBUILD_TESTING=OFF \
+          -DOPUS_BUILD_TESTING=OFF -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_INSTALL_CMAKE_CONFIG_MODULE=ON \
+          -DCMAKE_INSTALL_LIBDIR=lib "-DCMAKE_INSTALL_PREFIX=$prefix"
+        cmake --build build/opus-build --config Release --parallel 3
+        cmake --install build/opus-build --config Release
     - name: Generate the pinned SQLCipher Community amalgamation (POSIX vault, zero Python)
       if: runner.os != 'Windows'
       run: |
@@ -265,7 +284,7 @@ jobs:
         if [[ "$RUNNER_OS" == Linux ]]; then
           rustup toolchain install 1.96.1 --profile minimal
           export RUSTUP_TOOLCHAIN=1.96.1
-          vault+=("-DSEALED_RESEARCH_MLS=ON" "-DSEALED_ALPHA_LINUX=ON" "-DSEALED_REQUIRE_SOFTWARE_CODEC=ON")
+          vault+=("-DSEALED_RESEARCH_MLS=ON" "-DSEALED_ALPHA_LINUX=ON" "-DSEALED_REQUIRE_SOFTWARE_CODEC=ON" "-DSEALED_REQUIRE_P1_SESSION:BOOL=ON")
           desktop=("-DSEALED_DESKTOP=ON")
           build/tink-bin/sealed-tink-stream-helper probe
           export SEALED_TINK_HELPER_BIN="$PWD/build/tink-bin/sealed-tink-stream-helper"
@@ -276,7 +295,7 @@ jobs:
         if [[ "$RUNNER_OS" == Windows ]]; then
           crypto=libcrypto.lib
           ssl=libssl.lib
-          vault=()
+          vault=("-DSEALED_OPUS_PREFIX:PATH=$(cygpath -m "$PWD/build/opus-install")")
           prefix="$(cygpath -m "$PWD/build/provider")"
         else
           prefix="$(cd build/provider && pwd)"
@@ -291,9 +310,16 @@ jobs:
         cmake --build build/native --config Release --parallel 3
         if [[ "$RUNNER_OS" == Windows ]]; then
           ctest --test-dir build/native -C Release --output-on-failure --no-tests=error
+          tr -d '\r' <build/native/CMakeCache.txt >build/native/cache-lines.txt
+          grep -Fxq 'SEALED_SBOM_OPUS_PROFILE:INTERNAL=research' build/native/cache-lines.txt
+          grep -Fxq 'OPUS_VERSION:INTERNAL=1.5.2' build/native/cache-lines.txt
         else
           evidence=$(node native/tools/transport_evidence.mjs begin native)
-          SEALED_CI_TRACE="${evidence%%:*}" ctest --test-dir build/native -C Release --output-on-failure --no-tests=error
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            SEALED_CI_TRACE="${evidence%%:*}" bash native/tools/offline/linux_ctest.sh build/native
+          else
+            SEALED_CI_TRACE="${evidence%%:*}" ctest --test-dir build/native -C Release --output-on-failure --no-tests=error
+          fi
           node native/tools/transport_evidence.mjs check native "$evidence"
         fi
         if [[ "$RUNNER_OS" == macOS ]]; then
@@ -389,7 +415,7 @@ jobs:
       if: runner.os == 'Linux'
       run: |
         CC=clang CXX=clang++ cmake -S native -B build/san -DCMAKE_BUILD_TYPE=Debug \
-          -DSEALED_REQUIRE_SOFTWARE_CODEC=ON \
+          -DSEALED_REQUIRE_SOFTWARE_CODEC=ON -DSEALED_REQUIRE_P1_SESSION:BOOL=ON \
           -DSEALED_FUZZ_FRAMING=ON -DOPENSSL_USE_STATIC_LIBS=TRUE \
           -DSEALED_SQLCIPHER_DIR="$PWD/build/vault-dep" \
           -DSEALED_RESEARCH_MEDIA=ON \
@@ -400,7 +426,7 @@ jobs:
           '-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,undefined'
         cmake --build build/san --parallel 3
         evidence=$(node native/tools/transport_evidence.mjs begin san)
-        SEALED_CI_TRACE="${evidence%%:*}" ctest --test-dir build/san --output-on-failure --no-tests=error
+        SEALED_CI_TRACE="${evidence%%:*}" bash native/tools/offline/linux_ctest.sh build/san
         node native/tools/transport_evidence.mjs check san "$evidence"
         build/san/sealed-framing-fuzz -runs=50000 -max_len=8192 -seed=9420
         build/san/sealed-network-fuzz -runs=50000 -max_len=16384 -seed=9420
@@ -415,7 +441,7 @@ jobs:
         evidence=$(node native/tools/transport_evidence.mjs begin netem)
         sudo env SEALED_CI_TRACE="${evidence%%:*}" bash deploy/controlled/netns_blackout_check.sh --require-loss "$PWD/build/native" /tmp/sealed-ci-netns | tee build/ci-artifacts/linux-x64/netns_blackout.log
         node native/tools/transport_evidence.mjs check netem "$evidence"
-        bash deploy/controlled/p1_volatile_audit.sh "$PWD/build/native" | tee build/ci-artifacts/linux-x64/p1_volatile_audit.log
+        bash native/tools/offline/linux_ctest.sh p1-audit | tee build/ci-artifacts/linux-x64/p1_volatile_audit.log
     - name: Require P1 PTY, partition recovery and isolated token trials
       if: runner.os == 'Linux'
       shell: bash

@@ -12,6 +12,8 @@ The P1 interactive Linux session passed. The separate synthetic P2 model cannot 
 
 The same initial diagnostic reached a software TPM lockout during repeated abrupt stops. [Independent restart trials](../../native/research/custody/RESTART.md) retain counter continuity within each trial. They do not establish continued availability through consecutive unclean boots. Do not reset a lockout or relax the device policy to obtain a passing run.
 
+[Run 53068403176](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53068403176) passed 7/7, all 90 offline tests, the seven independent interruption trials and the five transport report checks. It is intermediate evidence only. The original Linux Release logs still contained a PTY skip in two builds and Windows skipped Opus capacity replay. Require actual execution of those cases before accepting the updated PR. Preserve the independent read-only and private-root P1 jobs.
+
 **Single source of truth** for Sealed V3 implementation, verification, CI, benchmarks, and remaining external release gates.
 
 ## Classification Taxonomy (Exact Definitions)

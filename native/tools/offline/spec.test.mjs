@@ -14,6 +14,21 @@ test('offline-only specification, routing disabled',()=>{
   for(const k of ['threat_model','report_guidelines','patch_guidelines'])
     assert(statSync('.oss-scanner/'+k+'.md').size>200);
 });
+test('Linux CI requires a protected interactive PTY and scopes its allowance',()=>{
+  const wrapper='native/tools/offline/linux_ctest.sh';
+  const ci=readFileSync('.github/workflows/test.yml','utf8');
+  assert.equal(ci.match(/-DSEALED_REQUIRE_P1_SESSION:BOOL=ON/g)?.length,3);
+  assert(read('Dockerfile').includes('-DSEALED_REQUIRE_P1_SESSION:BOOL=ON'));
+  for(const dir of ['product','native','san'])
+    assert.equal(ci.split('bash '+wrapper+' build/'+dir+'\n').length,2);
+  assert(ci.includes('bash '+wrapper+' p1-audit | tee '));
+  assert.match(readFileSync(wrapper,'utf8'),/p1_volatile_audit\.sh .* --require-session\)/);
+  execFileSync('bash',['-n',wrapper]);
+  assert.throws(()=>execFileSync('bash',[wrapper,'build/native'],{env:{PATH:process.env.PATH}}),
+    e=>e.status===64);
+  assert.throws(()=>execFileSync('bash',[wrapper,'build/san','-R','other'],
+    {env:{PATH:process.env.PATH,GITHUB_ACTIONS:'true',RUNNER_OS:'Linux'}}),e=>e.status===64);
+});
 test('separate preparation, unprivileged runtime and network-disabled compilation',()=>{
   const spec=read('Dockerfile');
   assert.match(spec,/COPY \. \/src\nWORKDIR \/src/);

@@ -10,6 +10,6 @@ RUN --network=none cmake -S native -B /work/native -DCMAKE_BUILD_TYPE=Release \
     -DOPENSSL_CRYPTO_LIBRARY=/opt/provider/lib/libcrypto.a \
     -DOPENSSL_SSL_LIBRARY=/opt/provider/lib/libssl.a -DSEALED_SQLCIPHER_DIR=/opt/vault-dep \
     -DSEALED_HTTP2=ON -DSEALED_HTTP3=ON -DSEALED_RESEARCH_MEDIA=ON \
-    -DSEALED_REQUIRE_SOFTWARE_CODEC=ON -DFETCHCONTENT_FULLY_DISCONNECTED=ON \
+    -DSEALED_REQUIRE_SOFTWARE_CODEC=ON -DSEALED_REQUIRE_P1_SESSION:BOOL=ON -DFETCHCONTENT_FULLY_DISCONNECTED=ON \
     && cmake --build /work/native --parallel 3
 CMD ["bash", ".oss-scanner/run.sh"]
