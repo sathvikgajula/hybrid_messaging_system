@@ -402,6 +402,18 @@ void discard_drain(sqlite3* db, View peer) {
     q.blob(1, peer);
     q.done();
 }
+[[noreturn]] void refuse_peer_change(sqlite3* a, Tx& tx, View peer) {
+    Query conflict(a, "INSERT INTO d2b_peer_conflicts(peer_device_id) VALUES(?) ON CONFLICT DO NOTHING");
+    conflict.blob(1, peer);
+    conflict.done();
+    discard_drain(a, peer);
+    Query clear(a, "UPDATE contacts SET trust=0 WHERE peer=?");
+    clear.blob(1, peer);
+    clear.done();
+    fault("peer-conflict-before-commit");
+    tx.commit();  // The warning must survive the error returned to the caller.
+    throw std::runtime_error("Peer key changed. Original key retained. Compare all 60 digits before sending.");
+}
 // No sliding expiry. A backward clock observation invalidates the record.
 void prune_drains(sqlite3* db, std::int64_t now) {
     Query q(db, "DELETE FROM d2b_drains WHERE ?>=issued+300 OR ?<observed OR revision>=33");
@@ -1253,12 +1265,23 @@ std::optional<DeviceRevocationRecord> Vault::device_revocation(const std::array<
     return r;
 }
 
-void Vault::upsert_contact(const ContactRecord& contact) {
+void Vault::upsert_contact(const ContactRecord& contact, std::optional<PairingObservation> pairing) {
     bounded_label(contact.label);
     need(contact.trust == 0 || contact.trust == 1, "invalid trust value");
     std::lock_guard lock(db_->mutex);
     auto* a = db_->active.get();
     Tx tx(a);
+    if (pairing) {
+        need(contact.trust == 0, "pairing cannot grant trust");
+        bool changed = false;
+        {
+            Query prior(a, "SELECT account_id,root_vk FROM d2b_peer_roots WHERE peer_device_id=?");
+            prior.blob(1, contact.peer);
+            changed = prior.row() && (!std::ranges::equal(prior.bytes(0), pairing->account_id) ||
+                                     crypto::sha256(prior.bytes(1)) != pairing->root_vk_sha256);
+        }
+        if (changed) refuse_peer_change(a, tx, contact.peer);
+    }
     if (contact.trust != 0) {
         Query pinned(a, "SELECT 1 FROM d2b_peer_roots WHERE peer_device_id=?");
         pinned.blob(1, contact.peer);
@@ -1687,18 +1710,7 @@ void Vault::pin_d2b_peer_root(const D2bPeerRootRecord& rec, std::string_view lab
         changed = known && (!std::ranges::equal(prior.bytes(0), rec.account_id) ||
                             !std::ranges::equal(prior.bytes(1), rec.root_vk));
     }
-    if (changed) {
-        Query conflict(a, "INSERT INTO d2b_peer_conflicts(peer_device_id) VALUES(?) ON CONFLICT DO NOTHING");
-        conflict.blob(1, rec.peer_device_id);
-        conflict.done();
-        discard_drain(a, rec.peer_device_id);
-        Query clear(a, "UPDATE contacts SET trust=0 WHERE peer=?");
-        clear.blob(1, rec.peer_device_id);
-        clear.done();
-        fault("peer-conflict-before-commit");
-        tx.commit();  // The warning must survive the error returned to the caller.
-        throw std::runtime_error("Peer key changed. Original key retained. Compare all 60 digits before sending.");
-    }
+    if (changed) refuse_peer_change(a, tx, rec.peer_device_id);
     if (!known) {
         Query pin(a, "INSERT INTO d2b_peer_roots(peer_device_id,account_id,root_vk) VALUES(?,?,?)");
         pin.blob(1, rec.peer_device_id);
@@ -1861,7 +1873,10 @@ void Vault::store_d2b_session_atomic(const D2bSessionRecord& session,
     }
     if (msg) {
         need(msg->peer_device_id == session.peer_device_id, "message peer differs from session peer");
-        if (msg->direction == 0) {
+        // A raw external ACK has no durable dispatch hold. Reject its receive
+        // before commit so the caller can retry the same wire after comparison.
+        // Mailbox receipts can commit safely because the queue holds them.
+        if (msg->direction == 0 || msg->pending_receipt.empty()) {
             need(!has_peer_conflict(db_->active.get(), session.peer_device_id),
                  "peer key changed, compare original safety number before sending");
         }

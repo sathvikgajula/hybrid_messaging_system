@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const reader = fileURLToPath(new URL('./ReadResults.java', import.meta.url));
-const inputs = ['inventory.json','results.xml','packages.tsv'];
+const inputs = ['inventory.json','results.xml','packages.tsv','payload.sha256'];
 // Pin all 90 Linux Release cases independently of the worker's inventory.
 export const required = Object.freeze([
   'blackout-independence-acceptance',
@@ -136,6 +136,11 @@ export function grade(dir, expected, ctx) {
     assert(bytes.equals(manifest(dir,ctx)), 'coordinates or file digest mismatch');
   };
   verify();
+  const payload=load(join(dir,'payload.sha256')).toString().trimEnd().split('\n');
+  const files=payload.map(row=>/^([0-9a-f]{64})  ((?:lib)?sealed-[a-zA-Z0-9_.-]+)$/.exec(row)?.[2]);
+  assert(files.length && files.every(Boolean) && new Set(files).size===files.length);
+  for(const name of ['sealed-cli','sealed-provider-check','sealed-media-quality-test','libsealed-crypto.a'])
+    assert(files.includes(name),'missing offline payload '+name);
   const inv = JSON.parse(load(join(dir,'inventory.json')));
   assert.equal(inv.kind,'ctestInfo');
   assert.equal(inv.version.major,1);
@@ -147,7 +152,7 @@ export function grade(dir, expected, ctx) {
   }).trim().split('\n');
   assert.deepEqual(actual,names);
   verify();
-  return {passed:names.length,sha256:expected};
+  return {passed:names.length,sha256:expected,payloadSha256:hash(load(join(dir,'payload.sha256'))),payloadFiles:files.length};
 }
 if (process.argv[1] && pathToFileURL(process.argv[1]).href===import.meta.url) {
   const [mode,dir,...args]=process.argv.slice(2);

@@ -8,6 +8,7 @@ import {readFileSync,writeFileSync,mkdirSync,copyFileSync,readdirSync,statSync} 
 import {join,resolve} from 'node:path';
 import {coordinates,producers,checkArtifact,slug} from '../../bench/2026-12-30-interop/jobs.mjs';
 import {grade} from './grade.mjs';
+import {origin} from './platform.mjs';
 
 const hash=b=>createHash('sha256').update(b).digest('hex');
 const read=f=>readFileSync(f,'utf8');
@@ -63,6 +64,11 @@ function verify(){
   step(0,'Retain separate offline evaluation evidence');
   step(0,'Independently compare two unsigned native installs and SBOMs');
   step(1,'Require P1 PTY, partition recovery and isolated token trials');
+  step(1,'Build pinned static Opus for POSIX media tests');
+  step(2,'Build pinned static Opus for POSIX media tests');
+  step(2,'Measure 30 independent synthetic capture to native poll trials');
+  step(5,'Typecheck isolated iOS Wi-Fi Aware subscriber');
+  step(6,'Compile isolated Android Wi-Fi Aware subscriber');
   step(3,'Build pinned static Opus for Windows media tests');
   step(5,'Run isolated ios offline mobile trial');
   step(6,'Run isolated android offline mobile trial');
@@ -93,6 +99,10 @@ function verify(){
         const [,h,f]=/^([a-f0-9]{64}) [ *]([A-Za-z0-9_][A-Za-z0-9_.-]+)$/.exec(line);
         assert.equal(hash(get(prefix+f)),h);return prefix+f;
       });
+      const platform=['','linux-x64','macos-arm64','windows-x64','android-arm64'][k];
+      const producer=jobs[[0,1,2,3,6][k]];
+      assert.equal(get(prefix+'origin.json').toString(),
+        origin(checkout,tree,id,String(producer.run_attempt),platform));
       count=expected.length;
       assert.deepEqual([...expected,prefix+'SHA256SUMS.txt'].sort(),files.sort());
       if(k===1){
@@ -104,7 +114,7 @@ function verify(){
         assert.match(get(prefix+'media-netns.log').toString(),/^isolated-duplex-ok$/m);
       }
     }else if(k===5){
-      assert.deepEqual(files.sort(),['inventory.json','packages.tsv','receipt.json','results.xml']);
+      assert.deepEqual(files.sort(),['inventory.json','packages.tsv','payload.sha256','receipt.json','results.xml']);
       mkdirSync(join(dir,'grade'));
       for(const f of files)write(join(dir,'grade',f),get(f));
     }else assert.deepEqual(files,['mailbox-product.json']);

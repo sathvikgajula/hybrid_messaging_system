@@ -1,5 +1,8 @@
 # Requirements Traceability Ledger (Canonical Photon-to-Eye + V3 + Historical V1)
 
+**1 January 2027.** [Candidate checks and limitations](../native/bench/2027-01-01-field/README.md) cover protected base 193d1cc, mixed MLS rosters, delivery and veto models, offline forwarding, desktop trust and media timing. The 50-slot deadline failed. Production and issues #72–#82 remain blocked on the outstanding acceptance evidence.
+
+
 **31 December 2026 · Offline qualification.** [Scope and results](../native/bench/2026-12-31-offline/README.md) cover base a7b5e7e and the new local controls. P0 remains a controlled preview. P1 and P2 require independent qualification. Production remains blocked.
 
 **31 December 2026 · Qualification trials.** The [criterion register](v3/ACCEPTANCE_REGISTER.md) maps #72–#82 to exit evidence. [Local scope and exclusions](../native/bench/2026-12-31-qualification/README.md) distinguish model verdicts, simulated custody, platform trials and package comparisons from independent acceptance. Preserve all seven checks and the staged macOS runner. No profile change.

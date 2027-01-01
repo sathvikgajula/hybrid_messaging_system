@@ -151,7 +151,8 @@ void test_module_d_endpoint_hal() {
     // Complete off-grid PhysicalLease admits P2 with boundary at photon_to_eye_gap!
     PhysicalLease lease{};
     lease.channel = bind;
-    lease.route = Link{Band::j220_330GHz, Beam::airy, Cell::cesium, 1024};
+    lease.route = Link{Band::j220_330GHz, Beam::airy, Cell::cesium,
+                       {qos::Medium::directional, 1024, 2000000, 20, 10000, qos::Power::external}};
     lease.lease_id = {0x11};
     lease.qkd_key = {0x22};
     lease.wavelength_nm = 265;
@@ -234,6 +235,7 @@ void test_module_e_reliable_offgrid() {
 
   // 2. Lossy, duplicating, corrupting, receipt-dropping duplex mesh port!
   struct FaultyDuplexPort final : TransportHAL::MeshPort {
+    FaultyDuplexPort():MeshPort(mesh915::radio_limits) {}
     FaultyDuplexPort* peer = nullptr;
     std::deque<Bytes> rx_q;
     unsigned tx_count = 0;
@@ -273,6 +275,20 @@ void test_module_e_reliable_offgrid() {
   } port_a, port_b;
   port_a.peer = &port_b;
   port_b.peer = &port_a;
+  {
+    auto [a, b] = make_confirmed_d2b_pair();
+    for (auto invalid : {80u, 193u})
+      rejects([&] { ReliableControlLink bad(port_a, a, RegionProfile::us915, kPresetShortFast, invalid); });
+    ReliableControlLink tx(port_a, a), rx(port_b, b);
+    (void)tx.enqueue(ControlClass::owner_veto, label("airtime"), 1000, 600);
+    require(tx.pump_tx(1000, 1)==1);
+    std::optional<DeliveredControl> delivered;
+    require(rx.poll_rx(delivered, 1000) && !delivered);
+    require(port_a.rx_q.size()==1 && port_a.rx_q.front().front()==kFrameSack &&
+            rx.total_bytes_tx()==port_a.rx_q.front().size() && rx.total_airtime_ms_tx()>0);
+    port_a.rx_q.clear();
+    port_a.tx_count = port_b.tx_count = 0;
+  }
 
   // Freshness quorum over real confirmed D2b sessions and simulated serial
   // fragments. One relay carries two signatures, not two independent hosts.
@@ -768,6 +784,8 @@ void test_module_e_reliable_offgrid() {
   // 3. EU868 1% region-specific quota enforcement: low-priority stops at 90%
   //    cap while reserving final 10% headroom for P0 owner vetoes!
   AirtimeLimiter eu(RegionProfile::eu868_1pct, kPresetLongFast, 60.0);
+  AirtimeLimiter tighter(RegionProfile::us915, kPresetShortFast, 60.0, 50);
+  require(tighter.max_ms()==300.0);
   while (eu.can_send(150, ControlClass::committee_heartbeat)) eu.charge(150);
   require(!eu.can_send(150, ControlClass::committee_heartbeat));
 

@@ -1,4 +1,5 @@
 #include "sealed/network.hpp"
+#include "sealed/preview_witness.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -218,8 +219,54 @@ int main(int argc, char** argv) {
          "not-yet-valid checkpoint rejected");
   expect(!quorum.verify_checkpoint(cp1, {e1_1, e1_2, e1_3}, dir.authority_verify_key(), 1300),
          "expired checkpoint rejected");
+  {
+    using sealed::fs_atomic::write_file_atomic;
+    using sealed::preview::witness_status;
+    const auto vault = root / "p0";
+    const auto evidence = vault / "preview-witness";
+    expect(witness_status(vault, 1000).state == "unavailable", "no fallback from missing witness data");
+    write_file_atomic(evidence / "authority.pub", dir.authority_verify_key());
+    write_file_atomic(evidence / "checkpoint.slcp3", encode_checkpoint_wire(cp1));
+    unsigned i = 0;
+    for (const auto& w : quorum.witnesses())
+      write_file_atomic(evidence / ("witness-" + std::to_string(++i) + ".pub"), w.verify_key);
+    write_file_atomic(evidence / "vote-1.slwe1", encode_endorsement_wire(e1_1));
+    write_file_atomic(evidence / "vote-2.slwe1", encode_endorsement_wire(e1_2));
+    write_file_atomic(evidence / "vote-3.slwe1", encode_endorsement_wire(e1_3));
+    expect(witness_status(vault, 1000).state == "unavailable", "unsigned local choice cannot select a checkpoint");
+    write_file_atomic(vault / "preview-witness.pin", Digest{});
+    expect(witness_status(vault, 1000).state == "unavailable", "wrong independent pin refused");
+    write_file_atomic(vault / "preview-witness.pin", checkpoint_digest(cp1));
+    expect(witness_status(vault, 999).state == "unavailable" &&
+               witness_status(vault, 1000).state == "current" &&
+               witness_status(vault, 1299).expires_at == 1300 &&
+               witness_status(vault, 1300).state == "stale",
+           "P0 witness notice uses the signed five-minute window with exclusive expiry");
+    write_file_atomic(evidence / "vote-3.slwe1", encode_endorsement_wire(e1_2));
+    expect(witness_status(vault, 1000).state == "unavailable" &&
+               witness_status(vault, 1300).state == "unavailable",
+           "duplicate witness is never current or authenticated history");
+    auto short_vote = encode_endorsement_wire(e1_3);
+    short_vote.pop_back();
+    write_file_atomic(evidence / "vote-3.slwe1", short_vote);
+    expect(witness_status(vault, 1100).state == "unavailable", "truncated vote rejected");
+  }
   // Partition heals: 3rd honest witness responds -> 3-of-4 succeeds!
   expect(client_a.accept(cp1, {e1_1, e1_2, e1_3}, 1050), "3-of-4 checkpoint 1 accepted");
+  {
+    const auto vault = root / "p0-tracker";
+    const auto pin = checkpoint_digest(cp1);
+    auto publish = [&](const Digest& expected, std::uint64_t now) {
+      sealed::preview::export_witness_status(vault, client_a, expected, {e1_1, e1_2, e1_3}, now);
+    };
+    expect(throws_any([&] { publish(Digest{}, 1050); }) &&
+               throws_any([&] { publish(pin, 1300); }) && !fs::exists(vault),
+           "export requires the independent pin and a current tracker");
+    publish(pin, 1050);
+    expect(sealed::preview::witness_status(vault, 1051).state == "current" &&
+               sealed::preview::witness_status(vault, 1300).state == "stale",
+           "verified tracker export expires offline without refreshing its timestamp");
+  }
   // Idempotent exact retry on WitnessNode returns exact persisted endorsement.
   auto e1_1_retry = wn1.endorse_checkpoint(cp1, 1060);
   expect(e1_1_retry.signature == e1_1.signature, "witness idempotent exact retry");

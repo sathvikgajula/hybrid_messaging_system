@@ -1551,6 +1551,14 @@ void Core::pin_peer_identity(const DeviceId& peer_device_id, View peer_root_vk,
   impl_->vault->pin_d2b_peer_root(rec, label);
 }
 
+void Core::import_pairing_contact(const DeviceId& peer, const AccountId& account,
+                                  const std::array<Byte, 32>& root_vk_sha256,
+                                  std::string_view label) {
+  impl_->require_activated();
+  impl_->vault->upsert_contact({.peer = peer, .label = std::string(label)},
+                               storage::PairingObservation{account, root_vk_sha256});
+}
+
 bool Core::peer_key_changed(const DeviceId& peer_device_id) const {
   impl_->require_activated();
   return impl_->vault->peer_key_changed(peer_device_id);

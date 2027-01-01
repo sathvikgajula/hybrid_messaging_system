@@ -111,6 +111,8 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
 }) => {
   const [filter, setFilter] = useState<"all" | "incoming" | "outgoing" | "declined">("all");
   const [query, setQuery] = useState("");
+  const keyChanged = (peer: string) =>
+    state.contacts?.some(c => c.peer_hex === peer && c.trust === "key_changed") ?? false;
   const [selectedPeer, setSelectedPeer] = useState(state.contacts?.[0]?.peer_hex ?? "");
   const [err, setErr] = useState<string | null>(null);
   const [media, setMedia] = useState<CallMediaTelemetry | null>(null);
@@ -425,6 +427,7 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
                                 setErr(e instanceof Error ? e.message : String(e))
                               )
                             }
+                            disabled={keyChanged(c.peer_hex)}
                             aria-label={`Call ${c.peer_label}`}
                             className="rounded-md p-1.5 hover:bg-[var(--bg-hover)]"
                             style={{ color: "var(--accent)" }}
@@ -609,18 +612,33 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
                 )}
               </div>
 
-              {activeCall.video && media && (
+              {media && (activeCall.video || media.capture_callback?.total || media.render_callback?.total) ? (
                 <details className="px-5 py-2 text-xs" style={{ color: "var(--ink-secondary)" }}>
                   <summary className="cursor-pointer">Call diagnostics</summary>
-                  <p className="mt-2">Camera drops {media.capture_drops ?? "–"} · Rate limit skips {media.rate_skips ?? "–"} · Missing encoder output {media.encode_failures ?? "–"}</p>
-                  {media.tx_video_codec === "h264-vt" && (
-                    <p>H.264 target {media.target_fps ?? "–"} fps · {media.target_bitrate_bps ? Math.round(media.target_bitrate_bps / 1000) : "–"} kbps</p>
+                  {activeCall.video && (
+                    <>
+                      <p className="mt-2">Camera drops {media.capture_drops ?? "–"} · Rate limit skips {media.rate_skips ?? "–"} · Missing encoder output {media.encode_failures ?? "–"}</p>
+                      {media.tx_video_codec === "h264-vt" && (
+                        <p>H.264 target {media.target_fps ?? "–"} fps · {media.target_bitrate_bps ? Math.round(media.target_bitrate_bps / 1000) : "–"} kbps</p>
+                      )}
+                      <p>Incomplete pictures {media.video_incomplete_drops ?? "–"} · Expired before sending {media.video_sender_expired ?? "–"} · Queue drops {media.video_queue_drops ?? "–"} ({media.video_sync_rejected ?? "–"} awaiting keyframe) · Decode errors {media.video_decode_errors ?? "–"}</p>
+                      <p>Reference only {media.video_reference_only ?? "–"} · Published {media.video_published ?? "–"}</p>
+                    </>
                   )}
-                  <p>Incomplete pictures {media.video_incomplete_drops ?? "–"} · Queue drops {media.video_queue_drops ?? "–"} ({media.video_sync_rejected ?? "–"} awaiting keyframe) · Decode errors {media.video_decode_errors ?? "–"}</p>
-                  <p>Reference only {media.video_reference_only ?? "–"} · Published {media.video_published ?? "–"}</p>
                   <p>Late audio wakeups {media.playout_overruns ?? "–"} · Skipped slots {media.playout_skipped ?? "–"} · Timer failures {media.playout_timer_failures ?? "–"} · Buffer resets {media.audio_resets ?? "–"}</p>
+                  <p>Mic frames discarded {media.mic_discarded ?? "–"} · Playout underruns {media.playout_underruns ?? "–"} · Overflows {media.playout_overflows ?? "–"}</p>
+                  {([["Capture", media.capture_callback], ["Render", media.render_callback]] as const).map(([name, report]) =>
+                    report && report.samples > 0 ? (
+                      <p key={name}>
+                        {name} missed {report.missed}/{report.total} callback budgets.
+                        {" "}First {report.samples} callbacks, median / p90 / p95 / p99 / max in ms{" "}
+                        {[report.median_ns, report.p90_ns, report.p95_ns, report.p99_ns, report.max_ns]
+                          .map((ns) => (ns / 1e6).toFixed(3)).join(" / ")}
+                      </p>
+                    ) : null
+                  )}
                 </details>
-              )}
+              ) : null}
 
               {/* Call Controls */}
               <div className="flex flex-wrap items-center justify-between gap-2.5 px-5 py-4">
@@ -749,14 +767,14 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
                 >
                   {(state.contacts ?? []).length === 0 && <option value="">No contacts yet</option>}
                   {(state.contacts ?? []).map((c) => (
-                    <option key={c.peer_hex} value={c.peer_hex}>
-                      {c.label}
+                    <option key={c.peer_hex} value={c.peer_hex} disabled={c.trust === "key_changed"}>
+                      {c.label}{c.trust === "key_changed" ? " · Key changed" : ""}
                     </option>
                   ))}
                 </select>
                 <button
                   type="button"
-                  disabled={!selectedPeer}
+                  disabled={!selectedPeer || keyChanged(selectedPeer)}
                   onClick={() =>
                     onStartCall(selectedPeer, false).catch((e) =>
                       setErr(e instanceof Error ? e.message : String(e))
@@ -769,7 +787,7 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
                 </button>
                 <button
                   type="button"
-                  disabled={!selectedPeer}
+                  disabled={!selectedPeer || keyChanged(selectedPeer)}
                   onClick={() =>
                     onStartCall(selectedPeer, true).catch((e) =>
                       setErr(e instanceof Error ? e.message : String(e))

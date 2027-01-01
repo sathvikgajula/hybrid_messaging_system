@@ -1,0 +1,2 @@
+pool paced=0 slots=50 loss_pct=0 run=1 workers=8 ticks=250 decoded=50000 plc=0 udp_equivalent_bytes=4561636 work_p50_ms=8.82191 work_p90_ms=23.1553 work_p95_ms=33.3905 work_p99_ms=62.8828 work_max_ms=151.578 rotate_tick_ms=19.1758 ge_12ms=77 over_20ms=37
+pool paced=0 slots=50 loss_pct=2 run=1 workers=8 ticks=250 decoded=49000 plc=1000 udp_equivalent_bytes=4470556 work_p50_ms=20.4661 work_p90_ms=59.7106 work_p95_ms=88.5228 work_p99_ms=149.401 work_max_ms=219.249 rotate_tick_ms=23.0982 ge_12ms=216 over_20ms=131

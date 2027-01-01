@@ -17,6 +17,8 @@ function sample(id, change={}) {
     '<testcase name="'+n+'" time="0.1" status="'+(i===0&&change.status||'run')+'"/>').join('')+'</testsuite>';
   writeFileSync(join(dir,'results.xml'),xml);
   writeFileSync(join(dir,'packages.tsv'),'example\t1\n');
+  writeFileSync(join(dir,'payload.sha256'),['sealed-cli','sealed-provider-check','sealed-media-quality-test','libsealed-crypto.a']
+    .map(name=>'a'.repeat(64)+'  '+name+'\n').join(''));
   return [dir,seal(dir,ctx)];
 }
 test('full nonempty evaluation',()=>{
@@ -42,7 +44,7 @@ for(const [id,change] of Object.entries({
   const [dir,d]=sample(id,change);
   assert.throws(()=>grade(dir,d,ctx));
 });
-for(const name of ['results.xml','receipt.json','inventory.json','packages.tsv','extra'])
+for(const name of ['results.xml','receipt.json','inventory.json','packages.tsv','payload.sha256','extra'])
   test('refuse changed '+name,()=>{
     const [dir,d]=sample('changed');appendFileSync(join(dir,name),' ');
     assert.throws(()=>grade(dir,d,ctx));

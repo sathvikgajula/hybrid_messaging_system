@@ -9,6 +9,7 @@ fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(|_| manifest_dir.join("../../../build/v3-work"));
 
+    println!("cargo:rerun-if-env-changed=SEALED_OPUS_LIB_DIR");
     println!("cargo:rerun-if-env-changed=SEALED_NATIVE_LIB_DIR");
     println!("cargo:rerun-if-env-changed=SEALED_OPENSSL_LIB_DIR");
     println!("cargo:rerun-if-env-changed=SEALED_NGHTTP2_LIB_DIR");
@@ -73,7 +74,13 @@ fn main() {
             println!("cargo:rustc-link-search=native=/opt/homebrew/opt/libnghttp3/lib");
             println!("cargo:rustc-link-lib=dylib=nghttp3");
         }
-        if PathBuf::from("/opt/homebrew/opt/opus/lib").exists() {
+        if let Ok(dir) = env::var("SEALED_OPUS_LIB_DIR") {
+            let archive = PathBuf::from(&dir).join("libopus.a");
+            assert!(archive.is_absolute() && archive.is_file(), "missing static Opus");
+            println!("cargo:rerun-if-changed={}", archive.display());
+            println!("cargo:rustc-link-search=native={dir}");
+            println!("cargo:rustc-link-lib=static=opus");
+        } else if PathBuf::from("/opt/homebrew/opt/opus/lib").exists() {
             println!("cargo:rustc-link-search=native=/opt/homebrew/opt/opus/lib");
             println!("cargo:rustc-link-lib=dylib=opus");
         } else if PathBuf::from("/opt/homebrew/lib/libopus.dylib").exists() {

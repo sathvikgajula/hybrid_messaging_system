@@ -1,5 +1,8 @@
 # Milestone 18 acceptance register
 
+**1 January 2027.** [Candidate checks and limitations](../../native/bench/2027-01-01-field/README.md) cover protected base 193d1cc, mixed MLS rosters, delivery and veto models, offline forwarding, desktop trust and media timing. The 50-slot deadline failed. Production and issues #72–#82 remain blocked on the outstanding acceptance evidence.
+
+
 Reviewed on 31 December 2026 against [beb80715](https://github.com/sathvikgajula/hybrid_messaging_system/tree/beb80715aaf8b2d036f1ccedb5161075ed5de010). All eleven issues were open. The acceptance text and inherited requirements below are from the issue bodies and retirement comments. For each item, use the [evidence ledger](COMPLETION_LEDGER.md) and its linked measurements. A procedure below specifies work to verify. It does not attest to its completion.
 
 Sequence the work by the dependency numbers in each issue. Keep research runs isolated. Preserve denied activations through measurement and require merged evidence before resolution. Dated issue comments may predate later engineering.

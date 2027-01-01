@@ -1,5 +1,10 @@
 # Independent verification packet
 
+**1 January 2027.** [Candidate checks and limitations](native/bench/2027-01-01-field/README.md) cover protected base 193d1cc, mixed MLS rosters, delivery and veto models, offline forwarding, desktop trust and media timing. The 50-slot deadline failed. Production and issues #72–#82 remain blocked on the outstanding acceptance evidence.
+
+For this candidate require two network-disabled builds from the same archived source and pinned prepared image. Compare the native executable and static archive manifest before accepting the 90-case worker receipt. Require the platform origin record in each native and Android checksum list. Run the isolated qualification workflow separately. Generate private Apple desktop review inputs with `bash native/tools/licenses/collect.sh ABSOLUTE_NEW_PRIVATE_DIRECTORY aarch64-apple-darwin` using cargo-about 0.9.3. Retain output privately. Do not include notices, raw credential material or build caches in the review ZIP.
+
+
 **31 December 2026 · Offline qualification.** [Scope and results](native/bench/2026-12-31-offline/README.md) cover base a7b5e7e and the new local controls. P0 remains a controlled preview. P1 and P2 require independent qualification. Production remains blocked.
 
 For this revision run the [independent Linux grader](.oss-scanner/README.md) against an externally authenticated run, retain each missing result, then repeat the [proof and restart controls](native/bench/2026-12-31-offline/README.md). Keep the five transport reports and their independent verifier mandatory. The container excludes platform-specific and privileged jobs.

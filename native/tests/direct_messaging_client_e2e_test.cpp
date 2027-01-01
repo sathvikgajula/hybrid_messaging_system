@@ -135,6 +135,15 @@ int main(int argc, char** argv) {
       dm0_wire = send0.wire;
 
       // 3. Bob receives SLD2I, decrypts DM0, emits symmetric SLD2A ACK
+      auto wrong_account = alice.account().account;
+      wrong_account[0] ^= 1;
+      must_reject([&] { bob.import_pairing_contact(alice_dev, wrong_account,
+                                                  sealed::crypto::sha256(alice_rvk), "changed"); },
+                  "same device and root with a changed QR account is held");
+      must_reject([&] { (void)bob.d2b_receive_wire(dm0_wire); },
+                  "external receipt blocked without consuming the incoming setup");
+      check(bob.d2b_sessions().empty(), "external hold preserves the prekey and session state");
+      bob.confirm_peer_safety_number(alice_dev, sn_b, true);
       auto recv0 = bob.d2b_receive_wire(dm0_wire);
       check(recv0.kind == sealed::client::DirectWireEvent::received_init, "Bob received init");
       check(as_str(recv0.plaintext.view()) == secret_msg0, "Bob decrypted DM0");

@@ -1,6 +1,7 @@
 // Synthetic link experiment. Compares queue policies, NOT live network stacks.
 // Same packet sizes, arrival order and time-varying bottleneck in all arms.
 #include "sealed/media_call.hpp"
+#include "link_scheduler_cases.hpp"
 
 #include <algorithm>
 #include <array>
@@ -228,6 +229,7 @@ int main() try {
   auto secret = sealed::crypto::random_secret(32);
   tx.install_local_epoch(1, secret.view());
   OpusCodec enc(28000);
+  std::uint32_t opus_wire_bytes = 0;
   Link fifo(Policy::fifo), split(Policy::split), adaptive(Policy::adaptive);
   auto offer = [&](Datagram p) { fifo.offer(p); split.offer(p); adaptive.offer(p); };
   // IPv4/UDP accounting. Fixed 900 kbit/s video, synthetic 8 Mbit/s bulk.
@@ -238,10 +240,13 @@ int main() try {
         for (int i = 0; i < 960; ++i)
           pcm[i] = static_cast<std::int16_t>(6000 * std::sin((48 * t + i) * 0.0576));
         auto a = tx.encrypt_audio_frame(enc.encode_frame(pcm), t);
+        opus_wire_bytes = static_cast<std::uint32_t>(a.wire.size()) + 28;
         offer({voice, t, static_cast<int>(a.wire.size()) + 28});
       }
       if ((t * 30) % 1000 < 30) {
         auto frames = tx.encrypt_video_frame(Bytes(3750, 1), t, false);
+        if (t == 0) sealed::qos::tests::check_scheduler(
+            opus_wire_bytes, static_cast<std::uint32_t>(frames.at(0).wire.size()) + 28);
         for (const auto& f : frames)
           offer({video, t, static_cast<int>(f.wire.size()) + 28, (t % segment_ms) * 30 / 1000});
       }

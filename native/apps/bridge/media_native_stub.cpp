@@ -52,6 +52,8 @@ bool NativeCallHardware::start_audio(MicPcmCallback, std::string& error_out) {
   error_out = "Native OS call audio requires macOS AVFoundation host.";
   return false;
 }
+void NativeCallHardware::set_capture_muted(bool) {}
+NativeCallHardware::AudioMetrics NativeCallHardware::audio_metrics() const { return {}; }
 void NativeCallHardware::enqueue_playout_pcm(const std::array<std::int16_t, 960>&) {}
 std::uint64_t NativeCallHardware::capture_drops() const noexcept { return 0; }
 std::uint64_t NativeCallHardware::rate_skips() const noexcept { return 0; }

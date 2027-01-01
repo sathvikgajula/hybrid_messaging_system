@@ -236,7 +236,8 @@ int main(int argc, char** argv) {
     }
     if (argc == 2 && std::string_view(argv[1]) == "--codec-only") return codec_only();
     const bool soak = argc == 2 && std::string_view(argv[1]) == "--soak";
-    if (argc != 1 && !soak) return 64;
+    const bool trace_only = argc == 2 && std::string_view(argv[1]) == "--trace-only";
+    if (argc != 1 && !soak && !trace_only) return 64;
 #else
     if (argc != 1) return 64;
 #endif
@@ -321,7 +322,7 @@ int main(int argc, char** argv) {
 
     if (!OpusCodec::available()) {
 #if defined(__APPLE__)
-      if (soak) return 77;
+      if (soak || trace_only) return 77;
 #endif
       try {
         NativeCallSession unavailable(dev_a, dev_b, cid, sid, 1, 2, secret.view(), true);
@@ -637,6 +638,7 @@ int main(int argc, char** argv) {
             "every simulated ring write was admitted or declined");
       check(bob.poll_binary_frames(0, 0).empty(),
             "stop() clears all cached local/remote video frame buffers");
+      if (trace_only) return 0;
     }
 #endif
 
@@ -651,6 +653,17 @@ int main(int argc, char** argv) {
       std::array<std::int16_t, 960> pcm{};
       s1.send_audio_pcm(pcm);
       const std::array<Byte, 4> sample{0xff, 0xd8, 0xff, 0xd9};
+      if (c == 0) {
+        const std::array<Byte, 5> late{0, 0, 0, 1, 0x65};
+        VideoSendTrace trace;
+        const auto before = s1.telemetry(false);
+        const auto sent = s1.send_video_h264(late, true, &trace, Clock::now() - std::chrono::seconds(1));
+        const auto after = s1.telemetry(false);
+        check(!sent && !trace.fragments && trace.encrypted == Clock::time_point{} &&
+                  after.video_sender_expired == before.video_sender_expired + 1 &&
+                  after.tx_video_frames == before.tx_video_frames,
+              "expired capture dropped before encryption and UDP");
+      }
       s1.send_video_jpeg(sample);
       if (c == 0) {
         const auto until = Clock::now() + std::chrono::seconds(1);

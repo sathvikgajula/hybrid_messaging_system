@@ -54,6 +54,8 @@ assert.deepEqual(e.archives.map(a=>a.name),['sealed-product-transport','sealed-u
 assert.equal(new Set(e.archives.map(a=>a.id)).size,6);
 const digest=/^[a-f0-9]{64}$/;
 for(const a of e.archives){assert.match(a.sha256,digest);assert(a.bytes>0);}
+assert(Number.isSafeInteger(e.offline.payloadFiles)&&e.offline.payloadFiles>=4);
+assert.match(e.offline.payloadSha256,digest);
 assert.equal(e.offline.passed,90);assert.match(e.offline.sha256,digest);assert.match(e.source,digest);
 assert.deepEqual(e.cases.map(c=>c.passed),[75,97,90,89,1,41]);
 for(const [i,c] of e.cases.entries()){
