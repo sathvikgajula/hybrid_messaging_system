@@ -18,6 +18,8 @@ The [next diagnostic](https://github.com/sathvikgajula/hybrid_messaging_system/a
 
 [Run 53076219119](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53076219119) on `23b8952b9968efd3502ecb63f80f366aa5278e81` passed all seven checks. Its job logs record 75 Linux product, 97 Linux Release, 90 Linux sanitizer, 89 macOS Release, one additional sanitized Apple codec and 41 Windows CTest executions without skips. The offline result was 90 cases. Android confirmed airplane mode around its instrumentation. Five report lines include 77 observed drops and H2/H3 recovery of 172.1/181.4 ms. These are intermediate job observations. The [independent replay](../../.github/workflows/evidence.yml) requires original artifacts and binds its own packet to the actual final checkout. Require distinct PR and main records. No earlier run substitutes for them.
 
+[Run 53080071937](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53080071937) passed the required jobs but its [first separate replay](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53083724547) stopped when the CLI declined to output terminal escape sequences. No archive verification was inferred from that attempt. The collector now downloads original bytes directly to private files without printing response bodies. The final replay must still verify all digests, reports and case sets.
+
 **Single source of truth** for Sealed V3 implementation, verification, CI, benchmarks, and remaining external release gates.
 
 ## Classification Taxonomy (Exact Definitions)

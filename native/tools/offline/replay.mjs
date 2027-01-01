@@ -31,7 +31,8 @@ try { verify(); } catch(e) {
 
 function verify(){
   assert.equal(process.env.GH_TOKEN,undefined);
-  assert.deepEqual(readdirSync('/sys/class/net'),['lo']);
+  assert.deepEqual(JSON.parse(run('ip',['-j','link','show'])).map(link=>link.ifname),['lo']);
+  for(const family of ['-4','-6'])assert.equal(run('ip',[family,'route','show','default']).length,0);
   assert(process.geteuid()>0);
   const event=json(eventFile),runInfo=data('run'),pr=event.pull_request;
   const head=pr?pr.head.sha:checkout,branch=pr?pr.head.ref:'main',base=pr?pr.base.sha:'-';
@@ -189,6 +190,7 @@ function verify(){
   assert(bytes.equals(readFileSync(join(root,'repeat.zip'))));
   const reopen=join(root,'reopen');
   run('unzip',['-q',dest,'-d',reopen]);
+  stage='reopened packet consistency';
   run(process.execPath,['verify.mjs'],{cwd:reopen});
   write(join(output,'SHA256SUMS'),hash(bytes)+'  '+name+'\n');
   console.log('SEALED_REPLAY '+JSON.stringify({id,checkout,tree,source:pin[7],grade:offline.sha256,

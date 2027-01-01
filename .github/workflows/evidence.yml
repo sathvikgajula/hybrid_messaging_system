@@ -52,20 +52,29 @@ jobs:
           mkdir -p "$top/$run"
           cd "$top/$run"
           echo "$run" >../run-id
-          repo="repos/$GITHUB_REPOSITORY/actions"
-          gh api "$repo/runs/$run" > run.json
+          # Use opaque files, never terminal rendering. Job logs contain ANSI
+          # sequences and artifact responses contain arbitrary binary bytes.
+          collect_file() {
+            local path=$1 output=$2
+            printf 'Authorization: Bearer %s\n' "$GH_TOKEN" | \
+              curl -q --fail --silent --location --proto '=https' --proto-redir '=https' \
+                --max-filesize 150000000 --max-time 120 --retry 2 --header @- \
+                --output "$output" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/$path"
+            test -s "$output"
+          }
+          collect_file "runs/$run" run.json
           jq -e '.workflow_id == 212129842 and .repository.id == 1020608901 and .head_repository.id == 1020608901 and .conclusion == "success"' run.json >/dev/null
-          gh api "$repo/runs/$run/jobs?filter=all&per_page=100" > jobs.json
-          gh api "$repo/runs/$run/artifacts?per_page=100" > artifacts.json
+          collect_file "runs/$run/jobs?filter=all&per_page=100" jobs.json
+          collect_file "runs/$run/artifacts?per_page=100" artifacts.json
           jq -e '.total_count == 6 and (.artifacts|length) == 6 and all(.artifacts[]; .expired == false and .size_in_bytes > 0 and .size_in_bytes < 150000000)' artifacts.json >/dev/null
           # Only numerical IDs from this run can enter request paths.
           for id in $(jq -r '.jobs[] | select(.conclusion == "success" and .created_at <= .started_at) | .id' jobs.json); do
             [[ "$id" =~ ^[1-9][0-9]{0,17}$ ]]
-            gh api "$repo/jobs/$id/logs" > "$id.log"
+            collect_file "jobs/$id/logs" "$id.log"
           done
           for id in $(jq -r '.artifacts[].id' artifacts.json); do
             [[ "$id" =~ ^[1-9][0-9]{0,17}$ ]]
-            gh api "$repo/artifacts/$id/zip" > "$id.zip"
+            collect_file "artifacts/$id/zip" "$id.zip"
           done
       - name: Verify offline as the original user, then build the unsigned review ZIP twice
         shell: bash
