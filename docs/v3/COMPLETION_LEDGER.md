@@ -16,6 +16,8 @@ The same initial diagnostic reached a software TPM lockout during repeated abrup
 
 The [next diagnostic](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53072216376) executed all 41 Windows cases with pinned research Opus and all 75 Linux product cases with the protected PTY. Android correctly stopped before opening a trial vault when an active network remained after radio commands. The [revised controller](../../native/tools/android_trial.sh) verifies airplane mode on the disposable emulator. App instrumentation still requires no active default network. Only runs that pass every job on the same revision qualify for integration.
 
+[Run 53076219119](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53076219119) on `23b8952b9968efd3502ecb63f80f366aa5278e81` passed all seven checks. Its job logs record 75 Linux product, 97 Linux Release, 90 Linux sanitizer, 89 macOS Release, one additional sanitized Apple codec and 41 Windows CTest executions without skips. The offline result was 90 cases. Android confirmed airplane mode around its instrumentation. Five report lines include 77 observed drops and H2/H3 recovery of 172.1/181.4 ms. These are intermediate job observations. The [independent replay](../../.github/workflows/evidence.yml) requires original artifacts and binds its own packet to the actual final checkout. Require distinct PR and main records. No earlier run substitutes for them.
+
 **Single source of truth** for Sealed V3 implementation, verification, CI, benchmarks, and remaining external release gates.
 
 ## Classification Taxonomy (Exact Definitions)
