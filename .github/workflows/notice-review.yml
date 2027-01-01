@@ -1,21 +1,55 @@
-name: Notice review
+name: Isolated codec and notice review
 on:
   push:
     branches: [v3/notice-review]
 permissions:
   contents: read
 jobs:
-  prepare:
+  codec:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 22
     steps:
-      - name: Confirm standalone review tool digest
-        run: |
-          curl -fsSL --retry 3 -o age.tar.gz https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-linux-amd64.tar.gz
-          echo '63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd  age.tar.gz' | sha256sum -c -
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          name: tool-${{ github.sha }}-${{ github.run_id }}
-          path: age.tar.gz
-          if-no-files-found: error
-          retention-days: 1
+          persist-credentials: false
+          ref: 499e72d503815c78d4465c2e5c225161fa1992e2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          repository: openssl/openssl
+          ref: 938b2b47eb2a7c2d12fd0f23aa14b560249883ca
+          path: build/openssl
+      - name: Compile static OpenSSL from the release commit
+        working-directory: build/openssl
+        run: |
+          set -euo pipefail
+          perl Configure no-shared no-tests no-docs
+          make -j3 build_generated > ../generate.log
+          make -j3 libcrypto.a > ../provider.log
+          sha256sum LICENSE.txt libcrypto.a
+      - name: Check Opus archive and COPYING and build the isolated fixture
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 499e72d503815c78d4465c2e5c225161fa1992e2
+          bash native/tools/opus.sh >build/opus.log
+          grep -Fx 'OPUS_DRED:BOOL=ON' build/opus-build/CMakeCache.txt
+          grep -F -- '-DENABLE_DEEP_PLC' build/opus-build/CMakeFiles/opus.dir/flags.make
+          grep -F -- '-DENABLE_DRED' build/opus-build/CMakeFiles/opus.dir/flags.make
+          g++ --version
+          nproc
+          g++ -std=c++23 -O3 -DNDEBUG -DSEALED_HAVE_OPUS=1 -DSEALED_OPUS_DRED=1 -pthread \
+            -I native/include -isystem build/opus-install/include/opus -isystem build/openssl/include \
+            native/src/{crypto,media,media_call}.cpp native/research/media_relay/voice_test.cpp \
+            build/opus-install/lib/libopus.a build/openssl/libcrypto.a -ldl -o build/voice
+          sha256sum build/opus-source/COPYING build/opus-install/lib/libopus.a build/voice
+          ldd build/voice
+      - name: Compare 30 paced active trials with 30 unpaced full-decode pairs
+        run: |
+          set -euo pipefail
+          echo "target=$(git rev-parse HEAD) tree=$(git rev-parse HEAD^{tree}) workflow=$GITHUB_SHA run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT"
+          build/voice
+          build/voice --active-30 | tee build/active.txt
+          build/voice --pool-30 | tee build/full.txt
+          test "$(grep -c '^active ' build/active.txt)" -eq 30
+          test "$(grep -c '^pool ' build/full.txt)" -eq 60
+          sha256sum build/active.txt build/full.txt
