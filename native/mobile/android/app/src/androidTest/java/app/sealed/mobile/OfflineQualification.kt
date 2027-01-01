@@ -23,11 +23,16 @@ class OfflineQualification : Instrumentation() {
         var success = false
         try {
             val network = checkNotNull(targetContext.getSystemService(android.net.ConnectivityManager::class.java))
+            fun requireOffline() {
+                check(android.provider.Settings.Global.getInt(targetContext.contentResolver,
+                    android.provider.Settings.Global.AIRPLANE_MODE_ON) == 1)
+                check(network.activeNetwork == null)
+            }
             val deadline = android.os.SystemClock.elapsedRealtime() + 15_000L
             while (network.activeNetwork != null && android.os.SystemClock.elapsedRealtime() < deadline) {
                 android.os.SystemClock.sleep(250)
             }
-            check(network.activeNetwork == null)
+            requireOffline()
             val protector = KeystoreProtector(id)
             val packet = NativeSession().use { session ->
                 check(!session.isUnlocked)
@@ -50,6 +55,7 @@ class OfflineQualification : Instrumentation() {
             check(OpaqueNotification.random().token.size == 16)
             check(runCatching { OpaqueNotification(ByteArray(15)) }.isFailure)
             val path = root.canonicalPath
+            requireOffline()
             val publicRoot = checkNotNull(NativeVaultClient.create(path, pass)).use { client ->
                 val status = JSONObject(checkNotNull(client.statusJson()))
                 check(!status.getBoolean("can_send_direct") && !status.getBoolean("can_send_group"))
@@ -64,10 +70,11 @@ class OfflineQualification : Instrumentation() {
                 check(client.unlock(pass))
                 vk
             }
+            requireOffline()
             checkNotNull(NativeVaultClient.open(path, pass)).use {
                 check(checkNotNull(it.exportRootVk()).contentEquals(publicRoot))
             }
-            check(network.activeNetwork == null)
+            requireOffline()
             success = true
         } catch (error: Throwable) {
             sendStatus(1, Bundle().apply { putString("failure", error.javaClass.simpleName + " at " +

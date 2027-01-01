@@ -1,5 +1,9 @@
 # What the private call preview actually measures
 
+**31 December 2026 · Offline qualification.** [Scope and results](../native/bench/2026-12-31-offline/README.md) cover base a7b5e7e and the new local controls. P0 remains a controlled preview. P1 and P2 require independent qualification. Production remains blocked.
+
+The Apple codec and main video path now require an actual encoder. Unavailability fails that qualification. The separate Linux test encodes 90 frames with an external software codec and verifies all decoded IDs through three SFrame epochs. It supplies no hardware measurement.
+
 [Video evidence and reproduction](v3/VIDEO_EVIDENCE_2026-12-21.md) · Follow-up to 12f8a89 • The new fixture measures completed encoding and final send separately. Previous asynchronous submission figures below are historical.
 
 **2026-12-21 · #80 · P0 candidate based on 5db8350.** The device and production gates remain open requirements. See [measurements](../native/bench/2026-12-21/), [network policy](TRANSPORT_QOS.md) and [reproduction](v3/HANDOVER_2026-12-21.md).

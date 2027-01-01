@@ -68,6 +68,11 @@ int run(CK_SESSION_HANDLE session,std::string_view op) {
     check(C_GenerateKey(session,&gen,params,std::size(params),&key));
     require(find()==key);
   }
+  // The test journal can lose power immediately after an acknowledged
+  // deletion. Only this explicit idempotent operation accepts absence.
+  if(op=="retire-if-present" && key==CK_INVALID_HANDLE){
+    done();require(find()==CK_INVALID_HANDLE);return 0;
+  }
   require(key!=CK_INVALID_HANDLE);
   CK_BBOOL extractable=1,sensitive=0,copyable=1,never=0;
   CK_ATTRIBUTE policy[]={{CKA_EXTRACTABLE,&extractable,1},{CKA_SENSITIVE,&sensitive,1},
@@ -75,7 +80,7 @@ int run(CK_SESSION_HANDLE session,std::string_view op) {
   check(C_GetAttributeValue(session,key,policy,std::size(policy)));
   require(!extractable && sensitive && !copyable && never);
   if(op=="create")return 0;
-  if(op=="retire"){
+  if(op=="retire" || op=="retire-if-present"){
     done();check(C_DestroyObject(session,key));require(find()==CK_INVALID_HANDLE);return 0;
   }
   const bool mint=op=="mint";

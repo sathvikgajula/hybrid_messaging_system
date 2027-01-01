@@ -20,3 +20,26 @@ disable_trial_radio() {
     sleep 2
   done
 }
+
+# Only the disposable API 35 AVD uses these calls. An accepted svc command
+# does not establish that the OS has finished dropping the default network.
+require_trial_airplane_mode() {
+  local status
+  status=$(device shell cmd connectivity airplane-mode 2>&1) || return 1
+  [[ ${status%$'\r'} == enabled ]]
+}
+
+enable_trial_airplane_mode() {
+  local response status deadline=$((SECONDS + 15))
+  response=$(device shell cmd connectivity airplane-mode enable 2>&1) || return 1
+  [[ -z ${response%$'\r'} ]] || return 1
+  while :; do
+    status=$(device shell cmd connectivity airplane-mode 2>&1) || return 1
+    case ${status%$'\r'} in
+      enabled) echo "offline trial: airplane mode confirmed"; return 0 ;;
+      disabled) (( SECONDS < deadline )) || return 1 ;;
+      *) return 1 ;;
+    esac
+    sleep 1
+  done
+}

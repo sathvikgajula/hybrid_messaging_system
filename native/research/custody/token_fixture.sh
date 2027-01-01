@@ -2,6 +2,8 @@
 set -euo pipefail
 umask 077
 [[ ${SEALED_TEST_TOKEN:-} == isolated && $EUID != 0 && ! -e /dev/tpm0 && ! -e /dev/tpmrm0 ]] || exit 64
+[[ $# == 1 && $1 =~ ^(initial|created|synced|prepared|advanced|retired|final)$ ]] || exit 64
+readonly boundary=$1
 [[ $(ip -o link | wc -l) == 1 && -z $(ip route show default) ]] || exit 64
 src=$(cd "$(dirname "$0")" && pwd)
 [[ $(stat -f -c %T /tmp) == tmpfs ]] || exit 64
@@ -17,15 +19,18 @@ cd "$dir"
 export HOME="$dir" TPM2_PKCS11_STORE="$dir/p11" SOFTHSM2_CONF="$dir/softhsm2.conf"
 export TPM2TOOLS_TCTI="swtpm:host=127.0.0.1,port=2321" TPM2_PKCS11_TCTI="swtpm:host=127.0.0.1,port=2321"
 mkdir state p11 tokens
-swtpm socket --tpm2 --tpmstate dir="$dir/state" --ctrl type=tcp,port=2322,bindaddr=127.0.0.1 \
-  --server type=tcp,port=2321,bindaddr=127.0.0.1 --flags not-need-init,startup-clear &
-pid=$!
-for _ in {1..40}; do
-  kill -0 "$pid"
-  if tpm2_getrandom 1 >/dev/null 2>&1; then break; fi
-  sleep .1
-done
-tpm2_getrandom 1 >/dev/null
+start_anchor(){
+  swtpm socket --tpm2 --tpmstate dir="$dir/state" --ctrl type=tcp,port=2322,bindaddr=127.0.0.1 \
+    --server type=tcp,port=2321,bindaddr=127.0.0.1 --flags not-need-init,startup-clear &
+  pid=$!
+  for _ in {1..40}; do
+    kill -0 "$pid"
+    if tpm2_getrandom 1 >/dev/null 2>&1; then break; fi
+    sleep .1
+  done
+  tpm2_getrandom 1 >/dev/null
+}
+start_anchor
 tpm2_nvdefine 0x1500016 -C o -s 8 -a 'authread|authwrite|nt=counter'
 tpm2_nvincrement -C 0x1500016 0x1500016
 module=$(dpkg -L libtpm2-pkcs11-1 | grep -E '/libtpm2_pkcs11\.so(\.[0-9]+)*$' | sed -n '1p')
@@ -50,3 +55,32 @@ tpm2_nvincrement -C 0x1500016 0x1500016
 java TokenTrial stale
 "$SEALED_TRIAL_PROVIDER" empty </dev/null
 echo "PASS no token secret keys after version trial"
+
+# The selected boundary gets no TPM shutdown. Reboot the same TPM at
+# the other boundaries after an orderly TPM2_Shutdown. Retain the NV
+# index, device policy and both stores throughout all seven restarts.
+cuts=0
+orderly=0
+cycle_anchor(){
+  local status=0
+  if [[ $1 == "$boundary" ]]; then
+    cuts=$((cuts+1))
+  else
+    tpm2_shutdown --clear
+    orderly=$((orderly+1))
+  fi
+  kill -KILL "$pid"
+  wait "$pid" 2>/dev/null || status=$?
+  pid=''
+  [[ $status == 137 ]]
+  start_anchor
+  p11 --login --pin "$FIXTURE_PIN" --list-objects >/dev/null
+}
+source "$src/restart_test.sh"
+tpm2_nvdefine 0x1500017 -C o -s 8 -a 'authread|authwrite|nt=counter'
+tpm2_nvincrement -C 0x1500017 0x1500017
+javac -d . "$src/CustodyRestart.java"
+restart_check swtpm
+[[ $cuts == 1 && $orderly == 6 ]]
+"$SEALED_TRIAL_PROVIDER" empty </dev/null
+echo "PASS no token secret keys after restart trial, interrupted boundary $boundary"

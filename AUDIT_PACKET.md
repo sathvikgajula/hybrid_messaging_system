@@ -1,8 +1,18 @@
 # Independent verification packet
 
+**31 December 2026 · Offline qualification.** [Scope and results](native/bench/2026-12-31-offline/README.md) cover base a7b5e7e and the new local controls. P0 remains a controlled preview. P1 and P2 require independent qualification. Production remains blocked.
+
+For this revision run the [independent Linux grader](.oss-scanner/README.md) against an externally authenticated run, retain each missing result, then repeat the [proof and restart controls](native/bench/2026-12-31-offline/README.md). Keep the five transport reports and their independent verifier mandatory. The container excludes platform-specific and privileged jobs.
+
 Status is controlled preview. Do not sign or deploy these materials. Begin with the [acceptance register](docs/v3/ACCEPTANCE_REGISTER.md), [completion ledger](docs/v3/COMPLETION_LEDGER.md) and [local measurements](native/bench/2026-12-31-qualification/README.md).
 
 ## Check a detached archive
+
+The [read-only replay](.github/workflows/evidence.yml) runs outside the seven required checks. It has no approval or signing authority. For a trusted same-repository PR into main, first review the exact workflow, scripts and changes. After the seven checks finish, add one marker of the form `[replay-ci:RUN_ID]` with the numeric **Hybrid Messaging CI** run ID to the PR description. An edit initiates verification without a new build or an extra runner in the initial burst. A successful main push triggers its own replay through workflow_run. The upstream head must still be main. Neither trigger accepts a different pull request, head, checkout or tree.
+
+Only the collection step uses the automatic read-only job token for the original logs, records and ZIPs. The verifier runs separately without that token, as an unprivileged user in a fresh network namespace. It checks the schedule, producer steps, full archive digests, payload manifests and original five transport reports. It checks actual CTest results including skips, mobile and custody markers, the source archive and the separate Linux receipt with a JDK. The receipt must cover all 90 cases. No downloaded executable runs. Review the original job IDs, run attempt, externally recorded receipt and exact SHA independently. A changed verifier, forged run records or compromised runner invalidates this trust model.
+
+Each accepted run yields a separate unsigned source ZIP and SHA256SUMS. The inner ZIP is built twice with fixed timestamps, compared and reopened. It includes the source, selected redacted measurements, job identities, schedule, report hashes, artifact digests and offline verification script. It omits raw logs, binaries and restricted notice evidence. The job summary is a consistency record, not an independent audit. Full replay requires the original GitHub input archives and job logs. The earlier private Syft and notice packet below is a separate collection.
 
 Authenticate its SHA-256 independently before extraction. Use a Unix filesystem that retains executable modes. Run `node verify.mjs` from the extracted archive root with Node 22.13 or newer. This checks integrity against the enclosed manifest and source tree without installing packages or accessing the network. A digest delivered with an archive cannot authenticate its author. Independently compare the commit and tree with GitHub and review each required job and report. A local candidate is never a merged release.
 

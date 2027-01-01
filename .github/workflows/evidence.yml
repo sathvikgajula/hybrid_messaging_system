@@ -1,0 +1,95 @@
+name: Sealed evidence replay
+on:
+  pull_request:
+    branches: [main]
+    types: [edited]
+  workflow_run:
+    workflows: ["Hybrid Messaging CI"]
+    branches: [main]
+    types: [completed]
+
+# Independent evidence for a completed same-repository run. No release authority.
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  review:
+    if: >-
+      github.repository == 'sathvikgajula/hybrid_messaging_system' &&
+      ((github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.id == github.event.repository.id &&
+        contains(github.event.pull_request.body, '[replay-ci:')) ||
+       (github.event_name == 'workflow_run' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_repository.id == github.event.repository.id &&
+        github.event.workflow_run.head_sha == github.sha &&
+        github.event.workflow_run.conclusion == 'success'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Acquire original logs and artifacts using read-only job access
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            run=$(jq -er '.pull_request.body | [scan("\\[replay-ci:[1-9][0-9]{0,17}\\]")] | select(length == 1) | .[0][11:-1]' "$GITHUB_EVENT_PATH")
+          else
+            run=$(jq -er '.workflow_run.id' "$GITHUB_EVENT_PATH")
+          fi
+          [[ "$run" =~ ^[1-9][0-9]{0,17}$ ]]
+          top="$RUNNER_TEMP/replay"
+          mkdir -p "$top/$run"
+          cd "$top/$run"
+          echo "$run" >../run-id
+          # Use opaque files, never terminal rendering. Job logs contain ANSI
+          # sequences and artifact responses contain arbitrary binary bytes.
+          collect_file() {
+            local path=$1 output=$2
+            printf 'Authorization: Bearer %s\n' "$GH_TOKEN" | \
+              curl -q --fail --silent --location --proto '=https' --proto-redir '=https' \
+                --max-filesize 150000000 --max-time 120 --retry 2 --header @- \
+                --output "$output" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/$path"
+            test -s "$output"
+          }
+          collect_file "runs/$run" run.json
+          jq -e '.workflow_id == 212129842 and .repository.id == 1020608901 and .head_repository.id == 1020608901 and .conclusion == "success"' run.json >/dev/null
+          collect_file "runs/$run/jobs?filter=all&per_page=100" jobs.json
+          collect_file "runs/$run/artifacts?per_page=100" artifacts.json
+          jq -e '.total_count == 6 and (.artifacts|length) == 6 and all(.artifacts[]; .expired == false and .size_in_bytes > 0 and .size_in_bytes < 150000000)' artifacts.json >/dev/null
+          # Only numerical IDs from this run can enter request paths.
+          for id in $(jq -r '.jobs[] | select(.conclusion == "success" and .created_at <= .started_at) | .id' jobs.json); do
+            [[ "$id" =~ ^[1-9][0-9]{0,17}$ ]]
+            collect_file "jobs/$id/logs" "$id.log"
+          done
+          for id in $(jq -r '.artifacts[].id' artifacts.json); do
+            [[ "$id" =~ ^[1-9][0-9]{0,17}$ ]]
+            collect_file "artifacts/$id/zip" "$id.zip"
+          done
+      - name: Verify offline as the original user, then build the unsigned review ZIP twice
+        shell: bash
+        run: |
+          set -euo pipefail
+          top="$RUNNER_TEMP/replay"
+          ln -s "$PWD/.git" "$top/integration.git"
+          # No job token, elevated test process, host network, artifact executable or cache.
+          sudo -n /usr/bin/unshare --net -- /usr/bin/setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups --no-new-privs -- \
+            /usr/bin/env -i PATH="$PATH" HOME="$HOME" LC_ALL=C TZ=UTC \
+            node native/tools/offline/replay.mjs "$top" "$GITHUB_EVENT_PATH" "$GITHUB_SHA"
+      - name: Upload the unsigned source and redacted verification packet
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: sealed-review-${{ github.sha }}
+          path: ${{ runner.temp }}/replay/public/
+          if-no-files-found: error
+          retention-days: 14
