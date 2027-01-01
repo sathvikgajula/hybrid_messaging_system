@@ -4,6 +4,7 @@
 #include "sealed/link_scheduler.hpp"
 #include "sealed/transport.hpp"
 #include "voice.hpp"
+#include "pacer.hpp"
 
 #include <ngtcp2/ngtcp2_crypto_ossl.h>
 #include <ngtcp2/ngtcp2_crypto.h>
@@ -223,25 +224,67 @@ void trial() {
   Bytes video(700, 0x57);
   auto frames = tx.call.encrypt_video_frame(video, 0, true);
   need(frames.size() == 1, "one video packet");
-  std::array<Bytes, 4> pending{tx.send(0), tx.send(1), tx.send(2), std::move(frames[0].wire)};
+  auto second = tx.call.encrypt_video_frame(video, 33, false);
+  need(second.size() == 1 && second[0].wire.size() == frames[0].wire.size(), "FEC pair");
+  auto pacer = std::make_unique<relay_fixture::Pacer>();
+  Bytes parity(frames[0].wire.size());
+  // Fixed equal-length pair, with positions known to this fixture. Parity
+  // protects ciphertext. Only a verified SFrame may enter the decoder.
+  for (size_t i = 0; i < parity.size(); ++i) parity[i] = frames[0].wire[i] ^ second[0].wire[i];
+  need(pacer->probe_budget(parity.size(), 240000) &&
+       !pacer->probe_budget(parity.size(), 2000000), "FEC headroom");
+  std::array<Bytes, 6> pending{tx.send(0), tx.send(1), tx.send(2),
+      std::move(frames[0].wire), std::move(second[0].wire), std::move(parity)};
   qos::LinkScheduler queue({qos::Medium::local, max_frame, 2000000, 10, 10000, qos::Power::battery});
   const auto start = Clock::now();
   for (std::size_t i = 0; i < pending.size(); ++i)
-    need(queue.offer({i == 3 ? qos::Traffic::video : qos::Traffic::opus,
+    need(queue.offer({i >= 3 ? qos::Traffic::video : qos::Traffic::opus,
          static_cast<uint32_t>(pending[i].size()), i, start + 100ms}, start), "queue admission");
   std::size_t sent = 0, expired = 0;
+  std::array<std::size_t, 8> ids{};
+  std::size_t waits = 0;
   while (sent < pending.size()) {
     need(Clock::now() < start + 100ms, "missed send deadline");
     const auto res = queue.step(Clock::now(), [&](const auto& packet) {
-      return a.flush(b, &pending[packet.ticket], packet.ticket, packet.ticket == 1);
+      const auto id = packet.ticket;
+      if (!pacer->ready(id, packet.bytes, start)) { ++waits; return false; }
+      const auto before = b.count;
+      if (!a.flush(b, &pending[id], id, id == 1 || id == 4)) return false;
+      pacer->sent();
+      if (b.count > before) {
+        // Synthetic one-host mapping, no packet numbers added to SFrame.
+        need(b.count == before + 1 && pending[id] == b.received[before], "packet identity");
+        ids[before] = id;
+        auto fb = pacer->received(id, packet.bytes);
+        if (!fb.empty()) {
+          const auto replies = a.count;
+          while (!b.flush(a, &fb, id)) {
+            need(Clock::now() < start + 100ms, "feedback timeout");
+            a.flush(b);
+            std::this_thread::sleep_for(1ms);
+          }
+          need(a.count == replies + 1 && a.received[replies] == fb, "feedback identity");
+          pacer->feedback(a.received[replies]);
+        }
+      }
+      return true;
     }, [&](auto) { ++expired; });
     if (res == qos::LinkScheduler::Result::sent) ++sent;
     else std::this_thread::sleep_for(1ms);
     b.flush(a);
   }
-  need(!expired && b.count == 3, "loss trial");
+  need(!expired && b.count == 4 && a.count, "loss trial");
+  Bytes repair;
   bool saw_first = false, saw_next = false, saw_video = false;
   for (std::size_t i = 0; i < b.count; ++i) {
+    if (ids[i] == 3) repair = b.received[i];
+    if (ids[i] == 5) {
+      need(!repair.empty() && repair.size() == b.received[i].size(), "FEC length");
+      for (size_t k = 0; k < repair.size(); ++k) repair[k] ^= b.received[i][k];
+      auto restored = rx.call.decrypt_video_packet(repair);
+      need(restored && restored->header.seq == 1 && restored->payload == video, "FEC authentication");
+      continue;
+    }
     auto clear = rx.call.decrypt_packet(b.received[i]);
     need(clear && !clear->payload.empty(), "SFrame authentication");
     if (clear->header.track == media_call::TrackKind::audio) {
@@ -257,10 +300,11 @@ void trial() {
     b.flush(a);
     std::this_thread::sleep_for(1ms);
   }
-  need(b.count == 3, "datagram retransmission");
+  need(b.count == 4, "datagram retransmission");
   std::cout << "quic=v1 udp=loopback group=" << negotiated.group << " alpn=" << negotiated.alpn
-            << " pin=matched early_data=off streams=0 submitted=4 omitted=1"
-               " sframe_opus=0,2 sframe_video_bytes=700 received=3\n";
+            << " pin=matched early_data=off streams=0 submitted=6 omitted=2"
+               " sframe_opus=0,2 sframe_video_bytes=700 received=4 fec_repaired=1"
+            << " feedback=" << a.count << " paced_waits=" << waits << "\n";
 }
 }  // namespace
 

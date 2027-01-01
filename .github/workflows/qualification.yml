@@ -34,7 +34,7 @@ jobs:
           echo 'b3721aa541038384d7801ea3aeabbcddc3e8845ac8f1cbff637cf8dec7481ac8  cbmc.deb' | sha256sum -c -
           dpkg-deb -x cbmc.deb verifier
           cd "$GITHUB_WORKSPACE"
-          for harness in header records shards; do
+          for harness in header records shards dispatch; do
             "$RUNNER_TEMP/verifier/usr/bin/cbmc" -Inative/include "native/research/formal/state/$harness.c" \
               --bounds-check --pointer-check --unsigned-overflow-check --unwind 35 --unwinding-assertions
           done
