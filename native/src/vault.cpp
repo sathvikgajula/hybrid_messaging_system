@@ -1,4 +1,5 @@
 #include "sealed/vault.hpp"
+#include "sealed/dispatch_capacity.h"
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -2245,12 +2246,12 @@ std::vector<Id> Vault::acknowledged_d2b_ids(const std::vector<Id>& candidates) {
     // Indexed lookups in one snapshot, independent of history display limits.
     // Only verified outgoing ACKs clear the saved wire and set status to 1.
     Query q(db_->active.get(),
-            "SELECT 1 FROM d2b_messages WHERE msg_id=? AND direction=0 "
-            "AND status=1 AND length(wire_blob)=0");
+            "SELECT direction,status,length(wire_blob) FROM d2b_messages WHERE msg_id=?");
     std::vector<Id> confirmed;
     for (const auto& id : candidates) {
         q.blob(1, id);
-        if (q.row()) confirmed.push_back(id);
+        if (q.row() && sealed_dispatch_acknowledged(q.number(0), q.number(1), q.number(2)))
+            confirmed.push_back(id);
         ok(sqlite3_reset(q.stmt.get()));
     }
     tx.commit();

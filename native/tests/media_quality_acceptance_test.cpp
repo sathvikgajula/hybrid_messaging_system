@@ -464,7 +464,12 @@ int main(int argc, char** argv) {
           if (!frame) throw std::runtime_error("encoder produced no complete frame");
           if (i == 0 && !frame->is_keyframe) throw std::runtime_error("no startup keyframe");
           if (frame->is_keyframe) ++syncs;
-          alice.send_video_h264(frame->annexb, frame->is_keyframe, &stage.tx);
+          if (!alice.send_video_h264(frame->annexb, frame->is_keyframe, &stage.tx, stage.capture)) {
+            const auto elapsed = ms(Clock::now() - stage.capture);
+            throw std::runtime_error("video send failed at source ID " + std::to_string(i) +
+                ", capture age " + std::to_string(elapsed) + " ms, expirations " +
+                std::to_string(alice.telemetry(false).video_sender_expired));
+          }
           if (stage.tx.encrypted < stage.encoded || stage.tx.sent < stage.tx.encrypted)
             throw std::runtime_error("missing send observation");
           encode_ms.push_back(ms(stage.encoded - stage.input));

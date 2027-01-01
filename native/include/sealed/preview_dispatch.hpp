@@ -3,6 +3,7 @@
 // Shared by both desktop frontends. Acquire preview-seq before the outbox
 // lock, release both before transport and never attempt to regenerate a wire.
 #include "sealed/client.hpp"
+#include "sealed/dispatch_capacity.h"
 #include "sealed/fs_atomic.hpp"
 #include "sealed/outbox_codec.hpp"
 
@@ -201,29 +202,33 @@ class DesktopDispatch {
     if (type == std::filesystem::file_type::not_found) return ids;
     if (type != std::filesystem::file_type::regular)
       throw std::runtime_error("Unsafe dispatch record");
-    const auto raw = sealed::fs_atomic::read_file_bounded_no_symlink(p, kDispatchLimit * 33);
-    if (raw.empty() || raw.size() % 33 != 0)
+    constexpr std::size_t row = SEALED_DISPATCH_ROW;
+    const auto raw = sealed::fs_atomic::read_file_bounded_no_symlink(p, SEALED_DISPATCH_IDS * row);
+    if (raw.empty() || raw.size() % row != 0)
       throw std::runtime_error("Incomplete dispatch record");
-    for (std::size_t i = 0; i < raw.size(); i += 33) {
-      const std::string id(reinterpret_cast<const char*>(raw.data() + i), 32);
-      if (raw[i + 32] != '\n' || id.find_first_not_of("0123456789abcdef") != std::string::npos ||
+    for (std::size_t i = 0; i < raw.size(); i += row) {
+      const std::string id(reinterpret_cast<const char*>(raw.data() + i), row - 1);
+      if (raw[i + row - 1] != '\n' || id.find_first_not_of("0123456789abcdef") != std::string::npos ||
           !ids.insert(id).second)
         throw std::runtime_error("Invalid dispatch record");
     }
     return ids;
   }
 
-  static constexpr std::size_t kDispatchLimit = 2048;
-
   // Keep unknown, cancelled and unacknowledged IDs. The vault only returns
   // positive matches from outgoing rows with a verified delivery ACK.
   bool make_dispatch_space_locked(std::set<std::string>& ids) const {
-    if (ids.size() < kDispatchLimit) return true;
+    if (sealed_dispatch_size_after_insert(ids.size(), 0)) return true;
     std::vector<sealed::client::Id> candidates;
     candidates.reserve(ids.size());
     for (const auto& id : ids) candidates.push_back(parse_hex_fixed<16>(id));
-    for (const auto& id : core.d2b_acknowledged_ids(candidates)) ids.erase(hex_encode(id));
-    return ids.size() < kDispatchLimit;
+    const auto confirmed = core.d2b_acknowledged_ids(candidates);
+    const auto next = sealed_dispatch_size_after_insert(ids.size(), confirmed.size());
+    if (!next) return false;
+    for (const auto& id : confirmed) {
+      if (ids.erase(hex_encode(id)) != 1) throw std::runtime_error("Dispatch ACK mismatch");
+    }
+    return ids.size() == next - 1;
   }
 
   // Called with the dispatch lock held. The queue lock protects selection

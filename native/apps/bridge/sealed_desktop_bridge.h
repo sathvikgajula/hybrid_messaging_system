@@ -48,6 +48,13 @@ int sealed_bridge_invoke(SealedDesktopBridge* bridge,
 
 void sealed_bridge_free_string(char* str);
 
+// Main-thread host ABI. view is borrowed from the native host, never from JS.
+// Both rectangles are arrays of four normalized doubles (x, y, width, height).
+// Two empty rectangles remove the surface. Returns 1 only when attached.
+int sealed_bridge_set_video_surface(SealedDesktopBridge* bridge, const char* profile_token,
+                                    const char* call_id, void* view,
+                                    const double remote[4], const double local[4]);
+
 // Non-blocking binary video frame poll (does NOT acquire main bridge->mu).
 // Returns packed SFRG header+pixel bytes (or empty if no new frame since last_*_seq).
 // Caller MUST release `*out_buf` with `sealed_bridge_free_bytes`.

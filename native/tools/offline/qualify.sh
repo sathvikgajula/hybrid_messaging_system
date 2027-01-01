@@ -43,9 +43,11 @@ image=$(cat "$work/candidate")
 # or variable test durations. Both inputs use the very same toolchain digest.
 docker build --no-cache --pull=false --network=none --build-arg "TOOLCHAIN=$tag" \
   --iidfile "$work/repeat" -f .oss-scanner/Dockerfile - <"$work/source.tar"
+repeat=$(cat "$work/repeat")
+[[ $repeat =~ ^sha256:[0-9a-f]{64}$ ]]
 for pass in candidate repeat; do
-  id=$(cat "$work/$pass")
-  [[ $id =~ ^sha256:[0-9a-f]{64}$ ]]
+  id=$image
+  if [[ $pass == repeat ]]; then id=$repeat; fi
   docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
     --read-only --user 10001:10001 --entrypoint /bin/bash "$id" -ec '
       cd /work/native
@@ -75,7 +77,8 @@ mkdir "$2"
 cp "$work/candidate.sha256" "$2/payload.sha256"
 for f in inventory.json results.xml; do docker cp "$container:/work/results/$f" "$2/$f"; done
 docker cp "$container:/opt/packages.tsv" "$2/packages.tsv"
-ctx=("$commit" "$tree" "${GITHUB_RUN_ID:?}" "${GITHUB_RUN_ATTEMPT:?}" "${base#sha256:}" "${image#sha256:}" "$source_hash")
-pin=$(node native/tools/offline/grade.mjs seal "$2" "${ctx[@]}")
+# Append the second image ID after source_hash to keep earlier coordinates stable.
+ctx=("$commit" "$tree" "${GITHUB_RUN_ID:?}" "${GITHUB_RUN_ATTEMPT:?}" "${base#sha256:}" "${image#sha256:}" "$source_hash" "${repeat#sha256:}")
+pin=$(node native/tools/offline/grade.mjs seal "$2" "$work/repeat.sha256" "${ctx[@]}")
 printf 'SEALED_OFFLINE_RECEIPT %s %s\n' "$pin" "${ctx[*]}"
 node native/tools/offline/grade.mjs grade "$2" "$pin" "${ctx[@]}"

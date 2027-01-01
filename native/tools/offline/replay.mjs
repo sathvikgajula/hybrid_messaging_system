@@ -66,6 +66,7 @@ function verify(){
   step(1,'Require P1 PTY, partition recovery and isolated token trials');
   step(1,'Build pinned static Opus for POSIX media tests');
   step(2,'Build pinned static Opus for POSIX media tests');
+  step(2,'Probe NV12 Metal composition separately from the CPU test matrix');
   step(2,'Measure 30 independent synthetic capture to native poll trials');
   step(5,'Typecheck isolated iOS Wi-Fi Aware subscriber');
   step(6,'Compile isolated Android Wi-Fi Aware subscriber');

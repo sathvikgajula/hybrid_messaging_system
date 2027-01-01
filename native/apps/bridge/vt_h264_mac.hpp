@@ -5,8 +5,8 @@
 //   AllowFrameReordering = false, MaxFrameDelayCount = 0).
 // - Outputs self-contained Annex-B NALUs (SPS+PPS prepended to every IDR keyframe)
 //   so any SFrame receiver/SFU subscriber can decode immediately on join or rekey.
-// - Decodes Annex-B NALUs via VTDecompressionSession directly to RGBA pixels for
-//   zero-Base64 binary IPC canvas presentation.
+// - Delivers NV12 to the optional native renderer before CPU readback.
+//   The compatibility callback still supplies RGBA to the canvas path.
 
 #if defined(__APPLE__)
 
@@ -360,6 +360,7 @@ inline bool video_range_rgba(CVPixelBufferRef pb, DecodedRgbaFrame& out) {
 class VideoToolboxH264Decoder {
  public:
   using RgbaCallback = std::function<void(DecodedRgbaFrame&&)>;
+  using PixelCallback = std::function<bool(CVPixelBufferRef)>;
 
   VideoToolboxH264Decoder() = default;
   ~VideoToolboxH264Decoder() { stop(); }
@@ -370,6 +371,13 @@ class VideoToolboxH264Decoder {
   void set_callback(RgbaCallback cb) {
     std::lock_guard<std::mutex> lk(mu_);
     cb_ = std::move(cb);
+  }
+
+  // The pixel buffer is borrowed for the duration of this synchronous call.
+  // True consumes the frame, including deliberate drops by the renderer.
+  void set_pixel_callback(PixelCallback cb) {
+    std::lock_guard<std::mutex> lk(mu_);
+    pixel_cb_ = std::move(cb);
   }
 
   struct Observation {
@@ -497,6 +505,7 @@ class VideoToolboxH264Decoder {
     std::lock_guard<std::mutex> lk(mu_);
     stop_locked();
     cb_ = nullptr;
+    pixel_cb_ = nullptr;
   }
 
  private:
@@ -517,11 +526,13 @@ class VideoToolboxH264Decoder {
     }
     const SInt32 nv12_fmt = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     CFNumberRef cf_nv12 = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &nv12_fmt);
-    const void* dst_k[] = {kCVPixelBufferPixelFormatTypeKey};
-    const void* dst_v[] = {cf_nv12};
+    if (!cf_nv12) { stop_locked(); return false; }
+    const void* dst_k[] = {kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferMetalCompatibilityKey};
+    const void* dst_v[] = {cf_nv12, kCFBooleanTrue};
     CFDictionaryRef dst_attrs = CFDictionaryCreate(
-        kCFAllocatorDefault, dst_k, dst_v, 1, &kCFTypeDictionaryKeyCallBacks,
+        kCFAllocatorDefault, dst_k, dst_v, pixel_cb_ ? 2 : 1, &kCFTypeDictionaryKeyCallBacks,
         &kCFTypeDictionaryValueCallBacks);
+    if (!dst_attrs) { CFRelease(cf_nv12); stop_locked(); return false; }
     VTDecompressionOutputCallbackRecord cb_rec{
         &VideoToolboxH264Decoder::on_decoded_frame, this};
     const OSStatus dst_st = VTDecompressionSessionCreate(
@@ -562,7 +573,7 @@ class VideoToolboxH264Decoder {
   };
 
   static void on_decoded_frame(void* refcon, void* source, OSStatus status, VTDecodeInfoFlags flags,
-                               CVImageBufferRef img_buf, CMTime, CMTime) {
+                               CVImageBufferRef img_buf, CMTime, CMTime) try {
     if (status != noErr || !img_buf || !source || (flags & kVTDecodeInfo_FrameDropped)) return;
     auto& result = *static_cast<DecodeResult*>(source);
     // Decode reference pictures even when they have missed their presentation slot.
@@ -571,21 +582,31 @@ class VideoToolboxH264Decoder {
       return;
     }
     auto* self = static_cast<VideoToolboxH264Decoder*>(refcon);
-    if (CVPixelBufferLockBaseAddress(img_buf, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return;
-    DecodedRgbaFrame out;
-    const bool converted = video_range_rgba(img_buf, out);
-    CVPixelBufferUnlockBaseAddress(img_buf, kCVPixelBufferLock_ReadOnly);
-    if (!converted) return;
-
+    PixelCallback pixel;
     RgbaCallback cb_copy;
     {
       std::lock_guard<std::mutex> lk(self->mu_);
+      pixel = self->pixel_cb_;
       cb_copy = self->cb_;
     }
-    if (cb_copy) {
-      cb_copy(std::move(out));
+    if (pixel && pixel(img_buf)) {
       result.delivered = true;
+      return;
     }
+    if (!cb_copy) return;
+    DecodedRgbaFrame out;
+    {
+      if (CVPixelBufferLockBaseAddress(img_buf, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return;
+      struct Unlock {
+        CVPixelBufferRef buffer;
+        ~Unlock() { CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly); }
+      } unlock{img_buf};
+      if (!video_range_rgba(img_buf, out)) return;
+    }
+    cb_copy(std::move(out));
+    result.delivered = true;
+  } catch (...) {
+    // No exception can cross the VideoToolbox callback boundary.
   }
 
   std::mutex mu_;
@@ -596,6 +617,7 @@ class VideoToolboxH264Decoder {
   std::vector<std::uint8_t> sps_;
   std::vector<std::uint8_t> pps_;
   RgbaCallback cb_;
+  PixelCallback pixel_cb_;
 };
 
 // Utility to convert a BGRA CVPixelBuffer directly into tight RGBA bytes (for local PiP preview).

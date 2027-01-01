@@ -263,6 +263,34 @@ class NativeCallSession {
     }
   }
 
+#if defined(__APPLE__)
+  using NativePixels = std::function<bool(CVPixelBufferRef, std::chrono::steady_clock::time_point)>;
+
+  // Install before the peer starts. The callback receives a borrowed NV12
+  // buffer and a receiver-local timestamp. No peer wall clock enters this path.
+  void set_native_pixels(NativePixels present) {
+    if (!vt_dec_) return;
+    vt_dec_->set_pixel_callback([this, present = std::move(present)](CVPixelBufferRef pixel) {
+      std::chrono::steady_clock::time_point origin;
+      {
+        std::lock_guard lk(frame_mu_);
+        origin = decoding_trace_.assembled;
+      }
+      if (!present(pixel, origin)) return false;
+      std::lock_guard lk(frame_mu_);
+      video_codec_name_ = "h264-vt";
+      remote_rgba_.clear();
+      return true;
+    });
+  }
+
+  void discard_canvas_frames() {
+    std::lock_guard lk(frame_mu_);
+    local_rgba_.clear();
+    remote_rgba_.clear();
+  }
+#endif
+
   void set_playout_callback(PlayoutCallback cb) {
     std::lock_guard<std::mutex> lk(playout_mu_);
     playout_cb_ = std::move(cb);

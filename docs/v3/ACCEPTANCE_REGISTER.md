@@ -2,6 +2,8 @@
 
 **1 January 2027.** [Candidate checks and limitations](../../native/bench/2027-01-01-field/README.md) cover protected base 193d1cc, mixed MLS rosters, delivery and veto models, offline forwarding, desktop trust and media timing. The 50-slot deadline failed. Production and issues #72–#82 remain blocked on the outstanding acceptance evidence.
 
+[Follow-up verification](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53211561523) covers five conditional CryptoVerif queries and bounded Kani, Miri and CBMC checks. [QUIC DATAGRAM trials](../../native/research/media_relay/DATAGRAM.md) exercised paced SFrame and ciphertext parity on loopback. The Metal path requires Apple qualification. The original iOS job selected an older SDK. Use Xcode 26.3 specifically for the isolated Aware subscriber. A passing isolated run does not replace any of the seven protected checks.
+
 
 Reviewed on 31 December 2026 against [beb80715](https://github.com/sathvikgajula/hybrid_messaging_system/tree/beb80715aaf8b2d036f1ccedb5161075ed5de010). All eleven issues were open. The acceptance text and inherited requirements below are from the issue bodies and retirement comments. For each item, use the [evidence ledger](COMPLETION_LEDGER.md) and its linked measurements. A procedure below specifies work to verify. It does not attest to its completion.
 

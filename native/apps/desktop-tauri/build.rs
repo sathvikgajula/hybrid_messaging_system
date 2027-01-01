@@ -99,6 +99,9 @@ fn main() {
             "Foundation",
             "Security",
             "VideoToolbox",
+            "CoreGraphics",
+            "QuartzCore",
+            "Metal",
         ] {
             println!("cargo:rustc-link-lib=framework={fw}");
         }

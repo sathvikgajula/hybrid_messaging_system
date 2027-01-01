@@ -2,7 +2,7 @@ name: Isolated qualification
 on:
   workflow_dispatch:
   push:
-    branches: [v3/qualification-trials]
+    branches: [v3/qualification-trials, v3/verified-paths]
 permissions:
   contents: read
 
@@ -27,15 +27,17 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: Check production SFrame length and input bounds
+      - name: Check SFrame lengths, recovery record bounds and shard layouts
         run: |
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 3 -o cbmc.deb https://github.com/diffblue/cbmc/releases/download/cbmc-6.11.0/ubuntu-24.04-cbmc-6.11.0-Linux.deb
           echo 'b3721aa541038384d7801ea3aeabbcddc3e8845ac8f1cbff637cf8dec7481ac8  cbmc.deb' | sha256sum -c -
           dpkg-deb -x cbmc.deb verifier
           cd "$GITHUB_WORKSPACE"
-          "$RUNNER_TEMP/verifier/usr/bin/cbmc" -Inative/include native/research/formal/state/header.c \
-            --bounds-check --pointer-check --unsigned-overflow-check --unwind 35 --unwinding-assertions
+          for harness in header records shards dispatch; do
+            "$RUNNER_TEMP/verifier/usr/bin/cbmc" -Inative/include "native/research/formal/state/$harness.c" \
+              --bounds-check --pointer-check --unsigned-overflow-check --unwind 35 --unwinding-assertions
+          done
       - name: Check durable outbox and seven-day veto transitions
         run: |
           cd "$RUNNER_TEMP"
@@ -67,3 +69,33 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           cargo about --version
           bash native/tools/licenses/collect.sh "$RUNNER_TEMP/private-review" aarch64-apple-darwin
+
+  pq-lemmas:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Replay five D2b setup and key schedule queries with the PQ library
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ocaml-nox
+          curl -fsSL --retry 3 https://bblanche.gitlabpages.inria.fr/CryptoVerif/cryptoverif2.13.tar.gz -o "$RUNNER_TEMP/cv.tar.gz"
+          sh native/research/formal/cryptoverif/check.sh "$RUNNER_TEMP/cv.tar.gz"
+
+  rust-wire:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Check the shared RES wire parser with proptest, Miri and Kani
+        run: |
+          rustup toolchain install nightly-2026-12-15 --profile minimal --component miri,rust-src
+          cargo +nightly-2026-12-15 install --locked kani-verifier --version 0.69.0
+          curl -fsSL --retry 3 https://github.com/model-checking/kani/releases/download/kani-0.69.0/kani-0.69.0-x86_64-unknown-linux-gnu.tar.gz -o "$RUNNER_TEMP/kani.tar.gz"
+          echo "1e1085ea784c153027bc0160b37fc530efbebad31751158f2a8063684de23e35  $RUNNER_TEMP/kani.tar.gz" | sha256sum -c -
+          cargo kani setup --use-local-bundle "$RUNNER_TEMP/kani.tar.gz"
+          bash native/research/formal/rust-wire/check.sh

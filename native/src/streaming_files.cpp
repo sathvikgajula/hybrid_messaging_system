@@ -1,5 +1,6 @@
 #include "sealed/streaming_files.hpp"
 #include "sealed/codec.hpp"
+#include "sealed/shard_layout.h"
 
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
@@ -43,8 +44,10 @@
 namespace sealed::streaming_files {
 namespace {
 
-constexpr std::uint32_t kMinStripeChunkBytes = 4096U;
-constexpr std::uint32_t kMaxStripeChunkBytes = 4U * 1024U * 1024U;
+static_assert(kShardNeed == 3 && kShardTotal == 5 && kMaxPlaintextBytes == SEALED_RS_MAX_PLAINTEXT);
+static_assert(kTinkHeaderBytes == 40 && kTinkTagBytes == 16 && kTinkCiphertextSegmentBytes == 1048576U);
+constexpr std::uint32_t kMinStripeChunkBytes = SEALED_RS_MIN_CHUNK;
+constexpr std::uint32_t kMaxStripeChunkBytes = SEALED_RS_MAX_CHUNK;
 constexpr std::size_t kHashIoBufferBytes = 256U * 1024U;
 constexpr std::uint8_t kManifestMagic[4] = {'S', 'L', 'F', 'M'};
 constexpr std::uint8_t kManifestVersion = 1;
@@ -996,8 +999,12 @@ void stripe_encode_shards(const std::filesystem::path& ct_path,
        "ciphertext size mismatch before sharding");
 
   const std::uint32_t chunk = manifest.stripe_chunk_bytes;
+  need(chunk >= kMinStripeChunkBytes && chunk <= kMaxStripeChunkBytes, "invalid stripe width");
   const std::uint64_t stripe_data = static_cast<std::uint64_t>(chunk) * kShardNeed;
-  const std::uint64_t stripe_count = (ct_size + stripe_data - 1ULL) / stripe_data;
+  const std::uint64_t stripe_count = 1 + (ct_size - 1) / stripe_data;
+  const auto expected_shard_bytes = sealed_rs_shard_bytes(
+      manifest.plaintext_size, ct_size, chunk, stripe_count);
+  need(expected_shard_bytes != 0, "noncanonical ciphertext or stripe count");
   manifest.stripe_count = stripe_count;
 
   std::filesystem::create_directories(shard_dir);
@@ -1065,7 +1072,6 @@ void stripe_encode_shards(const std::filesystem::path& ct_path,
   }
   need(remaining == 0, "unconsumed ciphertext bytes during striping");
 
-  const std::uint64_t expected_shard_bytes = stripe_count * static_cast<std::uint64_t>(chunk);
   for (int i = 0; i < kShardTotal; ++i) {
     out_files[static_cast<std::size_t>(i)].sync_and_close();
     manifest.shard_sizes[static_cast<std::size_t>(i)] = expected_shard_bytes;
@@ -1088,14 +1094,9 @@ void reconstruct_to(auto open_shard,
                     auto& ct_out) {
   const auto inv = invert_rs_submatrix(available_shards);
   const std::uint32_t chunk = manifest.stripe_chunk_bytes;
-  need(chunk >= kMinStripeChunkBytes && chunk <= kMaxStripeChunkBytes,
-       "manifest stripe_chunk_bytes out of bounds");
-  const std::uint64_t expected_shard_size =
-      manifest.stripe_count * static_cast<std::uint64_t>(chunk);
-  need(manifest.stripe_count > 0 &&
-           manifest.ciphertext_size <=
-               manifest.stripe_count * static_cast<std::uint64_t>(chunk) * kShardNeed,
-       "manifest stripe layout invalid");
+  const auto expected_shard_size = sealed_rs_shard_bytes(
+      manifest.plaintext_size, manifest.ciphertext_size, chunk, manifest.stripe_count);
+  need(expected_shard_size != 0, "manifest stripe layout invalid");
 
   std::uint64_t sz = 0;
   std::array<decltype(open_shard(0, 0, sz)), kShardNeed> in_files{};
@@ -1320,11 +1321,10 @@ void sign_manifest(ObjectManifest& manifest, View object_key) {
 
 void verify_manifest(const ObjectManifest& manifest, View object_key) {
   need(manifest.plaintext_size <= kMaxPlaintextBytes, "manifest plaintext exceeds 4 GiB ceiling");
-  need(manifest.ciphertext_size >= kTinkHeaderBytes + kTinkTagBytes,
-       "manifest ciphertext size too small");
-  need(manifest.stripe_chunk_bytes >= kMinStripeChunkBytes &&
-           manifest.stripe_chunk_bytes <= kMaxStripeChunkBytes,
-       "manifest stripe_chunk_bytes invalid");
+  const auto size = sealed_rs_shard_bytes(manifest.plaintext_size, manifest.ciphertext_size,
+                                          manifest.stripe_chunk_bytes, manifest.stripe_count);
+  need(size != 0, "manifest ciphertext or stripe layout invalid");
+  for (auto bytes : manifest.shard_sizes) need(bytes == size, "manifest shard length mismatch");
   const auto expected = compute_manifest_mac(manifest, object_key);
   need(CRYPTO_memcmp(expected.data(), manifest.mac.data(), expected.size()) == 0,
        "manifest HMAC verification failed");
@@ -1882,9 +1882,6 @@ crypto::Secret reconstruct_in_memory(std::span<const View, kShardNeed> shards,
     }
     void sync_and_close() { need(used == data.view().size(), "volatile output incomplete"); }
   };
-  const auto stripe = static_cast<std::uint64_t>(manifest.stripe_chunk_bytes) * kShardNeed;
-  need(stripe != 0 && manifest.stripe_count == 1 + (manifest.ciphertext_size - 1) / stripe,
-       "volatile stripe layout");
   Buffer ciphertext{crypto::Secret(static_cast<std::size_t>(manifest.ciphertext_size))};
   struct Reader {
     View unread;
@@ -1943,8 +1940,8 @@ void repair_missing_shards(const std::filesystem::path& shard_dir,
   auto manifest = read_manifest_file(manifest_path, object_key);
   const auto inv = invert_rs_submatrix(available_shards);
   const std::uint32_t chunk = manifest.stripe_chunk_bytes;
-  const std::uint64_t expected_shard_size =
-      manifest.stripe_count * static_cast<std::uint64_t>(chunk);
+  // read_manifest_file already checked that all five sizes match the exact layout.
+  const auto expected_shard_size = manifest.shard_sizes.front();
 
   std::array<bool, kShardTotal> is_avail{};
   std::array<ScopedFile, kShardNeed> in_files{};

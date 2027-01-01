@@ -21,6 +21,7 @@ use tls_codec::{Deserialize, Serialize};
 mod adapter;
 mod isolated;
 mod scale;
+mod wire;
 
 const OPEN: Ciphersuite = Ciphersuite::MLS_192_MLKEM768_AES256GCM_SHA384_MLDSA65;
 const RS: CipherSuite = CipherSuite::MLKEM768_AES256_MLDSA65;

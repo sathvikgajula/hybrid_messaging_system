@@ -608,6 +608,7 @@ StudioSnapshot NativeMediaStudio::snapshot() const {
 @property(nonatomic, assign) std::atomic<std::uint64_t>* rateSkips;
 @property(nonatomic, assign) std::atomic<std::uint64_t>* encodeFailures;
 @property(nonatomic, assign) sealed::bridge_media::NativeCallHardware::LocalRgbaCallback* localRgbaCb;
+@property(nonatomic, assign) sealed::bridge_media::NativeCallHardware::LocalPixelCallback* localPixelCb;
 @property(nonatomic, assign) std::atomic<int>* targetFps;
 @property(nonatomic, strong) CIContext* ciCtx;
 @property(nonatomic, assign) uint64_t frameCounter;
@@ -660,6 +661,14 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         self.vtEnc->request_keyframe();
     } else if (self.encodeFailures) {
       ++(*self.encodeFailures);
+    }
+    if (self.localPixelCb) {
+      sealed::bridge_media::NativeCallHardware::LocalPixelCallback preview;
+      {
+        std::lock_guard<std::mutex> lock(*self.mu);
+        preview = *self.localPixelCb;
+      }
+      if (preview && preview(imgBuf, captured)) return;
     }
     if (self.localRgbaCb && (self.frameCounter % 2 == 1)) {
       auto pip = sealed::bridge_media::cvpixelbuffer_to_rgba(imgBuf, 240);
@@ -723,6 +732,7 @@ struct NativeCallHardware::Impl {
   CameraJpegCallback cam_cb;
   CameraH264Callback h264_cb;
   LocalRgbaCallback local_rgba_cb;
+  LocalPixelCallback local_pixel_cb;
   std::unique_ptr<VideoToolboxH264Encoder> vt_enc;
   std::atomic<int> target_fps{30};
   std::atomic<std::uint64_t> capture_drops{0}, rate_skips{0}, encode_failures{0};
@@ -952,7 +962,8 @@ bool NativeCallHardware::start_camera_h264(const std::string& device_id,
                                            int target_bitrate_bps,
                                            CameraH264Callback on_h264,
                                            LocalRgbaCallback on_local_rgba,
-                                           std::string& error_out) {
+                                           std::string& error_out,
+                                           LocalPixelCallback on_local_pixel) {
   if (check_media_permission(MediaKind::Camera) != MediaAuthState::Granted) {
     error_out = "Camera permission is not granted in macOS System Settings.";
     return false;
@@ -992,6 +1003,7 @@ bool NativeCallHardware::start_camera_h264(const std::string& device_id,
       std::lock_guard<std::mutex> lk(impl_->mu);
       impl_->h264_cb = std::move(on_h264);
       impl_->local_rgba_cb = std::move(on_local_rgba);
+      impl_->local_pixel_cb = std::move(on_local_pixel);
       impl_->target_fps.store(30);
     }
     impl_->capture_drops.store(0);
@@ -1015,6 +1027,7 @@ bool NativeCallHardware::start_camera_h264(const std::string& device_id,
     del.rateSkips = &impl_->rate_skips;
     del.encodeFailures = &impl_->encode_failures;
     del.localRgbaCb = &impl_->local_rgba_cb;
+    del.localPixelCb = &impl_->local_pixel_cb;
     del.targetFps = &impl_->target_fps;
     dispatch_queue_t q = dispatch_queue_create("dev.sealed.camera.call",
         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
@@ -1080,6 +1093,7 @@ void NativeCallHardware::stop_camera() {
       impl_->cam_cb = nullptr;
       impl_->h264_cb = nullptr;
       impl_->local_rgba_cb = nullptr;
+      impl_->local_pixel_cb = nullptr;
     }
     // Control thread only. Detach, then drain delegates that may already
     // hold raw pointers to the encoder. Never wait under impl_->mu.

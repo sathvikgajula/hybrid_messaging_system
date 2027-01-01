@@ -134,6 +134,7 @@ jobs:
         set -euo pipefail
         sudo apt-get install -y --no-install-recommends qt6-base-dev qt6-multimedia-dev libopus-dev diffoscope
         command -v diffoscope
+        export PATH="$PWD/build/no-python-bin:$PATH"
         export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)" OPENSSL_ROOT_DIR="$PWD/build/provider" SEALED_SQLCIPHER_DIR="$PWD/build/vault-dep"
         bash native/tools/double_build.sh "$RUNNER_TEMP/compare"
         cat "$RUNNER_TEMP/compare/a.sha256"
@@ -384,6 +385,22 @@ jobs:
             BEGIN {p[2]=2; p[3]=6; p[4]=25; p[5]=50}
             END {if (NR!=5) exit 1}' "$file"
         done
+    - name: Probe NV12 Metal composition separately from the CPU test matrix
+      if: runner.os == 'macOS'
+      shell: bash
+      timeout-minutes: 2
+      run: |
+        set -euo pipefail
+        log=build/ci-artifacts/macos-arm64/metal-offscreen.log
+        mkdir -p "$(dirname "$log")"
+        rc=0
+        build/native/sealed-native-video-surface-test >"$log" 2>&1 || rc=$?
+        cat "$log"
+        if [[ $rc == 77 ]]; then
+          echo "::notice::Offscreen Metal unsupported on this host. Hardware gate remains closed."
+        elif [[ $rc != 0 ]]; then
+          exit "$rc"
+        fi
     - name: Measure 30 independent synthetic capture to native poll trials
       if: runner.os == 'macOS'
       shell: bash
@@ -621,6 +638,8 @@ jobs:
         path: build/ios-sim-provider
         persist-credentials: false
     - name: Typecheck isolated iOS Wi-Fi Aware subscriber
+      env:
+        DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
       run: bash native/research/wifi_aware/check.sh ios
     - name: Run isolated ios offline mobile trial
       shell: bash

@@ -108,22 +108,38 @@ function load(path) {
   return readFileSync(path);
 }
 function coordinates(ctx) {
-  assert.equal(ctx.length,7);
-  const [commit,tree,run,attempt,toolchain,image,source] = ctx;
+  assert.equal(ctx.length,8);
+  const [commit,tree,run,attempt,toolchain,image,source,repeatImage] = ctx;
   for(const v of [commit,tree]) assert.match(v,/^[a-f0-9]{40}$/);
-  for(const v of [toolchain,image,source]) assert.match(v,/^[a-f0-9]{64}$/);
+  for(const v of [toolchain,image,source,repeatImage]) assert.match(v,/^[a-f0-9]{64}$/);
   for(const v of [run,attempt]) assert.match(v,/^[1-9][0-9]{0,19}$/);
-  return {version:1,profile:'offline-linux-release',commit,tree,run,attempt,toolchain,image,source};
+  return {version:2,profile:'offline-linux-release',commit,tree,run,attempt,toolchain,image,source,repeatImage};
 }
-function manifest(dir, ctx) {
+function payloadRows(text) {
+  assert.equal(typeof text,'string');
+  assert(text.endsWith('\n'),'missing payload terminator');
+  const rows=new Map();
+  for(const row of text.slice(0,-1).split('\n')){
+    const match=/^([0-9a-f]{64})  ((?:lib)?sealed-[a-zA-Z0-9_.-]+)$/.exec(row);
+    assert(match && !rows.has(match[2]),'malformed or duplicate payload entry');
+    rows.set(match[2],match[1]);
+  }
+  for(const name of ['sealed-cli','sealed-provider-check','sealed-media-quality-test','libsealed-crypto.a'])
+    assert(rows.has(name),'missing offline payload '+name);
+  return rows;
+}
+// Keep the repeat manifest in the externally pinned receipt. Replay still needs
+// only the original five files, with no execution of either image.
+function manifest(dir, ctx, repeatPayload) {
   assert(lstatSync(dir).isDirectory());
-  return Buffer.from(JSON.stringify({...coordinates(ctx),
+  assert.equal(typeof repeatPayload,'string');
+  return Buffer.from(JSON.stringify({...coordinates(ctx),repeatPayload,
     grader:hash(readFileSync(fileURLToPath(import.meta.url))),reader:hash(readFileSync(reader)),
     files:Object.fromEntries(inputs.map(f=>[f,hash(load(join(dir,f)))]))})+'\n');
 }
-export function seal(dir, ctx) {
+export function seal(dir, ctx, repeatPayload) {
   assert.deepEqual(readdirSync(dir).sort(), [...inputs].sort());
-  const bytes=manifest(dir,ctx);
+  const bytes=manifest(dir,ctx,repeatPayload);
   writeFileSync(join(dir,'receipt.json'),bytes,{flag:'wx',mode:0o600});
   return hash(bytes);
 }
@@ -133,14 +149,17 @@ export function grade(dir, expected, ctx) {
     assert.deepEqual(readdirSync(dir).sort(),[...inputs,'receipt.json'].sort());
     const bytes=load(join(dir,'receipt.json'));
     assert.equal(hash(bytes), expected,'external receipt mismatch');
-    assert(bytes.equals(manifest(dir,ctx)), 'coordinates or file digest mismatch');
+    const {repeatPayload}=JSON.parse(bytes);
+    assert(bytes.equals(manifest(dir,ctx,repeatPayload)), 'coordinates or file digest mismatch');
+    return repeatPayload;
   };
-  verify();
-  const payload=load(join(dir,'payload.sha256')).toString().trimEnd().split('\n');
-  const files=payload.map(row=>/^([0-9a-f]{64})  ((?:lib)?sealed-[a-zA-Z0-9_.-]+)$/.exec(row)?.[2]);
-  assert(files.length && files.every(Boolean) && new Set(files).size===files.length);
-  for(const name of ['sealed-cli','sealed-provider-check','sealed-media-quality-test','libsealed-crypto.a'])
-    assert(files.includes(name),'missing offline payload '+name);
+  const repeatPayload=verify();
+  const payload=load(join(dir,'payload.sha256'));
+  const files=payloadRows(payload.toString()), repeated=payloadRows(repeatPayload);
+  assert.equal(files.size,repeated.size,'payload count mismatch');
+  for(const [name,digest] of files)
+    assert.equal(repeated.get(name),digest,'repeat checksum mismatch for '+name);
+  assert(payload.equals(Buffer.from(repeatPayload)),'payload order mismatch');
   const inv = JSON.parse(load(join(dir,'inventory.json')));
   assert.equal(inv.kind,'ctestInfo');
   assert.equal(inv.version.major,1);
@@ -152,11 +171,15 @@ export function grade(dir, expected, ctx) {
   }).trim().split('\n');
   assert.deepEqual(actual,names);
   verify();
-  return {passed:names.length,sha256:expected,payloadSha256:hash(load(join(dir,'payload.sha256'))),payloadFiles:files.length};
+  const {image,repeatImage}=coordinates(ctx);
+  return {passed:names.length,sha256:expected,image,repeatImage,payloadSha256:hash(payload),
+    repeatPayloadSha256:hash(repeatPayload),payloadFiles:files.size};
 }
 if (process.argv[1] && pathToFileURL(process.argv[1]).href===import.meta.url) {
   const [mode,dir,...args]=process.argv.slice(2);
   assert(['seal','grade'].includes(mode));
-  if(mode==='seal')console.log(seal(dir,args));
-  else console.log(JSON.stringify(grade(dir,args.shift(),args)));
+  if(mode==='seal'){
+    const repeat=load(args.shift()).toString();
+    console.log(seal(dir,args,repeat));
+  }else console.log(JSON.stringify(grade(dir,args.shift(),args)));
 }
