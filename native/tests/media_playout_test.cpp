@@ -413,6 +413,19 @@ void codec_edges() {
     catch (const sealed::media::MediaError&) { return; }
     throw std::runtime_error("invalid audio accepted");
   };
+  reject([&] { enc.configure_voice_encoder(-1,true); });
+  reject([&] { enc.configure_voice_encoder(11,true); });
+  OpusCodec quiet(24000), receiver;
+  quiet.configure_voice_encoder(6,true);
+  unsigned comfort=0;
+  for (int i=0;i<100;++i) {
+    auto packet=quiet.encode_into(pcm,scratch);
+    if (packet.size()<=2)++comfort;
+    (void)receiver.decode_frame(packet);
+  }
+  require(comfort>0,"DTX never activated");
+  (void)receiver.decode_plc();
+  receiver.reset_decoder();
   reject([&] { (void)dec.decode_frame({}); });
   reject([&] { (void)dec.decode_fec({}); });
   reject([&] { (void)dec.decode_fec(scratch, 0); });

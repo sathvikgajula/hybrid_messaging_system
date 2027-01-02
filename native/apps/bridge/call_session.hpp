@@ -180,6 +180,12 @@ class NativeCallSession {
     if (!sealed::media_call::OpusCodec::available())
       throw std::runtime_error("MEDIA_UNAVAILABLE: Native calls require Opus");
     opus_enc_ = std::make_unique<sealed::media_call::OpusCodec>(28000);
+    // Preserve the 20 ms authenticated cadence, including short DTX packets.
+#if defined(__APPLE__) && defined(__arm64__)
+    opus_enc_->configure_voice_encoder(6, true);
+#else
+    opus_enc_->configure_voice_encoder(5, true);
+#endif
     opus_dec_ = std::make_unique<sealed::media_call::OpusCodec>(28000);
     route_ = sealed::preview_lan::route(std::getenv("SEALED_LAN_IP"),
                                         std::getenv("SEALED_PREVIEW_HOME"), peer_dev);

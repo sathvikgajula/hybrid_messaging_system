@@ -225,8 +225,21 @@ std::array<std::int16_t, OpusCodec::kFrameSamples> OpusCodec::decode_frame(View 
 #if defined(SEALED_HAVE_OPUS)
   if (opus_packet.empty() || opus_packet.size() > Scratch{}.size())
     throw media::MediaError("invalid Opus frame length");
+#if defined(SEALED_OPUS_DRED)
+  // libopus 1.6.1 treats zero or one payload byte after the ToC as
+  // DTX/PLC. This packet arrived and authenticated. Do not synthesize
+  // a neural loss repair for intentional comfort noise. Restore Deep PLC
+  // before processing a future loss, even when the packet is malformed.
+  const bool comfort = opus_packet.size() <= 2;
+  if (comfort && opus_decoder_ctl(impl_->dec, OPUS_SET_COMPLEXITY(0)) != OPUS_OK)
+    throw media::MediaError("Opus DTX decoder control failed");
+#endif
   const int n = opus_decode(impl_->dec, opus_packet.data(), static_cast<opus_int32>(opus_packet.size()),
                             pcm.data(), kFrameSamples, 0);
+#if defined(SEALED_OPUS_DRED)
+  if (comfort && opus_decoder_ctl(impl_->dec, OPUS_SET_COMPLEXITY(5)) != OPUS_OK)
+    throw media::MediaError("Opus PLC decoder restore failed");
+#endif
   if (n != kFrameSamples) throw media::MediaError("opus_decode failed");
 #else
   if (opus_packet.size() != pcm.size() * 2) throw media::MediaError("PCM fallback frame length mismatch");
