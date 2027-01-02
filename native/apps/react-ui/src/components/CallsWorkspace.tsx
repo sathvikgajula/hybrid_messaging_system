@@ -192,6 +192,7 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
     const video = state.active_call.video;
     setStalled(false);
     if (output !== "canvas" || !active || !video || !onPollVideoFrames ||
+        (phase === "outgoing_ringing" && state.active_call.camera_off) ||
         (phase !== "connected" && phase !== "outgoing_ringing")) {
       if (remoteCanvasRef.current) remoteCanvasRef.current.width = 0;
       if (localCanvasRef.current) localCanvasRef.current.width = 0;
@@ -300,6 +301,7 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
     state.active_call.active,
     state.active_call.phase,
     state.active_call.video,
+    state.active_call.camera_off,
     state.active_call.call_id,
     onPollVideoFrames,
     output,

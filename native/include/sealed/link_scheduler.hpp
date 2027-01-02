@@ -119,10 +119,11 @@ class LinkScheduler {
     std::array<Packet, slots_per_class> packets{};
     std::size_t count = 0;
     std::uint32_t deficit = 0;
+    bool funded = false;
     const Packet& front() const noexcept { return packets[0]; }
     void pop() noexcept {
       std::move(packets.begin()+1, packets.begin()+count, packets.begin());
-      if (!--count) deficit = 0;
+      if (!--count) { deficit = 0; funded = false; }
     }
   };
 
@@ -138,17 +139,17 @@ class LinkScheduler {
       const auto traffic = static_cast<Traffic>(cursor_);
       if (q.count && live(traffic) && !paused[cursor_])
         paused[cursor_] = !media_ready(q.front());
-      if (!q.count || paused[cursor_] || !limits_.allows(traffic, mode_)) {
+      if (!q.count || !limits_.allows(traffic, mode_)) {
         q.deficit = 0;
-      } else {
-        if (!funded_) q.deficit += quantum * weight[cursor_];
-        if (q.front().bytes <= q.deficit) {
-          funded_ = true;
-          return q.front();
-        }
+        q.funded = false;
+      } else if (!paused[cursor_]) {
+        // A shared pacer can pause both lanes between every grant. Freeze
+        // existing credit during a pause, including any partially used turn.
+        if (!q.funded) q.deficit += quantum * weight[cursor_];
+        q.funded = q.front().bytes <= q.deficit;
+        if (q.funded) return q.front();
       }
       cursor_ = (cursor_ + 1) % bulk_index;
-      funded_ = false;
     }
     return {};
   }
@@ -158,7 +159,6 @@ class LinkScheduler {
   unsigned confirmations_ = 0;
   std::array<Lane, bulk_index + 1> queues_{};
   std::size_t cursor_ = 0;
-  bool funded_ = false;
   std::uint32_t credit_ = 0;
 };
 

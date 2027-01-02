@@ -5,6 +5,7 @@
 #include <time.h>
 #ifdef __APPLE__
 #include <mach/mach.h>
+#include <mach/thread_policy.h>
 #include <mach/mach_time.h>
 #include <mach/semaphore.h>
 #include <mach/sync_policy.h>
@@ -20,7 +21,7 @@ inline bool request_interactive() noexcept {
 #ifdef __APPLE__
   return pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) == 0;
 #else
-  return true;
+  return false;
 #endif
 }
 
@@ -119,7 +120,7 @@ class TickClock {
   std::int64_t next(std::size_t i) {
 #ifdef __APPLE__
     kern_return_t rc;
-    do { rc = semaphore_wait(signal_); } while (rc == KERN_ABORTED);
+    do { rc = semaphore_timedwait(signal_, mach_timespec_t{1, 0}); } while (rc == KERN_ABORTED);
     need(rc == KERN_SUCCESS, "Mach controller wait failed");
 #else
     signal_.acquire();

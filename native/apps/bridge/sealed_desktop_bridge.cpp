@@ -642,24 +642,30 @@ struct SealedDesktopBridge {
   }
 
   void stop_call_media_locked() noexcept {
-#if defined(__APPLE__) && defined(SEALED_HAVE_MEDIA_CALL)
+#if defined(SEALED_HAVE_MEDIA_CALL)
+    if (call_session) {
+      call_session->set_camera_off(true);
+      call_session->set_muted(true);
+    }
     {
       std::lock_guard mlk(media_slot_mu);
+      media_slot_session.reset();
+      media_slot_token.clear();
+#if defined(__APPLE__)
       connected_display.reset();
       connected_display_id.clear();
       preview_disabled = true;
+      local_only = false;
+#endif
     }
+#if defined(__APPLE__)
     if (display) display->view.detach();
     display.reset();
+#endif
 #endif
     call_hw.stop_all();
 #if defined(SEALED_HAVE_MEDIA_CALL)
     if (call_session) {
-      {
-        std::lock_guard<std::mutex> mlk(media_slot_mu);
-        media_slot_session.reset();
-        media_slot_token.clear();
-      }
       call_session->stop();
       call_session.reset();
     }
@@ -2320,10 +2326,18 @@ struct SealedDesktopBridge {
 #if defined(SEALED_HAVE_MEDIA_CALL)
         if (call_session) call_session->set_camera_off(active_call.camera_off);
 #if defined(__APPLE__)
+        bool detach_preview = false;
         {
           std::lock_guard mlk(media_slot_mu);
           preview_disabled = active_call.camera_off;
+          if (preview_disabled && local_only) {
+            connected_display.reset();
+            connected_display_id.clear();
+            local_only = false;
+            detach_preview = true;
+          }
         }
+        if (detach_preview && display) display->view.detach();
 #endif
         if (active_call.camera_off) {
           call_hw.stop_camera();

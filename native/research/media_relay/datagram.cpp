@@ -155,7 +155,8 @@ struct Endpoint {
   // Keep the transport's congestion control, packet pacing and anti-amplification
   // limits. 'accepted' is independent of whether a control-only packet was sent.
   bool flush(Endpoint& peer, Bytes* body = nullptr, uint64_t tag = 0, bool omit = false,
-             Clock::time_point cutoff = Clock::time_point::max()) {
+             Clock::time_point cutoff = Clock::time_point::max(),
+             Clock::time_point* handoff = nullptr) {
     if (body && (!authorized || body->empty() || body->size() > max_frame)) return false;
     if (Clock::now() >= cutoff) return false;
     const auto now = ticks();
@@ -171,6 +172,9 @@ struct Endpoint {
     if (n < 0) check(static_cast<int>(n));
     if (!n) return false;
     ngtcp2_conn_update_pkt_tx_time(conn, now);
+    const auto handoff_at = Clock::now();
+    need(!accepted || handoff_at < cutoff, "sender budget consumed during packet write");
+    if (accepted && handoff) *handoff = handoff_at;
     if (omit && accepted) return true;
     need(send(fd, buffer.data(), n, 0) == n, "loopback UDP send");
     pollfd f{peer.fd, POLLIN, 0};
@@ -287,18 +291,22 @@ void trial() {
     const auto res = queue.step(Clock::now(), [&](const auto& packet) {
       const auto id = packet.ticket;
       const auto before = b.count;
-      if (!a.flush(b, &pending[id], id, id == 1 || id == 4, cutoff)) return false;
-      pacer->sent(id);
+      Clock::time_point handoff;
+      if (!a.flush(b, &pending[id], id, id == 1 || id == 4, cutoff, &handoff)) return false;
+      const int seq = pacer->sent(id, handoff);
+      need(seq == static_cast<int>(sent), "noncontiguous media sequence");
       if (b.count > before) {
         // Synthetic one-host mapping, no packet numbers added to SFrame.
         need(b.count == before + 1 && pending[id] == b.received[before], "packet identity");
         ids[before] = id;
-        auto fb = pacer->received(id, packet.bytes);
+        need(b.arrived[before] >= handoff, "negative flight time");
+        auto fb = pacer->received(seq, packet.bytes, b.arrived[before]);
         if (!fb.empty()) feedback.at(queued++) = std::move(fb);
       }
       return true;
     }, [&](auto p) { pacer->discard(p.ticket); ++expired; }, [&](const auto& p) {
-      const bool ready = pacer->ready(p.ticket, p.bytes, start);
+      const bool ready = (p.ticket != 5 || pacer->probe_budget(p.bytes, 240000, cutoff)) &&
+                         pacer->ready(p.ticket, p.bytes, start);
       if (!ready) ++waits;
       return ready;
     });

@@ -98,7 +98,8 @@ export function useVideoSurface(stage: RefObject<HTMLElement | null>, callId: st
     let pageHidden = false;
     const sync = () => {
       if (disposed) return;
-      const next = pageHidden ? null : videoLayout(element, off.current);
+      const layout = pageHidden ? null : videoLayout(element, off.current);
+      const next = localOnly && !layout?.local[2] ? null : layout;
       const nextKey = JSON.stringify(next);
       if (nextKey === key) return;
       key = nextKey;
