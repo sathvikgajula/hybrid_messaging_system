@@ -1,7 +1,7 @@
 // Generate a private review set. Never substitute generic SPDX prose for a
 // missing upstream copyright notice or treat an empty inventory as a pass.
 import assert from 'node:assert/strict';
-import {lstatSync,readFileSync,readdirSync,writeFileSync} from 'node:fs';
+import {existsSync,lstatSync,readFileSync,readdirSync,writeFileSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {locks,sha} from './locks.mjs';
@@ -81,7 +81,20 @@ export function cargoRows(input,locked) {
         }
       }
     }
-    rows.push({name:p.name,version:p.version,checksum:entry.sha256,license,files,
+    // Pin supplements to the original published manifest. The normalized
+    // Cargo.toml generated for crates.io is not the upstream file.
+    let origin;
+    const dir=resolve(p.manifest_path,'..');
+    if (!files.length && existsSync(join(dir,'.cargo_vcs_info.json')) &&
+        existsSync(join(dir,'Cargo.toml.orig'))) {
+      const vcs=JSON.parse(read(join(dir,'.cargo_vcs_info.json')));
+      const rev=vcs.git?.sha1;
+      if (!vcs.git?.dirty && /^[0-9a-f]{40}$/.test(rev) && typeof vcs.path_in_vcs==='string') {
+        const manifest=[vcs.path_in_vcs,'Cargo.toml'].filter(Boolean).join('/');
+        origin={rev,manifest,sha256:sha(read(join(dir,'Cargo.toml.orig')))};
+      }
+    }
+    rows.push({name:p.name,version:p.version,checksum:entry.sha256,license,files,origin,
       status:files.length && !['Unknown','Ignore'].includes(license)?'review':'missing'});
   }
   assert(rows.length>0);

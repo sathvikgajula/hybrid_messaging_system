@@ -25,3 +25,15 @@ test('refuse ambiguous, damaged, stale and unbound material',()=>{
   file.text='changed';
   assert.throws(()=>reconcile(direct,[ui]));
 });
+test('Cargo supplements match the recorded upstream revision, path and original bytes',()=>{
+  const sha=(s,alg='sha256')=>createHash(alg).update(s).digest('hex');
+  const source={...row.source,repo:'team/crate',rev:'b'.repeat(40),
+    manifest:'crate/Cargo.toml',manifestText:'[workspace]\n',
+    licenseBlob:sha('blob 5\0terms','sha1')};
+  const origin={rev:source.rev,manifest:source.manifest,sha256:sha(source.manifestText)};
+  const material={...input,cargo:[{...cargo,origin}]};
+  assert.equal(reconcile(material,[{...row,source}]).counts.cargo.declaration,1);
+  for(const patch of [{rev:'e'.repeat(40)},{manifest:'Cargo.toml'},{manifestText:'[package]'}])
+    assert.throws(()=>reconcile(material,[{...row,source:{...source,...patch}}]),/crate origin/);
+  assert.throws(()=>reconcile(input,[{...row,source}]),/crate origin/);
+});

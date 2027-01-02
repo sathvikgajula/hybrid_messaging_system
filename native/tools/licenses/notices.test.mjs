@@ -39,6 +39,15 @@ test('cargo refuses defaults, mismatched bytes and unbound packages',t=>{
   const data={crates:[{package:p,license:'MIT'}],licenses:[l]};
   const locked=[{...p,sha256:'a'.repeat(64),locks:['native/apps/desktop-tauri/Cargo.lock']}];
   assert.equal(cargoRows(data,locked)[0].status,'missing');
+  const info=join(dir,'.cargo_vcs_info.json');
+  const git={sha1:'1'.repeat(40)};
+  writeFileSync(info,JSON.stringify({git,path_in_vcs:'a'}));
+  writeFileSync(join(dir,'Cargo.toml.orig'),'example');
+  const published=cargoRows(data,locked)[0].origin;
+  assert.equal(published.rev,git.sha1);
+  assert.equal(published.manifest,'a/Cargo.toml');
+  writeFileSync(info,JSON.stringify({git:{...git,dirty:true},path_in_vcs:'a'}));
+  assert.equal(cargoRows(data,locked)[0].origin,undefined);
   u.path=join(dir,'LICENSE');
   writeFileSync(u.path,'different');
   assert.equal(cargoRows(data,locked)[0].status,'missing');

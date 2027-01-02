@@ -48,6 +48,11 @@ export function reconcile(input, supplement) {
       let evidence=files.length?'direct':'missing';
       if(add){
         assert(!files.length,'cannot replace an archive notice');
+        if(eco==='cargo' && add.source.repo){
+          const {rev,manifest,manifestText}=add.source;
+          assert.deepEqual(row.origin,{rev,manifest,sha256:digest(manifestText)},
+                           'supplement differs from published crate origin');
+        }
         matched.add(id);
         // objc2 LICENSE.md describes a choice of licenses and SDK conditions.
         // It is a declaration. Never count it as a complete license text.
