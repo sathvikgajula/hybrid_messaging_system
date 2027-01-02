@@ -266,6 +266,18 @@ int main(int argc, char** argv) {
     auto manifest = seal_and_shard(obj_dir, id, key, src, opts);
     check(manifest.plaintext_size == 2U * 1024U * 1024U + 12345U, "manifest plain size");
     check(manifest.plaintext_sha256 == src_hash, "manifest plain hash");
+    // Re-sign inconsistent layouts to exercise shape checks independently of the MAC.
+    auto refuse = [&](auto edit) {
+      auto bad = manifest;
+      edit(bad);
+      sign_manifest(bad, key);
+      expect_throw([&] { verify_manifest(bad, key); }, "inconsistent authenticated layout");
+    };
+    refuse([](auto& m) { ++m.ciphertext_size; });
+    refuse([](auto& m) { --m.stripe_count; });
+    refuse([](auto& m) { ++m.stripe_count; });
+    refuse([](auto& m) { m.stripe_count = UINT64_MAX; });
+    refuse([](auto& m) { ++m.shard_sizes.back(); });
     auto amp = compute_amplification(manifest);
     check(amp.shard_ratio > 1.60 && amp.shard_ratio < 1.80, "3-of-5 amplification near 1.67x");
 

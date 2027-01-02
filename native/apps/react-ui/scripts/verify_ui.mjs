@@ -163,6 +163,69 @@ try {
     report.viewports.push({ width: w, height: h, ok: true });
   }
 
+  // Exercise the actual composer and the received display of the same synthetic text.
+  // Scale CSS text, independent of the screenshot device pixel ratio.
+  await page.setViewportSize({ width: 1600, height: 1000 });
+  for (const theme of ["dark", "light"]) {
+    await page.goto(`${baseUrl}/?explore=a&theme=${theme}&view=conversations`, { waitUntil: "networkidle" });
+    const composer = page.getByRole("textbox", { name: "Message composer" });
+    await composer.waitFor();
+    const initial = await composer.evaluate(el => parseFloat(getComputedStyle(el).fontSize));
+    await page.evaluate(() => {
+      const root = document.documentElement;
+      root.style.fontSize = (parseFloat(getComputedStyle(root).fontSize) * 2) + "px";
+    });
+    const rtl = "نحن بخير، سنلتقي عند المدرسة. ١٢٣";
+    await composer.fill(rtl);
+    await composer.press("Enter");
+    const message = page.getByRole("region", { name: "Conversation history" }).getByText(rtl, { exact: true });
+    await message.waitFor();
+    await page.getByRole("button", { name: "Attach encrypted file" }).focus();
+    await page.keyboard.press("Tab");
+    const metrics = await composer.evaluate(el => ({
+      keyboard: el === document.activeElement && el.matches(":focus-visible") &&
+        getComputedStyle(el).outlineStyle !== "none" && parseFloat(getComputedStyle(el).outlineWidth) >= 2,
+      size: parseFloat(getComputedStyle(el).fontSize),
+      visible: el.getBoundingClientRect().bottom <= innerHeight && el.getBoundingClientRect().width > 80,
+    }));
+    const layout = await message.evaluate(async el => {
+      // A mounted row can still be outside its scroll region. Let font
+      // shaping, virtual measurement and keyboard focus settle. Do not
+      // scroll or resize the message on the application's behalf.
+      await document.fonts.ready;
+      const history = el.closest('[role="region"]');
+      const end = performance.now() + 2500;
+      let previous, stable = 0, snapshot;
+      do {
+        await new Promise(resolve => requestAnimationFrame(resolve));
+        const bounds = el.getBoundingClientRect();
+        const viewport = history.getBoundingClientRect();
+        const visible = el.isConnected && bounds.width > 0 && bounds.height > 0 &&
+          bounds.top >= viewport.top - 1 && bounds.bottom <= viewport.bottom + 1 &&
+          bounds.left >= viewport.left - 1 && bounds.right <= viewport.right + 1 &&
+          el.scrollWidth <= el.clientWidth + 1;
+        snapshot = {
+          direction: getComputedStyle(el).direction, size: parseFloat(getComputedStyle(el).fontSize),
+          visible, bounds: bounds.toJSON(), viewport: viewport.toJSON(),
+          scrollTop: history.scrollTop, scrollWidth: el.scrollWidth, clientWidth: el.clientWidth,
+        };
+        const key = JSON.stringify(snapshot);
+        stable = visible ? (key === previous ? stable + 1 : 1) : 0;
+        previous = key;
+        if (stable === 3) return snapshot;
+      } while (performance.now() < end);
+      return { ...snapshot, visible: false, stable };
+    });
+    if (!metrics.keyboard || !metrics.visible || !layout.visible || layout.direction !== "rtl" ||
+        metrics.size < initial * 2 - 0.1 || layout.size < initial * 2 - 0.1) {
+      throw new Error("Keyboard, RTL or text scaling regression " + JSON.stringify({ theme, initial, metrics, layout }));
+    }
+    const name = `react_rtl_focus_200_${theme}.png`;
+    await page.screenshot({ path: path.join(outDir, name) });
+    report.screenshots.push(name);
+    report.checks.push({ view: "conversations", theme, initial, metrics, layout });
+  }
+
   if (remoteRequests.length > 0) {
     throw new Error(`Unexpected remote runtime requests detected: ${remoteRequests.join(", ")}`);
   }

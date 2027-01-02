@@ -4,6 +4,7 @@
 // Enforces explicit bounds checks before every read and rejects non-hex / odd-length strings.
 
 #include "sealed/crypto.hpp"
+#include "sealed/record_bounds.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -36,7 +37,7 @@ inline void append_u64(Bytes& out, std::uint64_t v) {
 }
 
 inline std::uint16_t read_u16(View in, std::size_t& off) {
-  if (off + 2 > in.size()) throw std::invalid_argument("truncated u16");
+  if (!sealed_field_fits(in.size(), off, 2)) throw std::invalid_argument("truncated u16");
   const std::uint16_t v = static_cast<std::uint16_t>(
       (static_cast<std::uint16_t>(in[off]) << 8) | static_cast<std::uint16_t>(in[off + 1]));
   off += 2;
@@ -44,7 +45,7 @@ inline std::uint16_t read_u16(View in, std::size_t& off) {
 }
 
 inline std::uint32_t read_u32(View in, std::size_t& off) {
-  if (off + 4 > in.size()) throw std::invalid_argument("truncated u32");
+  if (!sealed_field_fits(in.size(), off, 4)) throw std::invalid_argument("truncated u32");
   const std::uint32_t v = (static_cast<std::uint32_t>(in[off]) << 24) |
                           (static_cast<std::uint32_t>(in[off + 1]) << 16) |
                           (static_cast<std::uint32_t>(in[off + 2]) << 8) |
@@ -54,7 +55,7 @@ inline std::uint32_t read_u32(View in, std::size_t& off) {
 }
 
 inline std::uint64_t read_u64(View in, std::size_t& off) {
-  if (off + 8 > in.size()) throw std::invalid_argument("truncated u64");
+  if (!sealed_field_fits(in.size(), off, 8)) throw std::invalid_argument("truncated u64");
   std::uint64_t v = 0;
   for (std::size_t i = 0; i < 8; ++i) {
     v = (v << 8) | static_cast<std::uint64_t>(in[off + i]);

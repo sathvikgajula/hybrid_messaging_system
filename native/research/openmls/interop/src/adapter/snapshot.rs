@@ -2,6 +2,7 @@
 //! current wrapping key in RAM in the baseline. In the token trial only a
 //! public selector and a sealed data-key capsule reach the supervisor.
 use super::*;
+use crate::wire::{snapshot, LIMIT};
 use mls_rs::storage_provider::in_memory::InMemoryGroupStateStorage;
 use mls_rs_core::group::{EpochRecord, GroupState, GroupStateStorage};
 use sha2::{Digest, Sha256};
@@ -14,7 +15,6 @@ use std::{
 
 pub(super) const STATE: &str = "reference.bin";
 pub(super) const PENDING: &str = "reference.pending";
-const LIMIT: usize = 1024 * 1024;
 pub(super) const INVALID: i32 = 72;
 
 pub(super) struct Disk {
@@ -114,30 +114,31 @@ impl Disk {
         let Ok(bytes) = c.aead_open(self.current.as_ref(), body, Some(&self.aad), nonce) else {
             std::process::exit(INVALID);
         };
-        let mut input = bytes.as_slice();
-        let mut header = [0; 9];
-        input.read_exact(&mut header).unwrap();
-        let epoch = u64::from_be_bytes(header[..8].try_into().unwrap());
-        assert!(epoch > 0);
-        let status = header[8];
-        assert!(status <= 2);
+        // Validate all lengths and trailing data before allocating records
+        // or touching the store. Do not leave plaintext live on rejection.
+        let Ok(parsed) = snapshot(bytes.as_slice()) else {
+            drop(bytes);
+            std::process::exit(INVALID);
+        };
+        let epoch = parsed.epoch;
         let mut store = empty();
-        if status != 0 {
+        if let Some(group_bytes) = parsed.group {
             let group = GroupState {
                 id: GID.to_vec(),
-                data: Zeroizing::new(receive(&mut input).unwrap()),
+                data: Zeroizing::new(group_bytes.to_vec()),
             };
-            let mut epochs = vec![];
-            for id in epoch.saturating_sub(2).max(1)..epoch {
-                epochs.push(EpochRecord::new(
-                    id,
-                    Zeroizing::new(receive(&mut input).unwrap()),
-                ));
+            let epochs = parsed
+                .previous
+                .into_iter()
+                .flatten()
+                .map(|(id, data)| EpochRecord::new(id, Zeroizing::new(data.to_vec())))
+                .collect();
+            if store.write(group, epochs, vec![]).is_err() {
+                drop(bytes);
+                std::process::exit(INVALID);
             }
-            store.write(group, epochs, vec![]).unwrap();
         }
-        let pending = (status == 2).then(|| receive(&mut input).unwrap());
-        eof(input);
+        let pending = parsed.pending.map(<[u8]>::to_vec);
         if Path::new(PENDING).try_exists().unwrap() {
             fs::remove_file(PENDING).unwrap();
             File::open(".").unwrap().sync_all().unwrap();
@@ -146,7 +147,7 @@ impl Disk {
             epoch,
             store,
             pending,
-            retired: status == 0,
+            retired: parsed.group.is_none(),
         }
     }
 

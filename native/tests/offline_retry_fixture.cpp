@@ -1,6 +1,7 @@
 // Synthetic P0 subprocess fixture. Lost-reply cases use pinned loopback.
 // The CLI, desktop IPC, outbox, SQLite mailbox and mobile ABI use product code.
 #include "sealed/preview_transport.hpp"
+#include "sealed/dispatch_capacity.h"
 #include "sealed_desktop_bridge.h"
 #include "sealed_mobile_abi.h"
 
@@ -53,6 +54,25 @@ std::string field(const std::string& json, const std::string& name) {
   return json.substr(start, end - start);
 }
 
+void dispatch_boundaries() {
+  for (std::size_t n = 0; n <= 2048; ++n) {
+    if (n < 2048) {
+      require(sealed_dispatch_size_after_insert(n, 0) == n + 1 &&
+                  sealed_dispatch_size_after_insert(n, n) == n + 1,
+              "dispatch pruned below capacity");
+    }
+    require(sealed_dispatch_size_after_insert(2048, n) == (n ? 2049 - n : 0),
+            "dispatch full-table admission");
+    require(!sealed_dispatch_size_after_insert(n, n + 1), "too many confirmed IDs");
+  }
+  require(!sealed_dispatch_size_after_insert(SIZE_MAX, SIZE_MAX) &&
+              !sealed_dispatch_size_after_insert(2049, 1), "oversized dispatch table");
+  require(sealed_dispatch_acknowledged(0, 1, 0) && !sealed_dispatch_acknowledged(1, 1, 0) &&
+              !sealed_dispatch_acknowledged(0, 1, 1) && !sealed_dispatch_acknowledged(0, 0, 0) &&
+              !sealed_dispatch_acknowledged(0, 2, 0) && !sealed_dispatch_acknowledged(0, -1, 0),
+          "only outgoing verified ACKs with cleared wire may reclaim a slot");
+}
+
 void desktop(const fs::path& root, const std::string& pass, const std::string& bob,
              std::string_view phase, const std::string& endpoint = {}) {
   const bool queued = phase == "crash" || phase == "retry" || phase == "cancel";
@@ -65,6 +85,7 @@ void desktop(const fs::path& root, const std::string& pass, const std::string& b
   const auto boot = invoke(bridge.get(), "vault_unlock", "", "{\"passphrase\":\"" + pass + "\"}");
   const auto token = field(boot, "profile_token");
   if (phase == "full" || phase == "space") {
+    dispatch_boundaries();
     const auto ledger = dir / "preview-seq/dispatched_msg_ids.txt";
     const auto before = fs_atomic::read_file_bounded_no_symlink(ledger);
     require(before.size() == 2048 * 33, "full dispatch fixture");
@@ -85,6 +106,14 @@ void desktop(const fs::path& root, const std::string& pass, const std::string& b
         const auto id = previous.substr(i, 32);
         require(id == old_id || record.find(id + "\n") != std::string::npos, "unknown ID lost");
       }
+      // Repeating admission cannot reclaim the same confirmed message twice.
+      const auto refused = invoke(bridge.get(), "message_send", token,
+                                  "{\"peer_hex\":\"" + bob + "\",\"body\":\"blocked-again\"}", false);
+      const auto queued_after = Queue::list_entries(dir / "preview-outbox");
+      require(refused.find("Dispatch record full") != std::string::npos &&
+                  fs_atomic::read_file_bounded_no_symlink(ledger) == after &&
+                  queued_after.size() == 1 && queued_after.front().seq == entries.front().seq &&
+                  queued_after.front().wire == entries.front().wire, "ACK slot reused twice");
       return;
     }
     const auto args = "{\"peer_hex\":\"" + bob + "\",\"body\":\"must-not-commit\"}";

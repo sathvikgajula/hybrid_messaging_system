@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   BootstrapState,
   BridgeEnvelope,
@@ -15,8 +16,11 @@ export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+export type VideoRect = [number, number, number, number];
+
 export interface BridgeTransport {
   call<T>(command: string, token: string, args?: Record<string, unknown>): Promise<T>;
+  setVideoSurface?(profileToken: string, callId: string, remote: VideoRect, local: VideoRect): Promise<boolean>;
   pollVideoFrames?(
     token: string,
     lastRemoteSeq: number,
@@ -27,6 +31,18 @@ export interface BridgeTransport {
 let corrCounter = 0;
 
 class TauriNativeBridge implements BridgeTransport {
+  // Order detach before a subsequent mount, including a same-call remount.
+  private surfaceQueue = Promise.resolve(false);
+
+  setVideoSurface(profileToken: string, callId: string, remote: VideoRect, local: VideoRect) {
+    const send = async () => {
+      if (getCurrentWindow().label !== "main") return false;
+      return invoke<boolean>("set_video_surface", { profileToken, callId, remote, local });
+    };
+    this.surfaceQueue = this.surfaceQueue.then(send, send);
+    return this.surfaceQueue;
+  }
+
   async call<T>(command: string, token: string, args: Record<string, unknown> = {}): Promise<T> {
     const cid = `req-${++corrCounter}-${Date.now()}`;
     const raw = await invoke<string>("sealed_invoke", {

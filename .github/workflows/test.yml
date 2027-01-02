@@ -10,6 +10,12 @@ on:
 permissions:
   contents: read
 
+# Superseded revisions of one PR can otherwise occupy all macOS slots
+# while its current iOS check waits. Never cancel a push or manual run.
+concurrency:
+  group: hybrid-ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
+
 jobs:
   formal-verification-proverif:
     runs-on: ubuntu-24.04
@@ -45,7 +51,7 @@ jobs:
 
   python-free-product-verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
     - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       with:
@@ -56,9 +62,9 @@ jobs:
         node-version: '22'
     - name: Test transport evidence acceptance and rejection
       run: |
-        node --test native/tests/transport_evidence_test.mjs
+        node --test native/tests/transport_evidence_test.mjs native/tests/frame_timing.test.mjs
         node --test native/research/pq_zk_admission/quota.test.mjs native/bench/2026-12-31-integration/verify.test.mjs
-        node --test native/tools/offline/*.test.mjs
+        node --test native/tools/offline/*.test.mjs native/tools/licenses/*.test.mjs native/research/bundles/*.test.mjs native/research/pq_zk_admission/merkle/*.test.mjs
     - name: Exercise the isolated classical issuance comparator
       run: |
         work=$(mktemp -d "$RUNNER_TEMP/issuance.XXXXXXXX")
@@ -134,6 +140,7 @@ jobs:
         set -euo pipefail
         sudo apt-get install -y --no-install-recommends qt6-base-dev qt6-multimedia-dev libopus-dev diffoscope
         command -v diffoscope
+        export PATH="$PWD/build/no-python-bin:$PATH"
         export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)" OPENSSL_ROOT_DIR="$PWD/build/provider" SEALED_SQLCIPHER_DIR="$PWD/build/vault-dep"
         bash native/tools/double_build.sh "$RUNNER_TEMP/compare"
         cat "$RUNNER_TEMP/compare/a.sha256"
@@ -171,6 +178,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
+    - name: Reject cancelled prerequisites before building
+      if: ${{ contains(needs.*.result, 'cancelled') }}
+      shell: bash
+      run: |
+        echo "::error::A prerequisite was cancelled. Rerun the prerequisite and its dependent jobs."
+        exit 1
     - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       with:
         persist-credentials: false
@@ -221,20 +234,11 @@ jobs:
       shell: bash
       run: |
         set -euo pipefail
-        # Verify both the annotated release tag and its commit before checkout.
-        git init -q build/opus-source
-        git -C build/opus-source fetch --no-tags --depth=1 https://github.com/xiph/opus.git refs/tags/v1.5.2:refs/tags/v1.5.2
-        test "$(git -C build/opus-source rev-parse refs/tags/v1.5.2)" = 5ec2f3c915d0529b94a3a302969c673531654824
-        test "$(git -C build/opus-source rev-parse 'refs/tags/v1.5.2^{commit}')" = ddbe48383984d56acd9e1ab6a090c54ca6b735a6
-        git -C build/opus-source checkout --detach refs/tags/v1.5.2
-        test "$(git -C build/opus-source cat-file blob HEAD:COPYING | sha256sum | cut -d' ' -f1)" = 01e1167d54a096d123cf6dfbbeb19587278845c6481d2d66d545669846079551
-        prefix=$(cygpath -m "$PWD/build/opus-install")
-        cmake -S build/opus-source -B build/opus-build -A x64 \
-          -DBUILD_SHARED_LIBS=OFF -DOPUS_BUILD_SHARED_LIBRARY=OFF -DBUILD_TESTING=OFF \
-          -DOPUS_BUILD_TESTING=OFF -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_INSTALL_CMAKE_CONFIG_MODULE=ON \
-          -DCMAKE_INSTALL_LIBDIR=lib "-DCMAKE_INSTALL_PREFIX=$prefix"
-        cmake --build build/opus-build --config Release --parallel 3
-        cmake --install build/opus-build --config Release
+        bash native/tools/opus.sh
+    - name: Build pinned static Opus for POSIX media tests
+      if: runner.os != 'Windows'
+      shell: bash
+      run: bash native/tools/opus.sh
     - name: Generate the pinned SQLCipher Community amalgamation (POSIX vault, zero Python)
       if: runner.os != 'Windows'
       run: |
@@ -251,7 +255,6 @@ jobs:
         elif [[ "$RUNNER_OS" == macOS ]]; then
           brew list nghttp2 >/dev/null 2>&1 || brew install nghttp2
           brew list libnghttp3 >/dev/null 2>&1 || brew install libnghttp3
-          brew list opus >/dev/null 2>&1 || brew install opus
           brew list qt >/dev/null 2>&1 || brew install qt
         fi
     - name: Restore cached pinned Tink C++ streaming helper (Linux)
@@ -279,13 +282,14 @@ jobs:
       run: |
         crypto=libcrypto.a
         ssl=libssl.a
-        vault=("-DSEALED_SQLCIPHER_DIR=$PWD/build/vault-dep")
+        vault=("-DSEALED_SQLCIPHER_DIR=$PWD/build/vault-dep" "-DSEALED_OPUS_PREFIX:PATH=$PWD/build/opus-install")
         desktop=()
         if [[ "$RUNNER_OS" == Linux ]]; then
           rustup toolchain install 1.96.1 --profile minimal
           export RUSTUP_TOOLCHAIN=1.96.1
           vault+=("-DSEALED_RESEARCH_MLS=ON" "-DSEALED_ALPHA_LINUX=ON" "-DSEALED_REQUIRE_SOFTWARE_CODEC=ON" "-DSEALED_REQUIRE_P1_SESSION:BOOL=ON")
           desktop=("-DSEALED_DESKTOP=ON")
+          OPENSSL_ROOT_DIR="$PWD/build/provider" bash native/research/bundles/check.sh
           build/tink-bin/sealed-tink-stream-helper probe
           export SEALED_TINK_HELPER_BIN="$PWD/build/tink-bin/sealed-tink-stream-helper"
         fi
@@ -312,7 +316,7 @@ jobs:
           ctest --test-dir build/native -C Release --output-on-failure --no-tests=error
           tr -d '\r' <build/native/CMakeCache.txt >build/native/cache-lines.txt
           grep -Fxq 'SEALED_SBOM_OPUS_PROFILE:INTERNAL=research' build/native/cache-lines.txt
-          grep -Fxq 'OPUS_VERSION:INTERNAL=1.5.2' build/native/cache-lines.txt
+          grep -Fxq 'OPUS_VERSION:INTERNAL=1.6.1' build/native/cache-lines.txt
         else
           evidence=$(node native/tools/transport_evidence.mjs begin native)
           if [[ "$RUNNER_OS" == Linux ]]; then
@@ -361,6 +365,7 @@ jobs:
         grep -Fxq 'soak_backend=tink-helper-process' "$out/transfer.log"
         grep -Fxq 'file-soak-ok bytes=4294967296' "$out/transfer.log"
         grep -Fxq 'network-soak-ok bytes=4294967296 backend=tink-helper-process' "$out/transfer.log"
+        node native/tools/offline/transfer.mjs "$out/transfer.log" "$GITHUB_SHA"
         grep -Fxq preserve "$root/sentinel"
         leftovers=$(find "$root" -mindepth 1 ! -name sentinel -print)
         test -z "$leftovers"
@@ -392,6 +397,41 @@ jobs:
             BEGIN {p[2]=2; p[3]=6; p[4]=25; p[5]=50}
             END {if (NR!=5) exit 1}' "$file"
         done
+    - name: Probe NV12 Metal composition separately from the CPU test matrix
+      if: runner.os == 'macOS'
+      shell: bash
+      timeout-minutes: 2
+      run: |
+        set -euo pipefail
+        log=build/ci-artifacts/macos-arm64/metal-offscreen.log
+        mkdir -p "$(dirname "$log")"
+        rc=0
+        build/native/sealed-native-video-surface-test >"$log" 2>&1 || rc=$?
+        cat "$log"
+        if [[ $rc == 77 ]]; then
+          echo "::notice::Offscreen Metal unsupported on this host. Hardware gate remains closed."
+        elif [[ $rc != 0 ]]; then
+          exit "$rc"
+        fi
+    - name: Measure 30 independent synthetic capture to native poll trials
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        set -euo pipefail
+        out=build/ci-artifacts/macos-arm64
+        mkdir -p "$out"
+        : > "$out/encoder-startup.csv"
+        for n in {01..30}; do
+          build/native/sealed-media-quality-test --trace-only >build/trace.log || {
+            tail -15 build/trace.log
+            exit 1
+          }
+          awk '/^frame_trace,/{sub(/^frame_trace,/, ""); print}' build/trace.log >"$out/trace-$n.csv"
+          awk '/^encoder_startup_us,/{print; rows++} END {if(rows!=1) exit 1}' build/trace.log >> "$out/encoder-startup.csv"
+        done
+        node native/tools/frame_timing.mjs --startup "$out/encoder-startup.csv" | tee "$out/encoder-startup.json"
+        node native/tools/frame_timing.mjs "$out"/trace-*.csv >"$out/frame-timing.json"
+        node -e 'console.log(JSON.stringify(require("./"+process.argv[1]).medians))' "$out/frame-timing.json"
     - name: Ten-minute synthetic 720p30 and duplex audio measurement
       if: runner.os == 'macOS' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.body, '[video-soak]')))
       shell: bash
@@ -416,7 +456,7 @@ jobs:
       run: |
         CC=clang CXX=clang++ cmake -S native -B build/san -DCMAKE_BUILD_TYPE=Debug \
           -DSEALED_REQUIRE_SOFTWARE_CODEC=ON -DSEALED_REQUIRE_P1_SESSION:BOOL=ON \
-          -DSEALED_FUZZ_FRAMING=ON -DOPENSSL_USE_STATIC_LIBS=TRUE \
+          -DSEALED_FUZZ_FRAMING=ON -DOPENSSL_USE_STATIC_LIBS=TRUE "-DSEALED_OPUS_PREFIX:PATH=$PWD/build/opus-install" \
           -DSEALED_SQLCIPHER_DIR="$PWD/build/vault-dep" \
           -DSEALED_RESEARCH_MEDIA=ON \
           "-DOPENSSL_INCLUDE_DIR=$PWD/build/provider/include" \
@@ -458,9 +498,20 @@ jobs:
         (cd native/apps/react-ui && npm ci && npm run build && npm test)
         (cd native/apps/react-ui && node scripts/verify_ui.mjs)
         export SEALED_NATIVE_LIB_DIR="$PWD/build/native"
+        export SEALED_OPUS_LIB_DIR="$PWD/build/opus-install/lib"
         export SEALED_OPENSSL_LIB_DIR="$PWD/build/provider/lib"
-        (cd native/apps/desktop-tauri && cargo build --release --locked)
         (cd native/apps/desktop-tauri && cargo test --release --locked --test window_focus)
+        (cd native/apps/desktop-tauri && cargo rustc --release --locked --bin sealed-desktop-tauri -- \
+          -C "link-arg=-Wl,-map,$RUNNER_TEMP/desktop.linkmap")
+        desktop=native/apps/desktop-tauri/target/release/sealed-desktop-tauri
+        grep -F "$SEALED_OPUS_LIB_DIR/libopus.a" "$RUNNER_TEMP/desktop.linkmap" > "$RUNNER_TEMP/desktop-opus.txt"
+        grep -F '_opus_dred_decoder_create' "$RUNNER_TEMP/desktop.linkmap" > /dev/null
+        otool -L "$desktop" > "$RUNNER_TEMP/desktop-linkage.txt"
+        if grep -Eq '/libopus(\.[0-9]+)*\.dylib' "$RUNNER_TEMP/desktop-linkage.txt"; then
+          echo 'Unexpected dynamic Opus dependency' >&2
+          exit 1
+        fi
+        shasum -a 256 "$SEALED_OPUS_LIB_DIR/libopus.a"
         native/apps/desktop-tauri/target/release/sealed-desktop-tauri --smoke "$PWD/build/tauri-smoke-run"
         rm -rf "$PWD/build/tauri-smoke-run"
     - name: Stage platform build artifacts with SHA-256 checksums
@@ -475,6 +526,7 @@ jobs:
                    sealed-volatile-terminal sealed-mesh sealed-tpm-bench sealed-provider-check sealed-sbom-gen; do
             [[ -f "build/native/$b" ]] && cp "build/native/$b" "$out/"
           done
+          node native/tools/offline/platform.mjs "$out" "${out##*/}"
           (cd "$out" && sha256sum * > SHA256SUMS.txt)
         elif [[ "$RUNNER_OS" == macOS ]]; then
           out="build/ci-artifacts/macos-arm64"
@@ -495,6 +547,7 @@ jobs:
           done
           [[ -f "native/apps/desktop-tauri/target/release/sealed-desktop-tauri" ]] && \
             cp "native/apps/desktop-tauri/target/release/sealed-desktop-tauri" "$out/"
+          node native/tools/offline/platform.mjs "$out" "${out##*/}"
           (cd "$out" && shasum -a 256 * > SHA256SUMS.txt)
         elif [[ "$RUNNER_OS" == Windows ]]; then
           out="build/ci-artifacts/windows-x64"
@@ -508,19 +561,28 @@ jobs:
         Scope note: SQLCipher POSIX vault, CLI, and Qt 6 desktop GUI currently target POSIX builds;
         interactive Windows desktop/installer packaging remains tracked in Milestone 18 (#80).
         EOF
+          node native/tools/offline/platform.mjs "$out" "${out##*/}"
           (cd "$out" && sha256sum * > SHA256SUMS.txt)
         fi
+    # Ordinary prerequisite failures still run native diagnostics. Their
+    # logs stay with that attempt. A retry must produce exactly six accepted
+    # archives, without leftover diagnostic ZIPs from an incomplete matrix.
+    - name: Require all four prerequisites before publication
+      if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'skipped') }}
+      shell: bash
+      run: |
+        echo "::error::Incomplete prerequisite results. No platform archive published."
+        exit 1
     - name: Upload platform build artifacts
+      if: >-
+        success() &&
+        needs.formal-verification-proverif.result == 'success' &&
+        needs.python-free-product-verify.result == 'success' &&
+        needs.android-apk-build.result == 'success' &&
+        needs.ios-mobile-build.result == 'success'
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
-        # Retrying a prerequisite also rebuilds the native matrix. Preserve
-        # diagnostics separately so they cannot double as acceptance archives.
-        name: >-
-          ${{ needs.formal-verification-proverif.result == 'success' &&
-          needs.python-free-product-verify.result == 'success' &&
-          needs.android-apk-build.result == 'success' &&
-          needs.ios-mobile-build.result == 'success' &&
-          'sealed' || format('incomplete-{0}-sealed', github.run_attempt) }}-${{ matrix.os }}-${{ runner.arch }}
+        name: sealed-${{ matrix.os }}-${{ runner.arch }}
         path: build/ci-artifacts/
         retention-days: 14
 
@@ -608,6 +670,10 @@ jobs:
         ref: 938b2b47eb2a7c2d12fd0f23aa14b560249883ca
         path: build/ios-sim-provider
         persist-credentials: false
+    - name: Typecheck isolated iOS Wi-Fi Aware subscriber
+      env:
+        DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      run: bash native/research/wifi_aware/check.sh ios
     - name: Run isolated ios offline mobile trial
       shell: bash
       run: bash native/tools/ios_trial.sh
@@ -712,7 +778,8 @@ jobs:
         unzip -l "$apk" | grep -q 'lib/arm64-v8a/libsealed-mobile-jni\.so'
         mkdir -p build/ci-artifacts/android-arm64
         cp "$apk" build/ci-artifacts/android-arm64/sealed-android-arm64-debug.apk
-        (cd build/ci-artifacts/android-arm64 && sha256sum sealed-android-arm64-debug.apk > SHA256SUMS.txt)
+        node native/tools/offline/platform.mjs build/ci-artifacts/android-arm64 android-arm64
+        (cd build/ci-artifacts/android-arm64 && sha256sum origin.json sealed-android-arm64-debug.apk > SHA256SUMS.txt)
         echo "PASS: Verified Android arm64-v8a APK with offline manifest policy and native C++23 PQ+SQLCipher JNI library"
     - name: Upload Android arm64-v8a APK artifact
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -727,6 +794,8 @@ jobs:
         ref: 938b2b47eb2a7c2d12fd0f23aa14b560249883ca
         path: build/android-sim-provider
         persist-credentials: false
+    - name: Compile isolated Android Wi-Fi Aware subscriber
+      run: bash native/research/wifi_aware/check.sh android
     - name: Run isolated android offline mobile trial
       shell: bash
       run: bash native/tools/android_trial.sh

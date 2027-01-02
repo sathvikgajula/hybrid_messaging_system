@@ -1,5 +1,12 @@
 # Sealed V3 — Authoritative Product Completion Ledger
 
+**1 January 2027.** [Candidate checks and limitations](../../native/bench/2027-01-01-field/README.md) cover protected base 193d1cc, mixed MLS rosters, delivery and veto models, offline forwarding, desktop trust and media timing. The [four-worker hosted run](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53214672859) finished 22,500 synthetic 50-slot ticks under 12 ms, including 7,500 paced ticks with no late finishes. The loaded eight-worker host missed deadlines. Field performance remains unverified. Production and issues #72–#82 remain blocked on the outstanding acceptance evidence.
+
+The [first Linux transfer run](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53209815886/job/164781334030) recovered 4 GiB locally and after interrupted loopback delivery. Both digests matched. All reported per-process memory values were below 32 MiB. The [iOS subscriber check](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53212312618/job/164783856096) passed with the scoped SDK. Physical trials and independent reviews remain open.
+
+[Follow-up verification](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53211561523) covers five conditional CryptoVerif queries and bounded Kani, Miri and CBMC checks. [QUIC DATAGRAM trials](../../native/research/media_relay/DATAGRAM.md) exercised paced SFrame and ciphertext parity on loopback. The Metal path requires Apple qualification. The original iOS job selected an older SDK. Use Xcode 26.3 specifically for the isolated Aware subscriber. A passing isolated run does not replace any of the seven protected checks.
+
+
 **31 December 2026 · Offline qualification.** [Scope and results](../../native/bench/2026-12-31-offline/README.md) cover base a7b5e7e and the new local controls. P0 remains a controlled preview. P1 and P2 require independent qualification. Production remains blocked.
 
 The P1 interactive Linux session passed. The separate synthetic P2 model cannot qualify a physical terminal. Two Z3 state models checked 48 conditional safety obligations and 17 reachability controls. The 50-slot workload missed most deadlines. Full FS/PCS composition, durable hardware-backed MLS integration, reviewed PQ blind issuance, licensing, independent hosts, device tests, audits and release signing remain open. Previous skip and CI observations below concern the named historical revisions.

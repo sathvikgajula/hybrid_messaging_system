@@ -236,7 +236,8 @@ int main(int argc, char** argv) {
     }
     if (argc == 2 && std::string_view(argv[1]) == "--codec-only") return codec_only();
     const bool soak = argc == 2 && std::string_view(argv[1]) == "--soak";
-    if (argc != 1 && !soak) return 64;
+    const bool trace_only = argc == 2 && std::string_view(argv[1]) == "--trace-only";
+    if (argc != 1 && !soak && !trace_only) return 64;
 #else
     if (argc != 1) return 64;
 #endif
@@ -321,7 +322,7 @@ int main(int argc, char** argv) {
 
     if (!OpusCodec::available()) {
 #if defined(__APPLE__)
-      if (soak) return 77;
+      if (soak || trace_only) return 77;
 #endif
       try {
         NativeCallSession unavailable(dev_a, dev_b, cid, sid, 1, 2, secret.view(), true);
@@ -354,7 +355,10 @@ int main(int argc, char** argv) {
       });
 
       sealed::bridge_media::VideoToolboxH264Encoder enc;
+      const auto setup_start = Clock::now();
       const bool vt_ok = enc.start(1280, 720, 30, 900000);
+      const auto setup_us = std::chrono::duration_cast<std::chrono::microseconds>(
+          Clock::now() - setup_start).count();
       if (vt_ok) {
         const auto config = enc.configuration();
         std::cout << "bench vt_h264_configuration: hardware=" << config.hardware
@@ -463,7 +467,12 @@ int main(int argc, char** argv) {
           if (!frame) throw std::runtime_error("encoder produced no complete frame");
           if (i == 0 && !frame->is_keyframe) throw std::runtime_error("no startup keyframe");
           if (frame->is_keyframe) ++syncs;
-          alice.send_video_h264(frame->annexb, frame->is_keyframe, &stage.tx);
+          if (!alice.send_video_h264(frame->annexb, frame->is_keyframe, &stage.tx, stage.capture)) {
+            const auto elapsed = ms(Clock::now() - stage.capture);
+            throw std::runtime_error("video send failed at source ID " + std::to_string(i) +
+                ", capture age " + std::to_string(elapsed) + " ms, expirations " +
+                std::to_string(alice.telemetry(false).video_sender_expired));
+          }
           if (stage.tx.encrypted < stage.encoded || stage.tx.sent < stage.tx.encrypted)
             throw std::runtime_error("missing send observation");
           encode_ms.push_back(ms(stage.encoded - stage.input));
@@ -505,6 +514,9 @@ int main(int argc, char** argv) {
         const auto run_s = std::chrono::duration<double>(finish - run_t0).count();
         const auto tail = ms(finish - last_update);
         const auto first = ms(observations.front().polled - run_t0);
+        std::cout << "encoder_startup_us," << setup_us << ','
+                  << std::chrono::duration_cast<std::chrono::microseconds>(
+                       observations.front().polled - setup_start).count() << '\n';
         const auto worst_gap = std::max({first, max_gap, tail});
         auto p95_ms = [](std::vector<double> samples) {
           std::sort(samples.begin(), samples.end());
@@ -637,6 +649,7 @@ int main(int argc, char** argv) {
             "every simulated ring write was admitted or declined");
       check(bob.poll_binary_frames(0, 0).empty(),
             "stop() clears all cached local/remote video frame buffers");
+      if (trace_only) return 0;
     }
 #endif
 
@@ -651,6 +664,17 @@ int main(int argc, char** argv) {
       std::array<std::int16_t, 960> pcm{};
       s1.send_audio_pcm(pcm);
       const std::array<Byte, 4> sample{0xff, 0xd8, 0xff, 0xd9};
+      if (c == 0) {
+        const std::array<Byte, 5> late{0, 0, 0, 1, 0x65};
+        VideoSendTrace trace;
+        const auto before = s1.telemetry(false);
+        const auto sent = s1.send_video_h264(late, true, &trace, Clock::now() - std::chrono::seconds(1));
+        const auto after = s1.telemetry(false);
+        check(!sent && !trace.fragments && trace.encrypted == Clock::time_point{} &&
+                  after.video_sender_expired == before.video_sender_expired + 1 &&
+                  after.tx_video_frames == before.tx_video_frames,
+              "expired capture dropped before encryption and UDP");
+      }
       s1.send_video_jpeg(sample);
       if (c == 0) {
         const auto until = Clock::now() + std::chrono::seconds(1);

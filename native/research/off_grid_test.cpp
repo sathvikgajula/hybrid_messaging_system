@@ -26,6 +26,11 @@ struct Board final : HardwareHAL, Verifier, TransportHAL {
   bool healthy(const Binding&) const noexcept override { return up; }
   bool present_enclave_surface(const Binding&,Handle) override { return panel; }
   void destroy_session(const Binding&) noexcept override { ++closed; }
+  sealed::qos::Budget capabilities(Band band) const noexcept override {
+    using namespace sealed::qos;
+    if (mesh(band)) return {Medium::lora,120,300,60000,100,Power::battery};
+    return {Medium::directional,band==Band::lwir8_12um?256u:512u,2000000,20,10000,Power::external};
+  }
   bool permitted_and_isolated(const Binding&,const Link&) override { return authorized; }
   PhysicalLease bind(const Binding& b,const Link& l) override {
     return {b,l,{3},{4},265,true,qkd,true,true,true,oam,1,{5},true};
@@ -33,7 +38,7 @@ struct Board final : HardwareHAL, Verifier, TransportHAL {
   bool current(const PhysicalLease&) override { return qkd && oam; }
   void release(const PhysicalLease&) noexcept override {}
   bool enqueue(const PhysicalLease& lease,View part) override {
-    require(part.size()<=lease.route.mtu);
+    require(part.size()<=lease.route.limits.mtu);
     frames.emplace_back(part.begin(),part.end()); return true;
   }
   std::optional<Bytes> receive(const PhysicalLease&) override {
@@ -110,8 +115,18 @@ void exercise() {
   require(board.closed==3);
   ProtectedSession first(board,board,tx),second(board,board,rx);
   first.present({1});
-  Link slow{Band::mesh915,Beam::airy,Cell::cesium,120};
-  Link fast{Band::j220_330GHz,Beam::bessel,Cell::rubidium,512};
+  Link slow{Band::mesh915,Beam::airy,Cell::cesium,board.capabilities(Band::mesh915)};
+  Link fast{Band::j220_330GHz,Beam::bessel,Cell::rubidium,board.capabilities(Band::j220_330GHz)};
+  auto invalid=slow;
+  invalid.limits=fast.limits;
+  rejects([&]{check_link(invalid);});
+  invalid=fast;
+  invalid.limits.sustained_bps=80000;
+  rejects([&]{check_route(Flow::video,invalid);});
+  check_route(Flow::audio,invalid);
+  rejects([&]{board.bind(first.checked(),fast).validate(first.checked(),invalid);});
+  invalid.limits.duty=0;
+  rejects([&]{check_link(invalid);});
   auto bad_lease=board.bind(first.checked(),fast);
   bad_lease.hop_period_us=0;
   rejects([&]{bad_lease.validate(first.checked(),fast);});
@@ -184,6 +199,7 @@ void exercise() {
   rejects([&]{ once.advance(chip,sig,sig); });
   rejects([&]{ race.advance(chip,sig,sig); });
   struct Queue final:TransportHAL::MeshPort {
+    Queue():MeshPort(mesh915::radio_limits) {}
     std::deque<Bytes> pending;
     void send_fragment(View v) override { pending.emplace_back(v.begin(),v.end()); }
     std::optional<Bytes> read_fragment() override {
@@ -248,8 +264,8 @@ void exercise() {
   require(q.cleared==1 && q.opened==0);
   q.ok=true;
   require(delegate(first,q,q,{9},{1},128)==Handle{4} && q.cleared==2);
-  Link infrared{Band::lwir8_12um,Beam::airy,Cell::cesium,256};
-  Link other{Band::mesh868,Beam::bessel,Cell::rubidium,120};
+  Link infrared{Band::lwir8_12um,Beam::airy,Cell::cesium,board.capabilities(Band::lwir8_12um)};
+  Link other{Band::mesh868,Beam::bessel,Cell::rubidium,board.capabilities(Band::mesh868)};
   for (auto l:{infrared,other}) {
     Circuit send(first,board,tx,l),recv(second,board,rx,l);
     auto f=mesh(l.band)?Flow::veto:Flow::text;

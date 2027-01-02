@@ -12,7 +12,13 @@
 //
 // Non-macOS hosts compile `media_native_stub.cpp` with honest capability reporting.
 
+#include "sealed/capture_ring.hpp"
+#if defined(__APPLE__)
+#include <CoreVideo/CoreVideo.h>
+#endif
+
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -121,9 +127,14 @@ class NativeMediaStudio {
 class NativeCallHardware {
  public:
   using MicPcmCallback = std::function<void(const std::array<std::int16_t, 960>&)>;
-  using CameraJpegCallback = std::function<void(const std::uint8_t*, std::size_t)>;
-  using CameraH264Callback = std::function<void(const std::uint8_t*, std::size_t, bool is_keyframe,
-                                                std::uint32_t width, std::uint32_t height)>;
+  using CaptureTime = std::chrono::steady_clock::time_point;
+#if defined(__APPLE__)
+  using LocalPixelCallback = std::function<bool(CVPixelBufferRef, CaptureTime)>;
+#endif
+  using CameraJpegCallback = std::function<void(const std::uint8_t*, std::size_t, CaptureTime)>;
+  // A frame abandoned after encoding invalidates the receiver's prediction chain.
+  using CameraH264Callback = std::function<bool(const std::uint8_t*, std::size_t, bool is_keyframe,
+                                                std::uint32_t width, std::uint32_t height, CaptureTime)>;
   using LocalRgbaCallback = std::function<void(const std::uint8_t*, std::uint32_t width, std::uint32_t height)>;
 
   NativeCallHardware();
@@ -133,6 +144,12 @@ class NativeCallHardware {
   NativeCallHardware& operator=(const NativeCallHardware&) = delete;
 
   bool start_audio(MicPcmCallback on_mic_frame, std::string& error_out);
+  void set_capture_muted(bool muted);
+  struct AudioMetrics {
+    media_call::CallbackTiming::Report capture, render;
+    std::uint64_t discarded;
+  };
+  AudioMetrics audio_metrics() const;
   void enqueue_playout_pcm(const std::array<std::int16_t, 960>& pcm);
   std::uint64_t capture_drops() const noexcept;
   std::uint64_t rate_skips() const noexcept;
@@ -143,7 +160,11 @@ class NativeCallHardware {
                     std::string& error_out);
   bool start_camera_h264(const std::string& device_id, int target_bitrate_bps,
                          CameraH264Callback on_h264, LocalRgbaCallback on_local_rgba,
-                         std::string& error_out);
+                         std::string& error_out
+#if defined(__APPLE__)
+                         , LocalPixelCallback on_local_pixel = {}
+#endif
+                         );
   void set_video_bitrate(int bitrate_bps);
   void set_target_fps(int fps);
   void request_video_keyframe();

@@ -27,6 +27,19 @@ echo "Building Tauri 2 native host..."
 (
   cd "$TAURI_DIR"
   export SEALED_NATIVE_LIB_DIR="$BIN_DIR"
+  # Match the codec used to compile the bridge, including offline builds.
+  opus_prefix=$(sed -n 's/^SEALED_OPUS_PREFIX:PATH=//p' "$BIN_DIR/CMakeCache.txt")
+  if [[ -n "$opus_prefix" ]]; then
+    [[ "$opus_prefix" = /* && -f "$opus_prefix/lib/libopus.a" ]]
+    if [[ -n "${SEALED_OPUS_LIB_DIR:-}" && "$SEALED_OPUS_LIB_DIR" != "$opus_prefix/lib" ]]; then
+      echo "Opus archive does not match the native build" >&2
+      exit 1
+    fi
+    export SEALED_OPUS_LIB_DIR="$opus_prefix/lib"
+  elif [[ -n "${SEALED_OPUS_LIB_DIR:-}" ]]; then
+    echo "Configure the native build with SEALED_OPUS_PREFIX first" >&2
+    exit 1
+  fi
   cargo build --release --locked --offline -j 2
 )
 

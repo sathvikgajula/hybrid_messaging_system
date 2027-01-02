@@ -89,6 +89,7 @@ class OpusCodec {
   static constexpr int kSampleRate = 48000;
   static constexpr int kChannels = 1;
   static constexpr int kFrameSamples = 960;  // 20 ms @ 48 kHz
+  using Scratch = std::array<Byte, 1275>;
 
   static bool available() noexcept;
   explicit OpusCodec(int bitrate_bps = 24000);
@@ -99,9 +100,17 @@ class OpusCodec {
   OpusCodec& operator=(const OpusCodec&) = delete;
 
   Bytes encode_frame(const std::array<std::int16_t, kFrameSamples>& pcm);
+  // Codec workers own one scratch buffer per stream. The view expires on reuse.
+  View encode_into(const std::array<std::int16_t, kFrameSamples>& pcm, Scratch& out);
+  void reset_decoder();
+  static constexpr int dred_bps = 64000;
+  void set_bitrate(int bitrate_bps);
+  std::uint64_t dred_decodes() const noexcept;
   std::array<std::int16_t, kFrameSamples> decode_frame(View opus_packet);
-  // Opus in-band LBRR FEC recovery from the subsequent packet when `decode_fec=1`.
-  std::array<std::int16_t, kFrameSamples> decode_fec(View next_opus_packet);
+  // Recovery attempts can yield PLC. Only the adjacent frame can carry LBRR.
+  static constexpr unsigned recovery_frames = 3;
+  std::array<std::int16_t, kFrameSamples> decode_fec(View next_opus_packet,
+                                                     unsigned ahead = 1);
   // Opus Packet Loss Concealment (PLC) when an audio packet is lost on the wire.
   std::array<std::int16_t, kFrameSamples> decode_plc();
 
@@ -117,6 +126,7 @@ class JitterBuffer {
   struct Tick {
     Action action;
     Bytes packet;
+    unsigned ahead = 1;
   };
   explicit JitterBuffer(std::size_t max_buffered = 64, std::uint32_t initial_seq = 0);
   bool push(std::uint32_t seq, Bytes payload);

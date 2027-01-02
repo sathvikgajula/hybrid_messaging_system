@@ -14,6 +14,7 @@ import {
   Video,
 } from "lucide-react";
 import type { BootstrapState, CallMediaTelemetry } from "../types/bridge";
+import { useVideoSurface, type SetVideoSurface } from "./useVideoSurface";
 
 interface CallsWorkspaceProps {
   state: BootstrapState;
@@ -25,6 +26,7 @@ interface CallsWorkspaceProps {
   onHangup: () => Promise<void>;
   onPollCallMedia: () => Promise<CallMediaTelemetry>;
   onPollVideoFrames?: (lastRemoteSeq: number, lastLocalSeq: number) => Promise<ArrayBuffer | null>;
+  onSetVideoSurface?: SetVideoSurface;
   onOpenAudioVideoSettings: () => void;
 }
 
@@ -107,10 +109,13 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
   onHangup,
   onPollCallMedia,
   onPollVideoFrames,
+  onSetVideoSurface,
   onOpenAudioVideoSettings,
 }) => {
   const [filter, setFilter] = useState<"all" | "incoming" | "outgoing" | "declined">("all");
   const [query, setQuery] = useState("");
+  const keyChanged = (peer: string) =>
+    state.contacts?.some(c => c.peer_hex === peer && c.trust === "key_changed") ?? false;
   const [selectedPeer, setSelectedPeer] = useState(state.contacts?.[0]?.peer_hex ?? "");
   const [err, setErr] = useState<string | null>(null);
   const [media, setMedia] = useState<CallMediaTelemetry | null>(null);
@@ -121,6 +126,13 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
   const [renderFps, setRenderFps] = useState(0);
   const remoteCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const localCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const stage = useRef<HTMLDivElement | null>(null);
+  const activeCall = state.active_call;
+  const useNative = state.unlocked && state.profile_token && activeCall.active && activeCall.video &&
+    activeCall.phase === "connected" && !media?.native_surface_failed &&
+    media?.video_codec !== "jpeg" && media?.tx_video_codec !== "jpeg";
+  const output = useVideoSurface(stage, useNative ? activeCall.call_id : "", activeCall.camera_off,
+                                 onSetVideoSurface);
 
   useEffect(() => {
     if (!selectedPeer && state.contacts?.length) {
@@ -178,7 +190,10 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
     const phase = state.active_call.phase;
     const video = state.active_call.video;
     setStalled(false);
-    if (!active || !video || !onPollVideoFrames || (phase !== "connected" && phase !== "outgoing_ringing")) {
+    if (output !== "canvas" || !active || !video || !onPollVideoFrames ||
+        (phase !== "connected" && phase !== "outgoing_ringing")) {
+      if (remoteCanvasRef.current) remoteCanvasRef.current.width = 0;
+      if (localCanvasRef.current) localCanvasRef.current.width = 0;
       setHasBinaryRemote(false);
       setHasBinaryLocal(false);
       setRenderFps(0);
@@ -286,6 +301,7 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
     state.active_call.video,
     state.active_call.call_id,
     onPollVideoFrames,
+    output,
   ]);
 
   const groupedHistory = useMemo(() => {
@@ -314,7 +330,6 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
 
   const micGranted = state.permissions.microphone.code === "granted";
   const camGranted = state.permissions.camera.code === "granted";
-  const activeCall = state.active_call;
   const connectedElapsed =
     activeCall.phase === "connected" && activeCall.connected_at_s > 0
       ? Math.max(0, nowSec - activeCall.connected_at_s)
@@ -425,6 +440,7 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
                                 setErr(e instanceof Error ? e.message : String(e))
                               )
                             }
+                            disabled={keyChanged(c.peer_hex)}
                             aria-label={`Call ${c.peer_label}`}
                             className="rounded-md p-1.5 hover:bg-[var(--bg-hover)]"
                             style={{ color: "var(--accent)" }}
@@ -527,15 +543,20 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
               </div>
 
               {/* Dedicated Encrypted Video / Audio Stage */}
-              <div className="relative flex aspect-video w-full items-center justify-center bg-[#0d1016] text-white">
-                {activeCall.video && (
+              <div ref={stage} className="relative flex aspect-video w-full items-center justify-center bg-[#0d1016] text-white">
+                {activeCall.video && output === "canvas" && (
                   <canvas
                     ref={remoteCanvasRef}
                     aria-label={`Live encrypted video from ${activeCall.peer_label}`}
                     className={hasBinaryRemote ? "h-full w-full object-contain" : "hidden"}
                   />
                 )}
-                {activeCall.video && stalled ? (
+                {activeCall.video && output !== "canvas" ? (
+                  <div role="img" aria-label={`Live encrypted video from ${activeCall.peer_label}`}
+                       className="px-6 text-center text-sm text-white/80">
+                    {output === "native" ? "Waiting for a new video frame…" : "Video paused"}
+                  </div>
+                ) : activeCall.video && stalled ? (
                   <div role="status" className="max-w-sm px-6 text-center">
                     <div className="font-semibold">Video paused</div>
                     <div className="mt-1 text-sm text-white/80">Waiting for a new frame from {activeCall.peer_label}.</div>
@@ -568,7 +589,7 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
                 )}
 
                 {/* Picture-in-Picture Local Camera Preview (locally mirrored only) */}
-                {activeCall.video && !activeCall.camera_off && (
+                {activeCall.video && output === "canvas" && !activeCall.camera_off && (
                   <div className={hasBinaryLocal ? "absolute right-4 bottom-4 overflow-hidden rounded-xl border border-white/20 bg-black/80 shadow-lg" : "hidden"}>
                     <canvas
                       ref={localCanvasRef}
@@ -577,7 +598,7 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
                     />
                   </div>
                 )}
-                {activeCall.video && !activeCall.camera_off && !hasBinaryLocal && media?.local_video_jpeg_b64 && (
+                {activeCall.video && output === "canvas" && !activeCall.camera_off && !hasBinaryLocal && media?.local_video_jpeg_b64 && (
                   <div className="absolute right-4 bottom-4 overflow-hidden rounded-xl border border-white/20 bg-black/80 shadow-lg">
                     <img
                       src={`data:image/jpeg;base64,${media.local_video_jpeg_b64}`}
@@ -602,25 +623,50 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
                   <span className="font-mono-code min-w-0 break-words">
                     Audio TX/RX: {media.tx_audio_frames}/{media.rx_audio_frames}
                     {activeCall.video
-                      ? ` · Received ${media.video_codec ?? "–"} · ${renderFps} fps drawn · Last sent ${media.tx_video_codec ?? "–"} · TX/RX ${media.tx_video_frames}/${media.rx_video_frames}`
+                      ? ` · Received ${media.video_codec ?? "–"} · ${output === "native" ? "Native video" : output === "hidden" ? "Video paused" : `${renderFps} fps drawn`} · Last sent ${media.tx_video_codec ?? "–"} · TX/RX ${media.tx_video_frames}/${media.rx_video_frames}`
                       : ""}
                     {` · Jitter ${media.jitter_ms ?? 0}ms · FEC attempts/PLC ${media.audio_fec_frames ?? 0}/${media.audio_plc_frames ?? 0} · Err ${media.decrypt_failures}`}
                   </span>
                 )}
               </div>
 
-              {activeCall.video && media && (
+              {media && (activeCall.video || media.capture_callback?.total || media.render_callback?.total) ? (
                 <details className="px-5 py-2 text-xs" style={{ color: "var(--ink-secondary)" }}>
                   <summary className="cursor-pointer">Call diagnostics</summary>
-                  <p className="mt-2">Camera drops {media.capture_drops ?? "–"} · Rate limit skips {media.rate_skips ?? "–"} · Missing encoder output {media.encode_failures ?? "–"}</p>
-                  {media.tx_video_codec === "h264-vt" && (
-                    <p>H.264 target {media.target_fps ?? "–"} fps · {media.target_bitrate_bps ? Math.round(media.target_bitrate_bps / 1000) : "–"} kbps</p>
+                  {activeCall.video && (
+                    <>
+                      <p className="mt-2">Camera drops {media.capture_drops ?? "–"} · Rate limit skips {media.rate_skips ?? "–"} · Missing encoder output {media.encode_failures ?? "–"}</p>
+                      {media.tx_video_codec === "h264-vt" && (
+                        <p>H.264 target {media.target_fps ?? "–"} fps · {media.target_bitrate_bps ? Math.round(media.target_bitrate_bps / 1000) : "–"} kbps</p>
+                      )}
+                      <p>Incomplete pictures {media.video_incomplete_drops ?? "–"} · Expired before sending {media.video_sender_expired ?? "–"} · Queue drops {media.video_queue_drops ?? "–"} ({media.video_sync_rejected ?? "–"} awaiting keyframe) · Decode errors {media.video_decode_errors ?? "–"}</p>
+                      <p>Reference only {media.video_reference_only ?? "–"} · Canvas frames published {media.video_published ?? "–"}</p>
+                      {output === "native" && media.native_surface && (
+                        <>
+                          <p>Remote frames presented {media.native_remote_presented ?? 0} · Reassembly to display p95{" "}
+                            {media.native_remote_presented && media.native_remote_p95_us != null
+                              ? `${(media.native_remote_p95_us / 1000).toFixed(2)} ms` : "–"}</p>
+                          <p>Local frames presented {media.native_local_presented ?? 0} · Capture to display p95{" "}
+                            {media.native_local_presented && media.native_local_p95_us != null
+                              ? `${(media.native_local_p95_us / 1000).toFixed(2)} ms` : "–"}</p>
+                        </>
+                      )}
+                    </>
                   )}
-                  <p>Incomplete pictures {media.video_incomplete_drops ?? "–"} · Queue drops {media.video_queue_drops ?? "–"} ({media.video_sync_rejected ?? "–"} awaiting keyframe) · Decode errors {media.video_decode_errors ?? "–"}</p>
-                  <p>Reference only {media.video_reference_only ?? "–"} · Published {media.video_published ?? "–"}</p>
                   <p>Late audio wakeups {media.playout_overruns ?? "–"} · Skipped slots {media.playout_skipped ?? "–"} · Timer failures {media.playout_timer_failures ?? "–"} · Buffer resets {media.audio_resets ?? "–"}</p>
+                  <p>Mic frames discarded {media.mic_discarded ?? "–"} · Playout underruns {media.playout_underruns ?? "–"} · Overflows {media.playout_overflows ?? "–"}</p>
+                  {([["Capture", media.capture_callback], ["Render", media.render_callback]] as const).map(([name, report]) =>
+                    report && report.samples > 0 ? (
+                      <p key={name}>
+                        {name} missed {report.missed}/{report.total} callback budgets.
+                        {" "}First {report.samples} callbacks, median / p90 / p95 / p99 / max in ms{" "}
+                        {[report.median_ns, report.p90_ns, report.p95_ns, report.p99_ns, report.max_ns]
+                          .map((ns) => (ns / 1e6).toFixed(3)).join(" / ")}
+                      </p>
+                    ) : null
+                  )}
                 </details>
-              )}
+              ) : null}
 
               {/* Call Controls */}
               <div className="flex flex-wrap items-center justify-between gap-2.5 px-5 py-4">
@@ -749,14 +795,14 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
                 >
                   {(state.contacts ?? []).length === 0 && <option value="">No contacts yet</option>}
                   {(state.contacts ?? []).map((c) => (
-                    <option key={c.peer_hex} value={c.peer_hex}>
-                      {c.label}
+                    <option key={c.peer_hex} value={c.peer_hex} disabled={c.trust === "key_changed"}>
+                      {c.label}{c.trust === "key_changed" ? " · Key changed" : ""}
                     </option>
                   ))}
                 </select>
                 <button
                   type="button"
-                  disabled={!selectedPeer}
+                  disabled={!selectedPeer || keyChanged(selectedPeer)}
                   onClick={() =>
                     onStartCall(selectedPeer, false).catch((e) =>
                       setErr(e instanceof Error ? e.message : String(e))
@@ -769,7 +815,7 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
                 </button>
                 <button
                   type="button"
-                  disabled={!selectedPeer}
+                  disabled={!selectedPeer || keyChanged(selectedPeer)}
                   onClick={() =>
                     onStartCall(selectedPeer, true).catch((e) =>
                       setErr(e instanceof Error ? e.message : String(e))

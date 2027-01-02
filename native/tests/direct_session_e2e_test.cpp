@@ -191,6 +191,15 @@ int main() {
     auto alice_snap = init_res.session.serialize();
     auto bob_snap = acc_res.session.serialize();
     auto bob_ks_snap = bob.prekeys.serialize();
+    // Exercise every truncated prefix of real records used on SQLCipher reopen.
+    for (std::size_t n = 0; n < alice_snap.view().size(); ++n) {
+      expect_throw<Error>([&] { (void)DirectSession::deserialize(alice_snap.view().first(n)); },
+                          "truncated SLDS1");
+    }
+    for (std::size_t n = 0; n < bob_ks_snap.view().size(); ++n) {
+      expect_throw<Error>([&] { (void)PrekeyStore::deserialize(bob_ks_snap.view().first(n)); },
+                          "truncated SLKS1");
+    }
     auto alice_reopened = DirectSession::deserialize(alice_snap.view());
     auto bob_reopened = DirectSession::deserialize(bob_snap.view());
     bob.prekeys = PrekeyStore::deserialize(bob_ks_snap.view());

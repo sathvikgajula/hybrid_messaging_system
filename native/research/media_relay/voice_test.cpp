@@ -2,6 +2,7 @@
 // --publishers compares one and two workers with verification outside timing.
 #include "duplex.hpp"
 #include "publisher.hpp"
+#include "voice_pool.hpp"
 #include <iostream>
 #include <string_view>
 
@@ -192,6 +193,111 @@ void duplex_controls() {
   throw std::runtime_error("duplex sender failure accepted");
 }
 
+void pool_controls() {
+  auto task = [](std::size_t slot) {
+    if (slot == 3) throw std::runtime_error("slot stopped");
+  };
+  refused([&] { SlotPool invalid(10, 9, task); });
+  refused([&] { SlotPool invalid(2, 0, task); });
+  SlotPool broken(4, 3, task);
+  refused([&] { broken.round(); });
+  refused([&] { broken.round(); });
+
+  Mix mix;
+  refused([&] { mix.render(0); });
+  refused([&] { mix.render(5); });
+  mix.streams[0].fill(1234);
+  mix.render(1);
+  need(mix.output == mix.streams[0], "single voice");
+  mix.streams[1].fill(-32768);
+  mix.streams[2].fill(32767);
+  mix.streams[3].fill(-32767);
+  mix.render(4);
+  need(mix.output == Pcm{}, "energy ranking, tie or overflow");
+  mix.streams[3].fill(-32768);
+  mix.render(4);
+  need(mix.output == mix.streams[1], "loud negative voices");
+}
+
+void pooled(Trial trial, unsigned run, bool active = false) {
+  need(!active || (trial.fanout() == 4 && !trial.loss), "active trial needs four clean subscriptions");
+  constexpr unsigned probe_every = 10;
+  struct Slot {
+    Speaker source;
+    Listener sink;
+    Mix mix;
+    Bytes wire;
+    std::size_t expected = 0;
+    Slot(Trial trial, std::size_t i) : source(i), sink(trial, i) {}
+  };
+  std::vector<Slot> slots;
+  slots.reserve(trial.slots);
+  for (std::size_t i = 0; i < trial.slots; ++i) slots.emplace_back(trial, i);
+  auto keys = sealed::crypto::random_secret(64);
+  std::size_t tick = 0;
+  bool sending = true;
+  SlotPool pool(trial.slots, trial.workers, [&](std::size_t i) {
+    auto& slot = slots[i];
+    if (sending) {
+      if (tick == 0 || tick == change) {
+        auto material = keys.view().subspan(tick == 0 ? 0 : 32, 32);
+        slot.source.call.install_local_epoch(epoch(tick), material);
+        slot.sink.install(trial, epoch(tick), material);
+      }
+      slot.wire = slot.source.send(tick);
+      check_header(decode_media_header(slot.wire), i, tick);
+    } else {
+      for (std::size_t j = 0; j < trial.fanout(); ++j) {
+        auto s = (i + trial.slots - j - 1) % trial.slots;
+        View packet = trial.omit(tick, s, j) ? View{} : View{slots[s].wire};
+        slot.expected += packet.size();
+        // Authenticate every delivery, sample all four every 200 ms, keep
+        // only the loudest two decoders between samples. Clean trial only.
+        bool listen = !active || tick % probe_every == 0 || slot.mix.selected[j];
+        slot.sink.accept(trial, tick, s, j, packet, &slot.mix.streams[j], listen);
+      }
+      slot.mix.render(trial.fanout());
+    }
+  });
+  std::vector<double> times(ticks);
+  std::size_t late = 0;
+  const auto origin = Clock::now();
+  for (; tick < ticks; ++tick) {
+    auto due = origin + period * static_cast<int>(tick);
+    if (active) std::this_thread::sleep_until(due);
+    auto start = Clock::now();
+    sending = true;
+    pool.round();
+    sending = false;
+    pool.round();
+    times[tick] = elapsed_ms(start);
+    if (active && Clock::now() > due + period) ++late;
+  }
+  std::size_t decoded = 0, plc = 0, bytes = 0;
+  for (const auto& slot : slots) {
+    slot.sink.complete(trial, active ? 2 * (ticks - (ticks + probe_every - 1) / probe_every) : 0);
+    need(slot.sink.bytes == slot.expected && slot.expected, "pool byte accounting");
+    need(std::any_of(slot.mix.output.begin(), slot.mix.output.end(), [](int x) { return x; }),
+         "silent final mix");
+    decoded += slot.sink.decoded;
+    plc += slot.sink.concealed;
+    bytes += slot.sink.bytes;
+  }
+  auto rotation = times[change];
+  std::sort(times.begin(), times.end());
+  std::cout << (active ? "active paced=1 late_ticks=" : "pool paced=0");
+  if (active) std::cout << late << " suspended=" << slots.front().sink.suspended * trial.slots;
+  std::cout << " slots=" << trial.slots << " loss_pct=" << (trial.loss ? 2 : 0)
+            << " run=" << run << " workers=" << trial.workers << " ticks=" << ticks
+            << " decoded=" << decoded << " plc=" << plc << " udp_equivalent_bytes=" << bytes
+            << " work_p50_ms=" << percentile(times, 50) << " work_p90_ms=" << percentile(times, 90)
+            << " work_p95_ms=" << percentile(times, 95) << " work_p99_ms=" << percentile(times, 99)
+            << " work_max_ms=" << times.back() << " rotate_tick_ms=" << rotation
+            << " ge_12ms=" << std::count_if(times.begin(), times.end(), [](auto d) { return d >= 12; })
+            << " over_20ms=" << std::count_if(times.begin(), times.end(), [](auto d) { return d > 20; })
+            << std::endl;
+}
+
 void exercise(Trial t) {
   auto keys = sealed::crypto::random_secret(64);
   std::vector<Speaker> senders;
@@ -242,7 +348,26 @@ void exercise(Trial t) {
 int main(int argc, char** argv) try {
   bool all = argc == 2 && std::string_view{argv[1]} == "--matrix";
   bool publishers = argc == 2 && std::string_view{argv[1]} == "--publishers";
-  need(argc == 1 || all || publishers, "expected --matrix or --publishers");
+  bool pool = argc == 2 && std::string_view{argv[1]} == "--pool";
+  bool repeat = argc == 2 && std::string_view{argv[1]} == "--pool-30";
+  bool active = argc == 2 && std::string_view{argv[1]} == "--active";
+  bool active_repeat = argc == 2 && std::string_view{argv[1]} == "--active-30";
+  need(argc == 1 || all || publishers || pool || repeat || active || active_repeat,
+       "expected --matrix, --publishers, --pool[-30] or --active[-30]");
+  pool_controls();
+  if (pool || repeat || active || active_repeat) {
+    const auto workers = std::clamp(std::thread::hardware_concurrency(), 1U, 8U);
+    for (unsigned run = 1; run <= (repeat || active_repeat ? 30U : 1U); ++run) {
+      if (active || active_repeat) {
+        pooled({50, false, workers}, run, true);
+        continue;
+      }
+      pooled({50, run % 2 == 0, workers}, run);
+      pooled({50, run % 2 != 0, workers}, run);
+    }
+    return 0;
+  }
+  if (argc == 1) pooled({6, true, 3}, 1);
   failure_controls();
   if (publishers) {
     compare_publishers(50, false);

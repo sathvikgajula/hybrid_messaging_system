@@ -1,12 +1,11 @@
 //! Fixed, synthetic local schedule. Piped frames carry only MLS wire messages.
 //! Each peer uses its own provider. Group reloads keep the provider in memory.
+use super::wire::{frame_len, LIMIT};
 use super::*;
 use mls_rs::error::MlsError;
 use openmls::framing::errors::{MessageDecryptionError, SecretTreeError};
 use std::io::{self, Read, Write};
 use std::process::{Child, Command, Stdio};
-
-const LIMIT: usize = 1024 * 1024;
 
 pub(super) fn send(mut out: impl Write, bytes: &[u8]) -> io::Result<()> {
     if !(1..=LIMIT).contains(&bytes.len()) {
@@ -20,10 +19,7 @@ pub(super) fn send(mut out: impl Write, bytes: &[u8]) -> io::Result<()> {
 pub(super) fn receive(mut input: impl Read) -> io::Result<Vec<u8>> {
     let mut header = [0; 4];
     input.read_exact(&mut header)?;
-    let size = u32::from_be_bytes(header) as usize;
-    if !(1..=LIMIT).contains(&size) {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
+    let size = frame_len(header).map_err(|_| io::ErrorKind::InvalidData)?;
     let mut frame = vec![0; size];
     input.read_exact(&mut frame)?;
     Ok(frame)

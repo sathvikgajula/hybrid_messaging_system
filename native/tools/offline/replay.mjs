@@ -8,6 +8,8 @@ import {readFileSync,writeFileSync,mkdirSync,copyFileSync,readdirSync,statSync} 
 import {join,resolve} from 'node:path';
 import {coordinates,producers,checkArtifact,slug} from '../../bench/2026-12-30-interop/jobs.mjs';
 import {grade} from './grade.mjs';
+import {origin} from './platform.mjs';
+import {transferReport} from './transfer.mjs';
 
 const hash=b=>createHash('sha256').update(b).digest('hex');
 const read=f=>readFileSync(f,'utf8');
@@ -63,6 +65,12 @@ function verify(){
   step(0,'Retain separate offline evaluation evidence');
   step(0,'Independently compare two unsigned native installs and SBOMs');
   step(1,'Require P1 PTY, partition recovery and isolated token trials');
+  step(1,'Build pinned static Opus for POSIX media tests');
+  step(2,'Build pinned static Opus for POSIX media tests');
+  step(2,'Probe NV12 Metal composition separately from the CPU test matrix');
+  step(2,'Measure 30 independent synthetic capture to native poll trials');
+  step(5,'Typecheck isolated iOS Wi-Fi Aware subscriber');
+  step(6,'Compile isolated Android Wi-Fi Aware subscriber');
   step(3,'Build pinned static Opus for Windows media tests');
   step(5,'Run isolated ios offline mobile trial');
   step(6,'Run isolated android offline mobile trial');
@@ -73,6 +81,7 @@ function verify(){
   const names=['sealed-product-transport','sealed-ubuntu-24.04-X64','sealed-macos-15-ARM64',
     'sealed-windows-2022-X64','sealed-android-arm64-apk','sealed-offline-grade'];
   const {artifacts,total_count}=data('artifacts');
+  let transfer=null;
   assert.equal(total_count,names.length);
   assert.deepEqual(artifacts.map(x=>x.name).sort(),names.slice().sort());
   const archives=names.map((name,k)=>{
@@ -93,9 +102,21 @@ function verify(){
         const [,h,f]=/^([a-f0-9]{64}) [ *]([A-Za-z0-9_][A-Za-z0-9_.-]+)$/.exec(line);
         assert.equal(hash(get(prefix+f)),h);return prefix+f;
       });
+      const platform=['','linux-x64','macos-arm64','windows-x64','android-arm64'][k];
+      const producer=jobs[[0,1,2,3,6][k]];
+      assert.equal(get(prefix+'origin.json').toString(),
+        origin(checkout,tree,id,String(producer.run_attempt),platform));
       count=expected.length;
       assert.deepEqual([...expected,prefix+'SHA256SUMS.txt'].sort(),files.sort());
       if(k===1){
+        const measure=jobs[1].steps.find(s=>s.name==='Measure interrupted 4 GiB transfers with the pinned Tink helper');
+        assert(measure && ['success','skipped'].includes(measure.conclusion));
+        if(measure.conclusion==='success'){
+          const log=get(prefix+'transfer.log').toString();
+          transfer=transferReport(log,checkout);
+        }else{
+          assert(!files.includes(prefix+'transfer.log') && !files.includes(prefix+'transfer.csv'));
+        }
         const pty=get(prefix+'p1_volatile_audit.log').toString();
         for(const key of ['INTERACTIVE_SESSION','STARTUP_CONTROLS','APP_STORAGE_AUDIT','MODE_0555_STARTUP'])
           assert(pty.includes('\n'+key+': PASS\n'));
@@ -104,7 +125,7 @@ function verify(){
         assert.match(get(prefix+'media-netns.log').toString(),/^isolated-duplex-ok$/m);
       }
     }else if(k===5){
-      assert.deepEqual(files.sort(),['inventory.json','packages.tsv','receipt.json','results.xml']);
+      assert.deepEqual(files.sort(),['inventory.json','packages.tsv','payload.sha256','receipt.json','results.xml']);
       mkdirSync(join(dir,'grade'));
       for(const f of files)write(join(dir,'grade',f),get(f));
     }else assert.deepEqual(files,['mailbox-product.json']);
@@ -172,7 +193,7 @@ function verify(){
   run('tar',['-xf','-','-C',join(work,'source')],{input:archive});
   const receipt={repository:slug,run:id,attempt,event:runInfo.event,base,head,checkout,parents,tree,
     checks:jobs.map(j=>({name:j.name,id:j.id,attempt:j.run_attempt,status:j.conclusion})),
-    archives,cases,offline,source:pin[7],reports};
+    archives,cases,offline,transfer,source:pin[7],reports};
   write(join(work,'evidence.json'),fmt(receipt));
   write(join(work,'schedule.csv'),schedule);
   copyFileSync('native/tools/offline/review.mjs',join(work,'verify.mjs'));

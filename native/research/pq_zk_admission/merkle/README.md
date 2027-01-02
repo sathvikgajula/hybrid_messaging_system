@@ -1,0 +1,9 @@
+# Single-authority Merkle batch experiment
+
+Run `node --test native/research/pq_zk_admission/merkle/*.test.mjs` using Node 22.13 or newer. The experiment uses synthetic requests and an isolated SQLite quota writer. No client, network or permissionless policy calls it.
+
+A separate mixer collects eight already authorized requests and sends them to the issuer in canonical byte order. Clients keep their independent random serial and salt. They download one common bulletin and derive their paths locally. The issuer authenticates the full batch root and policy with HMAC-SHA-384. A SHAKE256 commitment binds each opening to a 32-byte origin identifier, epoch, start and exclusive expiry. The single authority atomically spends an enrolled commitment. It must remain available and protect its quota history from rollback. Any holder of the shared authentication key can mint tags.
+
+**The path identifies a leaf.** Salting cannot make a Merkle proof blind. The issuer can match the opening to the issued request and recognize the batch. The negative control links every redemption back to its labeled submission when mixer and issuer data are combined. The permutation test checks only that input order disappears. Timing, participant selection, network metadata and malicious tagging remain outside this experiment. Independent authorization, noncollusion, anonymous transport and a consistent public bulletin are assumptions.
+
+The [Privacy Pass architecture](https://www.rfc-editor.org/rfc/rfc9576.html) and [IETF interim discussion](https://datatracker.ietf.org/meeting/interim-2026-privacypass-01/materials/slides-interim-2026-privacypass-01-sessa-late-binding-with-pq-unlinkability-00) motivate separating issuance from spending. This fixture implements neither a Privacy Pass wire protocol nor a blind signature. No post-quantum unlinkability, public admission, cross-authority replay protection or release approval is claimed.

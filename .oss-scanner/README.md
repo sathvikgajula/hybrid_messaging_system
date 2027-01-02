@@ -33,9 +33,9 @@ The 90-case Linux registry includes the libsodium-dependent research test. The b
 Preserve the host's SEALED_OFFLINE_RECEIPT log line separately. Authenticate the job, checkout, image and source digests and compare the grading code to a trusted revision. From that trusted checkout run
 
 ```bash
-node native/tools/offline/grade.mjs grade "$d/output" "$pin" "$commit" "$tree" "$run" "$attempt" "$toolchain" "$image" "$source"
+node native/tools/offline/grade.mjs grade "$d/output" "$pin" "$commit" "$tree" "$run" "$attempt" "$toolchain" "$image" "$source" "$repeat"
 ```
 
-The final three arguments are hexadecimal SHA-256 values without prefixes. The checker requires byte equality to the outside digest, checker and XML reader identity, a complete unique set of case names, all mandatory IDs and zero skips or failures. It reads data without loading worker code. It cannot establish that a compromised worker actually ran the cases. A modified host or a replaced external digest invalidates the trust assumption. Compare independently produced artifacts and reports before integration.
+The final four arguments are hexadecimal SHA-256 values without prefixes. The checker requires byte equality to the outside digest, checker and XML reader identity, a complete unique set of case names, all mandatory IDs and zero skips or failures. It reads data without loading worker code. It cannot establish that a compromised worker actually ran the cases. A modified host or a replaced external digest invalidates the trust assumption. Compare independently produced artifacts and reports before integration.
 
 The review boundaries draw on the [trusted change warning](https://github.com/anthropics/claude-code-security-review#security-considerations). The explicit test registry and network-independent workload follow ideas from [Evals](https://github.com/openai/evals) and [SWE-Lancer](https://deploymentsafety.openai.com/deep-research). No model calls, paid services or external review automation are required. [Crypto notes](https://github.com/anthropics/crypto-notes) are exploratory material and supply no release assurance.

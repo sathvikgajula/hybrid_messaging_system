@@ -1,6 +1,7 @@
 // Deterministic sender/receiver test. Virtual time, actual SFrame and (when built)
 // Opus. No sockets, camera, microphone, hardware playout or signaling.
 #include "sealed/media_call.hpp"
+#include "sealed/capture_ring.hpp"
 #include "sealed/playout_clock.hpp"
 #include "simulated_audio_sink.hpp"
 #include "sealed/video_frame.hpp"
@@ -79,6 +80,67 @@ void clean_run() {
           "feedback consumed audio playout slots");
 }
 using Action = JitterBuffer::Action;
+
+void capture_edges() {
+  using namespace std::chrono_literals;
+  CaptureRing ring;
+  CaptureRing::Pcm frame{};
+  const CaptureRing::Clock::time_point now{};
+  std::array<float, 960> signal{};
+  signal.fill(1);
+  static_assert(noexcept(ring.capture(signal, 48000, now)));
+  for (int cycle = 0; cycle != 20; ++cycle) {
+    for (unsigned i = 0; i <= CaptureRing::capacity; ++i) {
+      signal[0] = float(i) / 8;
+      ring.capture(signal, 48000, now);
+    }
+    for (unsigned i = 0; i < CaptureRing::capacity; ++i)
+      require(ring.pop(frame, now) && frame.front() == int(i * 32767 / 8),
+              "mic overrun overwrote queued audio");
+    require(!ring.pop(frame, now) && ring.discarded() == 1, "mic overrun accounting");
+    ring.clear();
+  }
+  ring.capture(signal, 48000, now);
+  require(!ring.pop(frame, now + 40ms) && ring.discarded() == 1, "expired mic audio");
+  ring.capture(signal, 48000, now);
+  ring.capture(std::span(signal).first(959), 48000, now);
+  ring.set_muted(true);
+  ring.capture(signal, 48000, now);
+  ring.set_muted(false);
+  signal.fill(-1);
+  ring.capture(std::span(signal).first(959), 48000, now);
+  require(!ring.pop(frame, now), "queued or partial audio survived mute");
+  ring.capture(std::span(signal).last(1), 48000, now);
+  require(ring.pop(frame, now) && frame.front() == -32767 && frame.back() == -32767,
+          "first post-mute frame");
+  ring.clear();
+  signal[0] = NAN;
+  signal[1] = 100;
+  ring.capture(signal, 48000, now);
+  require(ring.pop(frame, now) && frame.front() == 0 && frame[1] == 32767, "mic clipping");
+  ring.clear();
+  // A single continuous second split into 127-sample hardware callbacks,
+  // plus the right-hand interpolation endpoint. No phase loss at block edges.
+  for (unsigned rate : {8000U, 16000U, 44100U, 48000U, 96000U, 192000U}) {
+    unsigned frames = 0;
+    for (unsigned i = 0; i < rate + 1; i += 127) {
+      ring.capture(std::span(signal).first(std::min(127U, rate + 1 - i)), rate, now);
+      while (ring.pop(frame, now)) ++frames;
+    }
+    require(frames == 50 && !ring.discarded(), "fractional microphone drift");
+    ring.clear();
+  }
+  CallbackTiming timer;
+  for (int i = 100; i; --i) timer.record(i * 1ms, 960, 48000);
+  const auto stats = timer.report();
+  require(stats.total == 100 && stats.missed == 80 && stats.samples == 100 &&
+          stats.median_ns == 50000000 && stats.p90_ns == 90000000 &&
+          stats.p95_ns == 95000000 && stats.p99_ns == 99000000 && stats.max_ns == 100000000,
+          "audio callback deadlines and nearest-rank quantiles");
+  for (int i = 0; i < 1000; ++i) timer.record(200ms, 960, 48000);
+  require(timer.report().samples == 1024 && timer.report().missed == 1080,
+          "bounded timing sample and complete miss count");
+}
 
 void simulated_render_clock() {
   using namespace std::chrono;
@@ -277,8 +339,15 @@ void playout_edges() {
   require(gap.action == Action::try_fec && gap.packet == Bytes{3} && q.buffered() == 1,
           "FEC must not consume next frame");
   require(!q.push(1, {2}) && q.tick().action == Action::play, "late frame after FEC");
-  require(q.push(5, {6}) && q.tick().action == Action::conceal &&
-              q.tick().action == Action::try_fec && q.tick().action == Action::play,
+  require(q.push(5, {6}), "enqueue following burst");
+  const auto burst = q.tick();
+#if defined(SEALED_OPUS_DRED)
+  require(burst.action == Action::try_fec && burst.packet == Bytes{6} && burst.ahead == 2,
+          "DRED needs an authenticated future packet and exact offset");
+#else
+  require(burst.action == Action::conceal, "no DRED requested from an unprovisioned build");
+#endif
+  require(q.tick().action == Action::try_fec && q.tick().action == Action::play,
           "burst loss: one duration per tick");
   require(q.push(7, {8}) && q.push(6, {7}) && q.tick().packet == Bytes{7}, "reorder");
   require(q.push(5000, {9}) && q.tick().action == Action::wait && !q.push(7, {8}),
@@ -288,6 +357,40 @@ void playout_edges() {
   require(wrap.push(0, {2}) && wrap.push(UINT32_MAX, {1}) &&
               wrap.tick().packet == Bytes{1} && wrap.tick().packet == Bytes{2},
           "sequence rollover");
+}
+
+void codec_edges() {
+  OpusCodec enc(64000), dec;
+  OpusCodec::Scratch scratch{};
+  CaptureRing::Pcm pcm{};
+  auto reject = [&](auto operation) {
+    try { operation(); }
+    catch (const sealed::media::MediaError&) { return; }
+    throw std::runtime_error("invalid audio accepted");
+  };
+  reject([&] { (void)dec.decode_frame({}); });
+  reject([&] { (void)dec.decode_fec({}); });
+  reject([&] { (void)dec.decode_fec(scratch, 0); });
+  reject([&] { (void)dec.decode_fec(scratch, OpusCodec::recovery_frames + 1); });
+  reject([&] { (void)dec.decode_frame(Bytes(scratch.size() + 1)); });
+  for (unsigned i = 0; i < 60; ++i) {
+    for (unsigned j = 0; j < pcm.size(); ++j)
+      pcm[j] = static_cast<std::int16_t>(6000 * std::sin((960 * i + j) * 0.0576));
+    auto packet = enc.encode_into(pcm, scratch);
+    require(packet.data() == scratch.data() && packet.size() > 0, "Opus scratch ownership");
+    if (i % 10 < 2 && i >= 10) continue;
+    if (i % 10 == 2 && i >= 10) {
+      (void)dec.decode_fec(packet, 2);
+      (void)dec.decode_fec(packet, 1);
+    }
+    (void)dec.decode_frame(packet);
+  }
+#if defined(SEALED_OPUS_DRED)
+  require(dec.dred_decodes() > 0, "no successful two-frame DRED recovery");
+#else
+  require(!dec.dred_decodes(), "DRED unexpected in the base profile");
+#endif
+  std::cout << "dred_decodes=" << dec.dred_decodes() << '\n';
 }
 
 // A fixed 8-second source. Each 100-packet block drops exactly the configured
@@ -338,7 +441,7 @@ void matrix() {
             (void)dec.decode_frame(t.packet);
             delays.push_back(now - slot * 20);
           } else if (t.action == Action::try_fec) {
-            (void)dec.decode_fec(t.packet);
+            (void)dec.decode_fec(t.packet, t.ahead);
             ++fec;
           } else {
             (void)dec.decode_plc();
@@ -361,13 +464,17 @@ void matrix() {
 
 int main() try {
   clean_run();
+  capture_edges();
   simulated_render_clock();
   delayed_wakeups();
   capture_cadence();
   video_boundaries();
   video_backlog();
   playout_edges();
-  if (OpusCodec::available()) matrix();
+  if (OpusCodec::available()) {
+    codec_edges();
+    matrix();
+  }
   else std::cout << "SKIP Opus matrix unavailable\n";
   return 0;
 } catch (const std::exception& e) {

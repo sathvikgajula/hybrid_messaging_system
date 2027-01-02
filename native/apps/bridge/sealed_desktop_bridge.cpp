@@ -17,6 +17,9 @@
 #include "message_classifier.hpp"
 #if defined(SEALED_HAVE_MEDIA_CALL)
 #include "call_session.hpp"
+#if defined(__APPLE__)
+#include "native_video_surface.hpp"
+#endif
 #endif
 
 #include "sealed/call_signal.hpp"
@@ -31,6 +34,7 @@
 #include "sealed/preview_dispatch.hpp"
 #if defined(SEALED_HAVE_SERVICES)
 #include "sealed/preview_transport.hpp"
+#include "sealed/preview_witness.hpp"
 #include "sealed/services.hpp"
 #endif
 
@@ -364,6 +368,36 @@ struct SealedDesktopBridge {
   std::optional<PendingIncomingOffer> pending_incoming_offer;
 #if defined(SEALED_HAVE_MEDIA_CALL)
   std::shared_ptr<sealed::bridge_call::NativeCallSession> call_session;
+#if defined(__APPLE__)
+  struct CallDisplay {
+    using View = sealed::bridge_media::NativeVideoSurface;
+    struct Timings {
+      // Metal completion callbacks may arrive on different threads.
+      std::mutex mu;
+      sealed::media_call::CallbackTiming plane[2];
+    };
+    View view;
+    std::shared_ptr<Timings> timings = std::make_shared<Timings>();
+
+    bool consume(bool local, CVPixelBufferRef pixel, View::Time origin) noexcept {
+      if (!view.attached()) return false;
+      try {
+        view.submit(local, pixel, origin, [t = timings, origin, local](auto when) {
+          std::lock_guard lk(t->mu);
+          t->plane[local].record(when - origin, 150, 1000);
+        });
+      } catch (...) {
+        // A failed submission must never trigger a second copy via IPC.
+      }
+      return true;
+    }
+  };
+  std::shared_ptr<CallDisplay> display;
+  // Only media_slot_mu guards the connected main-thread presentation capability.
+  std::weak_ptr<CallDisplay> connected_display;
+  std::string connected_display_id;
+  bool preview_disabled = false;
+#endif
   std::mutex media_slot_mu;
   std::weak_ptr<sealed::bridge_call::NativeCallSession> media_slot_session;
   std::string media_slot_token;
@@ -398,6 +432,11 @@ struct SealedDesktopBridge {
           "GATE_D_CLOSED: Production direct messaging Gate D is closed pending independent review. "
           "Use an isolated local preview profile for synthetic testing.");
     }
+  }
+
+  void require_no_key_conflict(const sealed::client::DeviceId& peer) const {
+    if (core->peer_key_changed(peer))
+      throw std::runtime_error("PEER_KEY_CHANGED: Compare the original 60 digits before sending.");
   }
 
   void require_preview_call_allowed() const {
@@ -531,6 +570,7 @@ struct SealedDesktopBridge {
 
   D2bSendOutcome send_d2b_payload_locked(const sealed::client::DeviceId& peer,
                                          sealed::crypto::View payload_view) {
+    require_no_key_conflict(peer);
     if (outbox_recovery_blocked) throw std::runtime_error("Outbox status unavailable");
     std::optional<sealed::crypto::Bytes> peer_bundle;
     bool have_session = false;
@@ -601,6 +641,16 @@ struct SealedDesktopBridge {
   }
 
   void stop_call_media_locked() noexcept {
+#if defined(__APPLE__) && defined(SEALED_HAVE_MEDIA_CALL)
+    {
+      std::lock_guard mlk(media_slot_mu);
+      connected_display.reset();
+      connected_display_id.clear();
+      preview_disabled = true;
+    }
+    if (display) display->view.detach();
+    display.reset();
+#endif
     call_hw.stop_all();
 #if defined(SEALED_HAVE_MEDIA_CALL)
     if (call_session) {
@@ -620,6 +670,20 @@ struct SealedDesktopBridge {
     active_call = ActiveCallState{};
     active_call_peer = {};
     active_call_id_bytes = {};
+  }
+
+  bool stop_conflicted_call_locked() {
+    if (!active_call.active) return false;
+    try {
+      if (!core->peer_key_changed(active_call_peer)) return false;
+    } catch (...) {
+      stop_call_media_locked();
+      ++state_version;
+      throw;
+    }
+    stop_call_media_locked();
+    ++state_version;
+    return true;
   }
 
   void upsert_call_history_locked(const std::string& cid,
@@ -716,19 +780,26 @@ struct SealedDesktopBridge {
     if (call_hw.start_camera_h264(
             preferred_cam_id, call_session->target_bitrate_bps(),
             [weak_sess](const std::uint8_t* data, std::size_t len, bool is_kf,
-                        std::uint32_t, std::uint32_t) {
-              if (auto s = weak_sess.lock()) s->send_video_h264({data, len}, is_kf);
+                        std::uint32_t, std::uint32_t, auto captured) {
+              if (auto s = weak_sess.lock()) return s->send_video_h264({data, len}, is_kf, nullptr, captured);
+              return false;
             },
             [weak_sess](const std::uint8_t* rgba, std::uint32_t w, std::uint32_t h) {
               if (auto s = weak_sess.lock()) s->update_local_rgba(rgba, w, h);
             },
-            verr)) {
+            verr
+#if defined(__APPLE__)
+            , [sink = display](auto pixel, auto captured) {
+              return sink && sink->consume(true, pixel, captured);
+            }
+#endif
+            )) {
       return;
     }
     if (!call_hw.start_camera(
             preferred_cam_id,
-            [weak_sess](const std::uint8_t* data, std::size_t len) {
-              if (auto s = weak_sess.lock()) s->send_video_jpeg({data, len});
+            [weak_sess](const std::uint8_t* data, std::size_t len, auto captured) {
+              if (auto s = weak_sess.lock()) s->send_video_jpeg({data, len}, captured);
             },
             verr)) {
       log_diag("Call camera hardware start note: " + verr);
@@ -740,6 +811,14 @@ struct SealedDesktopBridge {
   void start_call_hardware_locked(bool want_video) {
 #if defined(SEALED_HAVE_MEDIA_CALL)
     if (!call_session || active_call.synthetic_media) return;
+#if defined(__APPLE__)
+    if (want_video && display && active_call.phase == "connected") {
+      std::lock_guard mlk(media_slot_mu);
+      connected_display = display;
+      connected_display_id = active_call.call_id;
+      preview_disabled = active_call.camera_off;
+    }
+#endif
     studio.stop_all();
     std::weak_ptr<sealed::bridge_call::NativeCallSession> weak_sess = call_session;
     call_session->set_playout_callback([this](const std::array<std::int16_t, 960>& pcm) {
@@ -753,6 +832,7 @@ struct SealedDesktopBridge {
             aerr)) {
       log_diag("Call audio hardware start note: " + aerr);
     }
+    call_hw.set_capture_muted(active_call.muted);
     if (want_video && !active_call.camera_off) {
       start_call_camera_locked();
     }
@@ -764,6 +844,7 @@ struct SealedDesktopBridge {
   void handle_incoming_call_signal_locked(const sealed::client::DeviceId& peer,
                                           const std::string& peer_label,
                                           const sealed::preview_call::CallSignal& sig) {
+    if (core->peer_key_changed(peer)) return;
     const auto ph = hex_encode(peer);
     const auto cid = hex_encode(sig.call_id);
     const auto now_s = unix_now_s();
@@ -901,6 +982,7 @@ struct SealedDesktopBridge {
         << ",\"rate_skips\":" << call_hw.rate_skips()
         << ",\"encode_failures\":" << call_hw.encode_failures()
         << ",\"video_queue_drops\":" << t.video_queue_drops
+        << ",\"video_sender_expired\":" << t.video_sender_expired
         << ",\"video_sync_rejected\":" << t.video_sync_rejected
         << ",\"video_reference_only\":" << t.video_reference_only
         << ",\"video_published\":" << t.video_published
@@ -918,6 +1000,31 @@ struct SealedDesktopBridge {
         << ",\"video_codec\":" << json_escape(t.video_codec)
         << ",\"tx_video_codec\":" << json_escape(t.tx_video_codec)
         << ",\"local_mic_rms\":" << std::fixed << std::setprecision(4) << t.local_mic_rms;
+    const auto audio = call_hw.audio_metrics();
+    oss << ",\"mic_discarded\":" << audio.discarded;
+    auto callback_stats = [&](const char* name, const auto& data) {
+      oss << ",\"" << name << "\":{\"total\":" << data.total
+          << ",\"missed\":" << data.missed << ",\"samples\":" << data.samples
+          << ",\"median_ns\":" << data.median_ns << ",\"p90_ns\":" << data.p90_ns
+          << ",\"p95_ns\":" << data.p95_ns << ",\"p99_ns\":" << data.p99_ns
+          << ",\"max_ns\":" << data.max_ns << "}";
+    };
+    callback_stats("capture_callback", audio.capture);
+    callback_stats("render_callback", audio.render);
+#if defined(__APPLE__)
+    if (display) {
+      oss << ",\"native_surface\":" << (display->view.attached() ? "true" : "false")
+          << ",\"native_surface_failed\":" << (display->view.failed() ? "true" : "false");
+      std::lock_guard lk(display->timings->mu);
+      for (int i = 0; i < 2; ++i) {
+        const auto r = display->timings->plane[i].report();
+        const char* name = i ? "native_local" : "native_remote";
+        oss << ",\"" << name << "_presented\":" << r.total
+            << ",\"" << name << "_p95_us\":" << r.p95_ns / 1000;
+        callback_stats(name, r);
+      }
+    }
+#endif
     if (include_frames) {
       oss << ",\"local_video_jpeg_b64\":" << json_escape(t.local_video_jpeg_b64)
           << ",\"remote_video_jpeg_b64\":" << json_escape(t.remote_video_jpeg_b64);
@@ -1070,6 +1177,22 @@ struct SealedDesktopBridge {
     }
   }
 
+  std::string witness_json() const {
+#if defined(SEALED_HAVE_SERVICES)
+    const auto now = unix_now_s();
+    if (preview_mode && is_unlocked() && now > 0) {
+      const auto status = sealed::preview::witness_status(vault_root, static_cast<std::uint64_t>(now));
+      std::ostringstream out;
+      out << "{\"state\":" << json_escape(status.state)
+          << ",\"issued_at_s\":" << status.issued_at
+          << ",\"expires_at_s\":" << status.expires_at
+          << ",\"max_age_s\":" << sealed::preview::WITNESS_MAX_AGE << "}";
+      return out.str();
+    }
+#endif
+    return R"({"state":"unavailable"})";
+  }
+
   std::string build_bootstrap_json() const {
     std::ostringstream oss;
     const bool unlocked = is_unlocked();
@@ -1085,6 +1208,7 @@ struct SealedDesktopBridge {
         << ",\"gate_g_production_open\":" << ((unlocked && core->can_send_group()) ? "true" : "false")
         << ",\"connectivity\":{\"state\":" << json_escape(connectivity_state)
         << ",\"summary\":" << json_escape(connectivity_summary) << "}"
+        << ",\"directory\":" << witness_json()
         << ",\"outbox\":{\"available\":" << (outbox_u ? "true" : "false")
         << ",\"total_entries\":" << (outbox_u ? outbox_u->total_entries : 0)
         << ",\"total_bytes\":" << (outbox_u ? outbox_u->total_bytes : 0)
@@ -1293,6 +1417,7 @@ struct SealedDesktopBridge {
       throw std::runtime_error("UNKNOWN_COMMAND: Unlisted IPC command rejected fail-closed");
     }
     if (cmd == "bootstrap_state") {
+      if (is_unlocked()) stop_conflicted_call_locked();
       return build_bootstrap_json();
     }
 
@@ -1437,6 +1562,7 @@ struct SealedDesktopBridge {
 
     // === Everything below requires unlocked vault + valid profile token ===
     require_unlocked_and_token(token);
+    if (cmd.starts_with("call_")) stop_conflicted_call_locked();
 
     if (cmd == "profile_rename") {
       const std::string lbl = args.str("label");
@@ -1525,9 +1651,14 @@ struct SealedDesktopBridge {
       const std::string uri = args.str("uri");
       const auto parsed = sealed::security::decode_pairing_uri(uri);
       // Never auto-verify from QR checksum alone (checksum detects transcription errors only).
-      core->upsert_contact(parsed.device_id,
-                           parsed.label.empty() ? "Paired Peer" : parsed.label,
-                           sealed::client::Trust::unverified);
+      try {
+        core->import_pairing_contact(parsed.device_id, parsed.account_id,
+                                     parsed.root_vk_sha256, parsed.label);
+      } catch (...) {
+        ++state_version;
+        stop_conflicted_call_locked();
+        throw;
+      }
       ++state_version;
       log_diag("Imported pairing URI for " + parsed.label + " (checksum OK; pending 60-digit verification)");
       std::ostringstream oss;
@@ -1675,6 +1806,7 @@ struct SealedDesktopBridge {
     }
 
     if (cmd == "mailbox_poll") {
+      stop_conflicted_call_locked();
       std::size_t new_messages = 0;
       std::size_t new_call_events = 0;
       std::size_t new_acks = 0;
@@ -1802,6 +1934,8 @@ struct SealedDesktopBridge {
           << ",\"new_acks\":" << new_acks
           << ",\"recovered\":" << recovered
           << ",\"flushed\":" << flushed
+          << ",\"call_active\":" << (active_call.active ? "true" : "false")
+          << ",\"directory\":" << witness_json()
           << ",\"connectivity\":{\"state\":" << json_escape(connectivity_state)
           << ",\"summary\":" << json_escape(connectivity_summary) << "}}";
       return oss.str();
@@ -1877,6 +2011,7 @@ struct SealedDesktopBridge {
     if (cmd == "attachment_pick_and_seal") {
       require_preview_messaging_allowed();
       const auto peer = parse_hex_fixed<32>(args.str("peer_hex"));
+      require_no_key_conflict(peer);
       const std::string chosen = sealed::bridge_media::pick_open_file("Select file to encrypt (3-of-5 RS)");
       if (chosen.empty()) return "{\"cancelled\":true}";
       const auto fid_sec = sealed::crypto::random_secret(16);
@@ -1927,6 +2062,7 @@ struct SealedDesktopBridge {
     if (cmd == "call_start") {
       require_preview_call_allowed();
       const auto peer = parse_hex_fixed<32>(args.str("peer_hex"));
+      require_no_key_conflict(peer);
       const bool video = args.boolean("video", false);
       const bool synthetic_media = args.boolean("synthetic_media", false);
       bool actual_video = video;
@@ -1969,6 +2105,14 @@ struct SealedDesktopBridge {
       std::copy(sid.begin(), sid.end(), session_id.begin());
       call_session = std::make_shared<sealed::bridge_call::NativeCallSession>(
           core->account().device, peer, call_id, session_id, 1, 2, offer.secret, actual_video);
+#if defined(__APPLE__)
+      if (actual_video && !synthetic_media) {
+        display = std::make_shared<CallDisplay>();
+        call_session->set_native_pixels([sink = display](auto pixel, auto origin) {
+          return sink->consume(false, pixel, origin);
+        });
+      }
+#endif
       bound_port = call_session->local_port();
       {
         std::lock_guard<std::mutex> mlk(media_slot_mu);
@@ -2025,6 +2169,7 @@ struct SealedDesktopBridge {
           active_call.phase != "incoming_ringing") {
         throw std::runtime_error("No incoming ringing call to accept");
       }
+      require_no_key_conflict(pending_incoming_offer->peer);
       const bool want_video = args.boolean("video", pending_incoming_offer->video);
       const bool synthetic_media = args.boolean("synthetic_media", false);
       bool actual_video = pending_incoming_offer->video && want_video;
@@ -2062,6 +2207,14 @@ struct SealedDesktopBridge {
       std::copy(sid.begin(), sid.end(), session_id.begin());
       call_session = std::make_shared<sealed::bridge_call::NativeCallSession>(
           core->account().device, peer, call_id, session_id, 2, 1, secret_copy, actual_video);
+#if defined(__APPLE__)
+      if (actual_video && !synthetic_media) {
+        display = std::make_shared<CallDisplay>();
+        call_session->set_native_pixels([sink = display](auto pixel, auto origin) {
+          return sink->consume(false, pixel, origin);
+        });
+      }
+#endif
       bound_port = call_session->local_port();
       {
         std::lock_guard<std::mutex> mlk(media_slot_mu);
@@ -2128,6 +2281,7 @@ struct SealedDesktopBridge {
         active_call.muted = !active_call.muted;
 #if defined(SEALED_HAVE_MEDIA_CALL)
         if (call_session) call_session->set_muted(active_call.muted);
+        call_hw.set_capture_muted(active_call.muted);
 #endif
       }
       ++state_version;
@@ -2139,8 +2293,18 @@ struct SealedDesktopBridge {
         active_call.camera_off = !active_call.camera_off;
 #if defined(SEALED_HAVE_MEDIA_CALL)
         if (call_session) call_session->set_camera_off(active_call.camera_off);
+#if defined(__APPLE__)
+        {
+          std::lock_guard mlk(media_slot_mu);
+          preview_disabled = active_call.camera_off;
+        }
+#endif
         if (active_call.camera_off) {
           call_hw.stop_camera();
+#if defined(__APPLE__)
+          // stop_camera drains all in-flight captures before this cutoff.
+          if (display) display->view.clear(true);
+#endif
         } else if (!active_call.synthetic_media && call_session) {
           start_call_camera_locked();
         }
@@ -2313,6 +2477,7 @@ int sealed_bridge_invoke(SealedDesktopBridge* bridge,
     if (msg.rfind("VAULT_LOCKED:", 0) == 0) code = "VAULT_LOCKED";
     else if (msg.rfind("INVALID_PROFILE_TOKEN:", 0) == 0) code = "INVALID_PROFILE_TOKEN";
     else if (msg.rfind("GATE_D_CLOSED:", 0) == 0) code = "GATE_D_CLOSED";
+    else if (msg.rfind("PEER_KEY_CHANGED:", 0) == 0) code = "PEER_KEY_CHANGED";
     else if (msg.rfind("MEDIA_UNAVAILABLE:", 0) == 0) code = "MEDIA_UNAVAILABLE";
     else if (msg.rfind("UNKNOWN_COMMAND:", 0) == 0) code = "UNKNOWN_COMMAND";
     std::ostringstream oss;
@@ -2333,6 +2498,40 @@ void sealed_bridge_free_string(char* str) {
   std::free(str);
 }
 
+int sealed_bridge_set_video_surface(SealedDesktopBridge* bridge, const char* profile_token,
+                                    const char* call_id, void* view,
+                                    const double remote[4], const double local[4]) {
+#if defined(__APPLE__) && defined(SEALED_HAVE_MEDIA_CALL)
+  try {
+    if (!bridge || !profile_token || !call_id || !remote || !local) return 0;
+    // Never wait for the command mutex on AppKit's thread. A command can
+    // itself be waiting for the main run loop to dismiss a native panel.
+    std::lock_guard mlk(bridge->media_slot_mu);
+    if (bridge->media_slot_token.empty() || bridge->media_slot_token != profile_token ||
+        bridge->connected_display_id != call_id) return 0;
+    auto display = bridge->connected_display.lock();
+    auto session = bridge->media_slot_session.lock();
+    if (!display || !session) return 0;
+    using Rect = sealed::bridge_media::SurfaceRect;
+    const Rect r{remote[0], remote[1], remote[2], remote[3]};
+    const Rect l = bridge->preview_disabled ? Rect{} : Rect{local[0], local[1], local[2], local[3]};
+    auto& surface = display->view;
+    if (!view || (!r.width && !l.width)) {
+      surface.detach();
+      return 0;
+    }
+    if (!surface.attach(view, r, l)) return 0;
+    session->discard_canvas_frames();
+    return 1;
+  } catch (...) {
+    return 0;
+  }
+#else
+  (void)bridge; (void)profile_token; (void)call_id; (void)view; (void)remote; (void)local;
+  return 0;
+#endif
+}
+
 int sealed_bridge_poll_video_frame(SealedDesktopBridge* bridge,
                                    const char* profile_token,
                                    uint32_t last_remote_seq,
@@ -2350,6 +2549,9 @@ int sealed_bridge_poll_video_frame(SealedDesktopBridge* bridge,
     if (bridge->media_slot_token.empty() || bridge->media_slot_token != profile_token) {
       return 0;
     }
+#if defined(__APPLE__)
+    if (auto sink = bridge->connected_display.lock(); sink && sink->view.attached()) return 0;
+#endif
     sess = bridge->media_slot_session.lock();
   }
   if (!sess) return 0;

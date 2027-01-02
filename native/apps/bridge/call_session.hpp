@@ -19,6 +19,7 @@
 #include "sealed/video_frame.hpp"
 #include "sealed/playout_clock.hpp"
 #include "sealed/media_deadline.hpp"
+#include "sealed/link_budget.hpp"
 #include "sealed/preview_lan.hpp"
 #if defined(__APPLE__)
 #include "vt_h264_mac.hpp"
@@ -88,6 +89,7 @@ struct CallMediaTelemetry {
   std::uint64_t playout_timer_failures = 0;
   std::uint64_t playout_overruns = 0;
   std::uint64_t video_queue_drops = 0, video_sync_rejected = 0;
+  std::uint64_t video_sender_expired = 0;
   std::uint64_t video_reference_only = 0, video_published = 0;
   std::size_t video_pending = 0, video_peak = 0, video_peak_bytes = 0;
   std::int64_t decoder_create_us = 0;
@@ -236,7 +238,21 @@ class NativeCallSession {
 
   std::uint16_t local_port() const noexcept { return local_port_; }
   bool video_enabled() const noexcept { return video_enabled_.load(); }
-  int target_bitrate_bps() const noexcept { return target_bitrate_bps_.load(); }
+  // Charge DRED to the video budget only while that budget is large enough.
+  // The audio-only preview retains its original 28 kbit/s target.
+  int voice_rate(int video_budget) const noexcept {
+#if defined(SEALED_OPUS_DRED)
+    if (video_enabled_.load() && video_budget >= 500000)
+      return sealed::media_call::OpusCodec::dred_bps;
+#else
+    (void)video_budget;
+#endif
+    return 28000;
+  }
+  int target_bitrate_bps() const noexcept {
+    const auto budget = target_bitrate_bps_.load();
+    return budget - (voice_rate(budget) - 28000);
+  }
   int target_fps() const noexcept { return target_fps_.load(); }
   void set_muted(bool m) noexcept { muted_.store(m); }
   void set_camera_off(bool off) noexcept {
@@ -246,6 +262,34 @@ class NativeCallSession {
       local_rgba_.clear();
     }
   }
+
+#if defined(__APPLE__)
+  using NativePixels = std::function<bool(CVPixelBufferRef, std::chrono::steady_clock::time_point)>;
+
+  // Install before the peer starts. The callback receives a borrowed NV12
+  // buffer and a receiver-local timestamp. No peer wall clock enters this path.
+  void set_native_pixels(NativePixels present) {
+    if (!vt_dec_) return;
+    vt_dec_->set_pixel_callback([this, present = std::move(present)](CVPixelBufferRef pixel) {
+      std::chrono::steady_clock::time_point origin;
+      {
+        std::lock_guard lk(frame_mu_);
+        origin = decoding_trace_.assembled;
+      }
+      if (!present(pixel, origin)) return false;
+      std::lock_guard lk(frame_mu_);
+      video_codec_name_ = "h264-vt";
+      remote_rgba_.clear();
+      return true;
+    });
+  }
+
+  void discard_canvas_frames() {
+    std::lock_guard lk(frame_mu_);
+    local_rgba_.clear();
+    remote_rgba_.clear();
+  }
+#endif
 
   void set_playout_callback(PlayoutCallback cb) {
     std::lock_guard<std::mutex> lk(playout_mu_);
@@ -283,8 +327,13 @@ class NativeCallSession {
     local_mic_rms_.store(std::min(1.0, std::sqrt(sum / 960.0) * 4.0));
 
     std::lock_guard<std::mutex> lk(audio_tx_mu_);
-    if (stopped_.load()) return;
-    auto encoded = opus_enc_->encode_frame(pcm);
+    if (stopped_.load() || muted_.load()) return;
+    struct Wipe {
+      sealed::media_call::OpusCodec::Scratch& bytes;
+      ~Wipe() { OPENSSL_cleanse(bytes.data(), bytes.size()); }
+    } wipe{opus_scratch_};
+    opus_enc_->set_bitrate(voice_rate(target_bitrate_bps_.load()));
+    auto encoded = opus_enc_->encode_into(pcm, opus_scratch_);
     const std::uint32_t ts_ms = elapsed_ms();
     auto pkt = participant_.encrypt_audio_frame(encoded, ts_ms, 0);
     if (send_udp(pkt.wire)) {
@@ -294,15 +343,17 @@ class NativeCallSession {
   }
 
   // Feed a VideoToolbox H.264 Annex-B frame (<= 256 KiB).
-  void send_video_h264(sealed::crypto::View annexb, bool is_keyframe,
-                       VideoSendTrace* trace = nullptr) {
+  bool send_video_h264(sealed::crypto::View annexb, bool is_keyframe,
+                       VideoSendTrace* trace = nullptr,
+                       qos::Time captured = std::chrono::steady_clock::now()) {
     if (stopped_.load() || !video_enabled_.load() || camera_off_.load() || !peer_ready_.load()) {
-      return;
+      return false;
     }
     if (annexb.size() < 5 || annexb.size() > sealed::preview_call::kMaxVideoFrameBytes) {
-      return;
+      return false;
     }
-    send_video_payload_paced(annexb, is_keyframe, sealed::media_call::kVideoFlagCodecH264, trace);
+    return send_video_payload_paced(annexb, is_keyframe, sealed::media_call::kVideoFlagCodecH264,
+                                    captured, trace);
   }
 
   // Store local PiP RGBA preview (zero-Base64 binary slot).
@@ -319,7 +370,8 @@ class NativeCallSession {
   }
 
   // Feed a bounded JPEG frame (<= 256 KiB) from legacy fallback OR synthetic frame generator.
-  void send_video_jpeg(sealed::crypto::View jpeg_bytes) {
+  void send_video_jpeg(sealed::crypto::View jpeg_bytes,
+                       qos::Time captured = std::chrono::steady_clock::now()) {
     if (stopped_.load() || !video_enabled_.load() || camera_off_.load()) return;
     if (jpeg_bytes.size() < 4 || jpeg_bytes.size() > sealed::preview_call::kMaxVideoFrameBytes) {
       return;
@@ -334,7 +386,7 @@ class NativeCallSession {
       ++local_frame_seq_;
     }
     if (!peer_ready_.load()) return;
-    send_video_payload_paced(jpeg_bytes, true, 0);
+    send_video_payload_paced(jpeg_bytes, true, 0, captured);
   }
 
   // Take one consistent snapshot under the frame lock.
@@ -433,6 +485,8 @@ class NativeCallSession {
       std::lock_guard<std::mutex> lk_ar(audio_rx_mu_);
       std::lock_guard<std::mutex> lk_vr(video_rx_mu_);
       participant_.end_call();
+      opus_enc_.reset();
+      opus_dec_.reset();
     }
     {
       std::lock_guard<std::mutex> lk(frame_mu_);
@@ -476,8 +530,9 @@ class NativeCallSession {
     t.audio_plc_frames = audio_plc_frames_.load();
     t.audio_fec_frames = audio_fec_frames_.load();
     t.video_incomplete_drops = video_incomplete_drops_.load();
+    t.video_sender_expired = video_sender_expired_.load();
     t.reordered_fragments = reordered_fragments_.load();
-    t.target_bitrate_bps = static_cast<std::uint32_t>(target_bitrate_bps_.load());
+    t.target_bitrate_bps = static_cast<std::uint32_t>(target_bitrate_bps());
     t.target_fps = static_cast<std::uint32_t>(target_fps_.load());
     t.jitter_ms = jitter_ms_.load();
     t.loss_permille = loss_permille_.load();
@@ -506,16 +561,24 @@ class NativeCallSession {
             .count());
   }
 
-  void send_video_payload_paced(sealed::crypto::View payload, bool is_keyframe,
-                                std::uint8_t codec_flags, VideoSendTrace* trace = nullptr) {
+  bool video_expired(qos::Time captured) {
+    if (!qos::stale_video(captured, std::chrono::steady_clock::now())) return false;
+    ++video_sender_expired_;
+    return true;
+  }
+
+  bool send_video_payload_paced(sealed::crypto::View payload, bool is_keyframe,
+                                std::uint8_t codec_flags, qos::Time captured,
+                                VideoSendTrace* trace = nullptr) {
+    if (trace) *trace = {};
     std::vector<sealed::media_call::EncryptedMediaPacket> pkts;
     {
       std::lock_guard<std::mutex> lk(video_tx_mu_);
-      if (stopped_.load()) return;
+      if (stopped_.load() || video_expired(captured)) return false;
       const std::uint32_t ts_ms = elapsed_ms();
       pkts = participant_.encrypt_video_frame(payload, ts_ms, is_keyframe, codec_flags);
     }
-    if (pkts.empty()) return;
+    if (pkts.empty()) return false;
 
     // Bound pacing per fragment. Queueing downstream remains outside this lock.
     const std::size_t n = pkts.size();
@@ -523,11 +586,11 @@ class NativeCallSession {
     if (trace) trace->encrypted = origin;
     std::size_t sent_count = 0;
     for (std::size_t i = 0; i < n; ++i) {
-      if (stopped_.load() || camera_off_.load()) return;
-      if (send_udp(pkts[i].wire)) {
-        tx_bytes_.fetch_add(pkts[i].wire.size());
-        ++sent_count;
-      }
+      // A lost fragment invalidates this picture. Avoid spending the rest
+      // of its pacing window on an incomplete frame. Never reuse counters.
+      if (stopped_.load() || camera_off_.load() || !send_udp(pkts[i].wire, captured)) break;
+      tx_bytes_.fetch_add(pkts[i].wire.size());
+      ++sent_count;
       if (i + 1 < n && n > 4) {
         const auto due = origin + sealed::bridge_media::fragment_offset(i + 1, n);
         if (std::chrono::steady_clock::now() < due) std::this_thread::sleep_until(due);
@@ -541,6 +604,7 @@ class NativeCallSession {
       sent_h264_.store((codec_flags & sealed::media_call::kVideoFlagCodecH264) != 0);
       tx_video_frames_.fetch_add(1);
     }
+    return sent_count == n;
   }
 
   void send_feedback_packet(std::uint16_t loss_pm, std::uint16_t jitter, bool need_keyframe) {
@@ -561,10 +625,11 @@ class NativeCallSession {
     }
   }
 
-  bool send_udp(sealed::crypto::View wire) {
+  bool send_udp(sealed::crypto::View wire, std::optional<qos::Time> captured = {}) {
 #if !defined(_WIN32)
     std::lock_guard<std::mutex> lk(send_mu_);
     if (sock_fd_ < 0 || !peer_ready_.load()) return false;
+    if (captured && video_expired(*captured)) return false;
     struct sockaddr_in dst {};
     dst.sin_family = AF_INET;
     dst.sin_port = htons(peer_port_.load());
@@ -574,6 +639,7 @@ class NativeCallSession {
     return sent == static_cast<ssize_t>(wire.size());
 #else
     (void)wire;
+    (void)captured;
     return false;
 #endif
   }
@@ -631,7 +697,7 @@ class NativeCallSession {
             emit_pcm(opus_dec_->decode_frame(tick.packet));
           } else if (tick.action == Action::try_fec) {
             // The decoder can substitute PLC if the packet has no LBRR data.
-            emit_pcm(opus_dec_->decode_fec(tick.packet));
+            emit_pcm(opus_dec_->decode_fec(tick.packet, tick.ahead));
             audio_fec_frames_.fetch_add(1);
           } else if (tick.action == Action::conceal) {
             emit_pcm(opus_dec_->decode_plc());
@@ -773,7 +839,7 @@ class NativeCallSession {
               std::lock_guard<std::mutex> lk(rate_cb_mu_);
               rcb = rate_cb_;
             }
-            if (rcb) rcb(new_br, new_fps, req_kf);
+            if (rcb) rcb(target_bitrate_bps(), new_fps, req_kf);
           }
           continue;
         }
@@ -852,6 +918,7 @@ class NativeCallSession {
   std::mutex audio_rx_mu_;
   std::mutex video_rx_mu_;
   std::unique_ptr<sealed::media_call::OpusCodec> opus_enc_;
+  sealed::media_call::OpusCodec::Scratch opus_scratch_{};
   std::unique_ptr<sealed::media_call::OpusCodec> opus_dec_;
 
 #if defined(__APPLE__)
@@ -916,6 +983,7 @@ class NativeCallSession {
   std::atomic<std::uint64_t> audio_plc_frames_{0};
   std::atomic<std::uint64_t> audio_fec_frames_{0};
   std::atomic<std::uint64_t> video_incomplete_drops_{0};
+  std::atomic<std::uint64_t> video_sender_expired_{0};
   std::atomic<std::uint64_t> reordered_fragments_{0};
   std::atomic<int> target_bitrate_bps_{900000};
   std::atomic<int> target_fps_{30};

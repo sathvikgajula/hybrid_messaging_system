@@ -408,6 +408,9 @@ public:
   Bytes export_root_verify_key() const;
   // First observation is unverified. A different root records a durable conflict and throws.
   void pin_peer_identity(const DeviceId& peer_device_id, View peer_root_vk, std::string_view label);
+  // An imported QR can contradict a pin, but cannot establish or replace it.
+  void import_pairing_contact(const DeviceId& peer, const AccountId& account,
+                              const std::array<Byte, 32>& root_vk_sha256, std::string_view label);
   bool peer_key_changed(const DeviceId& peer_device_id) const;
   void confirm_peer_safety_number(const DeviceId& peer_device_id, std::string_view compared,
                                   bool saw_conflict = false);

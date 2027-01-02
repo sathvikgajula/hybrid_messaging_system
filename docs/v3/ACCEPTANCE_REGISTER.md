@@ -1,5 +1,12 @@
 # Milestone 18 acceptance register
 
+**1 January 2027.** [Candidate checks and limitations](../../native/bench/2027-01-01-field/README.md) cover protected base 193d1cc, mixed MLS rosters, delivery and veto models, offline forwarding, desktop trust and media timing. The [four-worker hosted run](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53214672859) finished 22,500 synthetic 50-slot ticks under 12 ms, including 7,500 paced ticks with no late finishes. The loaded eight-worker host missed deadlines. Field performance remains unverified. Production and issues #72–#82 remain blocked on the outstanding acceptance evidence.
+
+The [first Linux transfer run](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53209815886/job/164781334030) recovered 4 GiB locally and after interrupted loopback delivery. Both digests matched. All reported per-process memory values were below 32 MiB. The [iOS subscriber check](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53212312618/job/164783856096) passed with the scoped SDK. Physical trials and independent reviews remain open.
+
+[Follow-up verification](https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53211561523) covers five conditional CryptoVerif queries and bounded Kani, Miri and CBMC checks. [QUIC DATAGRAM trials](../../native/research/media_relay/DATAGRAM.md) exercised paced SFrame and ciphertext parity on loopback. The Metal path requires Apple qualification. The original iOS job selected an older SDK. Use Xcode 26.3 specifically for the isolated Aware subscriber. A passing isolated run does not replace any of the seven protected checks.
+
+
 Reviewed on 31 December 2026 against [beb80715](https://github.com/sathvikgajula/hybrid_messaging_system/tree/beb80715aaf8b2d036f1ccedb5161075ed5de010). All eleven issues were open. The acceptance text and inherited requirements below are from the issue bodies and retirement comments. For each item, use the [evidence ledger](COMPLETION_LEDGER.md) and its linked measurements. A procedure below specifies work to verify. It does not attest to its completion.
 
 Sequence the work by the dependency numbers in each issue. Keep research runs isolated. Preserve denied activations through measurement and require merged evidence before resolution. Dated issue comments may predate later engineering.

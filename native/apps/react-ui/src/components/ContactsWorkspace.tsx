@@ -222,7 +222,9 @@ export const ContactsWorkspace: React.FC<ContactsWorkspaceProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => onCallPeer(selected.peer_hex, false)}
+                  disabled={selected.trust === "key_changed"}
+                  onClick={() => onCallPeer(selected.peer_hex, false).catch(e =>
+                    setErr(e instanceof Error ? e.message : String(e)))}
                   className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium"
                   style={{ borderColor: "var(--border-strong)" }}
                 >
@@ -230,7 +232,9 @@ export const ContactsWorkspace: React.FC<ContactsWorkspaceProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => onCallPeer(selected.peer_hex, true)}
+                  disabled={selected.trust === "key_changed"}
+                  onClick={() => onCallPeer(selected.peer_hex, true).catch(e =>
+                    setErr(e instanceof Error ? e.message : String(e)))}
                   className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium"
                   style={{ borderColor: "var(--border-strong)" }}
                 >

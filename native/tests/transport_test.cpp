@@ -1,3 +1,4 @@
+#include "transport_pki.hpp"
 // Isolated pure-PQ TLS 1.3 evidence for V2-07. Loopback BIO only; no public bind.
 #include "sealed/quic.hpp"
 #include "sealed/transport.hpp"
@@ -9,6 +10,7 @@
 #endif
 
 #include <openssl/bio.h>
+#include <openssl/core_names.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/x509v3.h>
@@ -17,6 +19,7 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -47,48 +50,8 @@ void need(bool ok, const char* why) {
   }
 }
 
-void add_ext(X509* cert, X509* issuer, int nid, const char* value) {
-  X509V3_CTX ctx{};
-  X509V3_set_ctx(&ctx, issuer, cert, nullptr, nullptr, 0);
-  auto ext = owned<X509_EXTENSION_free>(X509V3_EXT_conf_nid(nullptr, &ctx, nid, value), "ext");
-  need(X509_add_ext(cert, ext.get(), -1) == 1, "add extension");
-}
-
-auto generate_mldsa() {
-  auto ctx =
-      owned<EVP_PKEY_CTX_free>(EVP_PKEY_CTX_new_from_name(nullptr, "ML-DSA-65", nullptr), "ML-DSA");
-  need(EVP_PKEY_keygen_init(ctx.get()) == 1, "keygen init");
-  EVP_PKEY* key = nullptr;
-  need(EVP_PKEY_generate(ctx.get(), &key) == 1, "keygen");
-  return owned<EVP_PKEY_free>(key, "key");
-}
-
-auto issue(EVP_PKEY* subject_key, EVP_PKEY* signer, X509* issuer, const char* cn, long serial,
-           bool ca) {
-  auto cert = owned<X509_free>(X509_new(), "cert");
-  need(X509_set_version(cert.get(), 2) == 1, "version");
-  need(ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), serial) == 1, "serial");
-  auto name = owned<X509_NAME_free>(X509_NAME_new(), "name");
-  need(X509_NAME_add_entry_by_txt(name.get(), "CN", MBSTRING_ASC,
-                                  reinterpret_cast<const unsigned char*>(cn), -1, -1, 0) == 1,
-       "CN");
-  need(X509_set_subject_name(cert.get(), name.get()) == 1, "subject");
-  need(X509_set_issuer_name(cert.get(), issuer ? X509_get_subject_name(issuer) : name.get()) == 1,
-       "issuer");
-  need(X509_gmtime_adj(X509_getm_notBefore(cert.get()), -60) != nullptr, "notBefore");
-  need(X509_gmtime_adj(X509_getm_notAfter(cert.get()), 3600) != nullptr, "notAfter");
-  need(X509_set_pubkey(cert.get(), subject_key) == 1, "pubkey");
-  X509* issuer_cert = issuer ? issuer : cert.get();
-  add_ext(cert.get(), issuer_cert, NID_basic_constraints,
-          ca ? "critical,CA:TRUE,pathlen:0" : "critical,CA:FALSE");
-  add_ext(cert.get(), issuer_cert, NID_key_usage,
-          ca ? "critical,keyCertSign,cRLSign" : "critical,digitalSignature");
-  if (!ca) {
-    add_ext(cert.get(), issuer_cert, NID_ext_key_usage, "serverAuth,clientAuth");
-  }
-  need(X509_sign(cert.get(), signer, nullptr) > 0, "ML-DSA certificate signature");
-  return cert;
-}
+using sealed::test_pki::generate_mldsa;
+using sealed::test_pki::issue;
 
 struct Pair {
   sealed::quic::SslHandle client;
@@ -112,6 +75,111 @@ Pair open_pair(SSL_CTX* client_ctx, SSL_CTX* server_ctx) {
   SSL_set_bio(server.get(), server_bio, server_bio);
   return {std::move(client), std::move(server)};
 }
+
+// Observe OpenSSL's reassembled handshake messages, including CertificateVerify
+// after record decryption. Hash the transcript incrementally without retaining messages.
+struct WireEvidence {
+  // draft-ietf-tls-mlkem-11 §4 and draft-ietf-tls-mldsa-06 §3.
+  static constexpr unsigned mlkem768 = 0x0201;
+  static constexpr unsigned mldsa65 = 0x0905;
+  bool client_share{}, server_share{}, signature{}, early_data{}, psk{};
+
+  using Bytes = std::span<const unsigned char>;
+  static unsigned u16(Bytes b) noexcept { return (b[0] << 8) | b[1]; }
+
+  using Hash = std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>;
+  Hash transcript{EVP_MD_CTX_new(), EVP_MD_CTX_free}, verify{EVP_MD_CTX_new(), EVP_MD_CTX_free};
+  bool collecting{true};
+
+  explicit WireEvidence(X509* pinned) {
+    X509_ALGOR* alg = nullptr;
+    const unsigned char* pk = nullptr;
+    int size = 0, parameters = 0;
+    need(X509_PUBKEY_get0_param(nullptr, &pk, &size, &alg, X509_get_X509_PUBKEY(pinned)) == 1 &&
+             pk && alg && size == 1952, "ML-DSA-65 SPKI");
+    const ASN1_OBJECT* oid = nullptr;
+    X509_ALGOR_get0(&oid, &parameters, nullptr, alg);
+    need(oid && OBJ_obj2nid(oid) == NID_ML_DSA_65 && parameters == V_ASN1_UNDEF,
+         "RFC 9881 ML-DSA-65 SPKI algorithm");
+    unsigned char empty{};
+    OSSL_PARAM params[] = {OSSL_PARAM_octet_string(OSSL_SIGNATURE_PARAM_CONTEXT_STRING, &empty, 0),
+                           OSSL_PARAM_END};
+    need(transcript && EVP_DigestInit_ex(transcript.get(), EVP_sha384(), nullptr) == 1 &&
+             verify && EVP_DigestVerifyInit_ex(verify.get(), nullptr, nullptr, nullptr, nullptr,
+                                               X509_get0_pubkey(pinned), params) == 1,
+         "TLS transcript");
+  }
+
+  // RFC 9846 §4.5.2. The TLS label includes its zero separator. ML-DSA's own
+  // context remains empty as draft-ietf-tls-mldsa-06 §3.2 requires.
+  bool verify_signature(Bytes body) noexcept {
+    constexpr char label[] = "TLS 1.3, server CertificateVerify";
+    unsigned char input[64 + sizeof(label) + 48];
+    std::memset(input, 0x20, 64);
+    std::memcpy(input + 64, label, sizeof(label));
+    return body.size() == 4 + 3309 && u16(body) == mldsa65 && u16(body.subspan(2)) == 3309 &&
+           EVP_DigestFinal_ex(transcript.get(), input + 64 + sizeof(label), nullptr) == 1 &&
+           EVP_DigestVerify(verify.get(), body.data() + 4, 3309, input, sizeof(input)) == 1;
+  }
+
+  bool hello(Bytes b, bool client) noexcept {
+    // legacy_version, random, legacy_session_id, then the cipher and compression fields.
+    if (b.size() < 35u || b[34] > b.size() - 35) return false;
+    b = b.subspan(35u + b[34]);
+    if (client) {
+      if (b.size() < 2 || u16(b) > b.size() - 2) return false;
+      b = b.subspan(2 + u16(b));
+      if (b.empty() || b[0] > b.size() - 1) return false;
+      b = b.subspan(1u + b[0]);
+    } else {
+      if (b.size() < 3 || u16(b) != 0x1302) return false;  // TLS_AES_256_GCM_SHA384
+      b = b.subspan(3);
+    }
+    if (b.size() < 2 || u16(b) != b.size() - 2) return false;
+    b = b.subspan(2);
+    bool group = !client, scheme = !client, share = false;
+    while (!b.empty()) {
+      if (b.size() < 4) return false;
+      const unsigned type = u16(b), len = u16(b.subspan(2));
+      if (len > b.size() - 4) return false;
+      auto ext = b.subspan(4, len);
+      b = b.subspan(4 + len);
+      if (type == TLSEXT_TYPE_early_data) early_data = true;
+      if (type == TLSEXT_TYPE_psk) psk = true;
+      if (client && type == TLSEXT_TYPE_supported_groups)
+        group = len == 4 && u16(ext) == 2 && u16(ext.subspan(2)) == mlkem768;
+      if (client && type == TLSEXT_TYPE_signature_algorithms)
+        scheme = len == 4 && u16(ext) == 2 && u16(ext.subspan(2)) == mldsa65;
+      if (type == TLSEXT_TYPE_key_share) {
+        if (client) {
+          if (len < 2 || u16(ext) != len - 2) return false;
+          ext = ext.subspan(2);
+        }
+        const unsigned expected = client ? 1184 : 1088;
+        share = ext.size() == 4 + expected && u16(ext) == mlkem768 &&
+                u16(ext.subspan(2)) == expected;
+      }
+    }
+    return group && scheme && share;
+  }
+
+  static void observe(int sent, int, int type, const void* buf, std::size_t len,
+                      SSL*, void* arg) noexcept {
+    if (type != SSL3_RT_HANDSHAKE || len < 4) return;
+    const Bytes wire(static_cast<const unsigned char*>(buf), len);
+    const auto body = wire.subspan(4);
+    auto& seen = *static_cast<WireEvidence*>(arg);
+    if (sent && wire[0] == SSL3_MT_CLIENT_HELLO) seen.client_share = seen.hello(body, true);
+    if (!sent && wire[0] == SSL3_MT_SERVER_HELLO) seen.server_share = seen.hello(body, false);
+    if (!seen.collecting) return;
+    if (!sent && wire[0] == SSL3_MT_CERTIFICATE_VERIFY) {
+      seen.collecting = false;
+      seen.signature = seen.verify_signature(body);
+    } else if (EVP_DigestUpdate(seen.transcript.get(), buf, len) != 1) {
+      seen.collecting = false;
+    }
+  }
+};
 
 bool drive_handshake(SSL* client, SSL* server) {
   for (int i = 0; i < 64; ++i) {
@@ -281,7 +349,21 @@ int main() {
   expect(SSL_CTX_get_num_tickets(client.get()) == 0, "client tickets configured zero");
 
   sealed::transport::Negotiated got;
-  expect(handshake(client.get(), server.get(), &got), "pure-pq handshake");
+  {
+    WireEvidence wire(leaf.get());
+    auto pair = open_pair(client.get(), server.get());
+    SSL_set_msg_callback_arg(pair.client.get(), &wire);
+    SSL_set_msg_callback(pair.client.get(), WireEvidence::observe);
+    expect(drive_handshake(pair.client.get(), pair.server.get()), "pure-pq handshake");
+    got = inspect(pair.client.get(), client.get());
+    expect(wire.client_share && wire.server_share, "TLS MLKEM768 0x0201 shares 1184/1088");
+    expect(wire.signature,
+           "TLS mldsa65 0x0905 CertificateVerify 3309, empty ML-DSA context");
+    expect(!wire.early_data && !wire.psk &&
+               SSL_get_early_data_status(pair.client.get()) == SSL_EARLY_DATA_NOT_SENT &&
+               SSL_get_early_data_status(pair.server.get()) == SSL_EARLY_DATA_NOT_SENT,
+           "TLS full handshake without early data or PSK");
+  }
   expect(got.group == tls_group, "negotiated MLKEM768");
   expect(got.cipher == tls_ciphersuite, "negotiated TLS_AES_256_GCM_SHA384");
   expect(got.peer_signature_type_nid == NID_ML_DSA_65, "peer mldsa65");
@@ -444,6 +526,7 @@ int main() {
   expect(SSL_CTX_get_max_early_data(quic_server.get()) == 0, "quic 0-RTT disabled");
   expect(SSL_CTX_get_num_tickets(quic_server.get()) == 0, "quic tickets zero");
   {
+    WireEvidence quic_wire(leaf.get());
     auto quic_probe_client = make_context(ContextOptions{.role = Role::client,
                                                          .trust_anchor = ca.get(),
                                                          .expected_peer_spki_sha256 = expected_a,
@@ -452,10 +535,16 @@ int main() {
     g_new_sessions.store(0, std::memory_order_relaxed);
     SSL_CTX_set_session_cache_mode(quic_probe_client.get(), SSL_SESS_CACHE_CLIENT);
     SSL_CTX_sess_set_new_cb(quic_probe_client.get(), count_new_session_cb);
+    SSL_CTX_set_msg_callback_arg(quic_probe_client.get(), &quic_wire);
+    SSL_CTX_set_msg_callback(quic_probe_client.get(), WireEvidence::observe);
 
     sealed::quic::LoopbackPair qp;
     expect(sealed::quic::connect_in_memory_loopback(quic_probe_client.get(), quic_server.get(), &qp),
            "quic loopback handshake");
+    expect(quic_wire.client_share && quic_wire.server_share, "QUIC MLKEM768 0x0201 shares 1184/1088");
+    expect(quic_wire.signature,
+           "QUIC mldsa65 0x0905 CertificateVerify 3309, empty ML-DSA context");
+    expect(!quic_wire.early_data && !quic_wire.psk, "QUIC full handshake without early data or PSK");
     sealed::transport::Negotiated qgot = inspect(qp.client.get());
     expect(acceptable(qgot, "h3"), "quic policy");
     expect(qgot.quic && qgot.alpn == "h3" && qgot.group == tls_group &&

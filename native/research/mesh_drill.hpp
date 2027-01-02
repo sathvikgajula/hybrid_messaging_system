@@ -24,7 +24,9 @@ class Drill {
     throw std::runtime_error("control timeout");
   }
  public:
-  explicit Drill(TransportHAL::MeshPort& p):link(p) {}
+  explicit Drill(TransportHAL::MeshPort& p):link(p) {
+    require(p.limits.medium==qos::Medium::lora && p.limits.mtu>=mtu);
+  }
   void run(bool responder,const std::function<bool(const std::string&)>& confirm) {
     using namespace direct;
     auto root=Key::generate(),device=Key::generate();

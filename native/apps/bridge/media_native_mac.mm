@@ -18,7 +18,10 @@
 #include <atomic>
 #include <cmath>
 #include <deque>
+#include <memory>
 #include <mutex>
+#include <thread>
+#include <openssl/crypto.h>
 
 namespace sealed::bridge_media {
 
@@ -310,7 +313,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         [self.ciCtx JPEGRepresentationOfImage:scaled
                                    colorSpace:cs
                                       options:@{
-                                        (id)kCGImageDestinationLossyCompressionQuality : @(0.62)
+                                        (__bridge id)kCGImageDestinationLossyCompressionQuality : @(0.62)
                                       }];
     CGColorSpaceRelease(cs);
     if (jpeg && jpeg.length > 0 && jpeg.length <= 65536) {
@@ -329,14 +332,20 @@ namespace sealed::bridge_media {
 struct NativeMediaStudio::Impl {
   mutable std::mutex mu;
   AVAudioEngine* mic_engine = nil;
-  AVAudioEngine* tone_engine = nil;
+  // A pending verification tone may outlive the studio. Its timer retains
+  // this state alone, never the studio or its raw implementation pointer.
+  struct Tone {
+    std::mutex mu;
+    AVAudioEngine* engine = nil;
+    std::atomic<bool> active{false};
+  };
+  std::shared_ptr<Tone> tone = std::make_shared<Tone>();
   AVCaptureSession* cam_session = nil;
   SealedCameraDelegate* cam_delegate = nil;
   dispatch_queue_t cam_queue = nullptr;
 
   std::atomic<bool> mic_active{false};
   std::atomic<double> mic_rms{0.0};
-  std::atomic<bool> tone_active{false};
   std::atomic<bool> cam_active{false};
   std::string cam_frame_b64;
   std::string status_note;
@@ -412,11 +421,13 @@ void NativeMediaStudio::stop_mic() {
 
 bool NativeMediaStudio::play_tone_440hz(std::string& error_out) {
   @autoreleasepool {
+    auto tone = impl_->tone;
     {
-      std::lock_guard<std::mutex> lk(impl_->mu);
-      if (impl_->tone_engine) {
-        [impl_->tone_engine stop];
-        impl_->tone_engine = nil;
+      std::lock_guard<std::mutex> lk(tone->mu);
+      if (tone->engine) {
+        [tone->engine stop];
+        tone->engine = nil;
+        tone->active.store(false);
       }
     }
     AVAudioEngine* eng = [[AVAudioEngine alloc] init];
@@ -449,19 +460,19 @@ bool NativeMediaStudio::play_tone_440hz(std::string& error_out) {
     }
     {
       std::lock_guard<std::mutex> lk(impl_->mu);
-      impl_->tone_engine = eng;
-      impl_->tone_active.store(true);
+      std::lock_guard guard(tone->mu);
+      tone->engine = eng;
+      tone->active.store(true);
       impl_->status_note = "Playing 440 Hz local speaker verification tone (1.2 s).";
     }
-    auto* impl = impl_;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(1.2 * NSEC_PER_SEC)),
                    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
                      @autoreleasepool {
-                       std::lock_guard<std::mutex> lk(impl->mu);
-                       if (impl->tone_engine == eng) {
+                       std::lock_guard<std::mutex> lk(tone->mu);
+                       if (tone->engine == eng) {
                          [eng stop];
-                         impl->tone_engine = nil;
-                         impl->tone_active.store(false);
+                         tone->engine = nil;
+                         tone->active.store(false);
                        }
                      }
                    });
@@ -507,7 +518,7 @@ bool NativeMediaStudio::start_camera(const std::string& device_id, std::string& 
     AVCaptureVideoDataOutput* out = [[AVCaptureVideoDataOutput alloc] init];
     out.alwaysDiscardsLateVideoFrames = YES;
     out.videoSettings = @{
-      (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA)
+      (__bridge id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA)
     };
     SealedCameraDelegate* del = [[SealedCameraDelegate alloc] init];
     del.mu = &impl_->mu;
@@ -534,18 +545,27 @@ bool NativeMediaStudio::start_camera(const std::string& device_id, std::string& 
 void NativeMediaStudio::stop_camera() {
   @autoreleasepool {
     AVCaptureSession* sess = nil;
+    dispatch_queue_t camera_queue = nullptr;
+    __attribute__((objc_precise_lifetime)) SealedCameraDelegate* delegate = nil;
     {
       std::lock_guard<std::mutex> lk(impl_->mu);
       sess = impl_->cam_session;
+      camera_queue = impl_->cam_queue;
+      delegate = impl_->cam_delegate;
       impl_->cam_session = nil;
       impl_->cam_delegate = nil;
       impl_->cam_queue = nullptr;
       impl_->cam_active.store(false);
-      impl_->cam_frame_b64.clear();
     }
-    if (sess) {
-      [sess stopRunning];
+    for (AVCaptureOutput* output in sess.outputs) {
+      if ([output isKindOfClass:[AVCaptureVideoDataOutput class]])
+        [(AVCaptureVideoDataOutput*)output setSampleBufferDelegate:nil queue:nullptr];
     }
+    if (sess) [sess stopRunning];
+    if (camera_queue) dispatch_sync(camera_queue, ^{});
+    (void)delegate;
+    std::lock_guard lock(impl_->mu);
+    impl_->cam_frame_b64.clear();
   }
 }
 
@@ -554,11 +574,10 @@ void NativeMediaStudio::stop_all() {
   stop_camera();
   @autoreleasepool {
     std::lock_guard<std::mutex> lk(impl_->mu);
-    if (impl_->tone_engine) {
-      [impl_->tone_engine stop];
-      impl_->tone_engine = nil;
-    }
-    impl_->tone_active.store(false);
+    std::lock_guard guard(impl_->tone->mu);
+    [impl_->tone->engine stop];
+    impl_->tone->engine = nil;
+    impl_->tone->active.store(false);
     impl_->status_note.clear();
   }
 }
@@ -567,7 +586,7 @@ StudioSnapshot NativeMediaStudio::snapshot() const {
   StudioSnapshot s;
   s.mic_active = impl_->mic_active.load();
   s.mic_rms = impl_->mic_rms.load();
-  s.tone_active = impl_->tone_active.load();
+  s.tone_active = impl_->tone->active.load();
   s.camera_active = impl_->cam_active.load();
   std::lock_guard<std::mutex> lk(impl_->mu);
   s.camera_jpeg_b64 = impl_->cam_frame_b64;
@@ -589,6 +608,7 @@ StudioSnapshot NativeMediaStudio::snapshot() const {
 @property(nonatomic, assign) std::atomic<std::uint64_t>* rateSkips;
 @property(nonatomic, assign) std::atomic<std::uint64_t>* encodeFailures;
 @property(nonatomic, assign) sealed::bridge_media::NativeCallHardware::LocalRgbaCallback* localRgbaCb;
+@property(nonatomic, assign) sealed::bridge_media::NativeCallHardware::LocalPixelCallback* localPixelCb;
 @property(nonatomic, assign) std::atomic<int>* targetFps;
 @property(nonatomic, strong) CIContext* ciCtx;
 @property(nonatomic, assign) uint64_t frameCounter;
@@ -612,6 +632,9 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
   CVImageBufferRef imgBuf = CMSampleBufferGetImageBuffer(sampleBuffer);
   if (!imgBuf || !self.mu) return;
 
+  // The sender clock starts at capture delivery, before compression. Never
+  // subtract a device PTS from the session's unrelated steady clock.
+  const auto captured = std::chrono::steady_clock::now();
   const int fps = self.targetFps ? self.targetFps->load(std::memory_order_relaxed) : 10;
   const auto seconds = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer));
   if (!std::isfinite(seconds)) {
@@ -633,10 +656,19 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         std::lock_guard<std::mutex> lk(*self.mu);
         send = *self.h264Cb;
       }
-      if (send) send(frame->annexb.data(), frame->annexb.size(), frame->is_keyframe,
-                     frame->width, frame->height);
+      if (send && !send(frame->annexb.data(), frame->annexb.size(), frame->is_keyframe,
+                        frame->width, frame->height, captured))
+        self.vtEnc->request_keyframe();
     } else if (self.encodeFailures) {
       ++(*self.encodeFailures);
+    }
+    if (self.localPixelCb) {
+      sealed::bridge_media::NativeCallHardware::LocalPixelCallback preview;
+      {
+        std::lock_guard<std::mutex> lock(*self.mu);
+        preview = *self.localPixelCb;
+      }
+      if (preview && preview(imgBuf, captured)) return;
     }
     if (self.localRgbaCb && (self.frameCounter % 2 == 1)) {
       auto pip = sealed::bridge_media::cvpixelbuffer_to_rgba(imgBuf, 240);
@@ -670,7 +702,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         [self.ciCtx JPEGRepresentationOfImage:scaled
                                    colorSpace:cs
                                       options:@{
-                                        (id)kCGImageDestinationLossyCompressionQuality : @(0.58)
+                                        (__bridge id)kCGImageDestinationLossyCompressionQuality : @(0.58)
                                       }];
     CGColorSpaceRelease(cs);
     if (jpeg && jpeg.length >= 4 && jpeg.length <= 65536) {
@@ -680,7 +712,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         fn = *self.cb;
       }
       if (fn) {
-        fn(static_cast<const std::uint8_t*>(jpeg.bytes), static_cast<std::size_t>(jpeg.length));
+        fn(static_cast<const std::uint8_t*>(jpeg.bytes), static_cast<std::size_t>(jpeg.length), captured);
       }
     }
   }
@@ -695,18 +727,19 @@ struct NativeCallHardware::Impl {
   AVCaptureSession* cam_session = nil;
   SealedCallCameraDelegate* cam_delegate = nil;
   dispatch_queue_t cam_queue = nullptr;
-  MicPcmCallback mic_cb;
+  std::thread mic_worker;
+  std::mutex mic_control;
   CameraJpegCallback cam_cb;
   CameraH264Callback h264_cb;
   LocalRgbaCallback local_rgba_cb;
+  LocalPixelCallback local_pixel_cb;
   std::unique_ptr<VideoToolboxH264Encoder> vt_enc;
   std::atomic<int> target_fps{30};
   std::atomic<std::uint64_t> capture_drops{0}, rate_skips{0}, encode_failures{0};
-  std::array<std::int16_t, 4096> mic_ring{};
-  std::size_t mic_ring_len = 0;
-  double mic_phase = 0.0;
-  std::int16_t mic_prev_sample = 0;
+  sealed::media_call::CaptureRing mic_ring;
+  sealed::media_call::CallbackTiming capture_cost, render_cost;
   sealed::media_call::PlayoutRing playout_ring;
+  std::atomic_flag feeding{};
   std::atomic<std::uint64_t> underruns{0};
   std::atomic<bool> active{false};
 };
@@ -726,92 +759,50 @@ bool NativeCallHardware::start_audio(MicPcmCallback on_mic_frame, std::string& e
     AVAudioEngine* eng = [[AVAudioEngine alloc] init];
     AVAudioInputNode* input = [eng inputNode];
     AVAudioFormat* in_fmt = [input outputFormatForBus:0];
-    if (!in_fmt || in_fmt.channelCount == 0 || in_fmt.sampleRate <= 0) {
-      error_out = "No active microphone audio format available.";
+    if (!in_fmt || !in_fmt.channelCount || in_fmt.commonFormat != AVAudioPCMFormatFloat32 ||
+        in_fmt.isInterleaved || !std::isfinite(in_fmt.sampleRate) ||
+        in_fmt.sampleRate < 8000 || in_fmt.sampleRate > 192000 ||
+        in_fmt.sampleRate != std::round(in_fmt.sampleRate)) {
+      error_out = "Call audio needs an active planar Float32 microphone.";
       return false;
     }
-    const double in_sr = in_fmt.sampleRate;
-    const double step = in_sr / 48000.0;
-    {
-      std::lock_guard<std::mutex> lk(impl_->mu);
-      impl_->mic_cb = std::move(on_mic_frame);
-      impl_->mic_ring_len = 0;
-      impl_->mic_phase = 0.0;
-      impl_->mic_prev_sample = 0;
-      impl_->playout_ring.clear();
-      impl_->underruns.store(0);
-      impl_->active.store(true);
+    if (!on_mic_frame || impl_->audio_engine || impl_->mic_worker.joinable()) {
+      error_out = "Invalid microphone callback or audio already running.";
+      return false;
     }
+    const auto rate = static_cast<unsigned>(in_fmt.sampleRate);
     auto* impl = impl_;
-    [input installTapOnBus:0
-                bufferSize:960
-                    format:in_fmt
-                     block:^(AVAudioPCMBuffer* buffer, AVAudioTime*) {
-                       if (!impl->active.load(std::memory_order_relaxed) || !buffer ||
-                           buffer.frameLength == 0 || !buffer.floatChannelData) {
-                         return;
-                       }
-                       const float* src = buffer.floatChannelData[0];
-                       const std::size_t n = static_cast<std::size_t>(buffer.frameLength);
-                       std::array<std::array<std::int16_t, 960>, 4> ready{};
-                       std::size_t ready_count = 0;
-                       MicPcmCallback cb;
-                       {
-                         std::lock_guard<std::mutex> lk(impl->mu);
-                         cb = impl->mic_cb;
-                         if (std::abs(in_sr - 48000.0) < 1.0) {
-                           for (std::size_t i = 0; i < n; ++i) {
-                             const float clamped = std::clamp(src[i], -1.0f, 1.0f);
-                             if (impl->mic_ring_len < impl->mic_ring.size()) {
-                               impl->mic_ring[impl->mic_ring_len++] =
-                                   static_cast<std::int16_t>(clamped * 32767.0f);
-                             }
-                             if (impl->mic_ring_len >= 960 && ready_count < ready.size()) {
-                               std::copy_n(impl->mic_ring.data(), 960, ready[ready_count++].data());
-                               const std::size_t rem = impl->mic_ring_len - 960;
-                               if (rem > 0) {
-                                 std::memmove(impl->mic_ring.data(), impl->mic_ring.data() + 960,
-                                              rem * sizeof(std::int16_t));
-                               }
-                               impl->mic_ring_len = rem;
-                             }
-                           }
-                         } else {
-                           // Continuous-phase linear interpolation resampling to 48 kHz.
-                           double pos = impl->mic_phase;
-                           while (pos < static_cast<double>(n) - 1.0) {
-                             const std::size_t i0 = static_cast<std::size_t>(pos);
-                             const double frac = pos - static_cast<double>(i0);
-                             const float s = src[i0] + static_cast<float>(frac) * (src[i0 + 1] - src[i0]);
-                             const float clamped = std::clamp(s, -1.0f, 1.0f);
-                             if (impl->mic_ring_len < impl->mic_ring.size()) {
-                               impl->mic_ring[impl->mic_ring_len++] =
-                                   static_cast<std::int16_t>(clamped * 32767.0f);
-                             }
-                             if (impl->mic_ring_len >= 960 && ready_count < ready.size()) {
-                               std::copy_n(impl->mic_ring.data(), 960, ready[ready_count++].data());
-                               const std::size_t rem = impl->mic_ring_len - 960;
-                               if (rem > 0) {
-                                 std::memmove(impl->mic_ring.data(), impl->mic_ring.data() + 960,
-                                              rem * sizeof(std::int16_t));
-                               }
-                               impl->mic_ring_len = rem;
-                             }
-                             pos += step;
-                           }
-                           impl->mic_phase = std::max(0.0, pos - static_cast<double>(n));
-                         }
-                       }
-                       if (cb) {
-                         for (std::size_t f = 0; f < ready_count; ++f) cb(ready[f]);
-                       }
-                     }];
+    impl->mic_ring.clear();
+    impl->capture_cost.clear();
+    impl->render_cost.clear();
+    impl->playout_ring.clear();
+    impl->underruns.store(0);
+
+    // Use the engine's real-time input and output render threads. Never run
+    // a codec, session callback or socket write on either hardware thread.
+    using Clock = sealed::media_call::CaptureRing::Clock;
+    AVAudioSinkNode* capture = [[AVAudioSinkNode alloc]
+        initWithReceiverBlock:^OSStatus(const AudioTimeStamp*, AVAudioFrameCount frames,
+                                        const AudioBufferList* inputData) {
+          if (!impl->active.load(std::memory_order_acquire)) return noErr;
+          const auto start = Clock::now();
+          if (!inputData || !inputData->mNumberBuffers || !inputData->mBuffers[0].mData ||
+              frames > inputData->mBuffers[0].mDataByteSize / sizeof(float))
+            return kAudio_ParamError;
+          auto* src = static_cast<const float*>(inputData->mBuffers[0].mData);
+          impl->mic_ring.capture({src, frames}, rate, start);
+          impl->capture_cost.record(Clock::now() - start, frames, rate);
+          return noErr;
+        }];
+    [eng attachNode:capture];
+    [eng connect:input to:capture format:in_fmt];
 
     // Lock-free RT CoreAudio playout node for remote decrypted 48 kHz Opus PCM.
     AVAudioFormat* out_fmt = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:48000.0 channels:1];
     AVAudioSourceNode* playout = [[AVAudioSourceNode alloc]
         initWithRenderBlock:^OSStatus(BOOL*, const AudioTimeStamp*, AVAudioFrameCount frameCount,
                                       AudioBufferList* outputData) {
+          const auto start = Clock::now();
           bool had_underrun = false;
           for (AVAudioFrameCount f = 0; f < frameCount; ++f) {
             std::int16_t s16 = 0;
@@ -821,12 +812,13 @@ bool NativeCallHardware::start_audio(MicPcmCallback on_mic_frame, std::string& e
             const float sample = static_cast<float>(s16) / 32768.0f;
             for (UInt32 b = 0; b < outputData->mNumberBuffers; ++b) {
               auto* ptr = static_cast<float*>(outputData->mBuffers[b].mData);
-              if (ptr) ptr[f] = sample;
+              if (ptr && f < outputData->mBuffers[b].mDataByteSize / sizeof(float)) ptr[f] = sample;
             }
           }
           if (had_underrun && impl->active.load(std::memory_order_relaxed)) {
             impl->underruns.fetch_add(1, std::memory_order_relaxed);
           }
+          impl->render_cost.record(Clock::now() - start, frameCount, 48000);
           return noErr;
         }];
     [eng attachNode:playout];
@@ -834,20 +826,59 @@ bool NativeCallHardware::start_audio(MicPcmCallback on_mic_frame, std::string& e
 
     NSError* err = nil;
     if (![eng startAndReturnError:&err]) {
-      [input removeTapOnBus:0];
-      impl_->active.store(false);
+      [eng stop];
       error_out = err ? std::string([[err localizedDescription] UTF8String])
                       : "Failed to start AVAudioEngine call audio.";
       return false;
     }
-    std::lock_guard<std::mutex> lk(impl_->mu);
-    impl_->audio_engine = eng;
+    try {
+      impl->active.store(true, std::memory_order_release);
+      impl->mic_worker = std::thread([impl, send = std::move(on_mic_frame)] {
+        sealed::media_call::PlayoutRing::Pcm pcm{};
+        while (impl->active.load(std::memory_order_acquire)) {
+          bool ready = false;
+          {
+            // Only the worker and control thread use this gate. Finish or
+            // invalidate outstanding frames before a mute transition returns.
+            std::lock_guard lock(impl->mic_control);
+            ready = impl->mic_ring.pop(pcm, Clock::now());
+            if (ready && impl->active.load(std::memory_order_acquire)) {
+              try {
+                send(pcm);
+              } catch (...) {
+                impl->active.store(false, std::memory_order_release);
+              }
+            }
+          }
+          if (ready) OPENSSL_cleanse(pcm.data(), sizeof(pcm));
+          else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+      });
+    } catch (const std::system_error&) {
+      impl->active.store(false, std::memory_order_release);
+      [eng stop];
+      impl->mic_ring.clear();
+      error_out = "Failed to start the microphone worker.";
+      return false;
+    }
+    impl->audio_engine = eng;
   }
   return true;
 }
 
+void NativeCallHardware::set_capture_muted(bool muted) {
+  std::lock_guard lock(impl_->mic_control);
+  impl_->mic_ring.set_muted(muted);
+}
+
+NativeCallHardware::AudioMetrics NativeCallHardware::audio_metrics() const {
+  return {impl_->capture_cost.report(), impl_->render_cost.report(), impl_->mic_ring.discarded()};
+}
+
 void NativeCallHardware::enqueue_playout_pcm(const std::array<std::int16_t, 960>& pcm) {
+  if (impl_->feeding.test_and_set()) return;
   if (impl_->active.load()) (void)impl_->playout_ring.push(pcm);
+  impl_->feeding.clear();
 }
 
 std::uint64_t NativeCallHardware::playout_overflows() const noexcept {
@@ -899,7 +930,7 @@ bool NativeCallHardware::start_camera(const std::string& device_id, CameraJpegCa
     AVCaptureVideoDataOutput* out = [[AVCaptureVideoDataOutput alloc] init];
     out.alwaysDiscardsLateVideoFrames = YES;
     out.videoSettings = @{
-      (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA)
+      (__bridge id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA)
     };
     SealedCallCameraDelegate* del = [[SealedCallCameraDelegate alloc] init];
     del.mu = &impl_->mu;
@@ -931,7 +962,8 @@ bool NativeCallHardware::start_camera_h264(const std::string& device_id,
                                            int target_bitrate_bps,
                                            CameraH264Callback on_h264,
                                            LocalRgbaCallback on_local_rgba,
-                                           std::string& error_out) {
+                                           std::string& error_out,
+                                           LocalPixelCallback on_local_pixel) {
   if (check_media_permission(MediaKind::Camera) != MediaAuthState::Granted) {
     error_out = "Camera permission is not granted in macOS System Settings.";
     return false;
@@ -971,12 +1003,15 @@ bool NativeCallHardware::start_camera_h264(const std::string& device_id,
       std::lock_guard<std::mutex> lk(impl_->mu);
       impl_->h264_cb = std::move(on_h264);
       impl_->local_rgba_cb = std::move(on_local_rgba);
+      impl_->local_pixel_cb = std::move(on_local_pixel);
       impl_->target_fps.store(30);
     }
     impl_->capture_drops.store(0);
     impl_->rate_skips.store(0);
     impl_->encode_failures.store(0);
-    if (!vt->start(1280, 720, 30, target_bitrate_bps > 0 ? target_bitrate_bps : 900000)) {
+    const bool vga = [sess.sessionPreset isEqualToString:AVCaptureSessionPreset640x480];
+    if (!vt->start(vga ? 640 : 1280, vga ? 480 : 720, 30,
+                   target_bitrate_bps > 0 ? target_bitrate_bps : 900000)) {
       error_out = "VideoToolbox H.264 encoder unavailable.";
       return false;
     }
@@ -984,7 +1019,7 @@ bool NativeCallHardware::start_camera_h264(const std::string& device_id,
     AVCaptureVideoDataOutput* out = [[AVCaptureVideoDataOutput alloc] init];
     out.alwaysDiscardsLateVideoFrames = YES;
     out.videoSettings = @{
-      (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+      (__bridge id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
     };
     SealedCallCameraDelegate* del = [[SealedCallCameraDelegate alloc] init];
     del.mu = &impl_->mu;
@@ -994,6 +1029,7 @@ bool NativeCallHardware::start_camera_h264(const std::string& device_id,
     del.rateSkips = &impl_->rate_skips;
     del.encodeFailures = &impl_->encode_failures;
     del.localRgbaCb = &impl_->local_rgba_cb;
+    del.localPixelCb = &impl_->local_pixel_cb;
     del.targetFps = &impl_->target_fps;
     dispatch_queue_t q = dispatch_queue_create("dev.sealed.camera.call",
         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
@@ -1045,11 +1081,13 @@ void NativeCallHardware::stop_camera() {
   @autoreleasepool {
     AVCaptureSession* sess = nil;
     std::unique_ptr<VideoToolboxH264Encoder> vt;
+    __attribute__((objc_precise_lifetime)) SealedCallCameraDelegate* delegate = nil;
     dispatch_queue_t camera_queue = nullptr;
     {
       std::lock_guard<std::mutex> lk(impl_->mu);
       sess = impl_->cam_session;
       vt = std::move(impl_->vt_enc);
+      delegate = impl_->cam_delegate;
       camera_queue = impl_->cam_queue;
       impl_->cam_session = nil;
       impl_->cam_delegate = nil;
@@ -1057,6 +1095,7 @@ void NativeCallHardware::stop_camera() {
       impl_->cam_cb = nullptr;
       impl_->h264_cb = nullptr;
       impl_->local_rgba_cb = nullptr;
+      impl_->local_pixel_cb = nullptr;
     }
     // Control thread only. Detach, then drain delegates that may already
     // hold raw pointers to the encoder. Never wait under impl_->mu.
@@ -1066,26 +1105,26 @@ void NativeCallHardware::stop_camera() {
     }
     if (sess) [sess stopRunning];
     if (camera_queue) dispatch_sync(camera_queue, ^{});
+    (void)delegate;
     if (vt) vt->stop();
   }
 }
 
 void NativeCallHardware::stop_all() {
+  impl_->active.store(false);
   stop_camera();
   @autoreleasepool {
     AVAudioEngine* eng = nil;
     {
       std::lock_guard<std::mutex> lk(impl_->mu);
-      impl_->active.store(false);
       eng = impl_->audio_engine;
       impl_->audio_engine = nil;
-      impl_->mic_cb = nullptr;
-      impl_->mic_ring_len = 0;
     }
-    if (eng) {
-      [[eng inputNode] removeTapOnBus:0];
-      [eng stop];
-    }
+    if (eng) [eng stop];
+    if (impl_->mic_worker.joinable()) impl_->mic_worker.join();
+    impl_->mic_ring.clear();
+    // The remote playout worker may still be finishing a previous push.
+    while (impl_->feeding.test()) std::this_thread::yield();
     impl_->playout_ring.clear();
   }
 }

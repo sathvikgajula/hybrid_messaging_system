@@ -3,10 +3,12 @@
 
 #include "sealed_desktop_bridge.h"
 #include "../apps/bridge/message_classifier.hpp"
+#include "../apps/bridge/presentation_guard.hpp"
 
 #include "sealed/call_signal.hpp"
 #include "sealed/client.hpp"
 #include "sealed/outbox_codec.hpp"
+#include "sealed/security_status.hpp"
 #if defined(SEALED_HAVE_SERVICES) && !defined(_WIN32)
 #include "sealed/http2.hpp"
 #include "sealed/mailbox.hpp"
@@ -83,6 +85,16 @@ std::int64_t extract_json_int(const std::string& json, const std::string& key) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  {
+    using namespace std::chrono_literals;
+    const auto t = std::chrono::steady_clock::time_point{};
+    sealed::bridge_media::PresentationGuard guard;
+    check(!guard.stalled(t) && !guard.stalled(t + 500ms) && !guard.stalled(t + 1499ms) &&
+          !guard.stalled(t + 1999ms) && guard.stalled(t + 2s), "continuous presentation stall");
+    guard.reset();
+    check(!guard.stalled(t + 2100ms) && !guard.stalled(t + 3s) && !guard.stalled(t + 4s) &&
+          !guard.stalled(t + 4700ms), "presentations and camera pauses reset the timeout");
+  }
   const std::filesystem::path root =
       (argc > 1) ? std::filesystem::path(argv[1]) : (std::filesystem::temp_directory_path() / "sealed-bridge-test");
   std::error_code ec;
@@ -272,6 +284,34 @@ int main(int argc, char** argv) {
               revoked.find("\"trust\":\"unverified\"") != std::string::npos,
           "revoke verification cleanly resets trust to unverified without deleting contact");
 
+    check(boot.find(R"("directory":{"state":"unavailable")") != std::string::npos,
+          "mailbox preview startup never assumes a witnessed checkpoint");
+    sealed::security::PairingUriPayload observed{bob_core.account().account, bob_dev,
+                                               sealed::crypto::sha256(bob_vk), "Bob"};
+    auto import_qr = [&] {
+      return invoke(b, "pairing_import_uri", tok,
+                    "{\"uri\":\"" + sealed::security::encode_pairing_uri(observed) + "\"}");
+    };
+    check(import_qr().find(R"("ok":true)") != std::string::npos,
+          "matching QR does not create a conflict");
+    observed.root_vk_sha256[1] ^= 1;
+    check(import_qr().find("Peer key changed") != std::string::npos &&
+              invoke(b, "bootstrap_state", "").find(R"("trust":"key_changed")") != std::string::npos,
+          "checksum-valid changed QR persists a warning and keeps the original key");
+    const auto held_args = "{\"peer_hex\":\"" + bob_hex + "\",\"body\":\"held\"}";
+    for (const auto* cmd : {"message_send", "attachment_pick_and_seal"}) {
+      check(invoke(b, cmd, tok, held_args).find("PEER_KEY_CHANGED") != std::string::npos,
+            "refuse conflicted text and attachments before pickup or dispatch");
+    }
+#if defined(SEALED_HAVE_MEDIA_CALL) && defined(SEALED_HAVE_OPUS)
+    check(invoke(b, "call_start", tok, held_args).find("PEER_KEY_CHANGED") != std::string::npos,
+          "refuse call before microphone or camera checks");
+#endif
+    check(invoke(b, "contact_confirm_verified", tok,
+                 "{\"peer_hex\":\"" + bob_hex + "\",\"expected_full_safety_number\":\"" + full_sn +
+                     "\",\"confirmed_full_comparison\":true,\"saw_key_change\":true}")
+                  .find(R"("trust":"verified")") != std::string::npos,
+          "original safety number releases QR conflict");
     // Ratchet-vs-outbox pre-admission atomicity: fill per-peer quota (64 wires) and verify
     // message_send fails BEFORE advancing D2b session/messages!
     const auto outbox_dir = v_alice / "preview-outbox";

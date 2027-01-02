@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useOutbox } from "./useOutbox";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import * as Popover from "@radix-ui/react-popover";
@@ -20,6 +20,7 @@ import {
   Video,
 } from "lucide-react";
 import { createDefaultBridge, type BridgeTransport } from "./bridge/client";
+import { DirectoryNotice } from "./components/DirectoryNotice";
 import { CallsWorkspace } from "./components/CallsWorkspace";
 import { CommandPalette } from "./components/CommandPalette";
 import { ContactsWorkspace } from "./components/ContactsWorkspace";
@@ -267,6 +268,8 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
     [bridge, token]
   );
 
+  const setVideoSurface = useMemo(() => bridge.setVideoSurface?.bind(bridge, token), [bridge, token]);
+
   const pollVideoFrames = useCallback(
     (lastRemoteSeq: number, lastLocalSeq: number) =>
       bridge.pollVideoFrames
@@ -293,8 +296,20 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
           recovered?: number;
           outbox_unavailable?: boolean;
           connectivity?: BootstrapState["connectivity"];
+          directory?: BootstrapState["directory"];
+          call_active?: boolean;
         }>("mailbox_poll", token);
         if (!active) return;
+        const evidence = res.directory;
+        setState(s => {
+          if (s?.profile_token !== token) return s;
+          const previous = s.directory;
+          if (previous?.state === evidence?.state && (evidence?.state !== "current" ||
+              (previous?.state === "current" && previous.issued_at_s === evidence.issued_at_s &&
+               previous.expires_at_s === evidence.expires_at_s && previous.max_age_s === evidence.max_age_s)))
+            return s;
+          return { ...s, directory: evidence };
+        });
         if (res.outbox_unavailable) {
           outboxUnavailable();
           return;
@@ -304,6 +319,7 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
           (s.connectivity.state !== connection.state || s.connectivity.summary !== connection.summary)
           ? { ...s, connectivity: connection } : s);
         if (
+          (res.call_active === false && state.active_call.active) ||
           res.new_messages > 0 ||
           (res.new_call_events ?? 0) > 0 ||
           res.new_acks > 0 ||
@@ -677,7 +693,9 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
         </nav>
 
         {/* Active Workspace Main Area */}
-        <main className="flex h-full min-w-0 flex-1 overflow-hidden">
+        <main className="flex h-full min-w-0 flex-1 flex-col overflow-hidden">
+          {state.preview_mode && <DirectoryNotice evidence={state.directory} />}
+          <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
           {section === "conversations" && (
             <ConversationsWorkspace
               state={state}
@@ -748,6 +766,7 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
               onHangup={async () => setState(await bridge.call<BootstrapState>("call_hangup", token))}
               onPollCallMedia={pollCallMedia}
               onPollVideoFrames={pollVideoFrames}
+              onSetVideoSurface={setVideoSurface}
               onOpenAudioVideoSettings={() => {
                 setSettingsTab("audio_video");
                 setSection("settings");
@@ -766,7 +785,7 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
                 setState(next);
               }}
               onImportUri={async (uri) => {
-                await bridge.call("pairing_import_uri", token, { uri });
+                await runPeerAction("pairing_import_uri", { uri });
                 await refreshBootstrap();
               }}
               onShowMyQr={openMyQr}
@@ -851,6 +870,7 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
               }
             />
           )}
+          </div>
         </main>
 
         {/* Global Incoming Call Overlay (visible from ANY workspace tab) */}

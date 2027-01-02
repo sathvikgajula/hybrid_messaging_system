@@ -95,10 +95,20 @@ MediaPacketHeader decode_media_header(View wire) {
 }
 
 struct OpusCodec::Impl {
+  std::uint64_t dred_decodes = 0;
+  int bitrate_bps = 0;
 #if defined(SEALED_HAVE_OPUS)
   OpusEncoder* enc = nullptr;
   OpusDecoder* dec = nullptr;
+#if defined(SEALED_OPUS_DRED)
+  OpusDREDDecoder* parser = nullptr;
+  OpusDRED* dred = nullptr;
+#endif
   ~Impl() {
+#if defined(SEALED_OPUS_DRED)
+    if (dred) opus_dred_free(dred);
+    if (parser) opus_dred_decoder_destroy(parser);
+#endif
     if (enc) opus_encoder_destroy(enc);
     if (dec) opus_decoder_destroy(dec);
   }
@@ -118,12 +128,22 @@ OpusCodec::OpusCodec(int bitrate_bps) : impl_(std::make_unique<Impl>()) {
   int err = OPUS_OK;
   impl_->enc = opus_encoder_create(kSampleRate, kChannels, OPUS_APPLICATION_VOIP, &err);
   if (err != OPUS_OK || !impl_->enc) throw media::MediaError("opus_encoder_create failed");
-  (void)opus_encoder_ctl(impl_->enc, OPUS_SET_BITRATE(bitrate_bps));
-  (void)opus_encoder_ctl(impl_->enc, OPUS_SET_INBAND_FEC(1));
-  (void)opus_encoder_ctl(impl_->enc, OPUS_SET_PACKET_LOSS_PERC(10));
+  set_bitrate(bitrate_bps);
+  if (opus_encoder_ctl(impl_->enc, OPUS_SET_INBAND_FEC(1)) != OPUS_OK ||
+      opus_encoder_ctl(impl_->enc, OPUS_SET_PACKET_LOSS_PERC(10)) != OPUS_OK)
+    throw media::MediaError("Opus voice configuration failed");
 
   impl_->dec = opus_decoder_create(kSampleRate, kChannels, &err);
   if (err != OPUS_OK || !impl_->dec) throw media::MediaError("opus_decoder_create failed");
+#if defined(SEALED_OPUS_DRED)
+  // Decoder complexity 5 enables Deep PLC in libopus 1.6.1 built with DRED.
+  if (opus_decoder_ctl(impl_->dec, OPUS_SET_COMPLEXITY(5)) != OPUS_OK)
+    throw media::MediaError("Opus DRED configuration failed");
+  impl_->parser = opus_dred_decoder_create(&err);
+  if (err != OPUS_OK || !impl_->parser) throw media::MediaError("Opus DRED parser unavailable");
+  impl_->dred = opus_dred_alloc(&err);
+  if (err != OPUS_OK || !impl_->dred) throw media::MediaError("Opus DRED state unavailable");
+#endif
 #else
   (void)bitrate_bps;
 #endif
@@ -133,14 +153,53 @@ OpusCodec::~OpusCodec() = default;
 OpusCodec::OpusCodec(OpusCodec&&) noexcept = default;
 OpusCodec& OpusCodec::operator=(OpusCodec&&) noexcept = default;
 
-Bytes OpusCodec::encode_frame(const std::array<std::int16_t, kFrameSamples>& pcm) {
+std::uint64_t OpusCodec::dred_decodes() const noexcept { return impl_->dred_decodes; }
+
+void OpusCodec::set_bitrate(int bitrate_bps) {
 #if defined(SEALED_HAVE_OPUS)
-  Bytes out(1275);
+  if (bitrate_bps <= 0) throw media::MediaError("invalid voice bitrate");
+  if (impl_->bitrate_bps == bitrate_bps) return;
+  if (opus_encoder_ctl(impl_->enc, OPUS_SET_BITRATE(bitrate_bps)) != OPUS_OK)
+    throw media::MediaError("Opus bitrate failed");
+#if defined(SEALED_OPUS_DRED)
+  // 10 ms redundancy units. At 28 kbit/s with 10% loss and LBRR, the
+  // 1.6.1 encoder allocates no DRED. Avoid running a wasted neural pass.
+  const int duration = bitrate_bps >= dred_bps ? 2 * recovery_frames : 0;
+  if (opus_encoder_ctl(impl_->enc, OPUS_SET_DRED_DURATION(duration)) != OPUS_OK)
+    throw media::MediaError("Opus DRED duration failed");
+#endif
+  impl_->bitrate_bps = bitrate_bps;
+#else
+  (void)bitrate_bps;
+  throw media::MediaError("Opus unavailable");
+#endif
+}
+
+View OpusCodec::encode_into(const std::array<std::int16_t, kFrameSamples>& pcm, Scratch& out) {
+#if defined(SEALED_HAVE_OPUS)
   const opus_int32 n =
       opus_encode(impl_->enc, pcm.data(), kFrameSamples, out.data(), static_cast<opus_int32>(out.size()));
   if (n <= 0) throw media::MediaError("opus_encode failed");
-  out.resize(static_cast<std::size_t>(n));
-  return out;
+  return View{out}.first(static_cast<std::size_t>(n));
+#else
+  (void)pcm;
+  (void)out;
+  throw media::MediaError("Opus unavailable");
+#endif
+}
+
+void OpusCodec::reset_decoder() {
+#if defined(SEALED_HAVE_OPUS)
+  if (opus_decoder_ctl(impl_->dec, OPUS_RESET_STATE) != OPUS_OK)
+    throw media::MediaError("Opus reset failed");
+#endif
+}
+
+Bytes OpusCodec::encode_frame(const std::array<std::int16_t, kFrameSamples>& pcm) {
+#if defined(SEALED_HAVE_OPUS)
+  Scratch out;
+  const auto packet = encode_into(pcm, out);
+  return {packet.begin(), packet.end()};
 #else
   Bytes out(pcm.size() * 2);
   std::memcpy(out.data(), pcm.data(), out.size());
@@ -151,6 +210,8 @@ Bytes OpusCodec::encode_frame(const std::array<std::int16_t, kFrameSamples>& pcm
 std::array<std::int16_t, OpusCodec::kFrameSamples> OpusCodec::decode_frame(View opus_packet) {
   std::array<std::int16_t, kFrameSamples> pcm{};
 #if defined(SEALED_HAVE_OPUS)
+  if (opus_packet.empty() || opus_packet.size() > Scratch{}.size())
+    throw media::MediaError("invalid Opus frame length");
   const int n = opus_decode(impl_->dec, opus_packet.data(), static_cast<opus_int32>(opus_packet.size()),
                             pcm.data(), kFrameSamples, 0);
   if (n != kFrameSamples) throw media::MediaError("opus_decode failed");
@@ -161,9 +222,31 @@ std::array<std::int16_t, OpusCodec::kFrameSamples> OpusCodec::decode_frame(View 
   return pcm;
 }
 
-std::array<std::int16_t, OpusCodec::kFrameSamples> OpusCodec::decode_fec(View next_opus_packet) {
+std::array<std::int16_t, OpusCodec::kFrameSamples> OpusCodec::decode_fec(
+    View next_opus_packet, unsigned ahead) {
   std::array<std::int16_t, kFrameSamples> pcm{};
+  if (!ahead || ahead > recovery_frames) throw media::MediaError("invalid recovery offset");
 #if defined(SEALED_HAVE_OPUS)
+  if (next_opus_packet.empty() || next_opus_packet.size() > Scratch{}.size())
+    throw media::MediaError("invalid recovery packet length");
+#if defined(SEALED_OPUS_DRED)
+  const auto size = static_cast<opus_int32>(next_opus_packet.size());
+  if (ahead > 1 || opus_packet_has_lbrr(next_opus_packet.data(), size) == 0) {
+    const auto offset = static_cast<opus_int32>(kFrameSamples * ahead);
+    int end = 0;
+    const int available = opus_dred_parse(impl_->parser, impl_->dred, next_opus_packet.data(),
+                                          size, offset, kSampleRate, &end, 0);
+    if (available < 0) throw media::MediaError("invalid DRED data");
+    if (available >= offset && end <= offset - kFrameSamples) {
+      if (opus_decoder_dred_decode(impl_->dec, impl_->dred, offset, pcm.data(),
+                                   kFrameSamples) != kFrameSamples)
+        throw media::MediaError("Opus DRED decode failed");
+      ++impl_->dred_decodes;
+      return pcm;
+    }
+  }
+#endif
+  if (ahead > 1) return decode_plc();
   const int n = opus_decode(impl_->dec, next_opus_packet.data(),
                             static_cast<opus_int32>(next_opus_packet.size()), pcm.data(),
                             kFrameSamples, 1);
@@ -219,6 +302,13 @@ JitterBuffer::Tick JitterBuffer::tick() {
   skip_lost();
   const auto following = buf_.find(expected_seq_);
   if (following != buf_.end()) return {Action::try_fec, following->second};
+#if defined(SEALED_OPUS_DRED)
+  // Use already-buffered redundancy. Never wait for an additional packet.
+  for (unsigned ahead = 2; ahead <= OpusCodec::recovery_frames; ++ahead) {
+    auto next = buf_.find(expected_seq_ + ahead - 1);
+    if (next != buf_.end()) return {Action::try_fec, next->second, ahead};
+  }
+#endif
   return {Action::conceal, {}};
 }
 
