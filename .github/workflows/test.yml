@@ -178,6 +178,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
+    - name: Reject cancelled prerequisites before building
+      if: ${{ contains(needs.*.result, 'cancelled') }}
+      shell: bash
+      run: |
+        echo "::error::A prerequisite was cancelled. Rerun the prerequisite and its dependent jobs."
+        exit 1
     - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       with:
         persist-credentials: false
@@ -558,17 +564,25 @@ jobs:
           node native/tools/offline/platform.mjs "$out" "${out##*/}"
           (cd "$out" && sha256sum * > SHA256SUMS.txt)
         fi
+    # Ordinary prerequisite failures still run native diagnostics. Their
+    # logs stay with that attempt. A retry must produce exactly six accepted
+    # archives, without leftover diagnostic ZIPs from an incomplete matrix.
+    - name: Require all four prerequisites before publication
+      if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'skipped') }}
+      shell: bash
+      run: |
+        echo "::error::Incomplete prerequisite results. No platform archive published."
+        exit 1
     - name: Upload platform build artifacts
+      if: >-
+        success() &&
+        needs.formal-verification-proverif.result == 'success' &&
+        needs.python-free-product-verify.result == 'success' &&
+        needs.android-apk-build.result == 'success' &&
+        needs.ios-mobile-build.result == 'success'
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
-        # Retrying a prerequisite also rebuilds the native matrix. Preserve
-        # diagnostics separately so they cannot double as acceptance archives.
-        name: >-
-          ${{ needs.formal-verification-proverif.result == 'success' &&
-          needs.python-free-product-verify.result == 'success' &&
-          needs.android-apk-build.result == 'success' &&
-          needs.ios-mobile-build.result == 'success' &&
-          'sealed' || format('incomplete-{0}-sealed', github.run_attempt) }}-${{ matrix.os }}-${{ runner.arch }}
+        name: sealed-${{ matrix.os }}-${{ runner.arch }}
         path: build/ci-artifacts/
         retention-days: 14
 
