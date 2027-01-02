@@ -155,6 +155,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Sealed uses the private network for encrypted calls to paired devices.</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>Sealed preview uses the microphone for encrypted audio calls and opt-in local audio checks.</string>
   <key>NSCameraUsageDescription</key>
@@ -175,7 +177,7 @@ codesign --force --sign - "$APP_BUNDLE"
 
 # 8. Automated Bundle Audit (fail closed on any violation!)
 plutil -lint "$APP_BUNDLE/Contents/Info.plist" >/dev/null
-for key in CFBundleIdentifier NSMicrophoneUsageDescription NSCameraUsageDescription NSCameraUseContinuityCameraDeviceType; do
+for key in CFBundleIdentifier NSLocalNetworkUsageDescription NSMicrophoneUsageDescription NSCameraUsageDescription NSCameraUseContinuityCameraDeviceType; do
   /usr/libexec/PlistBuddy -c "Print :$key" "$APP_BUNDLE/Contents/Info.plist" >/dev/null
 done
 if otool -L "$APP_BUNDLE/Contents/MacOS/Sealed" "$APP_BUNDLE/Contents/Helpers/sealed-cli" "$APP_BUNDLE/Contents/Frameworks/"*.dylib | awk '/^[[:space:]]+/ {print $1}' | grep -qE '^/(opt/homebrew/|tmp/|Users/)'; then

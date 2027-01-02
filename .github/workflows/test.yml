@@ -573,6 +573,7 @@ jobs:
           [[ -f "native/apps/desktop-tauri/target/release/sealed-desktop-tauri" ]] && \
             cp "native/apps/desktop-tauri/target/release/sealed-desktop-tauri" "$out/"
           node native/tools/offline/platform.mjs "$out" "${out##*/}"
+          node native/tools/licenses/apple_imports.mjs "$out" > "$out/platform-libraries.json"
           (cd "$out" && shasum -a 256 * > SHA256SUMS.txt)
         elif [[ "$RUNNER_OS" == Windows ]]; then
           out="build/ci-artifacts/windows-x64"
