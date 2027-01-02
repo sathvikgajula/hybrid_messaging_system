@@ -1,0 +1,78 @@
+(* RES. Two honest adjacent leaves in a depth-three epoch tree.
+   All six other leaves are public. The two private paths include the
+   sibling and the other two subtrees. Only proof verification is public.
+   Fresh proof coins model rerandomization. *)
+set preciseActions = true.
+free wire:channel.
+type key.
+type side.
+const left,right:side.
+fun leaf(key,bitstring):bitstring.
+fun nullifier(key,bitstring):bitstring.
+fun pair1(bitstring,bitstring):bitstring.
+fun pair2(bitstring,bitstring):bitstring.
+fun root3(bitstring,bitstring):bitstring.
+fun path(side,bitstring,bitstring,bitstring):bitstring.
+fun zk_prove(key,bitstring,bitstring,bitstring,bitstring,bitstring):bitstring.
+reduc forall k:key,e:bitstring,b:bitstring,c:bitstring,d:bitstring,z:bitstring;
+  zk_verify(zk_prove(k,leaf(k,e),path(left,b,c,d),
+    root3(pair2(pair1(leaf(k,e),b),c),d),nullifier(k,e),z),
+    root3(pair2(pair1(leaf(k,e),b),c),d),nullifier(k,e),e) = true;
+  forall k:key,e:bitstring,a:bitstring,c:bitstring,d:bitstring,z:bitstring;
+  zk_verify(zk_prove(k,leaf(k,e),path(right,a,c,d),
+    root3(pair2(pair1(a,leaf(k,e)),c),d),nullifier(k,e),z),
+    root3(pair2(pair1(a,leaf(k,e)),c),d),nullifier(k,e),e) = true.
+(* Independent reachability experiment. Each root gets one ledger.
+   Two successful commits may be attempted in either order. A rejected
+   replay makes no state change. A third input can exercise another slot. *)
+event Issued(bitstring,bitstring,bitstring).
+event Accepted(bitstring,bitstring,bitstring).
+event Both().
+event Recovered().
+event ReplayRejected().
+query e:bitstring,r:bitstring,n:bitstring;
+  inj-event(Accepted(e,r,n)) ==> inj-event(Issued(e,r,n)).
+query e:bitstring,r:bitstring,n:bitstring;
+  event(Accepted(e,r,n)) ==> event(Issued(e,r,n)).
+query event(Both()).
+query event(Recovered()).
+query event(ReplayRejected()).
+
+process
+ !(
+  new e:bitstring;
+  new a:key;
+  new b:key;
+  let x=leaf(a,e) in let y=leaf(b,e) in
+  let na=nullifier(a,e) in let nb=nullifier(b,e) in
+  out(wire,(e,x,y));
+  in(wire,(l3:bitstring,l4:bitstring,l5:bitstring,l6:bitstring,l7:bitstring,l8:bitstring));
+  let c=pair1(l3,l4) in let d=pair2(pair1(l5,l6),pair1(l7,l8)) in
+  let r=root3(pair2(pair1(x,y),c),d) in
+  new s:bitstring; new t:bitstring;
+  let pa=zk_prove(a,x,path(left,y,c,d),r,na,s) in
+  let pb=zk_prove(b,y,path(right,x,c,d),r,nb,t) in
+  event Issued(e,r,na);
+  event Issued(e,r,nb);
+  new again:bitstring;
+  let pa2=zk_prove(a,x,path(left,y,c,d),r,na,again) in
+  out(wire,(r,na,pa,nb,pb,pa2));
+  in(wire,(first:bitstring,p:bitstring));
+  if zk_verify(p,r,first,e) then
+  event Accepted(e,r,first);
+  in(wire,(second:bitstring,q:bitstring));
+  if zk_verify(q,r,second,e) then
+    if second=first then (
+      if p<>q then
+      event ReplayRejected();
+      in(wire,(third:bitstring,u:bitstring));
+      if zk_verify(u,r,third,e) then
+      if third<>first then
+      event Accepted(e,r,third);
+      event Recovered();
+      event Both()
+    ) else (
+      event Accepted(e,r,second);
+      event Both()
+    )
+ )
