@@ -22,7 +22,11 @@ args=(-DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON)
 # CMake 1.6.1 recognizes "aarch64" for direct binding but misses Darwin
 # "arm64". Keep the header guards as well as the direct-dispatch macros.
 if [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]; then
-  args+=(-DCMAKE_OSX_ARCHITECTURES=arm64 -DOPUS_MAY_HAVE_NEON=ON -DOPUS_PRESUME_NEON=ON)
+  # MAY_HAVE_NEON is also the *CMake* runtime-detection option. On Darwin
+  # detection is unavailable. Supply only its C declaration guards and let
+  # PRESUME_NEON select the implementation in each caller.
+  args+=(-DCMAKE_OSX_ARCHITECTURES=arm64 -DOPUS_MAY_HAVE_NEON=OFF -DOPUS_PRESUME_NEON=ON
+         "-DCMAKE_C_FLAGS:STRING=-DOPUS_ARM_MAY_HAVE_NEON -DOPUS_ARM_MAY_HAVE_NEON_INTR")
 fi
 if [[ ${RUNNER_OS:-} == Windows ]]; then
   prefix=$(cygpath -m "$prefix")

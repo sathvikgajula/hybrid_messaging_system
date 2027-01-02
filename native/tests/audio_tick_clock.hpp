@@ -67,7 +67,7 @@ class TickClock {
   bool realtime() const noexcept {
     thread_time_constraint_policy_data_t p{};
     p.period = static_cast<uint32_t>(units(20000000));
-    p.computation = static_cast<uint32_t>(units(100000));
+    p.computation = static_cast<uint32_t>(units(hybrid_ ? 400000 : 100000));
     p.constraint = static_cast<uint32_t>(units(1000000));
     p.preemptible = TRUE;
     return thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY,
