@@ -38,25 +38,35 @@ if [ "$library" != ae4a65e89f717c21cf25fce990cb6be6606e5441997bedde647d65404c09a
 fi
 "$home/cryptoverif" -help > "$tmp/version" 2>&1
 grep -q '^Cryptoverif 2\.13\. ' "$tmp/version"
+# K| lines are key queries, P| lines are payload queries. All unmarked
+# transitions are shared. Hash both exact prover inputs, including whitespace.
+sed -e '/^P|/d' -e 's/^K|//' "$here/session.cv.in" > "$tmp/composed.cv"
+sed -e '/^K|/d' -e 's/^P|//' "$here/session.cv.in" > "$tmp/payload.cv"
 cp "$here/d2b.cv" "$tmp/d2b.cv"
 
-# Use an absolute library path. A failed query can return status zero.
-if ! (cd "$tmp" && "$home/cryptoverif" -lib "$home/pq" d2b.cv) > "$tmp/log" 2>&1; then
-  tail -n 20 "$tmp/log" >&2
-  exit 1
-fi
-if [ "${CV_FULL_LOG:-0}" = 1 ]; then
-  cat "$tmp/log"
-fi
-if grep -Eq 'Warning:|Error:|Could not prove' "$tmp/log"; then
-  grep -E 'Warning:|Error:|Could not prove' "$tmp/log" >&2
-  exit 1
-fi
-{
-  echo 'CryptoVerif 2.13 -lib pq'
-  echo "pq.cvl SHA-256 $library"
-  echo "d2b.cv SHA-256 $(digest 256 "$tmp/d2b.cv")"
-  sed -n '/^RESULT Proved /s/ up to probability .*//p; /^All queries proved\.$/p' "$tmp/log"
-} > "$tmp/observed"
+run() {
+  model=$1
+  # Use an absolute library path. A failed query can return status zero.
+  if ! (cd "$tmp" && "$home/cryptoverif" -lib "$home/pq" "$model.cv") > "$tmp/log" 2>&1; then
+    tail -n 20 "$tmp/log" >&2
+    exit 1
+  fi
+  if [ "${CV_FULL_LOG:-0}" = 1 ]; then
+    cat "$tmp/log"
+  fi
+  if grep -Eq 'Warning:|Error:|Could not prove' "$tmp/log"; then
+    grep -E 'Warning:|Error:|Could not prove' "$tmp/log" >&2
+    exit 1
+  fi
+  {
+    echo 'CryptoVerif 2.13 -lib pq'
+    echo "pq.cvl SHA-256 $library"
+    echo "$model.cv SHA-256 $(digest 256 "$tmp/$model.cv")"
+    sed -n '/^RESULT Proved /{s/ up to probability .*//;p;}; /^All queries proved\.$/p' "$tmp/log"
+  } >> "$tmp/observed"
+}
+run d2b
+run composed
+run payload
 diff -u "$here/verified.txt" "$tmp/observed"
 cat "$tmp/observed"

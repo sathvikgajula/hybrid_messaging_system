@@ -591,6 +591,8 @@ PrekeyStore PrekeyStore::deserialize(View blob) {
     throw Error("SLKS1 signed keys truncated");
   for (std::uint32_t i = 0; i < spk_n; ++i) {
     const std::uint64_t id = get_u64(blob, off);
+    if (!store.spk_seeds_.empty() && id <= store.spk_seeds_.rbegin()->first)
+      throw Error("SLKS1 noncanonical key order");
     store.spk_seeds_[id] = get_fixed<kMlKemSeedBytes>(blob, off);
   }
   const std::uint32_t opk_n = get_u32(blob, off);
@@ -599,6 +601,8 @@ PrekeyStore PrekeyStore::deserialize(View blob) {
     throw Error("SLKS1 one-time keys truncated");
   for (std::uint32_t i = 0; i < opk_n; ++i) {
     const std::uint64_t id = get_u64(blob, off);
+    if (!store.opk_seeds_.empty() && id <= store.opk_seeds_.rbegin()->first)
+      throw Error("SLKS1 noncanonical key order");
     store.opk_seeds_[id] = get_fixed<kMlKemSeedBytes>(blob, off);
   }
   const std::uint32_t cons_n = get_u32(blob, off);
@@ -607,6 +611,8 @@ PrekeyStore PrekeyStore::deserialize(View blob) {
     throw Error("SLKS1 consumed IDs truncated");
   for (std::uint32_t i = 0; i < cons_n; ++i) {
     const std::uint64_t id = get_u64(blob, off);
+    if (!store.consumed_opks_.empty() && id <= store.consumed_opks_.rbegin()->first)
+      throw Error("SLKS1 noncanonical key order");
     store.consumed_opks_[id] = get_fixed<32>(blob, off);
   }
   if (off != blob.size()) throw Error("SLKS1 trailing bytes");
@@ -1473,6 +1479,7 @@ DirectSession DirectSession::deserialize(View blob) {
   s.local_device_id_ = get_fixed<32>(blob, off);
   s.peer_device_id_ = get_fixed<32>(blob, off);
   const std::uint8_t bits = blob[off++];
+  if ((bits & 0xc0U) != 0) throw Error("SLDS1 reserved state flag");
   s.is_initiator_ = (bits & 0x01U) != 0;
   s.key_confirmed_ = (bits & 0x02U) != 0;
   s.kc_pending_send_ = (bits & 0x04U) != 0;
@@ -1517,6 +1524,7 @@ DirectSession DirectSession::deserialize(View blob) {
     if (off >= blob.size()) throw Error("SLDS1 truncated skipped dir");
     id.dir = blob[off++];
     id.index = get_u64(blob, off);
+    if (id.dir > 1 || s.skipped_keys_.contains(id)) throw Error("SLDS1 invalid skipped key ID");
     auto mk = get_fixed<32>(blob, off);
     s.store_skipped_key(id, mk);
     OPENSSL_cleanse(mk.data(), mk.size());

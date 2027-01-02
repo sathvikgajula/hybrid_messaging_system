@@ -20,9 +20,11 @@ VARIABLES
   \* @type: Bool;
   lost,
   \* @type: Bool;
-  held
+  held,
+  \* @type: Bool;
+  online
 
-Init == /\ durable = FALSE /\ queued = FALSE /\ indexed = FALSE
+Init == /\ online=TRUE /\ durable = FALSE /\ queued = FALSE /\ indexed = FALSE
         /\ attempts = 0 /\ delivered = FALSE /\ applied = 0
         /\ ack = FALSE /\ lost = FALSE /\ held = FALSE
 
@@ -48,14 +50,20 @@ Evict == /\ indexed /\ ack /\ indexed' = FALSE
 \* this ID instead of allocating a fresh sequence. Earlier sends can arrive.
 Missing == /\ queued /\ indexed /\ queued' = FALSE /\ lost' = TRUE
            /\ UNCHANGED <<durable,indexed,attempts,delivered,applied,ack,held>>
-Restart == /\ held' = (held \/ (indexed /\ ~queued /\ ~ack))
+Crash == /\ online /\ online'=FALSE
+         /\ UNCHANGED <<durable,queued,indexed,attempts,delivered,applied,ack,lost,held>>
+Restart == /\ ~online /\ online'=TRUE
+           /\ held' = (held \/ (indexed /\ ~queued /\ ~ack))
            /\ UNCHANGED <<durable,queued,indexed,attempts,delivered,applied,ack,lost>>
-Next == Persist \/ Queue \/ Index \/ Submit \/ Receive \/ Confirm \/ Evict \/ Missing \/ Restart
+Next == Crash \/ Restart
+        \/ (online /\ online'=TRUE /\ (Persist \/ Queue \/ Index \/ Submit \/ Confirm \/ Evict \/ Missing))
+        \/ (Receive /\ UNCHANGED online)
 Safe == /\ (queued \/ indexed \/ attempts > 0 => durable)
         /\ (attempts > 0 /\ ~ack => indexed)
         /\ (ack => delivered) /\ (delivered => attempts > 0)
         /\ (lost => ~queued) /\ (held => ~queued)
         /\ (applied = IF delivered THEN 1 ELSE 0)
+NoOfflineReceipt == ~(~online /\ delivered /\ ~ack)
 NoRetryCompletion == ~(ack /\ attempts = 2 /\ ~indexed)
 NoAmbiguousHold == ~(held /\ lost /\ ~ack)
 =============================================================================

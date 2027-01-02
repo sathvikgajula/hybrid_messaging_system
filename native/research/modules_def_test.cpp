@@ -240,6 +240,7 @@ void test_module_e_reliable_offgrid() {
     std::deque<Bytes> rx_q;
     unsigned tx_count = 0;
     bool drop_every_3rd = false;
+    bool drop_even = false;
     bool duplicate_first = false;
     bool dup_done = false;
     bool corrupt_next_data_frag = false;
@@ -253,6 +254,7 @@ void test_module_e_reliable_offgrid() {
         drop_next_receipt_frag = false;
         return;
       }
+      if (drop_even && tx_count % 2 == 0) return;
       if (drop_every_3rd && (tx_count % 3 == 0)) return;
       Bytes copy(f.begin(), f.end());
       if (corrupt_next_data_frag && !copy.empty() && copy[0] == kFrameData &&
@@ -288,6 +290,83 @@ void test_module_e_reliable_offgrid() {
             rx.total_bytes_tx()==port_a.rx_q.front().size() && rx.total_airtime_ms_tx()>0);
     port_a.rx_q.clear();
     port_a.tx_count = port_b.tx_count = 0;
+  }
+
+  // Each contact permits one frame. Lose every progress hint, then
+  // duplicate the last fragment while the reply is only partially sent.
+  {
+    auto [a, b] = make_confirmed_d2b_pair();
+    ReliableControlLink tx(port_a, a), rx(port_b, b);
+    rx.set_accept_validator([](const DeliveredControl&, std::uint64_t) {
+      return recovery::ReceiptDisposition::accepted;
+    });
+    rejects([&] { (void)tx.enqueue(ControlClass::owner_veto, Bytes(48000, 3), 1000, 600); });
+    rejects([&] { (void)tx.enqueue(ControlClass::owner_veto, Bytes(4, 3), UINT64_MAX-1, 2); });
+    require(tx.pending_records()==0);
+    Digest notice{};
+    notice.fill(0x34);
+    ReliableControlLink narrow(port_a, a, RegionProfile::us915, kPresetShortFast, 81);
+    rejects([&] { (void)narrow.enqueue_preencrypted(ControlClass::owner_veto, Bytes(24000,1),
+                                                   notice, {}, 1, 1000, 100); });
+    const Bytes payload(900,0x55);
+    const auto id=tx.enqueue(ControlClass::owner_veto,payload,1000,900);
+    std::optional<DeliveredControl> delivered;
+    Bytes last;
+    Index wire_bytes=0;
+    for (unsigned n=0; n<40 && !delivered; ++n) {
+      require(tx.pump_tx(1000+5*n,1)==1 && port_b.rx_q.size()==1);
+      last=port_b.rx_q.front();
+      wire_bytes+=last.size();
+      require(rx.poll_rx(delivered,1000+5*n));
+      port_a.rx_q.clear();
+    }
+    require(delivered && delivered->payload==payload && rx.pending_receipts()==1);
+    require(tx.retransmitted_frags()==0 && wire_bytes==tx.total_bytes_tx());
+    require(rx.pump_tx(1200,1)==1 && rx.receipts_sent()==0 && rx.pending_receipts()==1);
+    require(tx.poll_rx(delivered,1200));
+    require(tx.pump_tx(1205,1)==1 && tx.retransmitted_frags()==1);
+    require(rx.poll_rx(delivered,1205) && !delivered);
+    port_a.rx_q.clear();
+    for(unsigned n=0;n<20;++n) {
+      port_b.rx_q.push_back(last);
+      require(rx.poll_rx(delivered,1210+n) && !delivered && rx.pending_receipts()==1);
+      port_a.rx_q.clear();
+    }
+    for(unsigned n=0;rx.pending_receipts() && n<64;++n) {
+      require(rx.pump_tx(1300+5*n,1)==1);
+      require(tx.poll_rx(delivered,1300+5*n));
+    }
+    require(tx.delivered_count()==1 && rx.pending_receipts()==0 && rx.receipts_sent()==1 &&
+            tx.record_state(id)==DeliveryState::authenticated_accepted);
+    port_a.rx_q.clear();
+    port_b.rx_q.clear();
+    port_a.tx_count=port_b.tx_count=0;
+  }
+
+  for (auto [fragments, even] : {std::pair{21u, false}, {118u, false}, {118u, true}}) {
+    auto [a, b] = make_confirmed_d2b_pair();
+    ReliableControlLink tx(port_a, a), rx(port_b, b);
+    rx.set_accept_validator([](const DeliveredControl&, std::uint64_t) {
+      return recovery::ReceiptDisposition::accepted;
+    });
+    rejects([&] { (void)tx.enqueue(ControlClass::owner_veto, Bytes(18000, 1), 500, 3600); });
+    const Bytes payload((fragments-1)*155+1-a.encrypted_message_size(77), 42);
+    (void)tx.enqueue(ControlClass::owner_veto, payload, 500, 3600);
+    port_a.drop_every_3rd = !even;
+    port_a.drop_even = even;
+    std::optional<DeliveredControl> delivered;
+    for (unsigned n=0; n<2*fragments && !delivered; ++n) {
+      require(tx.pump_tx(500+5*n,1)==1);
+      if (!port_b.rx_q.empty()) {
+        require(rx.poll_rx(delivered,500+5*n,
+            std::chrono::steady_clock::time_point{} + std::chrono::seconds(5*n)));
+      }
+      port_a.rx_q.clear();
+    }
+    require(tx.retransmitted_frags()>0 && delivered && delivered->payload==payload);
+    port_a.drop_every_3rd=false;
+    port_a.drop_even=false;
+    port_a.tx_count=port_b.tx_count=0;
   }
 
   // Freshness quorum over real confirmed D2b sessions and simulated serial

@@ -11,7 +11,7 @@ mkdir -m 700 "$out"
 ui="$out/ui"
 mkdir "$ui"
 cp native/apps/react-ui/{package.json,package-lock.json} "$ui"
-(cd "$ui" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund)
+(cd "$ui" && npm ci --include=dev --ignore-scripts --no-audit --no-fund)
 manifest=native/apps/desktop-tauri/Cargo.toml
 cargo tree --manifest-path "$manifest" --locked --target "$target" --edges normal,build >"$out/tree.txt"
 if grep -Eq '(debug_tree|mls-rs) v' "$out/tree.txt"; then

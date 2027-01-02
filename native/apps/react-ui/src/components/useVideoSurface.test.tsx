@@ -78,6 +78,40 @@ describe("native call presentation", () => {
     expect(props.onPollVideoFrames).not.toHaveBeenCalled();
   });
 
+  it("offers only the caller preview until connection and never attaches an incoming ring", async () => {
+    const props = await callProps();
+    const {state, onSetVideoSurface: set} = props;
+    const incoming = { ...state, active_call: { ...state.active_call, phase: "incoming_ringing" as const } };
+    const outgoing = { ...state, active_call: { ...state.active_call, phase: "outgoing_ringing" as const } };
+    const view = render(<CallsWorkspace {...props} state={incoming} />);
+    expect(set).not.toHaveBeenCalled();
+    view.rerender(<CallsWorkspace {...props} state={outgoing} />);
+    await waitFor(() => expect(set.mock.calls.at(-1)?.[2][2]).toBeGreaterThan(0));
+    expect(set.mock.calls.at(-1)?.[1]).toEqual(empty);
+    view.rerender(<CallsWorkspace {...props} />);
+    await waitFor(() => expect(set.mock.calls.at(-1)?.[1][2]).toBeGreaterThan(0));
+    expect(props.onPollVideoFrames).not.toHaveBeenCalled();
+    view.unmount();
+  });
+
+  it("waits for visible caller geometry and stops polling when the caller turns off video", async () => {
+    const props = await callProps();
+    const {state, onSetVideoSurface: set} = props;
+    const active = { ...state.active_call, phase: "outgoing_ringing" as const };
+    const bounds = vi.mocked(HTMLElement.prototype.getBoundingClientRect);
+    bounds.mockReturnValue(new DOMRect(20, 40, 100, 80));
+    const view = render(<CallsWorkspace {...props} state={{...state, active_call: active}} />);
+    await waitFor(() => expect(props.onPollCallMedia).toHaveBeenCalled());
+    expect(set).not.toHaveBeenCalled();
+    bounds.mockReturnValue(new DOMRect(20, 40, 480, 270));
+    fireEvent.resize(window);
+    await waitFor(() => expect(set.mock.calls.at(-1)?.[2][2]).toBeGreaterThan(0));
+    view.rerender(<CallsWorkspace {...props} state={{...state, active_call: {...active, camera_off: true}}} />);
+    await waitFor(() => expect(set).toHaveBeenLastCalledWith("test-call", empty, empty));
+    expect(props.onPollVideoFrames).not.toHaveBeenCalled();
+    view.unmount();
+  });
+
   it.each(["video_codec", "tx_video_codec"])("detaches for JPEG on %s", async field => {
     const props = await callProps();
     const view = render(<CallsWorkspace {...props} />);

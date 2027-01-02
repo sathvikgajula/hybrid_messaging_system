@@ -200,6 +200,22 @@ int main() {
       expect_throw<Error>([&] { (void)PrekeyStore::deserialize(bob_ks_snap.view().first(n)); },
                           "truncated SLKS1");
     }
+    check(sealed::crypto::ct_equal(DirectSession::deserialize(alice_snap.view()).serialize().view(),
+                                    alice_snap.view()), "SLDS1 exact round trip");
+    check(sealed::crypto::ct_equal(PrekeyStore::deserialize(bob_ks_snap.view()).serialize().view(),
+                                    bob_ks_snap.view()), "SLKS1 exact round trip");
+    {
+      auto invalid = init_res.session.serialize();
+      invalid.writable()[6 + 32 + 48 + 32 + 32] |= 0x80;
+      expect_throw<Error>([&] { (void)DirectSession::deserialize(invalid.view()); }, "reserved flags");
+      PrekeyStore two;
+      (void)two.generate_opks(10, 2);
+      auto duplicate = two.serialize();
+      constexpr std::size_t opk = 6 + 8 + 4 + 4;
+      check(duplicate.view().size() >= opk + 2 * (8 + kMlKemSeedBytes), "two OPKs");
+      std::copy_n(duplicate.view().begin() + opk, 8, duplicate.writable().begin() + opk + 8 + kMlKemSeedBytes);
+      expect_throw<Error>([&] { (void)PrekeyStore::deserialize(duplicate.view()); }, "repeated key ID");
+    }
     auto alice_reopened = DirectSession::deserialize(alice_snap.view());
     auto bob_reopened = DirectSession::deserialize(bob_snap.view());
     bob.prekeys = PrekeyStore::deserialize(bob_ks_snap.view());

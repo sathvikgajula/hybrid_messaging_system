@@ -9,6 +9,8 @@
 
 namespace sealed::media_call {
 
+// Ordinary codec, playout and video workers need the critical kernel timer.
+// Keep Mach absolute sleeps on the dedicated time-constrained clock only.
 // One blocking waiter per active clock. The owner must join it before
 // destruction. No spinning, wall-clock conversion or timer backlog.
 class MediaDeadline {

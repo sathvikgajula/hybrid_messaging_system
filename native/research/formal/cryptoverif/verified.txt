@@ -7,3 +7,23 @@ RESULT Proved secrecy of fsMessage
 RESULT Proved forall k: ss, c: kemct, x: bitstring, v: devpk; inj-event(initVerified(v, x, c, k)) ==> inj-event(initSigned(v, x, c, k))
 RESULT Proved forall p: kempk, x: bitstring, v: devpk; inj-event(prekeyVerified(v, x, p)) ==> inj-event(prekeySigned(v, x, p))
 All queries proved.
+CryptoVerif 2.13 -lib pq
+pq.cvl SHA-256 ae4a65e89f717c21cf25fce990cb6be6606e5441997bedde647d65404c09a865
+composed.cv SHA-256 a0034ab03cc12c5b30a4a182b78a73ee0912c8cfe86ddcd9852d606285f64e80
+RESULT Proved secrecy of replyMessage with public variables fsMessage, healedMessage
+RESULT Proved secrecy of healedMessage with public variables fsMessage, replyMessage
+RESULT Proved secrecy of fsMessage with public variables healedMessage, replyMessage
+RESULT Proved forall k: ss, c: kemct, id: sid; inj-event(healed(id, c, k)) ==> inj-event(contributed(id, c, k))
+RESULT Proved forall k: ss, c: kemct, x: bitstring, v: devpk; inj-event(initVerified(v, x, c, k)) ==> inj-event(initSigned(v, x, c, k))
+RESULT Proved forall p: kempk, x: bitstring, v: devpk; inj-event(prekeyVerified(v, x, p)) ==> inj-event(prekeySigned(v, x, p))
+All queries proved.
+CryptoVerif 2.13 -lib pq
+pq.cvl SHA-256 ae4a65e89f717c21cf25fce990cb6be6606e5441997bedde647d65404c09a865
+payload.cv SHA-256 6dbd3d3170c41d8bd6c301a41b3d124837a96f9d4bd7a7097b8cea0e18ce6c9b
+RESULT Proved secrecy of replyPayload with public variables fsPayload, healedPayload
+RESULT Proved secrecy of healedPayload with public variables fsPayload, replyPayload
+RESULT Proved secrecy of fsPayload with public variables healedPayload, replyPayload
+RESULT Proved forall k: ss, c: kemct, id: sid; inj-event(healed(id, c, k)) ==> inj-event(contributed(id, c, k))
+RESULT Proved forall k: ss, c: kemct, x: bitstring, v: devpk; inj-event(initVerified(v, x, c, k)) ==> inj-event(initSigned(v, x, c, k))
+RESULT Proved forall p: kempk, x: bitstring, v: devpk; inj-event(prekeyVerified(v, x, p)) ==> inj-event(prekeySigned(v, x, p))
+All queries proved.

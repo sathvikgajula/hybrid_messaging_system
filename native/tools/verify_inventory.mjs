@@ -7,6 +7,7 @@ import {dirname} from 'node:path/posix';
 export const manifests = [
   'native/apps/desktop-tauri/Cargo.lock',
   'native/apps/react-ui/package-lock.json',
+  'native/research/formal/rust-wire/Cargo.lock',
   'native/research/openmls/Cargo.lock',
   'native/research/openmls/interop/Cargo.lock',
   'native/research/pq_zk_admission/Cargo.lock',

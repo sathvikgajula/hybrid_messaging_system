@@ -4,6 +4,8 @@
 #include "publisher.hpp"
 #include "voice_pool.hpp"
 #include <iostream>
+#include <fstream>
+#include <optional>
 #include <string_view>
 
 namespace {
@@ -219,7 +221,7 @@ void pool_controls() {
   need(mix.output == mix.streams[1], "loud negative voices");
 }
 
-void pooled(Trial trial, unsigned run, bool active = false) {
+void pooled(Trial trial, unsigned run, bool active = false, std::ostream* trace = nullptr) {
   need(!active || (trial.fanout() == 4 && !trial.loss), "active trial needs four clean subscriptions");
   constexpr unsigned probe_every = 10;
   struct Slot {
@@ -259,19 +261,33 @@ void pooled(Trial trial, unsigned run, bool active = false) {
       slot.mix.render(trial.fanout());
     }
   });
+  struct Tick { std::int64_t wake, start, sent, end, cpu; };
+  std::array<Tick, ticks> records{};
+  std::optional<TickClock> timer;
+  const bool qos = active && request_interactive();
   std::vector<double> times(ticks);
   std::size_t late = 0;
-  const auto origin = Clock::now();
+  if (active) timer.emplace(ticks);
   for (; tick < ticks; ++tick) {
-    auto due = origin + period * static_cast<int>(tick);
-    if (active) std::this_thread::sleep_until(due);
+    auto& row = records[tick];
+    if (active) {
+      row.wake = timer->next(tick);
+      row.start = timer->elapsed();
+      row.cpu = cpu_ns();
+    }
     auto start = Clock::now();
     sending = true;
     pool.round();
+    if (active) row.sent = timer->elapsed();
     sending = false;
     pool.round();
     times[tick] = elapsed_ms(start);
-    if (active && Clock::now() > due + period) ++late;
+    if (active) {
+      row.cpu = cpu_ns() - row.cpu;
+      row.end = timer->elapsed();
+      times[tick] = (row.end-row.start)/1e6;
+      if (row.end > static_cast<std::int64_t>(tick+1)*20000000) ++late;
+    }
   }
   std::size_t decoded = 0, plc = 0, bytes = 0;
   for (const auto& slot : slots) {
@@ -282,6 +298,17 @@ void pooled(Trial trial, unsigned run, bool active = false) {
     decoded += slot.sink.decoded;
     plc += slot.sink.concealed;
     bytes += slot.sink.bytes;
+  }
+  if (trace) {
+    need(active && decoded == 27500 && !plc, "deadline delivery accounting");
+    for (std::size_t i = 0; i < ticks; ++i) {
+      auto& r = records[i];
+      *trace << run << ',' << i << ',' << trial.workers << ',' << timer->constrained() << ','
+             << (qos && pool.interactive()) << ',' << r.wake << ',' << r.start << ','
+             << r.sent << ',' << r.end << ',' << r.cpu << '\n';
+    }
+    trace->flush();
+    need(trace->good(), "deadline CSV write failed");
   }
   auto rotation = times[change];
   std::sort(times.begin(), times.end());
@@ -351,15 +378,26 @@ int main(int argc, char** argv) try {
   bool pool = argc == 2 && std::string_view{argv[1]} == "--pool";
   bool repeat = argc == 2 && std::string_view{argv[1]} == "--pool-30";
   bool active = argc == 2 && std::string_view{argv[1]} == "--active";
-  bool active_repeat = argc == 2 && std::string_view{argv[1]} == "--active-30";
+  bool measure = argc == 3 && std::string_view{argv[1]} == "--deadline-30";
+  std::ofstream csv;
+  if (measure) {
+    csv.open(argv[2]);
+    csv << "run,tick,workers,constraint,qos,wake_ns,start_ns,send_done_ns,done_ns,process_cpu_ns\n";
+    need(csv.good(), "deadline CSV open failed");
+  }
+  bool active_repeat = measure || (argc == 2 && std::string_view{argv[1]} == "--active-30");
   need(argc == 1 || all || publishers || pool || repeat || active || active_repeat,
-       "expected --matrix, --publishers, --pool[-30] or --active[-30]");
+       "expected --matrix, --publishers, --pool[-30] --active[-30] or --deadline-30 CSV");
   pool_controls();
   if (pool || repeat || active || active_repeat) {
+#ifdef __APPLE__
+    std::optional<sealed::media_test::CallActivity> activity;
+    if (active || active_repeat) activity.emplace();
+#endif
     const auto workers = std::clamp(std::thread::hardware_concurrency(), 1U, 8U);
     for (unsigned run = 1; run <= (repeat || active_repeat ? 30U : 1U); ++run) {
       if (active || active_repeat) {
-        pooled({50, false, workers}, run, true);
+        pooled({50, false, workers}, run, true, measure ? &csv : nullptr);
         continue;
       }
       pooled({50, run % 2 == 0, workers}, run);

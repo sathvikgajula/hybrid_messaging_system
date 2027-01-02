@@ -40,3 +40,27 @@ enum PairedSubscriber {
         return NetworkConnection(to: endpoint, using: .parameters { UDP() })
     }
 }
+
+// RES counterpart for a provisioned iOS or iPadOS test host. Never
+// advertise to all paired devices. The host cancels this task on teardown
+// and authenticates the sealed peer before accepting application messages.
+@available(iOS 26.0, *)
+enum PairedPublisher {
+    static func listen(
+        for peer: WAPairedDevice, service: WAPublishableService,
+        receive: @escaping @Sendable (NetworkConnection<UDP>) async throws -> Void
+    ) async throws {
+        guard WACapabilities.supportedFeatures.contains(.wifiAware) else {
+            throw PairedSubscriber.Refusal.unsupported
+        }
+        guard service.name.hasSuffix("._udp") else { throw PairedSubscriber.Refusal.invalidService }
+        try Task.checkCancellation()
+        try await NetworkListener(
+            for: .wifiAware(.connecting(to: service, from: .selected([peer]))),
+            using: { UDP() }
+        ).run { connection in
+            try Task.checkCancellation()
+            try await receive(connection)
+        }
+    }
+}

@@ -143,10 +143,10 @@ class NativeCallHardware {
   NativeCallHardware(const NativeCallHardware&) = delete;
   NativeCallHardware& operator=(const NativeCallHardware&) = delete;
 
-  bool start_audio(MicPcmCallback on_mic_frame, std::string& error_out);
+  bool start_audio(MicPcmCallback on_mic_frame, std::string& error_out, bool initially_muted = false);
   void set_capture_muted(bool muted);
   struct AudioMetrics {
-    media_call::CallbackTiming::Report capture, render;
+    media_call::CallbackTiming::Report capture, render, capture_jitter, render_jitter;
     std::uint64_t discarded;
   };
   AudioMetrics audio_metrics() const;

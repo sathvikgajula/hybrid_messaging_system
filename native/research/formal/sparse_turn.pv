@@ -1,0 +1,72 @@
+(* RES sparse D2b turn. Two logical pieces represent the public ratchet
+   header and sealed body, independent of their physical fragment count.
+   Arbitrary recombination, delay, replay and loss on the public channel.
+   One linear receiver per session. Secret pre-turn root and independent
+   session ACK key. No compromise, crash, time or liveness claim. *)
+free air: channel.
+type key.
+type pub.
+type ct.
+fun public(key): pub.
+fun wrap(pub,bitstring): ct.
+fun contribution(pub,bitstring): key.
+reduc forall k:key,r:bitstring;
+  unwrap(k,wrap(public(k),r))=contribution(public(k),r).
+fun advance(key,key,bitstring): key.
+fun encrypt(key,bitstring,bitstring): bitstring.
+reduc forall k:key,h:bitstring,x:bitstring;
+  decrypt(k,h,encrypt(k,h,x))=x.
+fun receipt(key,bitstring): bitstring.
+fun digest(bitstring): bitstring.
+const outbound, inbound, zero, one:bitstring.
+free payload:bitstring [private].
+event Staged(bitstring,bitstring,bitstring).
+event Applied(bitstring,bitstring,bitstring).
+event Confirmed(bitstring,bitstring,bitstring).
+event RepliedAgain().
+query s:bitstring,e:bitstring,m:bitstring;
+  inj-event(Applied(s,e,m)) ==> inj-event(Staged(s,e,m)).
+query s:bitstring,e:bitstring,m:bitstring;
+  inj-event(Confirmed(s,e,m)) ==> inj-event(Applied(s,e,m)).
+query attacker(payload).
+query s:bitstring,e:bitstring,m:bitstring; event(Confirmed(s,e,m)).
+query event(RepliedAgain()).
+
+process
+  !(
+    new session:bitstring; new epoch:bitstring; new prior:bitstring;
+    new root:key; new ack:key; new receiver:key;
+    let pk=public(receiver) in
+    let slot=(session,outbound,epoch,zero) in
+    out(air,(pk,slot));
+    (* Receipts from other slots or the reverse direction are visible. *)
+    out(air,receipt(ack,(session,outbound,prior,zero)));
+    out(air,receipt(ack,(session,inbound,epoch,zero)));
+    out(air,receipt(ack,(session,outbound,epoch,one)));
+    ((
+      new coins:bitstring;
+      let capsule=wrap(pk,coins) in
+      let header=(slot,capsule) in
+      let turn=advance(root,contribution(pk,coins),header) in
+      let body=encrypt(turn,header,payload) in
+      let id=digest((header,body)) in
+      event Staged(session,epoch,payload);
+      out(air,(id,header));
+      out(air,(id,body));
+      in(air,=receipt(ack,slot));
+      event Confirmed(session,epoch,payload)
+    ) | (
+      in(air,(group:bitstring,(=slot,enc:ct)));
+      in(air,(=group,cipher:bitstring));
+      let hdr=(slot,enc) in
+      if group=digest((hdr,cipher)) then
+      let refreshed=advance(root,unwrap(receiver,enc),hdr) in
+      let plain=decrypt(refreshed,hdr,cipher) in
+      event Applied(session,epoch,plain);
+      let saved=receipt(ack,slot) in
+      out(air,saved);
+      (!in(air,(=group,=hdr,=cipher));
+       event RepliedAgain();
+       out(air,saved))
+    ))
+  )

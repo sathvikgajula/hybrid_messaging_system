@@ -12,13 +12,15 @@ tmp=$(mktemp -d "$out/scan.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
 mkdir -p inventory
-for f in native/apps/desktop-tauri/Cargo.lock native/apps/react-ui/package-lock.json \
-    native/research/{openmls,openmls/interop,pq_zk_admission}/Cargo.lock \
-    native/research/pq_zk_admission/classical_comparison/package-lock.json \
-    native/mobile/android/app/build.gradle.kts native/mobile/ios/Package.swift;do
+node --input-type=module - "$root" >sources <<'JS'
+import {pathToFileURL} from 'node:url';
+const {manifests}=await import(pathToFileURL(process.argv[2]+'/native/tools/verify_inventory.mjs'));
+for(const path of manifests)console.log(path);
+JS
+while IFS= read -r f;do
   mkdir -p "inventory/$(dirname "$f")"
   cp "$root/$f" "inventory/$f"
-done
+done < sources
 test -s "$stage/native.cdx.json"
 cp -R "$stage" inventory/installed
 # Native manifest stays separate so imported CycloneDX contents cannot be
@@ -40,12 +42,12 @@ const installed=fs.readdirSync('inventory/installed',{recursive:true})
   .filter(f=>fs.lstatSync('inventory/installed/'+f).isFile())
   .map(f=>[f,sha256(fs.readFileSync('inventory/installed/'+f))]);
 verifyInventory(f=>fs.readFileSync(root+'/'+f),installed,f=>read(dir+'/'+f));
-console.log('Inventory digests verified for',installed.length,'installed files and eight source inputs');
+console.log('Inventory digests verified for',installed.length,'installed files and nine source inputs');
 const native=read(dir+'/native.cdx.json').components;
 const packages=read('raw.json').artifacts;
 assert(native.length && packages.length);
-const manifests=fs.readdirSync('inventory',{recursive:true}).filter(x=>x.endsWith('Cargo.lock')||x.endsWith('package-lock.json'));
-assert.equal(manifests.length,6);
+const manifests=fs.readdirSync('inventory',{recursive:true}).filter(x=>x.startsWith('native/')&&(x.endsWith('Cargo.lock')||x.endsWith('package-lock.json')));
+assert.equal(manifests.length,7);
 for(const path of manifests)assert(packages.some(p=>p.locations.some(l=>l.path.endsWith(path))),path);
 assert(read(dir+'/dependencies.spdx.json').packages.length>0);
 assert(read(dir+'/dependencies.cdx.json').components.length>0);

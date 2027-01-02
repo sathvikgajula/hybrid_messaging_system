@@ -52,6 +52,7 @@ struct Endpoint {
   SSL* ssl{};
   bool confirmed = false, authorized = false;
   std::array<Bytes, 8> received;
+  std::array<Clock::time_point, 8> arrived{};
   std::size_t count = 0;
   Endpoint() = default;
   Endpoint(const Endpoint&) = delete;
@@ -115,6 +116,7 @@ struct Endpoint {
       if (flags || !e.authorized || !n || n > max_frame || e.count == e.received.size())
         return NGTCP2_ERR_CALLBACK_FAILURE;
       try {
+        e.arrived[e.count] = Clock::now();
         e.received[e.count].assign(data, data + n);
         ++e.count;
         return 0;
@@ -152,8 +154,11 @@ struct Endpoint {
 
   // Keep the transport's congestion control, packet pacing and anti-amplification
   // limits. 'accepted' is independent of whether a control-only packet was sent.
-  bool flush(Endpoint& peer, Bytes* body = nullptr, uint64_t tag = 0, bool omit = false) {
+  bool flush(Endpoint& peer, Bytes* body = nullptr, uint64_t tag = 0, bool omit = false,
+             Clock::time_point cutoff = Clock::time_point::max(),
+             Clock::time_point* handoff = nullptr) {
     if (body && (!authorized || body->empty() || body->size() > max_frame)) return false;
+    if (Clock::now() >= cutoff) return false;
     const auto now = ticks();
     if (ngtcp2_conn_get_expiry2(conn) <= now) check(ngtcp2_conn_handle_expiry(conn, now));
     std::array<uint8_t, mtu> buffer;
@@ -167,13 +172,38 @@ struct Endpoint {
     if (n < 0) check(static_cast<int>(n));
     if (!n) return false;
     ngtcp2_conn_update_pkt_tx_time(conn, now);
+    const auto handoff_at = Clock::now();
+    need(!accepted || handoff_at < cutoff, "sender budget consumed during packet write");
+    if (accepted && handoff) *handoff = handoff_at;
     if (omit && accepted) return true;
     need(send(fd, buffer.data(), n, 0) == n, "loopback UDP send");
     pollfd f{peer.fd, POLLIN, 0};
-    need(poll(&f, 1, 500) == 1, "loopback UDP timeout");
+    const auto until = std::min(cutoff, Clock::now()+500ms);
+    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(until-Clock::now());
+    need(remaining.count()>=0 && poll(&f, 1, static_cast<int>(remaining.count())) == 1, "loopback UDP timeout");
     need(recv(peer.fd, buffer.data(), buffer.size(), MSG_TRUNC) == n, "loopback packet size");
     check(ngtcp2_conn_read_pkt(peer.conn, &peer.path, nullptr, buffer.data(), n, ticks()));
     return accepted;
+  }
+};
+
+// Positions are private test coordinates. The receiver does not release a
+// repaired packet until the media context authenticates the wire and epoch.
+struct PairRepair {
+  Clock::time_point cutoff;
+  std::array<Bytes,3> part{};
+  bool consumed{};
+  Bytes add(std::size_t index, const Bytes& wire, Clock::time_point now) {
+    if (consumed || index>=3 || now>=cutoff || wire.empty() ||
+        wire.size()>max_frame || !part[index].empty()) return {};
+    part[index] = wire;
+    if (part[2].empty() || part[0].empty()==part[1].empty()) return {};
+    auto& present = part[0].empty() ? part[1] : part[0];
+    if (part[2].size()!=present.size()) return {};
+    consumed = true;
+    auto out = std::move(part[2]);
+    for (size_t k=0; k<out.size(); ++k) out[k] ^= present[k];
+    return out;
   }
 };
 
@@ -221,69 +251,110 @@ void trial() {
   voice::Listener rx({2, false}, 1);
   tx.call.install_local_epoch(1, key.view());
   rx.install({2, false}, 1, key.view());
-  Bytes video(700, 0x57);
+  using Pacer = relay_fixture::Pacer;
+  need(Pacer::stamp_for(65536s)==0 && Pacer::stamp_for(65536s-1ns)==UINT32_MAX, "NTP wrap");
+  {
+    auto replaced=std::make_unique<Pacer>();
+    (void)replaced->ready(2, 300, Clock::now());
+    (void)replaced->ready(1, 200, Clock::now());
+    replaced->discard(2);
+    replaced->discard(1);
+    (void)replaced->ready(3, 400, Clock::now());
+  }
+  auto pacer = std::make_unique<Pacer>();
+  const auto start = Clock::now();
+  const auto cutoff = start + qos::video_send_budget;
+  Bytes video(700, 0x57), next_video(700, 0x68);
   auto frames = tx.call.encrypt_video_frame(video, 0, true);
   need(frames.size() == 1, "one video packet");
-  auto second = tx.call.encrypt_video_frame(video, 33, false);
+  auto second = tx.call.encrypt_video_frame(next_video, 33, false);
   need(second.size() == 1 && second[0].wire.size() == frames[0].wire.size(), "FEC pair");
-  auto pacer = std::make_unique<relay_fixture::Pacer>();
   Bytes parity(frames[0].wire.size());
   // Fixed equal-length pair, with positions known to this fixture. Parity
   // protects ciphertext. Only a verified SFrame may enter the decoder.
   for (size_t i = 0; i < parity.size(); ++i) parity[i] = frames[0].wire[i] ^ second[0].wire[i];
-  need(pacer->probe_budget(parity.size(), 240000) &&
-       !pacer->probe_budget(parity.size(), 2000000), "FEC headroom");
+  need(pacer->probe_budget(parity.size(), 240000, cutoff) &&
+       !pacer->probe_budget(parity.size(), 240000, start) &&
+       !pacer->probe_budget(parity.size(), 2000000, cutoff), "FEC headroom");
   std::array<Bytes, 6> pending{tx.send(0), tx.send(1), tx.send(2),
       std::move(frames[0].wire), std::move(second[0].wire), std::move(parity)};
   qos::LinkScheduler queue({qos::Medium::local, max_frame, 2000000, 10, 10000, qos::Power::battery});
-  const auto start = Clock::now();
   for (std::size_t i = 0; i < pending.size(); ++i)
     need(queue.offer({i >= 3 ? qos::Traffic::video : qos::Traffic::opus,
-         static_cast<uint32_t>(pending[i].size()), i, start + 100ms}, start), "queue admission");
+         static_cast<uint32_t>(pending[i].size()), i, cutoff}, Clock::now()), "queue admission");
   std::size_t sent = 0, expired = 0;
   std::array<std::size_t, 8> ids{};
   std::size_t waits = 0;
-  while (sent < pending.size()) {
-    need(Clock::now() < start + 100ms, "missed send deadline");
+  std::array<Bytes,6> feedback{};
+  std::size_t queued=0, returned=0;
+  while (sent+expired < pending.size() || returned<queued) {
     const auto res = queue.step(Clock::now(), [&](const auto& packet) {
       const auto id = packet.ticket;
-      if (!pacer->ready(id, packet.bytes, start)) { ++waits; return false; }
       const auto before = b.count;
-      if (!a.flush(b, &pending[id], id, id == 1 || id == 4)) return false;
-      pacer->sent();
+      Clock::time_point handoff;
+      if (!a.flush(b, &pending[id], id, id == 1 || id == 4, cutoff, &handoff)) return false;
+      const int seq = pacer->sent(id, handoff);
+      need(seq == static_cast<int>(sent), "noncontiguous media sequence");
       if (b.count > before) {
         // Synthetic one-host mapping, no packet numbers added to SFrame.
         need(b.count == before + 1 && pending[id] == b.received[before], "packet identity");
         ids[before] = id;
-        auto fb = pacer->received(id, packet.bytes);
-        if (!fb.empty()) {
-          const auto replies = a.count;
-          while (!b.flush(a, &fb, id)) {
-            need(Clock::now() < start + 100ms, "feedback timeout");
-            a.flush(b);
-            std::this_thread::sleep_for(1ms);
-          }
-          need(a.count == replies + 1 && a.received[replies] == fb, "feedback identity");
-          pacer->feedback(a.received[replies]);
-        }
+        need(b.arrived[before] >= handoff, "negative flight time");
+        auto fb = pacer->received(seq, packet.bytes, b.arrived[before]);
+        if (!fb.empty()) feedback.at(queued++) = std::move(fb);
       }
       return true;
-    }, [&](auto) { ++expired; });
+    }, [&](auto p) { pacer->discard(p.ticket); ++expired; }, [&](const auto& p) {
+      const bool ready = (p.ticket != 5 || pacer->probe_budget(p.bytes, 240000, cutoff)) &&
+                         pacer->ready(p.ticket, p.bytes, start);
+      if (!ready) ++waits;
+      return ready;
+    });
     if (res == qos::LinkScheduler::Result::sent) ++sent;
-    else std::this_thread::sleep_for(1ms);
-    b.flush(a);
+    if (returned<queued) {
+      const auto replies = a.count;
+      auto& fb=feedback[returned];
+      if (b.flush(a, &fb, returned, false, cutoff)) {
+        need(a.count == replies + 1 && a.received[replies] == fb, "feedback identity");
+        pacer->feedback(a.received[replies]);
+        ++returned;
+      }
+    } else b.flush(a,nullptr,0,false,cutoff);
+    if (Clock::now()>=cutoff) {
+      queue.expire(Clock::now(),[&](auto p){ pacer->discard(p.ticket); ++expired; });
+      break;
+    }
+    if (res != qos::LinkScheduler::Result::sent)
+      std::this_thread::sleep_until(std::min(cutoff,Clock::now()+1ms));
   }
+  need(returned==queued && sent==pending.size(), "incomplete service");
   need(!expired && b.count == 4 && a.count, "loss trial");
-  Bytes repair;
+  // Reverse arrival order, either loss, two losses, duplicate, exact
+  // expiration and a corrupt reconstruction before the valid delivery.
+  for (unsigned i=0; i<2; ++i) {
+    PairRepair test{cutoff};
+    need(test.add(2,pending[5],start).empty() && test.add(2,pending[5],start).empty() &&
+         test.add(i,pending[3+i],start)==pending[4-i] &&
+         test.add(i,pending[3+i],start).empty(), "parity-first repair");
+  }
+  PairRepair late{cutoff}, corrupt{cutoff}, repair{cutoff};
+  auto damaged = pending[5];
+  damaged.back() ^= 1;
+  need(late.add(2,pending[5],start).empty() && late.add(0,pending[3],cutoff).empty() &&
+       corrupt.add(0,pending[3],start).empty(), "incomplete or expired repair");
+  const auto bad = corrupt.add(2,damaged,start);
+  need(!bad.empty() && !rx.call.decrypt_video_packet(bad), "unauthenticated repair");
+  bool repaired = false;
   bool saw_first = false, saw_next = false, saw_video = false;
   for (std::size_t i = 0; i < b.count; ++i) {
-    if (ids[i] == 3) repair = b.received[i];
-    if (ids[i] == 5) {
-      need(!repair.empty() && repair.size() == b.received[i].size(), "FEC length");
-      for (size_t k = 0; k < repair.size(); ++k) repair[k] ^= b.received[i][k];
-      auto restored = rx.call.decrypt_video_packet(repair);
-      need(restored && restored->header.seq == 1 && restored->payload == video, "FEC authentication");
-      continue;
+    if (ids[i] >= 3) {
+      const auto recovered = repair.add(ids[i]-3,b.received[i],b.arrived[i]);
+      if (!recovered.empty()) {
+        auto restored = rx.call.decrypt_video_packet(recovered);
+        need(restored && restored->header.seq == 1 && restored->payload == next_video, "FEC authentication");
+        repaired = true;
+      }
+      if (ids[i]==5) continue;
     }
     auto clear = rx.call.decrypt_packet(b.received[i]);
     need(clear && !clear->payload.empty(), "SFrame authentication");
@@ -294,7 +365,9 @@ void trial() {
       (void)rx.streams[0].decoder.decode_frame(clear->payload);
     } else saw_video = clear->payload == video;
   }
-  need(saw_next && saw_video, "voice gap or video payload");
+  need(saw_next, "voice gap");
+  need(saw_video, "video payload");
+  need(repaired, "repair data arrived too late");
   for (int i = 0; i < 60; ++i) {
     a.flush(b);
     b.flush(a);
@@ -304,6 +377,7 @@ void trial() {
   std::cout << "quic=v1 udp=loopback group=" << negotiated.group << " alpn=" << negotiated.alpn
             << " pin=matched early_data=off streams=0 submitted=6 omitted=2"
                " sframe_opus=0,2 sframe_video_bytes=700 received=4 fec_repaired=1"
+            << " last_arrival_us=" << std::chrono::duration_cast<std::chrono::microseconds>(b.arrived[b.count-1]-start).count()
             << " feedback=" << a.count << " paced_waits=" << waits << "\n";
 }
 }  // namespace

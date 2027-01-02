@@ -2,6 +2,8 @@
 
 > **Status: ISOLATED RESEARCH-ONLY (`never linked into Sealed product binaries`).**
 
+For the [shared epoch experiment](epoch/README.md), use the independently masked three-view proof. The older single-commitment experiment below remains a comparison only.
+
 ## Statement Proved (`winterfell 0.13.1`, MIT, Blake3-256 + `f128`, ZERO Pairings, ZERO Trusted Setup)
 
 Given public inputs `(cred_commitment, epoch_id, relay_id, nullifier)`, the prover constructs a genuine Winterfell 0.13.1 FRI STARK proof demonstrating knowledge of a single private witness `secret_seed` such that:

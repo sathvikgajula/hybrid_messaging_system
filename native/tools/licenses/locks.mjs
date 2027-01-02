@@ -1,3 +1,4 @@
+import {manifests} from '../verify_inventory.mjs';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
@@ -6,8 +7,7 @@ import {resolve} from 'node:path';
 export const sha=b=>createHash('sha256').update(b).digest('hex');
 export function locks(root) {
  const db = new Map();
- for(const folder of ['apps/desktop-tauri','research/openmls','research/openmls/interop','research/pq_zk_admission']) {
-   const name='native/'+folder+'/Cargo.lock';
+ for(const name of manifests.filter(path=>path.endsWith('/Cargo.lock'))) {
    const text=readFileSync(resolve(root,name),'utf8');
    const blocks=text.split(/^\[\[package\]\]\s*$/m).slice(1);
    assert.equal(blocks.length,text.match(/^\[\[package\]\]/gm).length);

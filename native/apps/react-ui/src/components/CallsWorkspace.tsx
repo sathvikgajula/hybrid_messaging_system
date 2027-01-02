@@ -128,11 +128,12 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
   const localCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const stage = useRef<HTMLDivElement | null>(null);
   const activeCall = state.active_call;
+  const ringingPreview = activeCall.phase === "outgoing_ringing" && !activeCall.camera_off;
   const useNative = state.unlocked && state.profile_token && activeCall.active && activeCall.video &&
-    activeCall.phase === "connected" && !media?.native_surface_failed &&
+    (activeCall.phase === "connected" || ringingPreview) && !media?.native_surface_failed &&
     media?.video_codec !== "jpeg" && media?.tx_video_codec !== "jpeg";
   const output = useVideoSurface(stage, useNative ? activeCall.call_id : "", activeCall.camera_off,
-                                 onSetVideoSurface);
+                                 onSetVideoSurface, ringingPreview);
 
   useEffect(() => {
     if (!selectedPeer && state.contacts?.length) {
@@ -191,6 +192,7 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
     const video = state.active_call.video;
     setStalled(false);
     if (output !== "canvas" || !active || !video || !onPollVideoFrames ||
+        (phase === "outgoing_ringing" && state.active_call.camera_off) ||
         (phase !== "connected" && phase !== "outgoing_ringing")) {
       if (remoteCanvasRef.current) remoteCanvasRef.current.width = 0;
       if (localCanvasRef.current) localCanvasRef.current.width = 0;
@@ -299,6 +301,7 @@ export const CallsWorkspace: React.FC<CallsWorkspaceProps> = ({
     state.active_call.active,
     state.active_call.phase,
     state.active_call.video,
+    state.active_call.camera_off,
     state.active_call.call_id,
     onPollVideoFrames,
     output,

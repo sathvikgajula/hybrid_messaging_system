@@ -7,6 +7,7 @@
 #include "sealed/streaming_files.hpp"
 #if defined(SEALED_HAVE_SERVICES)
 #include "sealed/preview_transport.hpp"
+#include "sealed/preview_witness.hpp"
 #include "sealed/services.hpp"
 #endif
 #if defined(SEALED_HAVE_MEDIA_CALL) && defined(SEALED_HAVE_QT_MULTIMEDIA)
@@ -747,6 +748,47 @@ int main(int argc, char** argv) {
     QAudioDevice selected_mic;
     QAudioDevice selected_speaker;
     QCameraDevice selected_cam;
+    // No signaling on a locked or conflicted session.
+    auto stop_local_call = [&]() {
+      if (active_call) {
+        active_call->hangup();
+        active_call->deleteLater();
+        active_call = nullptr;
+        active_call_peer = {};
+        active_call_id = {};
+      }
+      if (pending_offer) {
+        pending_offer->cleanse();
+        pending_offer.reset();
+      }
+      pending_offer_peer = {};
+      if (incoming_dialog) {
+        incoming_dialog->hide();
+        incoming_dialog->deleteLater();
+        incoming_dialog = nullptr;
+      }
+      if (call_overlay) {
+        call_overlay->hide();
+        call_overlay->deleteLater();
+        call_overlay = nullptr;
+        active_call_view = nullptr;
+      } else if (active_call_view) {
+        active_call_view->close();
+        active_call_view = nullptr;
+      }
+      call_muted = false;
+      call_camera_off = false;
+    };
+    auto stop_if_held = [&]() {
+      try {
+        if ((!active_call || !core->peer_key_changed(active_call_peer)) &&
+            (!pending_offer || !core->peer_key_changed(pending_offer_peer))) return;
+      } catch (...) {
+        // Missing trust information cannot authorize continued capture.
+      }
+      stop_local_call();
+      dm_spool_status->setText(QStringLiteral("Call stopped. Verify the original safety number."));
+    };
 #endif
     const char* transport_env = std::getenv("SEALED_PREVIEW_TRANSPORT");
     const char* spool_env = std::getenv("SEALED_PREVIEW_ALLOW_SPOOL");
@@ -785,7 +827,28 @@ int main(int argc, char** argv) {
                                    it != cached_contacts.end() && it->key_changed);
     };
 
+    auto refresh_directory = [&]() {
+      auto* notice = shell->directory_notice;
+      if (!core->unlocked()) {
+        notice->hide();
+        return;
+      }
+      std::string_view state = "unavailable";
+#if defined(SEALED_HAVE_SERVICES)
+      const auto now = QDateTime::currentSecsSinceEpoch();
+      if (now > 0) state = sealed::preview::witness_status(root, static_cast<std::uint64_t>(now)).state;
+#endif
+      if (state == "current") {
+        notice->hide();
+        return;
+      }
+      notice->setText((state == "stale" ? QStringLiteral("Directory checkpoint expired. ")
+                                        : QStringLiteral("Directory freshness unknown. ")) +
+          QStringLiteral("Recent changes may be missing. Compare all 60 digits with your contact."));
+      notice->show();
+    };
     auto refresh = [&]() {
+      refresh_directory();
       cached_contacts.clear();
       cached_devices.clear();
       cached_endpoints.clear();
@@ -1059,6 +1122,9 @@ int main(int argc, char** argv) {
           if (shell->calls_test_studio) shell->calls_test_studio->stop_all();
           if (shell->av_test_studio) shell->av_test_studio->stop_all();
           perm_ctrl.invalidate_pending();
+#if defined(SEALED_HAVE_MEDIA_CALL) && defined(SEALED_HAVE_QT_MULTIMEDIA)
+          stop_local_call();
+#endif
 #if defined(SEALED_HAVE_SERVICES)
           cached_mb_cli.reset();
 #endif
@@ -1307,32 +1373,7 @@ int main(int argc, char** argv) {
         cached_mb_pin.clear();
 #endif
 #if defined(SEALED_HAVE_MEDIA_CALL) && defined(SEALED_HAVE_QT_MULTIMEDIA)
-        if (active_call) {
-          active_call->hangup();
-          active_call->deleteLater();
-          active_call = nullptr;
-          active_call_peer = {};
-          active_call_id = {};
-        }
-        if (pending_offer) {
-          pending_offer->cleanse();
-          pending_offer.reset();
-        }
-        pending_offer_peer = {};
-        if (incoming_dialog) {
-          incoming_dialog->hide();
-          incoming_dialog->deleteLater();
-          incoming_dialog = nullptr;
-        }
-        if (call_overlay) {
-          call_overlay->hide();
-          call_overlay->deleteLater();
-          call_overlay = nullptr;
-          active_call_view = nullptr;
-        } else if (active_call_view) {
-          active_call_view->close();
-          active_call_view = nullptr;
-        }
+        stop_local_call();
 #endif
         selected_peer_hex.clear();
         selected_peer_label.clear();
@@ -1678,8 +1719,13 @@ int main(int argc, char** argv) {
             QStringLiteral("(Peer root key not pinned yet — open conversation to fetch)"));
       }
       if (shell->contact_message_btn) shell->contact_message_btn->setEnabled(true);
-      if (shell->contact_audio_btn) shell->contact_audio_btn->setEnabled(true);
-      if (shell->contact_video_btn) shell->contact_video_btn->setEnabled(true);
+#if defined(SEALED_HAVE_MEDIA_CALL) && defined(SEALED_HAVE_QT_MULTIMEDIA)
+      const bool can_call = !c.key_changed && sealed::media_call::OpusCodec::available();
+#else
+      const bool can_call = false;
+#endif
+      if (shell->contact_audio_btn) shell->contact_audio_btn->setEnabled(can_call);
+      if (shell->contact_video_btn) shell->contact_video_btn->setEnabled(can_call);
       if (shell->verify_contact_btn) shell->verify_contact_btn->setEnabled(true);
       if (shell->revoke_trust_btn) shell->revoke_trust_btn->setEnabled(verified);
       if (shell->remove_contact_btn) shell->remove_contact_btn->setEnabled(true);
@@ -2081,7 +2127,7 @@ int main(int argc, char** argv) {
         refresh_dm_timeline(peer, true);
         if (had_unread) refresh();
       } catch (...) {
-        shell->set_conversation_trust(label, false, false);
+        shell->set_conversation_trust(label, false, true);
         shell->show_conversation(true);
       }
     };
@@ -2176,6 +2222,8 @@ int main(int argc, char** argv) {
       if (auto sig = sealed::preview_call::decode_signal(body)) {
         if (!sealed::preview_call::allow_live_signal(sig->kind, late)) return true;
 #if defined(SEALED_HAVE_MEDIA_CALL) && defined(SEALED_HAVE_QT_MULTIMEDIA)
+        stop_if_held();
+        if (!core->unlocked() || core->peer_key_changed(peer)) return true;
         QString label = selected_peer_label;
         if (label.isEmpty()) label = QString::fromStdString(short_hex(peer));
         for (const auto& c : cached_contacts) {
@@ -2497,6 +2545,10 @@ int main(int argc, char** argv) {
       if (!core->unlocked()) {
         return;
       }
+      refresh_directory();
+#if defined(SEALED_HAVE_MEDIA_CALL) && defined(SEALED_HAVE_QT_MULTIMEDIA)
+      stop_if_held();
+#endif
       if (allow_spool && std::filesystem::exists(spool_root)) {
         for (const auto& peer_dir : std::filesystem::directory_iterator(spool_root)) {
           if (!peer_dir.is_directory()) continue;
@@ -2509,6 +2561,9 @@ int main(int argc, char** argv) {
             auto vk = read_entire_file(vk_path);
             core->pin_peer_identity(peer, vk, "preview-peer");
           } catch (...) {
+#if defined(SEALED_HAVE_MEDIA_CALL) && defined(SEALED_HAVE_QT_MULTIMEDIA)
+            stop_if_held();
+#endif
           }
         }
       }
@@ -2869,6 +2924,8 @@ int main(int argc, char** argv) {
       }
     };
     auto launch_outbound_call = [&](bool video, const sealed::client::DeviceId& intended) {
+      if (!core->unlocked() || core->peer_key_changed(intended))
+        throw std::runtime_error("Unlock and verify the original safety number first");
       require_media_access(video);
       if (selected_peer() != intended) throw std::runtime_error("Selected contact changed");
       if (active_call || pending_offer) throw std::runtime_error("Finish the current call first");
@@ -3023,6 +3080,8 @@ int main(int argc, char** argv) {
       auto launch_accept = [&, id = pending_offer->call_id, caller = pending_offer_peer]() {
         if (!pending_offer || pending_offer->call_id != id || pending_offer_peer != caller ||
             active_call || !core->unlocked()) return;
+        stop_if_held();
+        if (!pending_offer) return;
         require_media_access(pending_offer->video);
         if (!pending_offer) throw std::runtime_error("No pending call");
         auto peer = pending_offer_peer;

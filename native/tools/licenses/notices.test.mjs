@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync,mkdirSync,writeFileSync,symlinkSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {npmRows,cargoRows} from './notices.mjs';
+import {styleInputs,npmRows,cargoRows} from './notices.mjs';
+import {manifests} from '../verify_inventory.mjs';
+import {execFileSync} from 'node:child_process';
 import {locks} from './locks.mjs';
 function folder(t){
   const dir=mkdtempSync(join(tmpdir(),'notice-'));
@@ -37,10 +39,39 @@ test('cargo refuses defaults, mismatched bytes and unbound packages',t=>{
   const data={crates:[{package:p,license:'MIT'}],licenses:[l]};
   const locked=[{...p,sha256:'a'.repeat(64),locks:['native/apps/desktop-tauri/Cargo.lock']}];
   assert.equal(cargoRows(data,locked)[0].status,'missing');
+  const info=join(dir,'.cargo_vcs_info.json');
+  const git={sha1:'1'.repeat(40)};
+  writeFileSync(info,JSON.stringify({git,path_in_vcs:'a'}));
+  writeFileSync(join(dir,'Cargo.toml.orig'),'example');
+  const published=cargoRows(data,locked)[0].origin;
+  assert.equal(published.rev,git.sha1);
+  assert.equal(published.manifest,'a/Cargo.toml');
+  writeFileSync(info,JSON.stringify({git:{...git,dirty:true},path_in_vcs:'a'}));
+  assert.equal(cargoRows(data,locked)[0].origin,undefined);
   u.path=join(dir,'LICENSE');
   writeFileSync(u.path,'different');
   assert.equal(cargoRows(data,locked)[0].status,'missing');
   writeFileSync(u.path,'license');
   assert.equal(cargoRows(data,locked)[0].status,'review');
   assert.throws(()=>cargoRows(data,[]));
+});
+
+test('every tracked lock participates in the source inventory',()=>{
+  const expected=execFileSync('git',['ls-files','native'],{encoding:'utf8'}).split('\n')
+    .filter(p=>/\/(Cargo.lock|package-lock.json)$/.test(p)).sort();
+  assert.deepEqual(manifests.filter(p=>p.endsWith('.lock')||p.endsWith('package-lock.json')).sort(),expected);
+  const crates=locks('.');
+  assert(crates.some(c=>c.name==='proptest'&&c.locks.includes('native/research/formal/rust-wire/Cargo.lock')));
+});
+test('direct CSS imports retain development-only inputs',t=>{
+  const dir=folder(t),pkg=join(dir,'node_modules/tailwindcss');
+  const inputs=styleInputs('@import "tailwindcss"; @import "./fonts.css";');
+  mkdirSync(pkg,{recursive:true});
+  writeFileSync(join(dir,'package-lock.json'),JSON.stringify({packages:{
+    'node_modules/tailwindcss':{version:'4.3.5',integrity:'sha512-aQ==',dev:true}}}));
+  writeFileSync(join(pkg,'package.json'),JSON.stringify({name:'tailwindcss',version:'4.3.5',license:'MIT'}));
+  assert.equal(npmRows(dir,inputs)[0].status,'missing');
+  writeFileSync(join(pkg,'LICENSE'),'fixture');
+  assert.equal(npmRows(dir,inputs)[0].scope,'imported-asset');
+  assert.throws(()=>npmRows(dir,styleInputs('@import "@demo/unknown";')));
 });

@@ -139,4 +139,11 @@ run_and_check "epoch_exposure.pv" \
   "RESULT not event(Visible(x)) is false."
 run_and_check "ordinary_authorship.pv" "RESULT Observational equivalence is true."
 
-echo "ALL 36 PROVERIF FORMAL ASSERTIONS ACROSS 10 SEALED V3 MODELS PASSED."
+run_and_check "sparse_turn.pv" \
+  "RESULT inj-event(Applied(s,e,m)) ==> inj-event(Staged(s,e,m)) is true." \
+  "RESULT inj-event(Confirmed(s,e,m)) ==> inj-event(Applied(s,e,m)) is true." \
+  "RESULT not attacker(payload[]) is true." \
+  "RESULT not event(Confirmed(s,e,m)) is false." \
+  "RESULT not event(RepliedAgain) is false."
+
+echo "ALL 41 PROVERIF FORMAL ASSERTIONS ACROSS 11 SEALED V3 MODELS PASSED."

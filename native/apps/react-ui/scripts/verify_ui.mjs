@@ -37,7 +37,7 @@ const baseUrl = `http://127.0.0.1:${port}`;
 
 const chromePath = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const browser = await chromium.launch({
-  executablePath: fs.existsSync(chromePath) ? chromePath : undefined,
+  executablePath: process.env.SEALED_TEST_CHROMIUM || (fs.existsSync(chromePath) ? chromePath : undefined),
   headless: true,
 });
 
@@ -83,7 +83,7 @@ try {
         const clipCheck = await page.evaluate(() => {
           const header = document.querySelector("section header");
           const firstRow = document.querySelector('[data-index="0"]');
-          if (!header || !firstRow) return { ok: true };
+          if (!header || !firstRow) return { ok: false, header: !!header, row: !!firstRow };
           const hr = header.getBoundingClientRect();
           const rr = firstRow.getBoundingClientRect();
           return { ok: rr.top >= hr.bottom - 1, headerBottom: hr.bottom, rowTop: rr.top };
@@ -224,6 +224,30 @@ try {
     await page.screenshot({ path: path.join(outDir, name) });
     report.screenshots.push(name);
     report.checks.push({ view: "conversations", theme, initial, metrics, layout });
+
+    await page.goto(`${baseUrl}/?explore=a&theme=${theme}&view=conversations`, { waitUntil: "networkidle" });
+    await page.getByText("David (Key Changed)", {exact:true}).first().click();
+    await page.getByRole("alert").filter({hasText:"Messages and calls are paused"}).waitFor();
+    const held = "موقوف";
+    await composer.fill(held);
+    await composer.press("Enter");
+    if (await composer.inputValue() !== held) throw new Error("Held draft lost");
+    for (const label of ["Attach encrypted file","Start audio call","Start video call","Send encrypted message"]) {
+      const button = page.getByRole("button", { name:label, exact:true });
+      if (!(await button.isVisible()) || !(await button.isDisabled()))
+        throw new Error("Key hold missing for " + label);
+    }
+    const compare = page.getByRole("button",{name:"Compare 60 Digits"});
+    await compare.focus();
+    await page.keyboard.press("Enter");
+    const entry=page.getByLabel(/Enter all 60 digits/);
+    await entry.waitFor();
+    if (!(await entry.isVisible()) || !(await page.getByRole("dialog").evaluate(el=>el.contains(document.activeElement))))
+      throw new Error("Comparison dialog focus escaped");
+    const compareName = `react_key_change_${theme}.png`;
+    await page.screenshot({ path:path.join(outDir,compareName) });
+    report.screenshots.push(compareName);
+    report.checks.push({view:"key-change", theme, draftPreserved:true, actionsDisabled:4, dialogFocus:true});
   }
 
   if (remoteRequests.length > 0) {

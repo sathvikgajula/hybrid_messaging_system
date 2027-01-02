@@ -584,6 +584,12 @@ class NativeCallSession {
     const std::size_t n = pkts.size();
     const auto origin = std::chrono::steady_clock::now();
     if (trace) trace->encrypted = origin;
+    // Include the final fragment's minimum pacing delay before spending
+    // bandwidth on the first. Counters allocated above remain consumed.
+    if (qos::stale_video(captured, origin + sealed::bridge_media::fragment_offset(n - 1, n))) {
+      ++video_sender_expired_;
+      return false;
+    }
     std::size_t sent_count = 0;
     for (std::size_t i = 0; i < n; ++i) {
       // A lost fragment invalidates this picture. Avoid spending the rest
@@ -593,7 +599,17 @@ class NativeCallSession {
       ++sent_count;
       if (i + 1 < n && n > 4) {
         const auto due = origin + sealed::bridge_media::fragment_offset(i + 1, n);
-        if (std::chrono::steady_clock::now() < due) std::this_thread::sleep_until(due);
+        if (std::chrono::steady_clock::now() < due) {
+#if defined(__APPLE__)
+          // Producers may overlap. One event queue per sending thread avoids
+          // one frame cancelling another frame's one-shot timer.
+          thread_local sealed::media_call::MediaDeadline fragment_timer;
+          if (fragment_timer.wait_until(due) != sealed::media_call::MediaDeadline::Result::due)
+            break;
+#else
+          std::this_thread::sleep_until(due);
+#endif
+        }
       }
     }
     if (trace) {

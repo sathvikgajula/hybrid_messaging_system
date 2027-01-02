@@ -15,7 +15,7 @@ case "${1:-}" in
     javac --release 17 -Xlint:all -Werror -cp "$jar" -d "$classes" \
       AwareSubscriber.java AwareSubscriberTest.java
     java -cp "$classes:$jar" sealed.research.aware.AwareSubscriberTest
-    echo "PASS Android API 35 subscriber compile and UDP endpoint checks"
+    echo "PASS Android API 35 publisher/subscriber compile, marker and UDP checks"
     ;;
   ios)
     sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
@@ -26,7 +26,7 @@ case "${1:-}" in
     fi
     xcrun --sdk iphoneos swiftc -target arm64-apple-ios26.0 -sdk "$sdk" \
       -swift-version 6 -typecheck PairedSubscriber.swift
-    echo "PASS iOS subscriber typecheck on SDK $version"
+    echo "PASS iOS publisher/subscriber typecheck on SDK $version"
     ;;
   *)
     echo "usage: bash check.sh android|ios" >&2

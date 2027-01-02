@@ -8,6 +8,11 @@ if(APPLE)
   enable_language(OBJCXX)
   set(CMAKE_OBJCXX_STANDARD 23)
   set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+  function(sealed_test_call_activity target)
+    target_sources(${target} PRIVATE tests/apple_call_activity.mm)
+    set_source_files_properties(tests/apple_call_activity.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_link_libraries(${target} PRIVATE "-framework Foundation")
+  endfunction()
 endif()
 find_package(OpenSSL 3.5 REQUIRED COMPONENTS Crypto SSL)
 
@@ -191,6 +196,11 @@ if(SEALED_RESEARCH_MLS)
   add_custom_target(sealed-mls-build DEPENDS "${mls_lib}")
   add_library(sealed-mls-experiment SHARED IMPORTED)
   set_target_properties(sealed-mls-experiment PROPERTIES IMPORTED_LOCATION "${mls_lib}")
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # rustc cdylib has no SONAME. Avoid embedding a build-relative path
+    # in DT_NEEDED when copying the RES adapter to a disposable guest.
+    set_target_properties(sealed-mls-experiment PROPERTIES IMPORTED_NO_SONAME TRUE)
+  endif()
   add_executable(sealed-mls-trial research/openmls/driver.cpp)
   add_dependencies(sealed-mls-trial sealed-mls-build)
   target_link_libraries(sealed-mls-trial PRIVATE sealed-mls-experiment)
@@ -207,6 +217,7 @@ if(SEALED_RESEARCH_MLS)
               "${mls_src}/interop/src/adapter.rs"
               "${mls_src}/interop/src/adapter/binding.rs"
               "${mls_src}/interop/src/adapter/custody.rs"
+              "${mls_src}/interop/src/adapter/cold.rs"
               "${mls_src}/interop/src/adapter/snapshot.rs"
               "${mls_src}/interop/src/adapter/reciprocal.rs"
               "${mls_src}/interop/Cargo.toml"
@@ -363,6 +374,7 @@ if(SEALED_SQLCIPHER_DIR)
     target_include_directories(sealed-media-quality-test PRIVATE apps/bridge include)
     target_link_libraries(sealed-media-quality-test PRIVATE sealed-media-call)
     if(APPLE)
+      sealed_test_call_activity(sealed-media-quality-test)
       target_link_libraries(sealed-media-quality-test PRIVATE
         "-framework Accelerate" "-framework CoreFoundation" "-framework CoreMedia"
         "-framework CoreVideo" "-framework VideoToolbox")
@@ -906,6 +918,9 @@ if(BUILD_TESTING)
     if(UNIX AND SEALED_HAVE_OPUS)
       add_executable(sealed-relay-voice-test research/media_relay/voice_test.cpp)
       target_link_libraries(sealed-relay-voice-test PRIVATE sealed-media-call Threads::Threads)
+      if(APPLE)
+        sealed_test_call_activity(sealed-relay-voice-test)
+      endif()
       add_test(NAME research-media-relay-voice COMMAND sealed-relay-voice-test)
       set_tests_properties(research-media-relay-voice PROPERTIES TIMEOUT 60)
       add_executable(sealed-preview-lan-test tests/preview_lan_test.cpp)

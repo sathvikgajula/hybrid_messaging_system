@@ -68,6 +68,46 @@ inline void check_scheduler(std::uint32_t opus_bytes, std::uint32_t video_bytes)
   q.observe(9000000);
   check(q.mode() == Mode::p720_30 && q.step(t + 70ms, accept, never) == Result::sent);
 
+  {
+    LinkScheduler stalled(local);
+    for (unsigned i=0; i<LinkScheduler::slots_per_class; ++i)
+      check(stalled.offer({video, video_bytes, i, t+10ms}, t));
+    unsigned drops=0;
+    stalled.expire(t+10ms, [&](const Packet& p){ check(p.ticket==drops++); });
+    check(drops==LinkScheduler::slots_per_class);
+    stalled.expire(t+11ms, never);
+    check(stalled.offer({opus, opus_bytes, 40, t+80ms}, t+11ms));
+    check(stalled.offer({video, video_bytes, 41, t+85ms}, t+11ms));
+    for (auto lane : {text, guardian, bulk}) check(stalled.offer({lane, 500, 50}, t+11ms));
+    for (int i=0;i<3;++i)
+      check(stalled.step(t+12ms, [](auto p){ return p.ticket==50; }, never,
+                         [](auto){ return false; }) == Result::sent);
+    check(stalled.step(t+13ms, accept, never, [](auto){ return false; }) == Result::idle);
+    check(stalled.step(t+14ms, [](auto){ return false; }, never) == Result::blocked);
+    check(stalled.offer({opus, opus_bytes, 42, t+20ms}, t+14ms));
+    check(stalled.step(t+15ms, [](auto p){return p.ticket==42;}, never) == Result::sent);
+    stalled.expire(t+85ms, [&](auto p){ check(p.ticket==40 || p.ticket==41); ++drops; });
+    check(drops==LinkScheduler::slots_per_class+2);
+  }
+
+  // One grant followed by a shared pacer pause. A full-size video
+  // datagram takes more than one round to fund.
+  {
+    LinkScheduler paced(local);
+    const Packet speech{opus, 250, 1, t+80ms}, frame{video, 1500, 2, t+80ms};
+    for (unsigned i=0; i<2; ++i) check(paced.offer(speech, t) && paced.offer(frame, t));
+    unsigned voice_total = 0, video_total = 0;
+    for (unsigned n=0; n<2700; ++n) {
+      Packet sent{};
+      check(paced.step(t, [&](Packet p){ sent=p; return true; }, never) == Result::sent);
+      (sent.traffic==opus ? voice_total : video_total) += sent.bytes;
+      check(paced.offer(sent, t));
+      check(paced.step(t, accept, never, [](auto){return false;}) == Result::idle);
+    }
+    check(voice_total && video_total && 3*voice_total <= 4*video_total+12000 &&
+          4*video_total <= 3*voice_total+12000);
+  }
+
   // Saturate all seven classes. Use actual SFrame + UDP/IP sizes from this
   // replay and synthetic control, text, MLS, note and shard segments. Verify
   // every prefix by bytes, including partial round and failed socket writes.

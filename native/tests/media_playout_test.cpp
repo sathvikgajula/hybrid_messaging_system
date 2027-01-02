@@ -140,6 +140,16 @@ void capture_edges() {
   for (int i = 0; i < 1000; ++i) timer.record(200ms, 960, 48000);
   require(timer.report().samples == 1024 && timer.report().missed == 1080,
           "bounded timing sample and complete miss count");
+  timer.record(300ms, 960, 48000);
+  require(timer.report().max_ns == 300000000, "lost late callback maximum");
+  timer.clear();
+  CallbackTiming::Clock::time_point t{};
+  timer.arrival(t, 480, 48000);
+  timer.arrival(t + 11ms, 960, 48000);
+  timer.arrival(t + 52ms, 480, 48000);
+  const auto jitter = timer.report();
+  require(jitter.total == 2 && jitter.missed == 1 && jitter.median_ns == 1000000 &&
+          jitter.max_ns == 21000000, "callback entry interval used the wrong buffer");
 }
 
 void simulated_render_clock() {
