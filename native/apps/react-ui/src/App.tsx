@@ -311,6 +311,8 @@ export const App: React.FC<AppProps> = ({ bridgeOverride }) => {
           return { ...s, directory: evidence };
         });
         if (res.outbox_unavailable) {
+          if (res.call_active === false && state.active_call.active) await refreshBootstrap();
+          if (!active) return;
           outboxUnavailable();
           return;
         }

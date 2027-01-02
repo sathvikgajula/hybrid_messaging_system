@@ -59,6 +59,13 @@ class MainShell : public QWidget {
 
     build_top_bar();
     outer->addWidget(top_bar_);
+    directory_notice = new QLabel(this);
+    directory_notice->setWordWrap(true);
+    directory_notice->setTextFormat(Qt::PlainText);
+    directory_notice->setObjectName(QStringLiteral("pillWarning"));
+    directory_notice->setMargin(8);
+    directory_notice->hide();
+    outer->addWidget(directory_notice);
 
     auto* body = new QHBoxLayout();
     body->setContentsMargins(0, 0, 0, 0);
@@ -121,6 +128,7 @@ class MainShell : public QWidget {
   QLabel* header_name = nullptr;
   QLabel* header_username = nullptr;
   QLabel* header_trust_pill = nullptr;
+  QLabel* directory_notice = nullptr;
   QToolButton* audio_btn = nullptr;
   QToolButton* video_btn = nullptr;
   QToolButton* overflow_btn = nullptr;
@@ -304,6 +312,12 @@ class MainShell : public QWidget {
 
   void set_conversation_trust(const QString& label, bool verified, bool changed) {
     verified = verified && !changed;
+    send_btn->setEnabled(!changed);
+    attach_btn->setEnabled(!changed);
+#if defined(SEALED_HAVE_MEDIA_CALL) && defined(SEALED_HAVE_QT_MULTIMEDIA)
+    audio_btn->setEnabled(!changed);
+    video_btn->setEnabled(!changed);
+#endif
     const auto prefix = label.startsWith(QLatin1Char('@')) ? label + QStringLiteral(" · ") : QString();
     const auto state = changed ? QStringLiteral("Key changed")
                                : verified ? QStringLiteral("Verified locally") : QStringLiteral("Unverified");

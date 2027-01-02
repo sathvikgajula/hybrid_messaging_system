@@ -424,7 +424,10 @@ describe("Sealed V3 React Product UI", () => {
       vi.setSystemTime(1029999);
       const { rerender } = render(<DirectoryNotice evidence={evidence} />);
       expect(screen.queryByRole("status")).toBeNull();
+      vi.setSystemTime(1029000);
       act(() => { vi.advanceTimersByTime(1); });
+      expect(screen.queryByRole("status")).toBeNull();
+      act(() => { vi.advanceTimersByTime(999); });
       expect(screen.getByRole("status")).toHaveTextContent("Directory checkpoint expired.");
       rerender(<DirectoryNotice evidence={undefined} />);
       expect(screen.getByRole("status")).toHaveTextContent("Directory freshness unknown.");

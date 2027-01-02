@@ -531,6 +531,8 @@ int main(int argc, char** argv) {
     sealed::fs_atomic::write_file_atomic(damaged, sealed::crypto::Bytes{42}, 0600U);
     const auto paused = invoke(bob, "mailbox_poll", b_tok2);
     check(paused.find("\"outbox_unavailable\":true") != std::string::npos &&
+              paused.find(R"("call_active":false)") != std::string::npos &&
+              paused.find(R"("directory":{"state":)") != std::string::npos &&
               extract_json_int(paused, "new_messages") == 0 && std::filesystem::exists(damaged),
           "automatic poll pauses before consuming messages requiring an ACK");
     check(std::filesystem::remove(damaged), "clear synthetic fault before resuming the poll");

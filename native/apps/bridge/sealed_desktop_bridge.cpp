@@ -1843,8 +1843,11 @@ struct SealedDesktopBridge {
         const auto fr = flush_outbox_locked();
         // Stop before consuming an inbound wire whose ACK could not be queued.
         if (fr.unavailable) {
-          return "{\"new_messages\":0,\"new_call_events\":0,\"new_acks\":0,\"flushed\":0,"
-                 "\"outbox_unavailable\":true}";
+          std::ostringstream paused;
+          paused << R"({"new_messages":0,"new_call_events":0,"new_acks":0,"flushed":0,)"
+                 << R"("outbox_unavailable":true,"call_active":)" << (active_call.active ? "true" : "false")
+                 << R"(,"directory":)" << witness_json() << "}";
+          return paused.str();
         }
         flushed = fr.flushed;
         const auto acct = core->account();

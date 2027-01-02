@@ -13,7 +13,7 @@ export function directoryState(evidence: Evidence, now: number) {
 }
 
 export function DirectoryNotice({ evidence }: { evidence: Evidence }) {
-  const [, refreshClock] = useState(0);
+  const [clockRevision, refreshClock] = useState(0);
   const status = directoryState(evidence, Math.floor(Date.now() / 1000));
   const expiry = evidence?.state === "current" ? evidence.expires_at_s : 0;
   useEffect(() => {
@@ -29,7 +29,7 @@ export function DirectoryNotice({ evidence }: { evidence: Evidence }) {
       window.removeEventListener("focus", refresh);
       document.removeEventListener("visibilitychange", refresh);
     };
-  }, [status, expiry]);
+  }, [status, expiry, clockRevision]);
   if (status === "current") return null;
   return (
     <div role="status" className="shrink-0 border-b px-4 py-2 text-sm"
