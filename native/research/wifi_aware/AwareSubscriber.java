@@ -10,6 +10,9 @@ import android.net.NetworkRequest;
 import android.net.wifi.aware.AttachCallback;
 import android.net.wifi.aware.DiscoverySessionCallback;
 import android.net.wifi.aware.PeerHandle;
+import android.net.wifi.aware.DiscoverySession;
+import android.net.wifi.aware.PublishConfig;
+import android.net.wifi.aware.PublishDiscoverySession;
 import android.net.wifi.aware.SubscribeConfig;
 import android.net.wifi.aware.SubscribeDiscoverySession;
 import android.net.wifi.aware.WifiAwareManager;
@@ -24,6 +27,7 @@ import java.io.IOException;
 import java.net.DatagramSocket;
 import java.net.Inet6Address;
 import java.net.InetSocketAddress;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -31,7 +35,8 @@ import java.util.Set;
 /**
  * RES device fixture, API 33+. Call on a single worker Looper, including close.
  * The test host owns permissions, out-of-band peer selection and authentication.
- * No discovery payload, default network fallback or process-wide network binding.
+ * Only two fixed discovery markers. Never broadcast identities or the PSK.
+ * No default network fallback or process-wide network binding.
  */
 final class AwareSubscriber implements AutoCloseable {
     interface Events {
@@ -45,7 +50,16 @@ final class AwareSubscriber implements AutoCloseable {
     private final Events events;
     private final Set<PeerHandle> candidates = new HashSet<>();
     private WifiAwareSession session;
-    private SubscribeDiscoverySession subscription;
+    private DiscoverySession subscription;
+    private PeerHandle selected;
+    private NetworkRequest waiting;
+    private int localPort;
+    private boolean publisher;
+    private static final int INTENT = 1, ACCEPT = 2;
+    private static byte[] marker(int type) { return new byte[]{'S','W','A',1,(byte)type}; }
+    static boolean matches(boolean publisher, byte[] data) {
+        return Arrays.equals(data, marker(publisher ? INTENT : ACCEPT));
+    }
     private ConnectivityManager.NetworkCallback request;
     private DatagramSocket socket;
     private boolean closed;
@@ -62,6 +76,15 @@ final class AwareSubscriber implements AutoCloseable {
     }
 
     static AwareSubscriber discover(Context host, Handler worker, String service, Events events) {
+        return start(host, worker, service, events, false);
+    }
+
+    static AwareSubscriber publish(Context host, Handler worker, String service, Events events) {
+        return start(host, worker, service, events, true);
+    }
+
+    private static AwareSubscriber start(Context host, Handler worker, String service,
+                                         Events events, boolean publisher) {
         if (Build.VERSION.SDK_INT < 33 ||
             !host.getPackageManager().hasSystemFeature(PackageManager.FEATURE_WIFI_AWARE))
             throw new UnsupportedOperationException("Wi-Fi Aware unavailable");
@@ -77,9 +100,8 @@ final class AwareSubscriber implements AutoCloseable {
         ConnectivityManager network = host.getSystemService(ConnectivityManager.class);
         if (aware == null || network == null || !aware.isAvailable())
             throw new UnsupportedOperationException("Wi-Fi Aware inactive");
-        SubscribeConfig config = new SubscribeConfig.Builder()
-            .setServiceName(service).setTtlSec(30).build();
         AwareSubscriber trial = new AwareSubscriber(worker, network, events);
+        trial.publisher = publisher;
         trial.checkThread();
         aware.attach(new AttachCallback() {
             @Override public void onAttachFailed() { trial.close(); }
@@ -87,28 +109,60 @@ final class AwareSubscriber implements AutoCloseable {
                 if (trial.closed) { value.close(); return; }
                 trial.session = value;
                 try {
-                    value.subscribe(config, trial.discovery, worker);
+                    if (publisher) {
+                        value.publish(new PublishConfig.Builder().setServiceName(service)
+                            .build(), trial.discovery, worker);
+                    } else {
+                        value.subscribe(new SubscribeConfig.Builder().setServiceName(service)
+                            .build(), trial.discovery, worker);
+                    }
                 } catch (RuntimeException failure) {
                     trial.close();
                 }
             }
         }, worker);
-        worker.postDelayed(trial.deadline, 15_000);
+        if (!worker.postDelayed(trial.deadline, 15_000)) trial.close();
         return trial;
     }
 
     private final DiscoverySessionCallback discovery = new DiscoverySessionCallback() {
+        @Override public void onPublishStarted(PublishDiscoverySession value) {
+            if (closed) value.close();
+            else subscription = value;
+        }
+
         @Override public void onSubscribeStarted(SubscribeDiscoverySession value) {
             if (closed) value.close();
             else subscription = value;
         }
 
         @Override public void onServiceDiscovered(PeerHandle peer, byte[] ignored, List<byte[]> filter) {
-            if (!closed && request == null && subscription != null &&
+            if (!publisher && !closed && selected == null && subscription != null &&
                 candidates.size() < 32 && candidates.add(peer)) events.candidate(peer);
         }
 
-        @Override public void onServiceLost(PeerHandle peer, int reason) { candidates.remove(peer); }
+        @Override public void onMessageReceived(PeerHandle peer, byte[] data) {
+            if (closed || subscription == null || !matches(publisher, data)) return;
+            if (publisher) {
+                if (selected == null && candidates.size() < 32 && candidates.add(peer))
+                    events.candidate(peer);
+            } else if (peer.equals(selected) && waiting != null) {
+                // A marker only coordinates ordering. The network PSK and
+                // application authentication are still required.
+                NetworkRequest pending = waiting;
+                waiting = null;
+                try { requestPath(pending, localPort); }
+                catch (RuntimeException failure) { close(); }
+            }
+        }
+
+        @Override public void onMessageSendFailed(int id) {
+            if (!closed && socket == null && (id == INTENT || id == ACCEPT)) close();
+        }
+        @Override public void onServiceLost(PeerHandle peer, int reason) {
+            candidates.remove(peer);
+            if (peer.equals(selected) && socket == null) close();
+        }
         @Override public void onSessionConfigFailed() { close(); }
         @Override public void onSessionTerminated() { close(); }
     };
@@ -116,14 +170,33 @@ final class AwareSubscriber implements AutoCloseable {
     // Passphrase is scoped to this trial and delivered outside discovery.
     void select(PeerHandle peer, String passphrase, int udpPort) {
         checkThread();
-        if (closed || subscription == null || request != null || !candidates.contains(peer))
+        if (closed || subscription == null || selected != null || !candidates.contains(peer))
             throw new IllegalStateException("select a live result once");
         if (udpPort < 1 || udpPort > 65535) throw new IllegalArgumentException("UDP port");
-        WifiAwareNetworkSpecifier path = new WifiAwareNetworkSpecifier.Builder(subscription, peer)
-            .setPskPassphrase(passphrase).build();
+        WifiAwareNetworkSpecifier.Builder spec = new WifiAwareNetworkSpecifier.Builder(subscription, peer)
+            .setPskPassphrase(passphrase);
+        if (publisher) spec.setPort(udpPort).setTransportProtocol(17);
+        WifiAwareNetworkSpecifier path = spec.build();
         NetworkRequest target = new NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI_AWARE)
             .setNetworkSpecifier(path).build();
+        selected = peer;
+        localPort = udpPort;
+        try {
+            if (publisher) {
+                requestPath(target, udpPort);
+                subscription.sendMessage(peer, ACCEPT, marker(ACCEPT));
+            } else {
+                waiting = target;
+                subscription.sendMessage(peer, INTENT, marker(INTENT));
+            }
+        } catch (RuntimeException failure) {
+            close();
+            throw failure;
+        }
+    }
+
+    private void requestPath(NetworkRequest target, int udpPort) {
         request = new ConnectivityManager.NetworkCallback() {
             @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
                 if (closed || socket != null) return;
@@ -138,6 +211,9 @@ final class AwareSubscriber implements AutoCloseable {
                 try {
                     socket = new DatagramSocket(null);
                     network.bindSocket(socket);
+                    // Both hosts reserve the same out-of-band port. Never
+                    // use a wildcard PeerHandle or an unconnected socket.
+                    socket.bind(new InetSocketAddress(udpPort));
                     socket.connect(new InetSocketAddress(address, udpPort));
                     worker.removeCallbacks(deadline);
                     events.ready(socket);
@@ -169,6 +245,8 @@ final class AwareSubscriber implements AutoCloseable {
         closed = true;
         worker.removeCallbacks(deadline);
         candidates.clear();
+        waiting = null;
+        selected = null;
         if (socket != null) socket.close();
         try {
             if (request != null) manager.unregisterNetworkCallback(request);

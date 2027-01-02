@@ -240,6 +240,7 @@ void test_module_e_reliable_offgrid() {
     std::deque<Bytes> rx_q;
     unsigned tx_count = 0;
     bool drop_every_3rd = false;
+    bool drop_even = false;
     bool duplicate_first = false;
     bool dup_done = false;
     bool corrupt_next_data_frag = false;
@@ -253,6 +254,7 @@ void test_module_e_reliable_offgrid() {
         drop_next_receipt_frag = false;
         return;
       }
+      if (drop_even && tx_count % 2 == 0) return;
       if (drop_every_3rd && (tx_count % 3 == 0)) return;
       Bytes copy(f.begin(), f.end());
       if (corrupt_next_data_frag && !copy.empty() && copy[0] == kFrameData &&
@@ -341,18 +343,19 @@ void test_module_e_reliable_offgrid() {
     port_a.tx_count=port_b.tx_count=0;
   }
 
-  {
+  for (auto [fragments, even] : {std::pair{21u, false}, {118u, false}, {118u, true}}) {
     auto [a, b] = make_confirmed_d2b_pair();
     ReliableControlLink tx(port_a, a), rx(port_b, b);
     rx.set_accept_validator([](const DeliveredControl&, std::uint64_t) {
       return recovery::ReceiptDisposition::accepted;
     });
     rejects([&] { (void)tx.enqueue(ControlClass::owner_veto, Bytes(18000, 1), 500, 3600); });
-    const Bytes payload(800, 42);
+    const Bytes payload((fragments-1)*155+1-a.encrypted_message_size(77), 42);
     (void)tx.enqueue(ControlClass::owner_veto, payload, 500, 3600);
-    port_a.drop_every_3rd = true;
+    port_a.drop_every_3rd = !even;
+    port_a.drop_even = even;
     std::optional<DeliveredControl> delivered;
-    for (unsigned n=0; n<42 && !delivered; ++n) {
+    for (unsigned n=0; n<2*fragments && !delivered; ++n) {
       require(tx.pump_tx(500+5*n,1)==1);
       if (!port_b.rx_q.empty()) {
         require(rx.poll_rx(delivered,500+5*n,
@@ -362,6 +365,7 @@ void test_module_e_reliable_offgrid() {
     }
     require(tx.retransmitted_frags()>0 && delivered && delivered->payload==payload);
     port_a.drop_every_3rd=false;
+    port_a.drop_even=false;
     port_a.tx_count=port_b.tx_count=0;
   }
 

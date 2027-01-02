@@ -764,18 +764,23 @@ class ReliableControlLink {
         const Index i = (first + visit) % rec.fragments.size();
         if (rec.hint_acked[i]) continue;
         auto frame = encode_data_frame(rec.fragments[i], ftype);
-        if (!send_bounded(frame, rec.priority)) return sent;
+        if (!send_bounded(frame, rec.priority)) break;
         rec.cursor = (i + 1) % rec.fragments.size();
-        // If both directions lose packets periodically, keeping the same
-        // phase on every pass can permanently lose the same fragment.
-        if (++rec.pass_sent == rec.fragments.size()) {
-          rec.pass_sent = 0;
-          rec.cursor = (rec.cursor + 1) % rec.fragments.size();
-        }
         if (rec.submitted.test(i)) ++retransmitted_frags_;
         rec.submitted.set(i);
         any_sent = true;
         ++sent;
+        // End the pass even if a batched contact still has capacity. Keep
+        // consecutive attempts out of phase with every second or
+        // third loss even with no reverse hints. A shift of three
+        // changes parity while preserving the modulo-three phase.
+        if (++rec.pass_sent == rec.fragments.size()) {
+          rec.pass_sent = 0;
+          const auto n = rec.fragments.size();
+          if (n % 3 == 0) rec.cursor = (rec.cursor + 1) % n;
+          else if (n % 2 == 0) rec.cursor = (rec.cursor + 3) % n;
+          break;
+        }
       }
       if (any_sent) {
         rec.last_tx_s = now_s;

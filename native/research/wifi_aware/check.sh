@@ -15,7 +15,7 @@ case "${1:-}" in
     javac --release 17 -Xlint:all -Werror -cp "$jar" -d "$classes" \
       AwareSubscriber.java AwareSubscriberTest.java
     java -cp "$classes:$jar" sealed.research.aware.AwareSubscriberTest
-    echo "PASS Android API 35 subscriber compile and UDP endpoint checks"
+    echo "PASS Android API 35 publisher/subscriber compile, marker and UDP checks"
     ;;
   ios)
     sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
