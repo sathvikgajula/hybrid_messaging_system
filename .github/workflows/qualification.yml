@@ -67,7 +67,7 @@ jobs:
           persist-credentials: false
       - name: Compare locked Apple desktop graph and installed npm notices
         run: |
-          node --test native/tools/licenses/notices.test.mjs native/tools/verify_inventory.test.mjs
+          node --test native/tools/licenses/*.test.mjs native/tools/verify_inventory.test.mjs
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 3 -o about.tgz https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/cargo-about-0.9.3-x86_64-unknown-linux-musl.tar.gz
           echo '3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4  about.tgz' | sha256sum -c -
@@ -76,6 +76,7 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           cargo about --version
           bash native/tools/licenses/collect.sh "$RUNNER_TEMP/private-review" aarch64-apple-darwin
+          cargo tree --locked --manifest-path native/research/openmls/interop/Cargo.toml -i debug_tree -e features
 
   pq-lemmas:
     runs-on: ubuntu-24.04
