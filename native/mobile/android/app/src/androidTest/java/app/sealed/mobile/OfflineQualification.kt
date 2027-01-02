@@ -21,6 +21,7 @@ class OfflineQualification : Instrumentation() {
         val pass = "fixture-$id".toByteArray()
         val keys = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         var success = false
+        var avc = "unmeasured"
         try {
             val network = checkNotNull(targetContext.getSystemService(android.net.ConnectivityManager::class.java))
             fun requireOffline() {
@@ -75,8 +76,15 @@ class OfflineQualification : Instrumentation() {
                 check(checkNotNull(it.exportRootVk()).contentEquals(publicRoot))
             }
             requireOffline()
+            avc = AvcSurfaceTrial.run()
+            requireOffline()
             success = true
         } catch (error: Throwable) {
+            if (error.stackTrace.any { it.className.endsWith("AvcSurfaceTrial") || it.className.endsWith("SurfaceAvc") }) {
+                sendStatus(1, Bundle().apply {
+                    putString("surface_stage", error.stackTrace.first { it.className.contains("Avc") }.toString())
+                })
+            }
             sendStatus(1, Bundle().apply { putString("failure", error.javaClass.simpleName + " at " +
                 error.stackTrace.firstOrNull { it.className == OfflineQualification::class.java.name }?.lineNumber) })
         } finally {
@@ -85,6 +93,9 @@ class OfflineQualification : Instrumentation() {
             if (root.exists() && !root.deleteRecursively()) success = false
         }
         finish(if (success) Activity.RESULT_OK else Activity.RESULT_CANCELED,
-            Bundle().apply { putString("sealed", if (success) "offline-android-ok" else "failed") })
+            Bundle().apply {
+                putString("surface_avc", avc)
+                putString("sealed", if (success) "offline-android-ok" else "failed")
+            })
     }
 }

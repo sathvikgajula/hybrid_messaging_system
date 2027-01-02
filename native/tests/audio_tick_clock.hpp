@@ -171,6 +171,10 @@ class TickClock {
     semaphore_destroy(mach_task_self(), signal_);
 #endif
   }
+  // Same absolute clock and origin as drive(). Call after acquiring a wake.
+  Stamp absolute_deadline(std::size_t tick) const noexcept {
+    return origin_ + units(tick * 20000000ULL + 12000000ULL);
+  }
   bool constrained() const noexcept { return constrained_; }
   std::int64_t elapsed() const noexcept { return relative(now()); }
   std::int64_t next(std::size_t i) {

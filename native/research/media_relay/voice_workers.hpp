@@ -106,13 +106,13 @@ class AudioWorkers {
 #ifdef __APPLE__
   os_workgroup_interval_t wg_=nullptr;
   bool running_=false;
-  mach_timebase_info_data_t scale_{};
+  std::atomic<int> join_error_{0};
 #endif
  public:
   explicit AudioWorkers(bool enabled):enabled_(enabled) {
 #ifdef __APPLE__
     if (__builtin_available(macOS 11.0,*)) {
-      if (enabled && mach_timebase_info(&scale_)==KERN_SUCCESS && scale_.numer && scale_.denom)
+      if (enabled)
         wg_=AudioWorkIntervalCreate("Sealed RES voice",OS_CLOCK_MACH_ABSOLUTE_TIME,nullptr);
     }
 #endif
@@ -120,7 +120,6 @@ class AudioWorkers {
   ~AudioWorkers(){
 #ifdef __APPLE__
     if (__builtin_available(macOS 11.0,*)) {
-      finish();
       if (wg_) os_release(wg_);
     }
 #endif
@@ -146,7 +145,10 @@ class AudioWorkers {
       (void)index;
       bool qos=request_interactive();
       if (__builtin_available(macOS 11.0,*)) {
-        if (team.wg_) member_=os_workgroup_join(team.wg_,&token_)==0;
+        const int rc=team.wg_ ? os_workgroup_join(team.wg_,&token_) : ENODEV;
+        member_=rc==0;
+        int empty=0;
+        if(rc) team.join_error_.compare_exchange_strong(empty,rc);
         ok=member_ && qos;
       }
 #elif defined(__linux__)
@@ -184,20 +186,39 @@ class AudioWorkers {
 #endif
     }
   };
+  int join_error() const noexcept {
+#ifdef __APPLE__
+    return join_error_.load();
+#else
+    return 0;
+#endif
+  }
+  // Stack scope is nested inside the joined controller's lifetime. In
+  // particular, worker exceptions finish the interval before leaving it.
+  class Interval {
+    AudioWorkers& team_;
+   public:
+    explicit Interval(AudioWorkers& team) noexcept : team_(team) {}
+    Interval(const Interval&)=delete;
+    ~Interval() {
+      team_.finish();
+      measuring.store(false);
+    }
+  };
   bool ready() const noexcept { return enabled_ && joined_.load(); }
   // Only the joined controller manages the interval. A missed policy or a
   // refused operation must be visible in the exported qualification flag.
-  void begin(std::uint64_t remaining_ns) noexcept {
+  void begin(std::uint64_t absolute_end) noexcept {
 #ifdef __APPLE__
     if (__builtin_available(macOS 11.0,*)) {
       if(!ready())return;
       auto now=mach_absolute_time();
-      auto budget=std::max<std::uint64_t>(1,remaining_ns*scale_.denom/scale_.numer);
-      running_=os_workgroup_interval_start(wg_,now,now+budget,nullptr)==0;
+      if(now>=absolute_end)return; // already a miss, no synthetic budget
+      running_=os_workgroup_interval_start(wg_,now,absolute_end,nullptr)==0;
       if(!running_)joined_=false;
     }
 #else
-    (void)remaining_ns;
+    (void)absolute_end;
 #endif
   }
   void finish() noexcept {

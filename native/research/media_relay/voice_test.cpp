@@ -342,6 +342,7 @@ void pooled(Trial trial, unsigned run, bool active = false, std::ostream* trace 
   if (active) timer.emplace(ticks,true);
   AudioWorkers::Member controller(pool.team(),0);
   for (; tick < ticks; ++tick) {
+    AudioWorkers::Interval scope(pool.team());
     auto& row = records[tick];
     if (active) {
       row.wake = timer->next(tick);
@@ -349,8 +350,7 @@ void pooled(Trial trial, unsigned run, bool active = false, std::ostream* trace 
       row.alloc = provider_calls.load();
       measuring.store(true);
       row.cpu = cpu_ns();
-      auto remaining=static_cast<std::int64_t>(tick)*20000000+12000000-row.start;
-      pool.team().begin(remaining>0?remaining:0);
+      pool.team().begin(timer->absolute_deadline(tick));
     }
     auto start = Clock::now();
     sending = true;
@@ -399,7 +399,7 @@ void pooled(Trial trial, unsigned run, bool active = false, std::ostream* trace 
   std::sort(times.begin(), times.end());
   std::cout << (active ? "active paced=1 late_ticks=" : "pool paced=0");
   if (active) std::cout << late << " suspended=" << slots.front().sink.suspended * trial.slots;
-  std::cout << " policy=" << pool.team().ready() << " clock_rt=" << (active && timer->constrained())
+  std::cout << " join_error=" << pool.team().join_error() << " policy=" << pool.team().ready() << " clock_rt=" << (active && timer->constrained())
             << " provider_calls=" << provider_calls.load() << " slots=" << trial.slots << " loss_pct=" << (trial.loss ? 2 : 0)
             << " run=" << run << " workers=" << trial.workers << " ticks=" << ticks
             << " decoded=" << decoded << " plc=" << plc << " udp_equivalent_bytes=" << bytes
