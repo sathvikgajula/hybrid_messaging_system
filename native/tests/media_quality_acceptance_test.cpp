@@ -179,6 +179,27 @@ int codec_only() {
   std::array<Clock::time_point, 90> capture{};
   std::vector<double> elapsed;
   bool failed = false;
+  // Preserve the RGBA baseline. Use a second decoder with no RGBA handler
+  // to check the native NV12 path independently of the compatibility path.
+  VideoToolboxH264Decoder direct;
+  unsigned direct_ids=0;
+  direct.set_pixel_callback([&](CVPixelBufferRef buffer) {
+    if(!buffer || CVPixelBufferGetWidth(buffer)!=1280 || CVPixelBufferGetHeight(buffer)!=720 ||
+       CVPixelBufferGetPixelFormatType(buffer)!=kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+       CVPixelBufferGetPlaneCount(buffer)!=2 ||
+       CVPixelBufferLockBaseAddress(buffer,kCVPixelBufferLock_ReadOnly)!=kCVReturnSuccess)
+      return false;
+    const auto* y=static_cast<const std::uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(buffer,0));
+    const auto stride=CVPixelBufferGetBytesPerRowOfPlane(buffer,0);
+    unsigned id=0;
+    const bool valid=y && stride>=1280;
+    if(valid) for(unsigned bit=0;bit<8;++bit)
+      if(y[16*stride+16+32*bit]>128)id|=1u<<bit;
+    if(CVPixelBufferUnlockBaseAddress(buffer,kCVPixelBufferLock_ReadOnly)!=kCVReturnSuccess ||
+       !valid || id!=direct_ids)return false;
+    ++direct_ids;
+    return true;
+  });
   VideoToolboxH264Decoder decoder;
   decoder.set_callback([&](DecodedRgbaFrame&& frame) {
     if (frame.width != 1280 || frame.height != 720 ||
@@ -213,6 +234,8 @@ int codec_only() {
       if (auto frame = assembler.push(*frag)) {
         if (!decoder.decode_annexb(frame->payload.data(), frame->payload.size()))
           throw std::runtime_error("decode failed");
+        if(!direct.decode_annexb(frame->payload.data(),frame->payload.size()) || direct_ids!=i+1)
+          throw std::runtime_error("direct NV12 source ID mismatch");
       }
     }
     if (failed || elapsed.size() != i + 1) throw std::runtime_error("decoded source ID mismatch");
@@ -220,6 +243,7 @@ int codec_only() {
 
   }
   encoder.stop();
+  direct.stop();
   decoder.stop();
   return 0;
 }

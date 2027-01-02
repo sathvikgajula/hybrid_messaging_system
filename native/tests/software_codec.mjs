@@ -41,7 +41,7 @@ const framed = Buffer.concat(offsets.flatMap((pos,i) => {
 const roundtrip = run(helper, [], framed);
 assert(roundtrip.stdout.equals(encoded));
 const trace = roundtrip.stderr.toString().trim();
-assert.match(trace,/^frames=90 epochs=3 reordered=90 packets=[0-9]+$/);
+assert.match(trace,/^frames=90 epochs=3 reordered=90 repaired=90 packets=[0-9]+$/);
 const pixels = run(ffmpeg,[...common,'-f','h264','-i','pipe:0','-threads','1','-pix_fmt','gray',
   '-f','rawvideo','pipe:1'],roundtrip.stdout).stdout;
 assert.equal(pixels.length, count * stride);
