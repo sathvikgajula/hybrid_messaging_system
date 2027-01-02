@@ -82,10 +82,12 @@ export class CarryQueue {
   // the attempt durably before releasing an exact copy to the next hop.
   // Neither handoff nor retry exhaustion proves delivery. Retain through
   // expiry so a duplicate cannot reset the retry count.
-  claim(now) {
+  claim(now, availableBytes=maxWire) {
+    if (!Number.isSafeInteger(availableBytes) || availableBytes<0)
+      throw new Error('invalid contact budget')
     return this.#transaction(now, db => {
-      const row = db.prepare(`SELECT * FROM pending WHERE next_ms<=? AND attempts<?
-        ORDER BY next_ms, expires, created, seq LIMIT 1`).get(now, maxAttempts)
+      const row = db.prepare(`SELECT * FROM pending WHERE next_ms<=? AND attempts<? AND length(wire)<=?
+        ORDER BY next_ms, expires, created, seq LIMIT 1`).get(now, maxAttempts, availableBytes)
       if (!row) return null
       const wire = Buffer.from(row.wire)
       const {created, sequence, expires} = verifyBundle(this.#route, wire)

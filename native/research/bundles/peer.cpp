@@ -47,6 +47,21 @@ Bytes turn(DirectSession& from, DirectSession& to, std::size_t mtu, const Bytes&
       require(!interrupted.put(frames[i], consume));
     require(!deliveries && sparse::next_epoch(to) == epoch);
   }
+  using Clock = std::chrono::steady_clock;
+  using namespace std::chrono_literals;
+  auto now = Clock::now();
+  // At the exact timeout an incomplete set cannot be spliced into a
+  // subsequent contact. A repeated first packet does not extend its life.
+  {
+    sparse::Receiver gap(to, mtu);
+    require(!gap.put(frames.front(), consume, now));
+    rejects([&] { (void)gap.put(frames[1], consume, now-1s); });
+    const auto expiry = now + sparse::assembly_limit(mtu);
+    require(!gap.put(frames.front(), consume, expiry-1s));
+    for (Index i=1; i<frames.size(); ++i)
+      require(!gap.put(frames[i], consume, expiry+5s*(int(i)-1)));
+    require(!deliveries && sparse::next_epoch(to) == epoch);
+  }
   sparse::Receiver rx(to, mtu);
   rejects([&] { rx.put(View(frames[0]).first(12), consume); });
   auto altered = frames.back();
@@ -54,11 +69,14 @@ Bytes turn(DirectSession& from, DirectSession& to, std::size_t mtu, const Bytes&
   for (Index i = 0; i + 1 < frames.size(); ++i) require(!rx.put(frames[i], consume));
   rejects([&] { rx.put(altered, consume); });
   require(!deliveries && sparse::next_epoch(to) == epoch);
+  now = Clock::now();
+  require((frames.size()-1)*5 > 60);
   std::optional<Bytes> ack;
   for (int pass = 1; pass < 3; ++pass) {
     for (const auto& f : frames) require(sealed::crypto::ct_equal(staged.next().value(), f));
     for (auto it = frames.rbegin(); it != frames.rend(); ++it) {
-      if (auto reply = rx.put(*it, consume)) {
+      now += 5s;
+      if (auto reply = rx.put(*it, consume, now)) {
         if (ack) require(*ack == *reply);
         ack = std::move(reply);
       }

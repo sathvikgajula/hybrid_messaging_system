@@ -119,3 +119,24 @@ test('byte quota, record quota, expiry and clock checks', () => {
     } finally { q.close() }
   }
 })
+
+test('a small contact skips the large head without debiting its retries', t => {
+  const dir=mkdtempSync(join(tmpdir(),'short-contact-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const db=join(dir,'carry.db')
+  const large=bundle({sequence:1,payload:record(700)})
+  const small=bundle({sequence:2})
+  const q=new CarryQueue(db,route)
+  try {
+    assert.equal(q.store(large,now),'stored')
+    assert.equal(q.store(small,now),'stored')
+    assert.throws(()=>q.claim(now,-1))
+    for (let i=0;i<10;++i) assert.equal(q.claim(now,small.length-1),null)
+    assert.deepEqual(q.claim(now,small.length),small)
+  } finally { q.close() }
+  const reopened=new CarryQueue(db,route)
+  try {
+    assert.deepEqual(reopened.claim(now,large.length),large)
+    assert.equal(reopened.claim(now,large.length),null)
+  } finally { reopened.close() }
+})

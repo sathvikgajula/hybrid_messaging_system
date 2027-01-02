@@ -60,26 +60,38 @@ class Sender {
   }
 };
 
+// Budget two complete passes at the bridge's five-second transmit interval.
+// A late fragment never extends an existing deadline. Other users of
+// grid::Assembly retain the original default.
+inline std::chrono::seconds assembly_limit(Index mtu) {
+  require(mtu >= 104 && mtu <= 192);
+  const auto stride = mtu - grid::header;
+  return std::chrono::seconds(10 * ((max_record + stride - 1) / stride));
+}
+
 class Receiver {
+  using Clock = std::chrono::steady_clock;
+  std::optional<Clock::time_point> previous_;
   DirectSession& session_;
   const Index mtu_;
   grid::Assembly inbox_;
   Digest accepted_{};
   Bytes last_ack_;
  public:
-  Receiver(DirectSession& s, Index mtu) : session_(s), mtu_(mtu) {
-    require(mtu >= 104 && mtu <= 192);
-  }
+  Receiver(DirectSession& s, Index mtu) : session_(s), mtu_(mtu), inbox_(assembly_limit(mtu)) {}
   Receiver(const Receiver&) = delete;
   ~Receiver() { if (!last_ack_.empty()) OPENSSL_cleanse(last_ack_.data(), last_ack_.size()); }
 
   // Only a complete authenticated next turn commits receiver state.
   // A repeated record after a lost ACK returns the exact same receipt
   // with no second delivery. Partial reassembly and ACK cache are volatile.
-  std::optional<Bytes> put(View part, const std::function<void(View)>& deliver) {
+  std::optional<Bytes> put(View part, const std::function<void(View)>& deliver,
+                           Clock::time_point now = Clock::now()) {
     require(!session_.is_terminated() && !session_.is_superseded() &&
             part.size() > grid::header && 256u * part[32] + part[33] <= max_record);
-    auto wire = inbox_.put(part, mtu_);
+    require(!previous_ || *previous_ <= now);
+    previous_ = now;
+    auto wire = inbox_.put(part, mtu_, now);
     if (!wire) return {};
     const auto digest = crypto::sha256(*wire);
     if (!last_ack_.empty() && digest == accepted_) return last_ack_;

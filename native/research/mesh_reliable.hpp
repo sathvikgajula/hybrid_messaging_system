@@ -1,4 +1,5 @@
 #pragma once
+#include <bitset>
 #include "mesh.hpp"
 #include "sealed/fs_atomic.hpp"
 #include "sealed/guarded_recovery.hpp"
@@ -271,7 +272,9 @@ struct QueuedRecord {
   std::uint64_t expires_at_s = 0;
   std::uint64_t last_hint_s = 0;
   std::uint64_t last_tx_s = 0;
-  Index retries = 0;
+  std::bitset<512> submitted;
+  Index cursor = 0; // only a successfully submitted frame advances the cyclic pass
+  Index pass_sent = 0;
   bool preencrypted = false;
   bool urgent_lane = false;
   bool encrypted = false;
@@ -312,7 +315,19 @@ class ReliableControlLink {
   std::map<Digest, recovery::DeliveryReceipt> receipts_by_logical_;
   std::map<Digest, recovery::AuthenticatedReceiptToken> receipt_tokens_by_logical_;
 
+  // Leave time for one full retransmission on the serial bridge.
+  static constexpr Index pass_limit = (20min / 5s) / 2;
+  using Time = std::chrono::steady_clock::time_point;
   struct PartialRx {
+    std::optional<Time> first;
+    std::optional<Bytes> add(View raw, Index mtu, Time now) {
+      if (first && now < *first) throw std::runtime_error("assembly clock reversed");
+      if (!first || now - *first >= assembly.lifetime) {
+        first = now;
+        std::fill(seen_frags.begin(), seen_frags.end(), false);
+      }
+      return assembly.put(raw, mtu, now);
+    }
     Assembly assembly{20min};
     std::vector<bool> seen_frags;
     std::uint16_t total_frags = 0;
@@ -322,7 +337,12 @@ class ReliableControlLink {
   std::map<Digest, PartialRx> partial_receipt_rx_;
 
   // Outbound receipt fragments queued back to the sender (compact D2b-encrypted RREC1).
-  std::deque<Bytes> receipt_tx_queue_;
+  struct ReceiptBatch {
+    Digest digest;
+    std::vector<Bytes> frames;
+    Index next = 0;
+  };
+  std::deque<ReceiptBatch> receipt_tx_queue_;
 
   // Authenticated acceptance cache keyed by wire_digest -> exact encrypted return receipt wire
   // + frame_type. Used ONLY after D2b authentication + mandatory policy validation succeed!
@@ -386,10 +406,18 @@ class ReliableControlLink {
   }
 
   void enqueue_receipt_fragments(Byte rcpt_frame_type, View encrypted_receipt_wire) {
-    auto frags = fragment(encrypted_receipt_wire, app_mtu_ - 1);
-    for (const auto& f : frags) {
-      receipt_tx_queue_.push_back(encode_data_frame(f, rcpt_frame_type));
-    }
+    const Digest key = crypto::sha256(encrypted_receipt_wire);
+    const auto urgent = rcpt_frame_type == kFrameUrgentRcpt;
+    const auto limit = urgent ? kMaxOutboxTotal : kMaxOutboxTotal - kUrgentReserveSlots;
+    // Retries can requeue from the authenticated cache after space returns.
+    // Do not restart a partial response on each duplicate data fragment.
+    if (receipt_tx_queue_.size() >= limit ||
+        std::any_of(receipt_tx_queue_.begin(), receipt_tx_queue_.end(),
+                    [&](const ReceiptBatch& b) { return b.digest == key; })) return;
+    ReceiptBatch batch{key, {}};
+    for (const auto& f : fragment(encrypted_receipt_wire, app_mtu_ - 1))
+      batch.frames.push_back(encode_data_frame(f, rcpt_frame_type));
+    receipt_tx_queue_.push_back(std::move(batch));
   }
 
   void sort_outbox() {
@@ -404,6 +432,10 @@ class ReliableControlLink {
                      });
   }
 
+  bool wire_fits(Index bytes) const noexcept {
+    return bytes && bytes <= 48000 && bytes <= pass_limit * (app_mtu_ - kReliableFragOverhead);
+  }
+
   void check_outbox_capacity(ControlClass cls) const {
     const bool urgent = (cls <= ControlClass::security_alert);
     const Index limit = urgent ? kMaxOutboxTotal : (kMaxOutboxTotal - kUrgentReserveSlots);
@@ -413,7 +445,7 @@ class ReliableControlLink {
     }
   }
 
-  void handle_inbound_receipt_fragment(View raw, Byte frame_type, std::uint64_t now_s) {
+  void handle_inbound_receipt_fragment(View raw, Byte frame_type, std::uint64_t now_s, Time now) {
     require(raw.size() > grid::header);
     Digest rcpt_wire_id{};
     std::copy_n(raw.begin(), 32, rcpt_wire_id.begin());
@@ -434,7 +466,8 @@ class ReliableControlLink {
       it->second.total_frags = total_frags;
       it->second.frame_type = frame_type;
     }
-    auto wire_opt = it->second.assembly.put(raw, app_mtu_ - 1);
+    require(it->second.total_frags == total_frags && it->second.frame_type == frame_type);
+    auto wire_opt = it->second.add(raw, app_mtu_ - 1, now);
     it->second.seen_frags[frag_idx] = true;
     if (!wire_opt) return;
     partial_receipt_rx_.erase(it);
@@ -518,6 +551,7 @@ class ReliableControlLink {
   void set_connected(bool online) noexcept { connected_ = online; }
   bool is_connected() const noexcept { return connected_; }
   const AirtimeLimiter& limiter() const noexcept { return limiter_; }
+  Index pending_receipts() const noexcept { return receipt_tx_queue_.size(); }
   Index pending_records() const noexcept { return outbox_.size(); }
   Index delivered_count() const noexcept { return delivered_count_; }
   Index rejected_count() const noexcept { return rejected_count_; }
@@ -601,7 +635,11 @@ class ReliableControlLink {
   // Encryption happens ONCE inside D2b on first TX.
   Digest enqueue(ControlClass cls, View payload, std::uint64_t now_s, std::uint64_t ttl_s,
                  const Digest& attempt_id = {}, std::uint64_t epoch = 0) {
-    require(!payload.empty() && payload.size() <= 48000 && ttl_s > 0);
+    // A queued record can become a ratchet turn before transmission.
+    // Reserve the full SRM2 header, fixed D2b fields, KEM turn and KC.
+    constexpr Index max_envelope = 77 + 86 + direct::kMlKemCtBytes + direct::kMlKemPkBytes + 48;
+    require(!payload.empty() && payload.size() <= 48000 && wire_fits(max_envelope + payload.size()) &&
+            ttl_s > 0 && ttl_s <= UINT64_MAX - now_s);
     check_outbox_capacity(cls);
     const Digest logical_id = fresh_logical_id();
     // SRM2 envelope: "SRM2"(4) + cls(1) + logical_id(32) + attempt_id(32) + epoch(8) + payload
@@ -633,7 +671,7 @@ class ReliableControlLink {
   Digest enqueue_preencrypted(ControlClass cls, View preencrypted_d2b_wire,
                               const Digest& notice_id, const Digest& attempt_id,
                               std::uint64_t epoch, std::uint64_t now_s, std::uint64_t ttl_s) {
-    require(!preencrypted_d2b_wire.empty() && preencrypted_d2b_wire.size() <= 48000 && ttl_s > 0 &&
+    require(wire_fits(preencrypted_d2b_wire.size()) && ttl_s > 0 && ttl_s <= UINT64_MAX - now_s &&
             now_s > 0 && notice_id != Digest{});
     check_outbox_capacity(cls);
     QueuedRecord rec{};
@@ -678,10 +716,14 @@ class ReliableControlLink {
     Index sent = 0;
 
     while (!receipt_tx_queue_.empty() && sent < max_frames) {
-      const auto& rf = receipt_tx_queue_.front();
+      auto& batch = receipt_tx_queue_.front();
+      const auto& rf = batch.frames[batch.next];
       if (!send_bounded(rf, ControlClass::owner_veto)) return sent;
       receipt_bytes_tx_ += rf.size();
-      receipt_tx_queue_.pop_front();
+      if (++batch.next == batch.frames.size()) {
+        ++receipts_sent_;
+        receipt_tx_queue_.pop_front();
+      }
       ++sent;
     }
 
@@ -695,6 +737,7 @@ class ReliableControlLink {
       }
       if (!rec.encrypted) {
         direct::DirectSession& sess = (rec.urgent_lane && urgent_dm_ != nullptr) ? *urgent_dm_ : dm_;
+        require(wire_fits(sess.encrypted_message_size(rec.plaintext_body.size())));
         rec.d2b_wire = sess.encrypt_message(rec.plaintext_body);
         OPENSSL_cleanse(rec.plaintext_body.data(), rec.plaintext_body.size());
         rec.plaintext_body.clear();
@@ -704,12 +747,10 @@ class ReliableControlLink {
         rec.encrypted = true;
       }
 
-      // Bounded SACK hint check: if every fragment was hinted received (e.g., via
-      // a lost receipt OR a spoofed complete=true SACK) and no authenticated D2b
-      // receipt arrived within `kHintReprobeSeconds`, reset hints and re-probe!
-      const bool all_hinted =
-          std::all_of(rec.hint_acked.begin(), rec.hint_acked.end(), [](bool v) { return v; });
-      if (all_hinted && now_s >= rec.last_hint_s + kHintReprobeSeconds) {
+      // Expire a whole hint window, including partial hints. Duplicates
+      // never extend its start and clock rollback cannot pin the window.
+      if ((now_s < rec.last_hint_s || now_s - rec.last_hint_s >= kHintReprobeSeconds) &&
+          std::any_of(rec.hint_acked.begin(), rec.hint_acked.end(), [](bool v) { return v; })) {
         std::fill(rec.hint_acked.begin(), rec.hint_acked.end(), false);
         ++sack_hint_resets_;
       }
@@ -718,11 +759,21 @@ class ReliableControlLink {
                              ? kFrameDataPreEnc
                              : (rec.urgent_lane ? kFrameUrgentData : kFrameData);
       bool any_sent = false;
-      for (Index i = 0; i < rec.fragments.size() && sent < max_frames; ++i) {
+      const auto first = rec.cursor;
+      for (Index visit = 0; visit < rec.fragments.size() && sent < max_frames; ++visit) {
+        const Index i = (first + visit) % rec.fragments.size();
         if (rec.hint_acked[i]) continue;
         auto frame = encode_data_frame(rec.fragments[i], ftype);
         if (!send_bounded(frame, rec.priority)) return sent;
-        if (rec.retries > 0) ++retransmitted_frags_;
+        rec.cursor = (i + 1) % rec.fragments.size();
+        // If both directions lose packets periodically, keeping the same
+        // phase on every pass can permanently lose the same fragment.
+        if (++rec.pass_sent == rec.fragments.size()) {
+          rec.pass_sent = 0;
+          rec.cursor = (rec.cursor + 1) % rec.fragments.size();
+        }
+        if (rec.submitted.test(i)) ++retransmitted_frags_;
+        rec.submitted.set(i);
         any_sent = true;
         ++sent;
       }
@@ -732,7 +783,6 @@ class ReliableControlLink {
           rec.state = DeliveryState::fragment_progress;
           state_by_logical_[rec.logical_id] = DeliveryState::fragment_progress;
         }
-        ++rec.retries;
       }
       // Head-of-line per-lane stop-and-wait: finish the highest-priority record
       // on the selected D2b lane before starting lower-priority records on that lane.
@@ -744,7 +794,8 @@ class ReliableControlLink {
   // Poll one inbound radio frame. Returns true if a frame was read from port_.
   // Sets `delivered` ONLY after complete reassembly, D2b authentication, and
   // acceptance validation succeed!
-  bool poll_rx(std::optional<DeliveredControl>& delivered, std::uint64_t now_s = 0) {
+  bool poll_rx(std::optional<DeliveredControl>& delivered, std::uint64_t now_s = 0,
+               Time now = std::chrono::steady_clock::now()) {
     delivered.reset();
     if (!connected_) return false;
     auto frame_opt = port_.read_fragment();
@@ -768,10 +819,11 @@ class ReliableControlLink {
       for (auto& rec : outbox_) {
         if (rec.encrypted && rec.wire_digest == sack.wire_digest &&
             rec.fragments.size() == sack.total_frags) {
+          if (std::none_of(rec.hint_acked.begin(), rec.hint_acked.end(), [](bool v) { return v; }))
+            rec.last_hint_s = now_s;
           for (Index i = 0; i < sack.total_frags; ++i) {
             if (sack.received_mask[i]) rec.hint_acked[i] = true;
           }
-          rec.last_hint_s = now_s;
           if (rec.state == DeliveryState::queued) {
             rec.state = DeliveryState::fragment_progress;
             state_by_logical_[rec.logical_id] = DeliveryState::fragment_progress;
@@ -786,7 +838,7 @@ class ReliableControlLink {
     if (ftype == kFrameReceipt || ftype == kFrameUrgentRcpt) {
       if (frame.size() > 1 + grid::header) {
         try {
-          handle_inbound_receipt_fragment(View(frame).subspan(1), ftype, now_s);
+          handle_inbound_receipt_fragment(View(frame).subspan(1), ftype, now_s, now);
         } catch (const std::exception&) {
           ++auth_failures_;
         }
@@ -811,7 +863,7 @@ class ReliableControlLink {
     const Index step = (app_mtu_ - 1) - grid::header;
     const Index total_bytes = 256u * raw[32] + raw[33];
     const Index off = 256u * raw[34] + raw[35];
-    if (total_bytes == 0 || total_bytes > 48000 || off >= total_bytes || (off % step) != 0) {
+    if (!wire_fits(total_bytes) || off >= total_bytes || (off % step) != 0) {
       ++auth_failures_;
       return true;
     }
@@ -845,7 +897,8 @@ class ReliableControlLink {
     }
     std::optional<Bytes> wire_opt;
     try {
-      wire_opt = it->second.assembly.put(raw, app_mtu_ - 1);
+      require(it->second.total_frags == total_frags && it->second.frame_type == ftype);
+      wire_opt = it->second.add(raw, app_mtu_ - 1, now);
       it->second.seen_frags[frag_idx] = true;
     } catch (const std::exception&) {
       // Corrupted fragment (e.g., mismatched total/digest): discard partial slot
@@ -969,7 +1022,6 @@ class ReliableControlLink {
     Bytes rcpt_wire = sess.encrypt_message(recovery::encode_delivery_receipt(rcpt));
     remember_accepted_receipt(wire_id, rcpt_ftype, rcpt_wire);
     enqueue_receipt_fragments(rcpt_ftype, rcpt_wire);
-    ++receipts_sent_;
 
     if (disp == recovery::ReceiptDisposition::accepted ||
         disp == recovery::ReceiptDisposition::duplicate_accepted) {
