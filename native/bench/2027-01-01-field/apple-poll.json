@@ -1,0 +1,99 @@
+{
+  "job": "https://github.com/sathvikgajula/hybrid_messaging_system/actions/runs/53216938927/job/164804917441",
+  "attempt": 1,
+  "head": "9e42c82b7c6b7b9fcd763805c3a8b397215166b5",
+  "checkout": "eba1fcfcff56efd59d0d162768b0f884f432b268",
+  "tree": "9c38936585cf4135685f39d7b6694ba105157a9c",
+  "unit": "us",
+  "endpoint": "native_poll",
+  "encoderSetup": {
+    "n": 30,
+    "median": 136774.5,
+    "p90": 162846,
+    "p95": 190749,
+    "p99": 196719,
+    "max": 196719
+  },
+  "encoderStartToFirstPoll": {
+    "n": 30,
+    "median": 205357,
+    "p90": 232433,
+    "p95": 261188,
+    "p99": 264786,
+    "max": 264786
+  },
+  "runMedians": {
+    "prepare": {
+      "n": 30,
+      "median": 641,
+      "p90": 746,
+      "p95": 974,
+      "p99": 1189,
+      "max": 1189
+    },
+    "encode": {
+      "n": 30,
+      "median": 5376,
+      "p90": 6077,
+      "p95": 6238,
+      "p99": 6261.5,
+      "max": 6261.5
+    },
+    "protect": {
+      "n": 30,
+      "median": 212.25,
+      "p90": 251.5,
+      "p95": 258.5,
+      "p99": 286.5,
+      "max": 286.5
+    },
+    "send": {
+      "n": 30,
+      "median": 7503.75,
+      "p90": 8139,
+      "p95": 8321,
+      "p99": 8642.5,
+      "max": 8642.5
+    },
+    "protectEndToAssembly": {
+      "n": 30,
+      "median": 7558.5,
+      "p90": 8242.5,
+      "p95": 8443,
+      "p99": 8741,
+      "max": 8741
+    },
+    "queue": {
+      "n": 30,
+      "median": 24.5,
+      "p90": 30,
+      "p95": 37,
+      "p99": 37,
+      "max": 37
+    },
+    "decodeAndPublish": {
+      "n": 30,
+      "median": 3383.25,
+      "p90": 4171,
+      "p95": 4556,
+      "p99": 4636,
+      "max": 4636
+    },
+    "waitForPoll": {
+      "n": 30,
+      "median": 15373.5,
+      "p90": 17799,
+      "p95": 18665,
+      "p99": 18958,
+      "max": 18958
+    },
+    "captureToPoll": {
+      "n": 30,
+      "median": 33207,
+      "p90": 33369,
+      "p95": 33394,
+      "p99": 33411.5,
+      "max": 33411.5
+    }
+  }
+}

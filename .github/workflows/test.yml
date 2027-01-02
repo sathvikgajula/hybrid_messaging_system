@@ -10,6 +10,12 @@ on:
 permissions:
   contents: read
 
+# Superseded revisions of one PR can otherwise occupy all macOS slots
+# while its current iOS check waits. Never cancel a push or manual run.
+concurrency:
+  group: hybrid-ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
+
 jobs:
   formal-verification-proverif:
     runs-on: ubuntu-24.04
