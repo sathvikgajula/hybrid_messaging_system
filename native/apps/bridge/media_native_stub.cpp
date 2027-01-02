@@ -48,7 +48,7 @@ StudioSnapshot NativeMediaStudio::snapshot() const { return {}; }
 struct NativeCallHardware::Impl {};
 NativeCallHardware::NativeCallHardware() : impl_(new Impl()) {}
 NativeCallHardware::~NativeCallHardware() { delete impl_; }
-bool NativeCallHardware::start_audio(MicPcmCallback, std::string& error_out) {
+bool NativeCallHardware::start_audio(MicPcmCallback, std::string& error_out, bool) {
   error_out = "Native OS call audio requires macOS AVFoundation host.";
   return false;
 }

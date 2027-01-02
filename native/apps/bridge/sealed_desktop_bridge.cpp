@@ -393,10 +393,11 @@ struct SealedDesktopBridge {
     }
   };
   std::shared_ptr<CallDisplay> display;
-  // Only media_slot_mu guards the connected main-thread presentation capability.
+  // Only media_slot_mu guards the display capability, including its allowed planes.
   std::weak_ptr<CallDisplay> connected_display;
   std::string connected_display_id;
   bool preview_disabled = false;
+  bool local_only = false;
 #endif
   std::mutex media_slot_mu;
   std::weak_ptr<sealed::bridge_call::NativeCallSession> media_slot_session;
@@ -794,6 +795,17 @@ struct SealedDesktopBridge {
             }
 #endif
             )) {
+#if defined(__APPLE__)
+      // Only publish after NV12 startup. A JPEG-only camera still needs
+      // the compatibility path. A ringing caller may show only their own image.
+      if (display && active_call.phase == "outgoing_ringing") {
+        std::lock_guard mlk(media_slot_mu);
+        connected_display = display;
+        connected_display_id = active_call.call_id;
+        local_only = true;
+        preview_disabled = false;
+      }
+#endif
       return;
     }
     if (!call_hw.start_camera(
@@ -817,6 +829,7 @@ struct SealedDesktopBridge {
       connected_display = display;
       connected_display_id = active_call.call_id;
       preview_disabled = active_call.camera_off;
+      local_only = false;
     }
 #endif
     studio.stop_all();
@@ -829,10 +842,9 @@ struct SealedDesktopBridge {
             [weak_sess](const std::array<std::int16_t, 960>& pcm) {
               if (auto s = weak_sess.lock()) s->send_audio_pcm(pcm);
             },
-            aerr)) {
+            aerr, active_call.muted)) {
       log_diag("Call audio hardware start note: " + aerr);
     }
-    call_hw.set_capture_muted(active_call.muted);
     if (want_video && !active_call.camera_off) {
       start_call_camera_locked();
     }
@@ -923,6 +935,15 @@ struct SealedDesktopBridge {
         active_call.video = false;
         active_call.audio_only_fallback = true;
         call_hw.stop_camera();
+#if defined(__APPLE__) && defined(SEALED_HAVE_MEDIA_CALL)
+        {
+          std::lock_guard mlk(media_slot_mu);
+          connected_display.reset();
+          connected_display_id.clear();
+          preview_disabled = true;
+        }
+        if (display) display->view.detach();
+#endif
       }
 #if defined(SEALED_HAVE_MEDIA_CALL)
       if (call_session && sig.udp_port != 0) {
@@ -1011,6 +1032,8 @@ struct SealedDesktopBridge {
     };
     callback_stats("capture_callback", audio.capture);
     callback_stats("render_callback", audio.render);
+    callback_stats("capture_interval_error", audio.capture_jitter);
+    callback_stats("render_interval_error", audio.render_jitter);
 #if defined(__APPLE__)
     if (display) {
       oss << ",\"native_surface\":" << (display->view.attached() ? "true" : "false")
@@ -2513,7 +2536,7 @@ int sealed_bridge_set_video_surface(SealedDesktopBridge* bridge, const char* pro
     auto session = bridge->media_slot_session.lock();
     if (!display || !session) return 0;
     using Rect = sealed::bridge_media::SurfaceRect;
-    const Rect r{remote[0], remote[1], remote[2], remote[3]};
+    const Rect r = bridge->local_only ? Rect{} : Rect{remote[0], remote[1], remote[2], remote[3]};
     const Rect l = bridge->preview_disabled ? Rect{} : Rect{local[0], local[1], local[2], local[3]};
     auto& surface = display->view;
     if (!view || (!r.width && !l.width)) {

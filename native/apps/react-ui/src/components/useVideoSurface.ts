@@ -51,7 +51,7 @@ export function videoLayout(stage: HTMLElement, cameraOff: boolean): Layout | nu
 }
 
 export function useVideoSurface(stage: RefObject<HTMLElement | null>, callId: string,
-                                cameraOff: boolean, send?: SetVideoSurface): Mode {
+                                cameraOff: boolean, send?: SetVideoSurface, localOnly = false): Mode {
   const [mode, setMode] = useState<Mode>("hidden");
   const off = useRef(cameraOff);
   const update = useRef<(() => void) | null>(null);
@@ -80,7 +80,7 @@ export function useVideoSurface(stage: RefObject<HTMLElement | null>, callId: st
         if (layout && !fallback) {
           touched = true;
           try {
-            accepted = await send(callId, layout.remote, layout.local);
+            accepted = await send(callId, localOnly ? empty : layout.remote, layout.local);
           } catch {
             if (!disposed) await detach();
           }
@@ -138,7 +138,7 @@ export function useVideoSurface(stage: RefObject<HTMLElement | null>, callId: st
       window.visualViewport?.removeEventListener("scroll", sync);
       if (touched) void detach();
     };
-  }, [stage, callId, send]);
+  }, [stage, callId, send, localOnly]);
 
   return callId && send ? mode : "canvas";
 }

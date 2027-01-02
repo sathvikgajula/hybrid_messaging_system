@@ -125,11 +125,30 @@ class CallbackTiming {
     std::uint64_t total{}, missed{}, samples{}, median_ns{}, p90_ns{}, p95_ns{}, p99_ns{}, max_ns{};
   };
 
+  // The preceding buffer determines the interval to the next callback.
+  // Entry-time jitter is distinct from time spent inside the callback.
+  void arrival(Clock::time_point now, std::uint32_t frames, unsigned rate) noexcept {
+    if (!frames || !rate) return;
+    if (primed_) {
+      const auto delta = std::chrono::duration_cast<std::chrono::nanoseconds>(now - previous_);
+      if (delta.count() >= 0) {
+        const auto diff = delta.count() - expected_ns_;
+        record(std::chrono::nanoseconds(diff < 0 ? -diff : diff), previous_frames_, previous_rate_);
+      }
+    }
+    previous_ = now;
+    expected_ns_ = (1000000000LL * frames) / rate;
+    previous_frames_ = frames;
+    previous_rate_ = rate;
+    primed_ = true;
+  }
+
   void record(Clock::duration elapsed, std::uint32_t frames, unsigned rate) noexcept {
     if (!frames || !rate || elapsed < Clock::duration::zero()) return;
     const auto ns = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
     const auto n = total_.load(std::memory_order_relaxed);
+    if (ns > maximum_.load(std::memory_order_relaxed)) maximum_.store(ns, std::memory_order_relaxed);
     if (n < samples_.size()) samples_[n] = ns;
     if (ns > (1000000000ULL * frames) / rate) missed_.fetch_add(1, std::memory_order_relaxed);
     total_.store(n + 1, std::memory_order_release);
@@ -150,14 +169,19 @@ class CallbackTiming {
     out.p90_ns = pct(90);
     out.p95_ns = pct(95);
     out.p99_ns = pct(99);
-    out.max_ns = pct(100);
+    out.max_ns = maximum_.load(std::memory_order_relaxed);
     return out;
   }
 
-  void clear() noexcept { missed_ = total_ = 0; }
+  void clear() noexcept { maximum_ = missed_ = total_ = 0; primed_ = false; }
 
  private:
   std::array<std::uint64_t, 1024> samples_{};
-  std::atomic<std::uint64_t> total_{0}, missed_{0};
+  Clock::time_point previous_{};
+  std::int64_t expected_ns_{};
+  std::uint32_t previous_frames_{};
+  unsigned previous_rate_{};
+  bool primed_{};
+  std::atomic<std::uint64_t> total_{0}, missed_{0}, maximum_{0};
 };
 }  // namespace sealed::media_call

@@ -432,6 +432,18 @@ jobs:
         node native/tools/frame_timing.mjs --startup "$out/encoder-startup.csv" | tee "$out/encoder-startup.json"
         node native/tools/frame_timing.mjs "$out"/trace-*.csv >"$out/frame-timing.json"
         node -e 'console.log(JSON.stringify(require("./"+process.argv[1]).medians))' "$out/frame-timing.json"
+    - name: Separate the Apple clock, handoff and 50-slot Opus deadlines
+      if: runner.os == 'macOS' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.body, '[voice-soak]')) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[voice-soak]')))
+      timeout-minutes: 7
+      shell: bash
+      run: |
+        set -euo pipefail
+        out=build/ci-artifacts/macos-arm64
+        bin=build/native/sealed-relay-voice-test
+        node --test native/tools/voice_timing.test.mjs
+        "$bin" --deadline-30 "$out/voice-deadlines.csv"
+        node native/tools/voice_timing.mjs "$out/voice-deadlines.csv" "$bin" >"$out/voice-summary.json"
+        node -e 'const r=require("./"+process.argv[1]); console.log(r.total); if (!r.deadline_pass) console.log("::warning::Apple 12 ms qualification failed. Keep the media gate closed.")' "$out/voice-summary.json"
     - name: Ten-minute synthetic 720p30 and duplex audio measurement
       if: runner.os == 'macOS' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.body, '[video-soak]')))
       shell: bash

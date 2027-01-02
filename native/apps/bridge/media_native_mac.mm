@@ -21,6 +21,8 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <pthread.h>
+#include <pthread/qos.h>
 #include <openssl/crypto.h>
 
 namespace sealed::bridge_media {
@@ -648,6 +650,15 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
   self.frameCounter += 1;
 
   if (self.vtEnc) {
+    bool presented = false;
+    if (self.localPixelCb) {
+      sealed::bridge_media::NativeCallHardware::LocalPixelCallback preview;
+      {
+        std::lock_guard<std::mutex> lock(*self.mu);
+        preview = *self.localPixelCb;
+      }
+      presented = preview && preview(imgBuf, captured);
+    }
     // The capture queue admits the freshest raw image. No network work
     // happens on a VideoToolbox callback or while holding the encoder lock.
     if (auto frame = self.vtEnc->encode(imgBuf, fps)) {
@@ -662,14 +673,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     } else if (self.encodeFailures) {
       ++(*self.encodeFailures);
     }
-    if (self.localPixelCb) {
-      sealed::bridge_media::NativeCallHardware::LocalPixelCallback preview;
-      {
-        std::lock_guard<std::mutex> lock(*self.mu);
-        preview = *self.localPixelCb;
-      }
-      if (preview && preview(imgBuf, captured)) return;
-    }
+    if (presented) return;
     if (self.localRgbaCb && (self.frameCounter % 2 == 1)) {
       auto pip = sealed::bridge_media::cvpixelbuffer_to_rgba(imgBuf, 240);
       if (!pip.rgba.empty()) {
@@ -721,6 +725,21 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
 namespace sealed::bridge_media {
 
+// The engine retains the blocks. Each block retains its own session at
+// construction. Late callbacks cannot access a new session or the owner.
+struct CallAudioState {
+  sealed::media_call::CaptureRing mic_ring;
+  sealed::media_call::CallbackTiming capture_cost, render_cost, capture_jitter, render_jitter;
+  sealed::media_call::PlayoutRing playout_ring;
+  std::atomic_flag feeding{};
+  std::atomic<std::uint64_t> underruns{0};
+  std::atomic<bool> active{false};
+  ~CallAudioState() {
+    mic_ring.clear();
+    playout_ring.clear();
+  }
+};
+
 struct NativeCallHardware::Impl {
   std::mutex mu;
   AVAudioEngine* audio_engine = nil;
@@ -736,12 +755,8 @@ struct NativeCallHardware::Impl {
   std::unique_ptr<VideoToolboxH264Encoder> vt_enc;
   std::atomic<int> target_fps{30};
   std::atomic<std::uint64_t> capture_drops{0}, rate_skips{0}, encode_failures{0};
-  sealed::media_call::CaptureRing mic_ring;
-  sealed::media_call::CallbackTiming capture_cost, render_cost;
-  sealed::media_call::PlayoutRing playout_ring;
-  std::atomic_flag feeding{};
-  std::atomic<std::uint64_t> underruns{0};
-  std::atomic<bool> active{false};
+  std::shared_ptr<CallAudioState> audio;
+  id<NSObject> activity = nil;
 };
 
 NativeCallHardware::NativeCallHardware() : impl_(new Impl()) {}
@@ -750,7 +765,8 @@ NativeCallHardware::~NativeCallHardware() {
   delete impl_;
 }
 
-bool NativeCallHardware::start_audio(MicPcmCallback on_mic_frame, std::string& error_out) {
+bool NativeCallHardware::start_audio(MicPcmCallback on_mic_frame, std::string& error_out,
+                                     bool initially_muted) {
   if (check_media_permission(MediaKind::Microphone) != MediaAuthState::Granted) {
     error_out = "Microphone permission is not granted in macOS System Settings.";
     return false;
@@ -772,11 +788,8 @@ bool NativeCallHardware::start_audio(MicPcmCallback on_mic_frame, std::string& e
     }
     const auto rate = static_cast<unsigned>(in_fmt.sampleRate);
     auto* impl = impl_;
-    impl->mic_ring.clear();
-    impl->capture_cost.clear();
-    impl->render_cost.clear();
-    impl->playout_ring.clear();
-    impl->underruns.store(0);
+    auto state = std::make_shared<CallAudioState>();
+    state->mic_ring.set_muted(initially_muted);
 
     // Use the engine's real-time input and output render threads. Never run
     // a codec, session callback or socket write on either hardware thread.
@@ -784,14 +797,15 @@ bool NativeCallHardware::start_audio(MicPcmCallback on_mic_frame, std::string& e
     AVAudioSinkNode* capture = [[AVAudioSinkNode alloc]
         initWithReceiverBlock:^OSStatus(const AudioTimeStamp*, AVAudioFrameCount frames,
                                         const AudioBufferList* inputData) {
-          if (!impl->active.load(std::memory_order_acquire)) return noErr;
+          if (!state->active.load(std::memory_order_acquire)) return noErr;
           const auto start = Clock::now();
           if (!inputData || !inputData->mNumberBuffers || !inputData->mBuffers[0].mData ||
               frames > inputData->mBuffers[0].mDataByteSize / sizeof(float))
             return kAudio_ParamError;
           auto* src = static_cast<const float*>(inputData->mBuffers[0].mData);
-          impl->mic_ring.capture({src, frames}, rate, start);
-          impl->capture_cost.record(Clock::now() - start, frames, rate);
+          state->capture_jitter.arrival(start, frames, rate);
+          state->mic_ring.capture({src, frames}, rate, start);
+          state->capture_cost.record(Clock::now() - start, frames, rate);
           return noErr;
         }];
     [eng attachNode:capture];
@@ -803,10 +817,13 @@ bool NativeCallHardware::start_audio(MicPcmCallback on_mic_frame, std::string& e
         initWithRenderBlock:^OSStatus(BOOL*, const AudioTimeStamp*, AVAudioFrameCount frameCount,
                                       AudioBufferList* outputData) {
           const auto start = Clock::now();
+          if (!outputData) return kAudio_ParamError;
+          const bool active = state->active.load(std::memory_order_acquire);
+          state->render_jitter.arrival(start, frameCount, 48000);
           bool had_underrun = false;
           for (AVAudioFrameCount f = 0; f < frameCount; ++f) {
             std::int16_t s16 = 0;
-            if (!impl->playout_ring.pop_sample(s16)) {
+            if (active && !state->playout_ring.pop_sample(s16)) {
               had_underrun = true;
             }
             const float sample = static_cast<float>(s16) / 32768.0f;
@@ -815,10 +832,10 @@ bool NativeCallHardware::start_audio(MicPcmCallback on_mic_frame, std::string& e
               if (ptr && f < outputData->mBuffers[b].mDataByteSize / sizeof(float)) ptr[f] = sample;
             }
           }
-          if (had_underrun && impl->active.load(std::memory_order_relaxed)) {
-            impl->underruns.fetch_add(1, std::memory_order_relaxed);
+          if (had_underrun && state->active.load(std::memory_order_relaxed)) {
+            state->underruns.fetch_add(1, std::memory_order_relaxed);
           }
-          impl->render_cost.record(Clock::now() - start, frameCount, 48000);
+          state->render_cost.record(Clock::now() - start, frameCount, 48000);
           return noErr;
         }];
     [eng attachNode:playout];
@@ -832,21 +849,22 @@ bool NativeCallHardware::start_audio(MicPcmCallback on_mic_frame, std::string& e
       return false;
     }
     try {
-      impl->active.store(true, std::memory_order_release);
-      impl->mic_worker = std::thread([impl, send = std::move(on_mic_frame)] {
+      state->active.store(true, std::memory_order_release);
+      impl->mic_worker = std::thread([impl, state, send = std::move(on_mic_frame)] {
+        (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
         sealed::media_call::PlayoutRing::Pcm pcm{};
-        while (impl->active.load(std::memory_order_acquire)) {
+        while (state->active.load(std::memory_order_acquire)) {
           bool ready = false;
           {
             // Only the worker and control thread use this gate. Finish or
             // invalidate outstanding frames before a mute transition returns.
             std::lock_guard lock(impl->mic_control);
-            ready = impl->mic_ring.pop(pcm, Clock::now());
-            if (ready && impl->active.load(std::memory_order_acquire)) {
+            ready = state->mic_ring.pop(pcm, Clock::now());
+            if (ready && state->active.load(std::memory_order_acquire)) {
               try {
                 send(pcm);
               } catch (...) {
-                impl->active.store(false, std::memory_order_release);
+                state->active.store(false, std::memory_order_release);
               }
             }
           }
@@ -855,12 +873,15 @@ bool NativeCallHardware::start_audio(MicPcmCallback on_mic_frame, std::string& e
         }
       });
     } catch (const std::system_error&) {
-      impl->active.store(false, std::memory_order_release);
+      state->active.store(false, std::memory_order_release);
       [eng stop];
-      impl->mic_ring.clear();
       error_out = "Failed to start the microphone worker.";
       return false;
     }
+    impl->activity = [[NSProcessInfo processInfo]
+        beginActivityWithOptions:(NSActivityLatencyCritical | NSActivityUserInitiated)
+        reason:@"Live encrypted call audio"];
+    std::atomic_store(&impl->audio, state);
     impl->audio_engine = eng;
   }
   return true;
@@ -868,25 +889,31 @@ bool NativeCallHardware::start_audio(MicPcmCallback on_mic_frame, std::string& e
 
 void NativeCallHardware::set_capture_muted(bool muted) {
   std::lock_guard lock(impl_->mic_control);
-  impl_->mic_ring.set_muted(muted);
+  if (auto state = std::atomic_load(&impl_->audio)) state->mic_ring.set_muted(muted);
 }
 
 NativeCallHardware::AudioMetrics NativeCallHardware::audio_metrics() const {
-  return {impl_->capture_cost.report(), impl_->render_cost.report(), impl_->mic_ring.discarded()};
+  auto state = std::atomic_load(&impl_->audio);
+  if (!state) return {};
+  return {state->capture_cost.report(), state->render_cost.report(),
+          state->capture_jitter.report(), state->render_jitter.report(), state->mic_ring.discarded()};
 }
 
 void NativeCallHardware::enqueue_playout_pcm(const std::array<std::int16_t, 960>& pcm) {
-  if (impl_->feeding.test_and_set()) return;
-  if (impl_->active.load()) (void)impl_->playout_ring.push(pcm);
-  impl_->feeding.clear();
+  auto state = std::atomic_load(&impl_->audio);
+  if (!state || state->feeding.test_and_set()) return;
+  if (state->active.load()) (void)state->playout_ring.push(pcm);
+  state->feeding.clear();
 }
 
 std::uint64_t NativeCallHardware::playout_overflows() const noexcept {
-  return impl_->playout_ring.overflows();
+  auto state = std::atomic_load(&impl_->audio);
+  return state ? state->playout_ring.overflows() : 0;
 }
 
 std::uint64_t NativeCallHardware::playout_underruns() const noexcept {
-  return impl_->underruns.load(std::memory_order_relaxed);
+  auto state = std::atomic_load(&impl_->audio);
+  return state ? state->underruns.load(std::memory_order_relaxed) : 0;
 }
 
 bool NativeCallHardware::start_camera(const std::string& device_id, CameraJpegCallback on_jpeg,
@@ -1111,8 +1138,8 @@ void NativeCallHardware::stop_camera() {
 }
 
 void NativeCallHardware::stop_all() {
-  impl_->active.store(false);
-  stop_camera();
+  auto state = std::atomic_exchange(&impl_->audio, std::shared_ptr<CallAudioState>{});
+  if (state) state->active.store(false, std::memory_order_release);
   @autoreleasepool {
     AVAudioEngine* eng = nil;
     {
@@ -1122,11 +1149,12 @@ void NativeCallHardware::stop_all() {
     }
     if (eng) [eng stop];
     if (impl_->mic_worker.joinable()) impl_->mic_worker.join();
-    impl_->mic_ring.clear();
-    // The remote playout worker may still be finishing a previous push.
-    while (impl_->feeding.test()) std::this_thread::yield();
-    impl_->playout_ring.clear();
+    if (impl_->activity) {
+      [[NSProcessInfo processInfo] endActivity:impl_->activity];
+      impl_->activity = nil;
+    }
   }
+  stop_camera();
 }
 
 }  // namespace sealed::bridge_media

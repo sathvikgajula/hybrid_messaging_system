@@ -1,6 +1,6 @@
 #pragma once
 
-#include "voice.hpp"
+#include "voice_clock.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -33,6 +33,8 @@ class SlotPool {
   }
 
   ~SlotPool() { stop(); }
+
+  bool interactive() const noexcept { return interactive_.load(); }
 
   void round() {
     {
@@ -74,6 +76,7 @@ class SlotPool {
   }
 
   void run() {
+    if (!request_interactive()) interactive_.store(false);
     std::unique_lock lock(mu_);
     std::size_t seen = 0;
     for (;;) {
@@ -90,6 +93,7 @@ class SlotPool {
   const std::size_t slots_;
   const Task task_;
   std::vector<std::thread> helpers_;
+  std::atomic<bool> interactive_{true};
   std::atomic<std::size_t> cursor_{0};
   std::mutex mu_;
   std::condition_variable start_, done_;

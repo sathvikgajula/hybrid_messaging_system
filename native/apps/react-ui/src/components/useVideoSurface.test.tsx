@@ -78,6 +78,22 @@ describe("native call presentation", () => {
     expect(props.onPollVideoFrames).not.toHaveBeenCalled();
   });
 
+  it("offers only the caller preview until connection and never attaches an incoming ring", async () => {
+    const props = await callProps();
+    const {state, onSetVideoSurface: set} = props;
+    const incoming = { ...state, active_call: { ...state.active_call, phase: "incoming_ringing" as const } };
+    const outgoing = { ...state, active_call: { ...state.active_call, phase: "outgoing_ringing" as const } };
+    const view = render(<CallsWorkspace {...props} state={incoming} />);
+    expect(set).not.toHaveBeenCalled();
+    view.rerender(<CallsWorkspace {...props} state={outgoing} />);
+    await waitFor(() => expect(set.mock.calls.at(-1)?.[2][2]).toBeGreaterThan(0));
+    expect(set.mock.calls.at(-1)?.[1]).toEqual(empty);
+    view.rerender(<CallsWorkspace {...props} />);
+    await waitFor(() => expect(set.mock.calls.at(-1)?.[1][2]).toBeGreaterThan(0));
+    expect(props.onPollVideoFrames).not.toHaveBeenCalled();
+    view.unmount();
+  });
+
   it.each(["video_codec", "tx_video_codec"])("detaches for JPEG on %s", async field => {
     const props = await callProps();
     const view = render(<CallsWorkspace {...props} />);

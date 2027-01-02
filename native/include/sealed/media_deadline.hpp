@@ -1,6 +1,9 @@
 #pragma once
 
 #if defined(__APPLE__)
+#include <atomic>
+#include <cstdint>
+#include <mach/mach_time.h>
 #include <cerrno>
 #include <chrono>
 #include <fcntl.h>
@@ -17,6 +20,7 @@ class MediaDeadline {
   using Clock = std::chrono::steady_clock;
 
   MediaDeadline() noexcept {
+    (void)mach_timebase_info(&scale_);
     if (fd_ < 0) return;
     struct kevent cancel;
     EV_SET(&cancel, 2, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
@@ -30,6 +34,20 @@ class MediaDeadline {
   MediaDeadline& operator=(const MediaDeadline&) = delete;
 
   Result wait_until(Clock::time_point deadline) const noexcept {
+    // Short audio and fragment waits use one absolute Mach deadline.
+    // Reserve kqueue for long interruptible waits. Stop latency on the
+    // short path is bounded by one requested buffer plus scheduling delay.
+    if (deadline - Clock::now() <= std::chrono::milliseconds(20) && scale_.numer && scale_.denom) {
+      for (;;) {
+        if (interrupted_.exchange(false, std::memory_order_acq_rel)) return Result::interrupted;
+        const auto now = mach_absolute_time();
+        const auto delay = std::chrono::ceil<std::chrono::nanoseconds>(deadline - Clock::now()).count();
+        if (delay <= 0) return Result::due;
+        const auto ticks = (static_cast<std::uint64_t>(delay) * scale_.denom + scale_.numer - 1) / scale_.numer;
+        const auto rc = mach_wait_until(now + ticks);
+        if (rc != KERN_SUCCESS && rc != KERN_ABORTED) return Result::unavailable;
+      }
+    }
     if (fd_ < 0) return Result::unavailable;
     for (;;) {
       const auto remaining = std::chrono::ceil<std::chrono::nanoseconds>(deadline - Clock::now());
@@ -41,13 +59,17 @@ class MediaDeadline {
       const int n = kevent(fd_, &request, 1, &fired, 1, nullptr);
       if (n < 0 && errno == EINTR) continue;
       if (n != 1 || (fired.flags & EV_ERROR)) return Result::unavailable;
-      if (fired.filter == EVFILT_USER) return Result::interrupted;
+      if (fired.filter == EVFILT_USER) {
+        if (interrupted_.exchange(false, std::memory_order_acq_rel)) return Result::interrupted;
+        continue;
+      }
       if (fired.filter != EVFILT_TIMER) return Result::unavailable;
       // Recheck the original monotonic deadline, including after interruption.
     }
   }
 
   void interrupt() const noexcept {
+    interrupted_.store(true, std::memory_order_release);
     if (fd_ < 0) return;
     struct kevent cancel;
     EV_SET(&cancel, 2, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
@@ -55,6 +77,8 @@ class MediaDeadline {
   }
 
  private:
+  mach_timebase_info_data_t scale_{};
+  mutable std::atomic<bool> interrupted_{false};
   int fd_ = kqueue();
 };
 

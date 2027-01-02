@@ -584,6 +584,12 @@ class NativeCallSession {
     const std::size_t n = pkts.size();
     const auto origin = std::chrono::steady_clock::now();
     if (trace) trace->encrypted = origin;
+    // Include the final fragment's minimum pacing delay before spending
+    // bandwidth on the first. Counters allocated above remain consumed.
+    if (qos::stale_video(captured, origin + sealed::bridge_media::fragment_offset(n - 1, n))) {
+      ++video_sender_expired_;
+      return false;
+    }
     std::size_t sent_count = 0;
     for (std::size_t i = 0; i < n; ++i) {
       // A lost fragment invalidates this picture. Avoid spending the rest

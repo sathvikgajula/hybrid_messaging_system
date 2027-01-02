@@ -1,0 +1,31 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { report } from './voice_timing.mjs';
+
+const lines = ['run,tick,workers,constraint,qos,wake_ns,start_ns,send_done_ns,done_ns,process_cpu_ns'];
+for (let i=0;i<7500;i++) {
+  const t=i%250, due=t*20000000;
+  lines.push([1+Math.floor(i/250),t,4,1,1,due,due+2,due+7,due+13,31].join(','));
+}
+test('complete paced tick sequence and policy required',()=>{
+  const valid=lines.join('\n');
+  assert(report(valid,'darwin').deadline_pass);
+  assert(!report(valid,'linux').deadline_pass);
+  assert(!report(valid.replace('1,0,4,1,1','1,0,4,0,1'),'darwin').deadline_pass);
+  assert.throws(()=>report(lines.slice(0,-1).join('\n'),'darwin'));
+  assert.throws(()=>report(valid.replace('1,0,4','1,1,4'),'darwin'));
+  assert.throws(()=>report(valid.replace(',0,2,7,13,31',',0,2,14,13,31'),'darwin'));
+});
+test('overlap and exact 12 ms threshold',()=>{
+  const copy=lines.slice();
+  copy[1]='1,0,4,1,1,0,0,1,24000000,17000000';
+  copy[2]='1,1,4,1,1,21000000,24000001,27000000,32000000,13000000';
+  const {total,deadline_pass}=report(copy.join('\n'),'darwin');
+  assert(!deadline_pass);
+  assert.equal(total.ns.backlog.max,4000000);
+  assert.equal(total.ns.handoff.max,2);
+  assert.equal(total.work_ge_12ms,1);
+  assert.equal(total.finish_ge_12ms,2);
+  assert.equal(total.work_fits_but_schedule_misses,1);
+  assert.equal(total.late_20ms,1);
+});
