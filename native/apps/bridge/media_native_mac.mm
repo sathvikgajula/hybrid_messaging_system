@@ -4,6 +4,7 @@
 
 #include "media_native.hpp"
 #include "sealed/playout_clock.hpp"
+#include "sealed/media_deadline.hpp"
 #include "vt_h264_mac.hpp"
 
 #import <AVFoundation/AVFoundation.h>
@@ -852,7 +853,12 @@ bool NativeCallHardware::start_audio(MicPcmCallback on_mic_frame, std::string& e
       state->active.store(true, std::memory_order_release);
       impl->mic_worker = std::thread([impl, state, send = std::move(on_mic_frame)] {
         (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        // This asynchronous worker does codec and network I/O. It does
+        // not render to the engine's hardware workgroup deadline.
         sealed::media_call::PlayoutRing::Pcm pcm{};
+        sealed::media_call::MediaDeadline idle;
+        constexpr auto poll = std::chrono::milliseconds(1);
+        auto wake = Clock::now();
         while (state->active.load(std::memory_order_acquire)) {
           bool ready = false;
           {
@@ -869,7 +875,14 @@ bool NativeCallHardware::start_audio(MicPcmCallback on_mic_frame, std::string& e
             }
           }
           if (ready) OPENSSL_cleanse(pcm.data(), sizeof(pcm));
-          else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          else {
+            const auto now = Clock::now();
+            wake += poll;
+            if (wake <= now) wake = now + poll;
+            if (idle.wait_until(wake) == sealed::media_call::MediaDeadline::Result::unavailable) {
+              state->active.store(false, std::memory_order_release);
+            }
+          }
         }
       });
     } catch (const std::system_error&) {

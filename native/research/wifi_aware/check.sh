@@ -26,7 +26,7 @@ case "${1:-}" in
     fi
     xcrun --sdk iphoneos swiftc -target arm64-apple-ios26.0 -sdk "$sdk" \
       -swift-version 6 -typecheck PairedSubscriber.swift
-    echo "PASS iOS subscriber typecheck on SDK $version"
+    echo "PASS iOS publisher/subscriber typecheck on SDK $version"
     ;;
   *)
     echo "usage: bash check.sh android|ios" >&2
