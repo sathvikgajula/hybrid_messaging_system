@@ -29,6 +29,8 @@ check Veto NoRebootApply
 check Veto NoLateVeto
 check Outbox NoOfflineReceipt
 check Veto NoThirdVeto
+check Veto NoSecondBootVeto
+check Outbox NoReceiverRecovery
 check Epochs Safe
 check Epochs NoEviction
 check Epochs NoFenceGap

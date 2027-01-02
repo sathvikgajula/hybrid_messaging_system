@@ -20,9 +20,12 @@ VARIABLES
   \* @type: Bool;
   applied,
   \* @type: Int;
-  signer
+  signer,
+  \* @type: Bool;
+  restartedAfterProof
 Delay == 604800
-Init == /\ signer = 0 /\ ready = FALSE /\ wall = 0 /\ elapsed = 0 /\ rebooted = FALSE
+Init == /\ restartedAfterProof=FALSE
+        /\ signer = 0 /\ ready = FALSE /\ wall = 0 /\ elapsed = 0 /\ rebooted = FALSE
         /\ proof = FALSE /\ vetoed = FALSE /\ consumed = FALSE /\ applied = FALSE
 Start == /\ ~ready /\ ready' = TRUE
          /\ UNCHANGED <<wall,elapsed,rebooted,proof,vetoed,consumed,applied>>
@@ -32,6 +35,8 @@ Wall == /\ ready /\ wall' = Tick(wall)
 Elapsed == /\ ready /\ elapsed' = Tick(elapsed)
            /\ UNCHANGED <<ready,wall,rebooted,proof,vetoed,consumed,applied>>
 Reboot == /\ ready /\ ~consumed /\ rebooted' = TRUE /\ proof' = FALSE
+          /\ restartedAfterProof' = (restartedAfterProof \/ proof)
+          /\ UNCHANGED signer
           /\ UNCHANGED <<ready,wall,elapsed,vetoed,consumed,applied>>
 Attest == /\ rebooted /\ wall >= Delay /\ elapsed >= Delay /\ proof' = TRUE
           /\ UNCHANGED <<ready,wall,elapsed,rebooted,vetoed,consumed,applied>>
@@ -46,10 +51,12 @@ Consume == /\ ready /\ ~vetoed /\ ~consumed /\ wall >= Delay
            /\ UNCHANGED <<ready,wall,elapsed,rebooted,proof,vetoed,applied>>
 Publish == /\ consumed /\ applied' = TRUE
            /\ UNCHANGED <<ready,wall,elapsed,rebooted,proof,vetoed,consumed>>
-Next == VetoNow \/ ((Start \/ Wall \/ Elapsed \/ Reboot \/ Attest \/ Consume \/ Publish) /\ UNCHANGED signer)
+Normal == VetoNow \/ ((Start \/ Wall \/ Elapsed \/ Attest \/ Consume \/ Publish) /\ UNCHANGED signer)
+Next == Reboot \/ (Normal /\ UNCHANGED restartedAfterProof)
 Safe == /\ (vetoed = (signer > 0)) /\ (signer > 0 => ~applied)
         /\ (consumed => (ready /\ ~vetoed /\ wall >= Delay /\ elapsed >= Delay))
         /\ (consumed /\ rebooted => proof) /\ (applied => consumed)
+NoSecondBootVeto == ~(restartedAfterProof /\ ~proof /\ vetoed)
 NoRebootApply == ~(rebooted /\ applied)
 NoThirdVeto == ~(signer=3 /\ rebooted /\ proof)
 NoLateVeto == ~(vetoed /\ wall = Delay /\ elapsed = Delay)

@@ -22,9 +22,14 @@ VARIABLES
   \* @type: Bool;
   held,
   \* @type: Bool;
-  online
+  online,
+  \* @type: Bool;
+  staged,
+  \* @type: Bool;
+  interrupted
 
-Init == /\ online=TRUE /\ durable = FALSE /\ queued = FALSE /\ indexed = FALSE
+Init == /\ staged=FALSE /\ interrupted=FALSE
+        /\ online=TRUE /\ durable = FALSE /\ queued = FALSE /\ indexed = FALSE
         /\ attempts = 0 /\ delivered = FALSE /\ applied = 0
         /\ ack = FALSE /\ lost = FALSE /\ held = FALSE
 
@@ -39,7 +44,13 @@ Index == /\ queued /\ ~indexed /\ indexed' = TRUE
 Submit == /\ queued /\ indexed /\ ~ack /\ ~held /\ attempts < 2
           /\ attempts' = attempts + 1
           /\ UNCHANGED <<durable,queued,indexed,delivered,applied,ack,lost,held>>
-Receive == /\ attempts > 0 /\ delivered' = TRUE
+Stage == /\ attempts > 0 /\ ~staged /\ staged' = TRUE
+         /\ UNCHANGED <<online,durable,queued,indexed,attempts,delivered,applied,ack,lost,held,interrupted>>
+\* A receiver crash discards uncommitted data. Durable delivery and its
+\* deduplication marker are committed together, even if the reply is lost.
+Abort == /\ staged /\ staged' = FALSE /\ interrupted' = TRUE
+         /\ UNCHANGED <<online,durable,queued,indexed,attempts,delivered,applied,ack,lost,held>>
+Receive == /\ staged /\ staged'=FALSE /\ delivered' = TRUE
            /\ applied' = IF delivered THEN applied ELSE applied + 1
            /\ UNCHANGED <<durable,queued,indexed,attempts,ack,lost,held>>
 Confirm == /\ delivered /\ ack' = TRUE /\ queued' = FALSE
@@ -55,14 +66,17 @@ Crash == /\ online /\ online'=FALSE
 Restart == /\ ~online /\ online'=TRUE
            /\ held' = (held \/ (indexed /\ ~queued /\ ~ack))
            /\ UNCHANGED <<durable,queued,indexed,attempts,delivered,applied,ack,lost>>
-Next == Crash \/ Restart
-        \/ (online /\ online'=TRUE /\ (Persist \/ Queue \/ Index \/ Submit \/ Confirm \/ Evict \/ Missing))
-        \/ (Receive /\ UNCHANGED online)
-Safe == /\ (queued \/ indexed \/ attempts > 0 => durable)
+Sender == Crash \/ Restart
+          \/ (online /\ online'=TRUE /\ (Persist \/ Queue \/ Index \/ Submit \/ Confirm \/ Evict \/ Missing))
+Next == (Sender /\ UNCHANGED <<staged,interrupted>>)
+        \/ Stage \/ Abort \/ (Receive /\ UNCHANGED <<online,interrupted>>)
+Safe == /\ ((staged \/ interrupted) => attempts > 0)
+        /\ (queued \/ indexed \/ attempts > 0 => durable)
         /\ (attempts > 0 /\ ~ack => indexed)
         /\ (ack => delivered) /\ (delivered => attempts > 0)
         /\ (lost => ~queued) /\ (held => ~queued)
         /\ (applied = IF delivered THEN 1 ELSE 0)
+NoReceiverRecovery == ~(interrupted /\ attempts = 2 /\ ack /\ ~indexed)
 NoOfflineReceipt == ~(~online /\ delivered /\ ~ack)
 NoRetryCompletion == ~(ack /\ attempts = 2 /\ ~indexed)
 NoAmbiguousHold == ~(held /\ lost /\ ~ack)
