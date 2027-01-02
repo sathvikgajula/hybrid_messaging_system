@@ -1,6 +1,8 @@
 //! Verification entry point for the exact RES interop parser.
 #[path = "../../../openmls/interop/src/wire.rs"]
 pub mod wire;
+#[path = "../../../bundles/fragment.rs"]
+pub mod fragment;
 
 #[cfg(kani)]
 mod proofs {
@@ -15,6 +17,21 @@ mod proofs {
                 assert!(n as u32 == raw);
             }
             Err(_) => assert!(raw == 0 || raw > LIMIT as u32),
+        }
+    }
+
+    #[kani::proof]
+    fn sparse_bounds() {
+        use super::fragment::{fits, HEADER, MAX_WIRE};
+        let mtu = usize::from(kani::any::<u16>());
+        let total = usize::from(kani::any::<u16>());
+        let offset = usize::from(kani::any::<u16>());
+        let length: usize = kani::any();
+        if fits(mtu, total, offset, length) {
+            assert!(mtu >= 104 && mtu <= 192 && total <= MAX_WIRE);
+            assert!(length > HEADER && length <= mtu && offset < total);
+            assert!(offset + (length - HEADER) <= total);
+            assert!(length == mtu || offset + (length - HEADER) == total);
         }
     }
 
@@ -69,9 +86,38 @@ mod tests {
         bytes
     }
 
+    fn reencode(s: &Snapshot<'_>) -> Vec<u8> {
+        let mut bytes = s.epoch.to_be_bytes().to_vec();
+        bytes.push(u8::from(s.group.is_some()) + u8::from(s.pending.is_some()));
+        for data in [s.group, s.previous[0].map(|x| x.1),
+                     s.previous[1].map(|x| x.1), s.pending].into_iter().flatten() {
+            bytes.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            bytes.extend_from_slice(data);
+        }
+        bytes
+    }
+
+    #[test]
+    fn sparse_partial_tail_and_all_prefixes() {
+        use super::fragment::*;
+        let mut frame = [1u8; 39];
+        frame[32..34].copy_from_slice(&87u16.to_be_bytes());
+        frame[34..36].copy_from_slice(&84u16.to_be_bytes());
+        let parsed = parse(&frame, 120).unwrap();
+        let mut out = [0u8; 39];
+        for n in 0..frame.len() {
+            assert!(parse(&frame[..n], 120).is_none());
+            assert!(parsed.encode(120, &mut out[..n]).is_none());
+            assert_eq!(out, [0; 39]);
+        }
+        assert_eq!(parsed.encode(120, &mut out), Some(39));
+        assert_eq!(out, frame);
+    }
+
     fn check(epoch: u64, status: u8, body: &[u8]) {
         let mut bytes = encode(epoch, status, body);
         let s = snapshot(&bytes).unwrap();
+        assert_eq!(reencode(&s), bytes);
         assert_eq!(s.epoch, epoch);
         assert_eq!(s.group, (status != 0).then_some(body));
         assert_eq!(s.pending, (status == 2).then_some(&b"pending"[..]));
@@ -141,6 +187,23 @@ mod tests {
             }
 
             #[test]
+            fn sparse_canonical_wire(
+                mtu in 104..=192usize, size in 1..=4096usize,
+                index in 0..=63usize, digest in any::<[u8;32]>(), byte in any::<u8>()
+            ) {
+                use super::super::fragment::*;
+                let stride = mtu - HEADER;
+                let at = index % size.div_ceil(stride) * stride;
+                let body = vec![byte; stride.min(size-at)];
+                let p = Fragment { digest: &digest, total: size as u16, offset: at as u16, data: &body };
+                let mut out = [0u8;193];
+                let n = p.encode(mtu, &mut out).unwrap();
+                prop_assert_eq!(parse(&out[..n], mtu), Some(p));
+                prop_assert_eq!(parse(&out[..n+1], mtu), None);
+                for len in 0..n { prop_assert_eq!(parse(&out[..len], mtu), None); }
+            }
+
+            #[test]
             fn arbitrary_body_and_frame_headers(
                 bytes in prop::collection::vec(any::<u8>(), 0..512),
                 raw in any::<u32>()
@@ -148,6 +211,7 @@ mod tests {
                 let decoded = frame_len(raw.to_be_bytes());
                 prop_assert_eq!(decoded.ok(), (1..=LIMIT as u32).contains(&raw).then_some(raw as usize));
                 if let Ok(s) = snapshot(&bytes) {
+                    prop_assert_eq!(reencode(&s), bytes.clone());
                     let frames = [s.group, s.previous[0].map(|p| p.1),
                                   s.previous[1].map(|p| p.1), s.pending];
                     let mut consumed = 9;

@@ -250,6 +250,8 @@ int main() {
       } catch (const sealed::media::MediaError&) {}
     }
     const auto parsed = sealed::media::parse_ciphertext(sample);
+    if (sealed::media::encode_header(parsed.kid, parsed.ctr) != parsed.header)
+      throw std::runtime_error("SFrame canonical re-encoding changed bytes");
     if (parsed.header.size() != header || parsed.ciphertext.size() != 17)
       throw std::runtime_error("SFrame length mismatch");
   }

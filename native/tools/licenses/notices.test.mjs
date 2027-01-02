@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync,mkdirSync,writeFileSync,symlinkSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {npmRows,cargoRows} from './notices.mjs';
+import {styleInputs,npmRows,cargoRows} from './notices.mjs';
+import {manifests} from '../verify_inventory.mjs';
+import {execFileSync} from 'node:child_process';
 import {locks} from './locks.mjs';
 function folder(t){
   const dir=mkdtempSync(join(tmpdir(),'notice-'));
@@ -43,4 +45,24 @@ test('cargo refuses defaults, mismatched bytes and unbound packages',t=>{
   writeFileSync(u.path,'license');
   assert.equal(cargoRows(data,locked)[0].status,'review');
   assert.throws(()=>cargoRows(data,[]));
+});
+
+test('every tracked lock participates in the source inventory',()=>{
+  const expected=execFileSync('git',['ls-files','native'],{encoding:'utf8'}).split('\n')
+    .filter(p=>/\/(Cargo.lock|package-lock.json)$/.test(p)).sort();
+  assert.deepEqual(manifests.filter(p=>p.endsWith('.lock')||p.endsWith('package-lock.json')).sort(),expected);
+  const crates=locks('.');
+  assert(crates.some(c=>c.name==='proptest'&&c.locks.includes('native/research/formal/rust-wire/Cargo.lock')));
+});
+test('direct CSS imports retain development-only inputs',t=>{
+  const dir=folder(t),pkg=join(dir,'node_modules/tailwindcss');
+  const inputs=styleInputs('@import "tailwindcss"; @import "./fonts.css";');
+  mkdirSync(pkg,{recursive:true});
+  writeFileSync(join(dir,'package-lock.json'),JSON.stringify({packages:{
+    'node_modules/tailwindcss':{version:'4.3.5',integrity:'sha512-aQ==',dev:true}}}));
+  writeFileSync(join(pkg,'package.json'),JSON.stringify({name:'tailwindcss',version:'4.3.5',license:'MIT'}));
+  assert.equal(npmRows(dir,inputs)[0].status,'missing');
+  writeFileSync(join(pkg,'LICENSE'),'fixture');
+  assert.equal(npmRows(dir,inputs)[0].scope,'imported-asset');
+  assert.throws(()=>npmRows(dir,styleInputs('@import "@demo/unknown";')));
 });

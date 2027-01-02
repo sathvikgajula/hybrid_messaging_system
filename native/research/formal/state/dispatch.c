@@ -2,6 +2,17 @@
 #include <assert.h>
 
 int main(void) {
+  uint8_t row[SEALED_DISPATCH_ROW];
+  size_t nbytes, pos;
+  __CPROVER_havoc_object(&row);
+  __CPROVER_havoc_object(&nbytes);
+  __CPROVER_havoc_object(&pos);
+  __CPROVER_assume(pos < 32);
+  if (sealed_dispatch_valid_row(row, nbytes)) {
+    assert(nbytes == sizeof(row) && row[32] == 10);
+    assert((row[pos] >= 48 && row[pos] <= 57) || (row[pos] >= 97 && row[pos] <= 102));
+  }
+
   size_t used, matches;
   int64_t direction, status, wire_bytes;
   __CPROVER_havoc_object(&used);

@@ -27,3 +27,9 @@ check Outbox NoAmbiguousHold
 check Veto Safe
 check Veto NoRebootApply
 check Veto NoLateVeto
+check Outbox NoOfflineReceipt
+check Veto NoThirdVeto
+check Epochs Safe
+check Epochs NoEviction
+check Epochs NoFenceGap
+check Epochs NoRetirement

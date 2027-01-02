@@ -207,9 +207,8 @@ class DesktopDispatch {
     if (raw.empty() || raw.size() % row != 0)
       throw std::runtime_error("Incomplete dispatch record");
     for (std::size_t i = 0; i < raw.size(); i += row) {
-      const std::string id(reinterpret_cast<const char*>(raw.data() + i), row - 1);
-      if (raw[i + row - 1] != '\n' || id.find_first_not_of("0123456789abcdef") != std::string::npos ||
-          !ids.insert(id).second)
+      if (!sealed_dispatch_valid_row(raw.data()+i, row) ||
+          !ids.emplace(reinterpret_cast<const char*>(raw.data()+i), row-1).second)
         throw std::runtime_error("Invalid dispatch record");
     }
     return ids;

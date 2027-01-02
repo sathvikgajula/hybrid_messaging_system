@@ -12,4 +12,5 @@ CARGO_NET_OFFLINE=true cargo kani --lib --output-format terse 2>&1 | tee "$log"
 # A renamed or accidentally disconnected proof must fail too.
 grep -Fq 'Checking harness proofs::every_frame_header...' "$log"
 grep -Fq 'Checking harness proofs::snapshot_prefixes_up_to_32...' "$log"
-grep -Fq '2 successfully verified harnesses, 0 failures, 2 total' "$log"
+grep -Fq 'Checking harness proofs::sparse_bounds...' "$log"
+grep -Fq '3 successfully verified harnesses, 0 failures, 3 total' "$log"

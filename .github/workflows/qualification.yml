@@ -2,12 +2,14 @@ name: Isolated qualification
 on:
   workflow_dispatch:
   push:
-    branches: [v3/qualification-trials, v3/verified-paths]
+    branches: [v3/qualification-trials, v3/verified-paths, v3/assurance-candidate, v3/assurance-main]
 permissions:
   contents: read
 
 jobs:
   mixed-mls:
+    # The targeted checks below do not issue fresh roster benchmarks.
+    if: ${{ !startsWith(github.ref_name, 'v3/assurance-') || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -27,6 +29,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Check a shared epoch root, hidden paths and independent quota writers
+        run: bash native/research/pq_zk_admission/epoch/check.sh
       - name: Check SFrame lengths, recovery record bounds and shard layouts
         run: |
           cd "$RUNNER_TEMP"
@@ -38,7 +45,7 @@ jobs:
             "$RUNNER_TEMP/verifier/usr/bin/cbmc" -Inative/include "native/research/formal/state/$harness.c" \
               --bounds-check --pointer-check --unsigned-overflow-check --unwind 35 --unwinding-assertions
           done
-      - name: Check durable outbox and seven-day veto transitions
+      - name: Check outbox crashes, two preceding epochs and unilateral veto transitions
         run: |
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 3 -o tla.jar https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
@@ -60,7 +67,7 @@ jobs:
           persist-credentials: false
       - name: Compare locked Apple desktop graph and installed npm notices
         run: |
-          node --test native/tools/licenses/notices.test.mjs
+          node --test native/tools/licenses/notices.test.mjs native/tools/verify_inventory.test.mjs
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 3 -o about.tgz https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/cargo-about-0.9.3-x86_64-unknown-linux-musl.tar.gz
           echo '3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4  about.tgz' | sha256sum -c -
@@ -77,7 +84,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: Replay five D2b setup and key schedule queries with the PQ library
+      - name: Replay D2b setup, composed session and payload queries with the PQ library
         run: |
           sudo apt-get update
           sudo apt-get install -y ocaml-nox

@@ -18,9 +18,11 @@ VARIABLES
   \* @type: Bool;
   consumed,
   \* @type: Bool;
-  applied
+  applied,
+  \* @type: Int;
+  signer
 Delay == 604800
-Init == /\ ready = FALSE /\ wall = 0 /\ elapsed = 0 /\ rebooted = FALSE
+Init == /\ signer = 0 /\ ready = FALSE /\ wall = 0 /\ elapsed = 0 /\ rebooted = FALSE
         /\ proof = FALSE /\ vetoed = FALSE /\ consumed = FALSE /\ applied = FALSE
 Start == /\ ~ready /\ ready' = TRUE
          /\ UNCHANGED <<wall,elapsed,rebooted,proof,vetoed,consumed,applied>>
@@ -35,7 +37,8 @@ Attest == /\ rebooted /\ wall >= Delay /\ elapsed >= Delay /\ proof' = TRUE
           /\ UNCHANGED <<ready,wall,elapsed,rebooted,vetoed,consumed,applied>>
 \* A validated veto wins until the serialization point. A partitioned,
 \* undelivered veto has no modeled effect. No quorum is needed to veto.
-VetoNow == /\ ready /\ ~consumed /\ vetoed' = TRUE
+VetoNow == /\ ready /\ ~consumed /\ ~vetoed /\ vetoed' = TRUE
+           /\ signer' \in 1..3
            /\ UNCHANGED <<ready,wall,elapsed,rebooted,proof,consumed,applied>>
 Consume == /\ ready /\ ~vetoed /\ ~consumed /\ wall >= Delay
            /\ (IF rebooted THEN proof ELSE elapsed >= Delay)
@@ -43,9 +46,11 @@ Consume == /\ ready /\ ~vetoed /\ ~consumed /\ wall >= Delay
            /\ UNCHANGED <<ready,wall,elapsed,rebooted,proof,vetoed,applied>>
 Publish == /\ consumed /\ applied' = TRUE
            /\ UNCHANGED <<ready,wall,elapsed,rebooted,proof,vetoed,consumed>>
-Next == Start \/ Wall \/ Elapsed \/ Reboot \/ Attest \/ VetoNow \/ Consume \/ Publish
-Safe == /\ (consumed => (ready /\ ~vetoed /\ wall >= Delay /\ elapsed >= Delay))
+Next == VetoNow \/ ((Start \/ Wall \/ Elapsed \/ Reboot \/ Attest \/ Consume \/ Publish) /\ UNCHANGED signer)
+Safe == /\ (vetoed = (signer > 0)) /\ (signer > 0 => ~applied)
+        /\ (consumed => (ready /\ ~vetoed /\ wall >= Delay /\ elapsed >= Delay))
         /\ (consumed /\ rebooted => proof) /\ (applied => consumed)
 NoRebootApply == ~(rebooted /\ applied)
+NoThirdVeto == ~(signer=3 /\ rebooted /\ proof)
 NoLateVeto == ~(vetoed /\ wall = Delay /\ elapsed = Delay)
 =============================================================================

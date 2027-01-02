@@ -2,7 +2,15 @@
 
 [CryptoVerif 2.13](https://bblanche.gitlabpages.inria.fr/CryptoVerif/) proves five conditional queries in [d2b.cv](d2b.cv). Its [manual, §6](https://bblanche.gitlabpages.inria.fr/CryptoVerif/manual.pdf) identifies `-lib pq` as the post-quantum library. The proof uses only that library’s assumptions, with the interpretations below. No product gate changes.
 
-## What the queries cover
+## Composed session
+
+[The paired experiments](session.cv.in) use the same setup, session identifier and ratchet state. The runner selects K for a pre-encryption key experiment or P for a fixed 32-byte payload experiment and verifies the exact hashes of both generated files. Both retain the setup correspondences and add an injective correspondence from honest healing decapsulation to contribution. The latter models an already authenticated peer turn, with no adversarial delivery channel between its encapsulation and decapsulation.
+
+The network learns the epoch-1 root, advanced send chain, reverse chain, both device signing seeds and the ACK and confirmation keys. The refresh uses the honest peer key bound into that first turn, whose private seed remains outside the snapshot. The next public contribution advances to epoch 3. Both advanced chains are revealed. In K each of the DM0, epoch-2 and epoch-3 first message keys stays pseudorandom with the other two revealed. In P all three ciphertexts are observable and each random payload stays secret with the other two revealed.
+
+The payload experiment assumes one-use nonce-based AEAD with an abstract fixed nonce per independent message key. The C++ profile derives a nonce using that key and session data. Applying the theorem to the native scheme still requires justification for that combined primitive. There is no claim of integrity for arbitrary receiver inputs, availability, active recovery after credential takeover, multi-session credential reuse, skipped-key compromise or physical erasure. Setup and derivation assumptions below still apply. The original five queries and the two six-query runs are conditional CryptoVerif results, with several repeated correspondences. They do not certify the entire D2b implementation.
+
+## What the original five queries cover
 
 The model runs polynomially many independent copies of two experiments. Each secrecy query compares the array of 256-bit message keys to independent random keys. These are keys before encryption.
 

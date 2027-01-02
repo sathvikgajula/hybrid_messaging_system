@@ -14,15 +14,15 @@ const read = p => {
   assert(!text.includes('\0') && text.trim().length,'empty or binary notice');
   return text;
 };
-export function npmRows(root) {
+export function npmRows(root,assets=new Set()) {
   const packages=json(join(root,'package-lock.json')).packages;
   const rows=[];
   for (const [path,p] of Object.entries(packages).sort(([a],[b])=>a<b?-1:1)) {
-    if (!path || p.dev) continue;
+    if (!path || (p.dev&&!assets.has(path))) continue;
     assert.match(path,/^(?:node_modules\/(?:@[a-zA-Z0-9_.-]+\/)?[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\/?)+$/);
     const dir=join(root,path);
     const expected=p.name||path.split('node_modules/').at(-1);
-    const row={path,name:expected,version:p.version,integrity:p.integrity,files:[]};
+    const row={path,scope:p.dev?"imported-asset":"runtime",name:expected,version:p.version,integrity:p.integrity,files:[]};
     assert.match(p.integrity,/^sha512-[A-Za-z0-9+/]+=*$/);
     rows.push(row);
     try {
@@ -48,6 +48,7 @@ export function npmRows(root) {
     row.status=row.license && row.files.some(f=>/^(?:licen[cs]e|copying|ofl)/i.test(f.name))
       ?'review':'missing';
   }
+  for(const asset of assets)assert(rows.some(r=>r.path===asset&&r.status!=='optional-absent'),asset);
   assert(rows.some(r=>r.status!=='optional-absent'));
   return rows;
 }
@@ -87,10 +88,23 @@ export function cargoRows(input,locked) {
   return rows.sort((a,b)=>Buffer.compare(Buffer.from(a.name+'@'+a.version),Buffer.from(b.name+'@'+b.version)));
 }
 
+// npm's dev flag says how an input is installed. Imported CSS and fonts
+// can still ship in compiled assets. Match bare imports against the lock.
+export function styleInputs(css){
+  const result=new Set();
+  for(const match of css.matchAll(/@import\s+(?:url\(\s*)?["']([^"']+)["']/g)){
+    const path=match[1];
+    if(path.startsWith('.'))continue;
+    const pkg=path.split('/').slice(0,path.startsWith('@')?2:1).join('/');
+    result.add('node_modules/'+pkg);
+  }
+  return result;
+}
+
 if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href){
   const [src,ui,report,out,target]=process.argv.slice(2);
   assert.match(target,/^[A-Za-z0-9_-]+$/);
-  const npm=npmRows(ui);
+  const npm=npmRows(ui,styleInputs(read(join(src,'native/apps/react-ui/src/styles/index.css'))));
   const cargo=cargoRows(json(report),locks(src));
   assert(!cargo.some(c=>['debug_tree','mls-rs'].includes(c.name)));
   const data={target,npm,cargo};
