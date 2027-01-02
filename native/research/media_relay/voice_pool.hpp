@@ -3,29 +3,27 @@
 #include "voice_clock.hpp"
 
 #include <atomic>
-#include <condition_variable>
+#include "voice_workers.hpp"
 #include <exception>
-#include <mutex>
 #include <thread>
 
 namespace relay_fixture::voice {
 
-// The controller participates as one worker. A round has one job per slot,
-// then a fence before any reads from other slots. The callable remains alive
-// until every helper has left the round, including on error. Never call this
-// from a hardware callback.
+// The controller participates as one worker. No helper can read a packet
+// until all publishers finish. Each worker owns a separate error slot.
 template<class Task>
 class SlotPool {
  public:
   static constexpr unsigned limit = 8;
-  SlotPool(std::size_t slots, unsigned workers, Task task)
-      : slots_(slots), task_(std::move(task)) {
-    need(slots >= 2 && slots <= max_slots && workers && workers <= limit &&
-         workers <= slots, "invalid voice pool");
+  SlotPool(std::size_t slots,unsigned workers,Task task,bool paced=false)
+      : slots_(slots),task_(std::move(task)),team_(paced) {
+    need(slots>=2 && slots<=max_slots && workers && workers<=limit &&
+         workers<=slots,"invalid voice pool");
     try {
-      helpers_.reserve(workers - 1);
-      for (unsigned i = 1; i < workers; ++i)
-        helpers_.emplace_back([this] { run(); });
+      helpers_.reserve(workers-1);
+      for (unsigned i=1;i<workers;++i)
+        helpers_.emplace_back([this,i]{ run(i); });
+      for (unsigned i=1;i<workers;++i) jobs_[i].done.wait();
     } catch (...) {
       stop();
       throw;
@@ -33,73 +31,75 @@ class SlotPool {
   }
 
   ~SlotPool() { stop(); }
-
-  bool interactive() const noexcept { return interactive_.load(); }
-
+  AudioWorkers& team() noexcept { return team_; }
+  std::int64_t compute_ns() const noexcept {
+    std::int64_t total=0;
+    for(const auto& job:jobs_) total+=job.cpu;
+    return total;
+  }
   void round() {
-    {
-      std::lock_guard lock(mu_);
-      need(!failure_, "voice pool stopped");
-      cursor_.store(0, std::memory_order_relaxed);
-      pending_ = helpers_.size();
-      ++generation_;
+    need(!failed_.load(),"voice pool stopped");
+    cursor_.store(0,std::memory_order_relaxed);
+    for (unsigned i=1;i<=helpers_.size();++i) {
+      jobs_[i].ready.store(true,std::memory_order_release);
+      jobs_[i].start.post();
     }
-    start_.notify_all();
-    process();
-    std::unique_lock lock(mu_);
-    done_.wait(lock, [&] { return pending_ == 0; });
-    if (failure_) std::rethrow_exception(failure_);
+    process(0);
+    for (unsigned i=1;i<=helpers_.size();++i) {
+      jobs_[i].done.wait();
+      need(!jobs_[i].ready.load(std::memory_order_acquire),"worker fence");
+    }
+    if(failed_.load())
+      for (auto& job:jobs_) if(job.failure)std::rethrow_exception(job.failure);
   }
 
  private:
-  void stop() {
-    {
-      std::lock_guard lock(mu_);
-      stop_ = true;
-    }
-    start_.notify_all();
-    for (auto& thread : helpers_) thread.join();
+  void stop() noexcept {
+    stop_=true;
+    for(unsigned i=1;i<=helpers_.size();++i)jobs_[i].start.post();
+    for(auto& thread:helpers_)thread.join();
   }
-
-  void process() {
+  void process(unsigned index) noexcept {
     try {
-      for (;;) {
-        auto slot = cursor_.fetch_add(1, std::memory_order_relaxed);
-        if (slot >= slots_) return;
+      const auto start=worker_ns();
+      for(;;) {
+        auto slot=cursor_.fetch_add(1,std::memory_order_relaxed);
+        if(slot>=slots_)break;
         task_(slot);
       }
-    } catch (...) {
-      std::lock_guard lock(mu_);
-      if (!failure_) failure_ = std::current_exception();
-      cursor_.store(slots_, std::memory_order_relaxed);
+      jobs_[index].cpu=worker_ns()-start;
+    } catch(...) {
+      jobs_[index].failure=std::current_exception();
+      failed_=true;
+      cursor_.store(slots_,std::memory_order_relaxed);
     }
   }
-
-  void run() {
-    if (!request_interactive()) interactive_.store(false);
-    std::unique_lock lock(mu_);
-    std::size_t seen = 0;
-    for (;;) {
-      start_.wait(lock, [&] { return stop_ || generation_ != seen; });
-      if (stop_) return;
-      seen = generation_;
-      lock.unlock();
-      process();
-      lock.lock();
-      if (--pending_ == 0) done_.notify_one();
+  void run(unsigned index) {
+    AudioWorkers::Member member(team_,index);
+    auto& job=jobs_[index];
+    job.done.post();
+    for(;;) {
+      job.start.wait();
+      if(stop_.load())return;
+      if(!job.ready.load(std::memory_order_acquire))std::terminate();
+      process(index);
+      job.ready.store(false,std::memory_order_release);
+      job.done.post();
     }
   }
-
   const std::size_t slots_;
   const Task task_;
+  AudioWorkers team_;
+  struct alignas(64) Job {
+    Gate start,done;
+    std::atomic<bool> ready{false};
+    std::int64_t cpu=0;
+    std::exception_ptr failure;
+  };
+  std::array<Job,limit> jobs_{};
   std::vector<std::thread> helpers_;
-  std::atomic<bool> interactive_{true};
-  std::atomic<std::size_t> cursor_{0};
-  std::mutex mu_;
-  std::condition_variable start_, done_;
-  std::size_t generation_ = 0, pending_ = 0;
-  bool stop_ = false;
-  std::exception_ptr failure_;
+  alignas(64) std::atomic<std::size_t> cursor_{0};
+  std::atomic<bool> stop_{false},failed_{false};
 };
 
 using Pcm = std::array<std::int16_t, OpusCodec::kFrameSamples>;

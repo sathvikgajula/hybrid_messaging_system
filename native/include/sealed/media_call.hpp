@@ -102,6 +102,7 @@ class OpusCodec {
   Bytes encode_frame(const std::array<std::int16_t, kFrameSamples>& pcm);
   // Codec workers own one scratch buffer per stream. The view expires on reuse.
   View encode_into(const std::array<std::int16_t, kFrameSamples>& pcm, Scratch& out);
+  void configure_voice_encoder(int complexity, bool dtx);
   void reset_decoder();
   static constexpr int dred_bps = 64000;
   void set_bitrate(int bitrate_bps);

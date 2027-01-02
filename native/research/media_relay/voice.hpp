@@ -117,19 +117,24 @@ struct Listener {
       auto hdr = parse_ciphertext(wire.subspan(kMediaHeaderBytes));
       need(hdr.ctr == tick % change, "wrong Opus counter");
       bytes += wire.size();
-      if (listen) {
-        if (stream.suspended) stream.decoder.reset_decoder();
-        auto pcm = stream.decoder.decode_frame(packet->payload);
-        if (output) *output = pcm;
-        stream.nonzero |= std::any_of(pcm.begin(), pcm.end(), [](auto x) { return x != 0; });
-        ++decoded;
-      } else {
-        output->fill(0);
-        ++suspended;
-      }
-      stream.suspended = !listen;
+      decode(stream,packet->payload,output,listen);
     }
     ++stream.next;
+  }
+
+  void decode(Subscription& stream, View payload,
+              std::array<std::int16_t, OpusCodec::kFrameSamples>* output, bool listen) {
+    if (listen) {
+      if (stream.suspended) stream.decoder.reset_decoder();
+      auto pcm = stream.decoder.decode_frame(payload);
+      if (output) *output = pcm;
+      stream.nonzero |= std::any_of(pcm.begin(), pcm.end(), [](auto x) { return x != 0; });
+      ++decoded;
+    } else {
+      output->fill(0);
+      ++suspended;
+    }
+    stream.suspended = !listen;
   }
 
   void complete(Trial trial, std::size_t expected_suspended = 0) const {

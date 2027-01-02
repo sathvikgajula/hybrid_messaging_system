@@ -3,6 +3,7 @@
 #include "duplex.hpp"
 #include "publisher.hpp"
 #include "voice_pool.hpp"
+#include "paced_voice.hpp"
 #include <iostream>
 #include <fstream>
 #include <optional>
@@ -195,6 +196,45 @@ void duplex_controls() {
   throw std::runtime_error("duplex sender failure accepted");
 }
 
+void paced_controls() {
+  // Each direction uses independent random keys. Never encrypt twice under
+  // the same (key,counter), even in this interoperability control.
+  auto keys=sealed::crypto::random_secret(64);
+  auto reverse=sealed::crypto::random_secret(64);
+  AudioLane tx,rx,bad;
+  Schedule schedule(0);
+  tx.prepare(0,keys.view(),true);
+  rx.prepare(0,reverse.view(),false);
+  bad.prepare(0,reverse.view(),false);
+  CallParticipant product_rx({1},{2},device(1),2), product_tx({1},{2},device(0),1);
+  VoicePacket packet;
+  for (std::size_t t=0;t<ticks;++t) {
+    if(t%change==0) {
+      product_rx.install_peer_epoch(1,device(0),epoch(t),keys.view().subspan(t/change*32,32));
+      product_tx.install_local_epoch(epoch(t),reverse.view().subspan(t/change*32,32));
+    }
+    Bytes payload(t%2?1275:1,static_cast<Byte>(t));
+    tx.seal(t,schedule,payload,packet);
+    auto opened=product_rx.decrypt_audio_packet(packet.view());
+    need(opened && opened->payload==payload,"paced transmit interoperability");
+    auto out=product_tx.encrypt_audio_frame(payload,t*20);
+    auto discard=[](View){ throw std::logic_error("unverified voice delivered"); };
+    if(!t) {
+      auto altered=out.wire;
+      altered.back()^=1;
+      refused([&]{bad.open(t,altered,discard);});
+      refused([&]{bad.open(t,out.wire,discard);});
+      refused([&]{rx.open(t,View{out.wire}.first(20),discard);});
+    }
+    bool delivered=false;
+    rx.open(t,out.wire,[&](View plain){
+      delivered=std::equal(plain.begin(),plain.end(),payload.begin(),payload.end());
+    });
+    need(delivered,"paced receive interoperability");
+    refused([&]{rx.open(t,out.wire,discard);});
+  }
+}
+
 void pool_controls() {
   auto task = [](std::size_t slot) {
     if (slot == 3) throw std::runtime_error("slot stopped");
@@ -229,6 +269,7 @@ void pooled(Trial trial, unsigned run, bool active = false, std::ostream* trace 
     Listener sink;
     Mix mix;
     Bytes wire;
+    std::unique_ptr<PacedSlot> paced;
     std::size_t expected = 0;
     Slot(Trial trial, std::size_t i) : source(i), sink(trial, i) {}
   };
@@ -236,11 +277,32 @@ void pooled(Trial trial, unsigned run, bool active = false, std::ostream* trace 
   slots.reserve(trial.slots);
   for (std::size_t i = 0; i < trial.slots; ++i) slots.emplace_back(trial, i);
   auto keys = sealed::crypto::random_secret(64);
+  if (active) {
+    need(trial.slots==max_slots,"paced slot count");
+    for (std::size_t i=0;i<slots.size();++i) {
+      slots[i].paced=std::make_unique<PacedSlot>(i,keys.view());
+#ifdef __APPLE__
+      // 6 retains three delayed-decision states for the ARM NEON kernel.
+      slots[i].source.encoder.configure_voice_encoder(6,true);
+#else
+      slots[i].source.encoder.configure_voice_encoder(5,true);
+#endif
+    }
+    OPENSSL_cleanse(keys.writable().data(),keys.writable().size());
+  }
   std::size_t tick = 0;
   bool sending = true;
   SlotPool pool(trial.slots, trial.workers, [&](std::size_t i) {
     auto& slot = slots[i];
     if (sending) {
+      if (active) {
+        auto& p=*slot.paced;
+        auto& src=slot.source;
+        auto opus=src.encoder.encode_into(src.tone,src.scratch);
+        p.tx.seal(tick,p.schedule,opus,p.packet);
+        check_header(decode_media_header(p.packet.view()),i,tick);
+        return;
+      }
       if (tick == 0 || tick == change) {
         auto material = keys.view().subspan(tick == 0 ? 0 : 32, 32);
         slot.source.call.install_local_epoch(epoch(tick), material);
@@ -251,39 +313,61 @@ void pooled(Trial trial, unsigned run, bool active = false, std::ostream* trace 
     } else {
       for (std::size_t j = 0; j < trial.fanout(); ++j) {
         auto s = (i + trial.slots - j - 1) % trial.slots;
-        View packet = trial.omit(tick, s, j) ? View{} : View{slots[s].wire};
+        View packet = active ? slots[s].paced->packet.view() : trial.omit(tick, s, j) ? View{} : View{slots[s].wire};
         slot.expected += packet.size();
         // Authenticate every delivery, sample all four every 200 ms, keep
         // only the loudest two decoders between samples. Clean trial only.
         bool listen = !active || tick % probe_every == 0 || slot.mix.selected[j];
-        slot.sink.accept(trial, tick, s, j, packet, &slot.mix.streams[j], listen);
+        if (active) {
+          auto& stream=slot.sink.streams[j];
+          need(stream.next==tick && trial.target(s,j)==i,"paced subscription mismatch");
+          slot.paced->rx[j].open(tick,packet,[&](View opus){
+            slot.sink.decode(stream,opus,&slot.mix.streams[j],listen);
+          });
+          ++stream.next;
+          slot.sink.bytes+=packet.size();
+        } else {
+          slot.sink.accept(trial, tick, s, j, packet, &slot.mix.streams[j], listen);
+        }
       }
       slot.mix.render(trial.fanout());
     }
-  });
-  struct Tick { std::int64_t wake, start, sent, end, cpu; };
+  },active);
+  struct Tick { std::int64_t wake, start, sent, end, cpu, tx_cpu, rx_cpu; unsigned long long alloc; };
   std::array<Tick, ticks> records{};
   std::optional<TickClock> timer;
-  const bool qos = active && request_interactive();
+
   std::vector<double> times(ticks);
   std::size_t late = 0;
-  if (active) timer.emplace(ticks);
+  if (active) timer.emplace(ticks,true);
+  AudioWorkers::Member controller(pool.team(),0);
   for (; tick < ticks; ++tick) {
     auto& row = records[tick];
     if (active) {
       row.wake = timer->next(tick);
       row.start = timer->elapsed();
+      row.alloc = provider_calls.load();
+      measuring.store(true);
       row.cpu = cpu_ns();
+      auto remaining=static_cast<std::int64_t>(tick)*20000000+12000000-row.start;
+      pool.team().begin(remaining>0?remaining:0);
     }
     auto start = Clock::now();
     sending = true;
     pool.round();
-    if (active) row.sent = timer->elapsed();
+    if (active) {
+      row.sent = timer->elapsed();
+      row.tx_cpu = pool.compute_ns();
+    }
     sending = false;
     pool.round();
     times[tick] = elapsed_ms(start);
     if (active) {
+      row.rx_cpu = pool.compute_ns();
+      pool.team().finish();
       row.cpu = cpu_ns() - row.cpu;
+      measuring.store(false);
+      row.alloc = provider_calls.load()-row.alloc;
       row.end = timer->elapsed();
       times[tick] = (row.end-row.start)/1e6;
       if (row.end > static_cast<std::int64_t>(tick+1)*20000000) ++late;
@@ -304,8 +388,9 @@ void pooled(Trial trial, unsigned run, bool active = false, std::ostream* trace 
     for (std::size_t i = 0; i < ticks; ++i) {
       auto& r = records[i];
       *trace << run << ',' << i << ',' << trial.workers << ',' << timer->constrained() << ','
-             << (qos && pool.interactive()) << ',' << r.wake << ',' << r.start << ','
-             << r.sent << ',' << r.end << ',' << r.cpu << '\n';
+             << pool.team().ready() << ',' << r.wake << ',' << r.start << ','
+             << r.sent << ',' << r.end << ',' << r.cpu << ','
+             << r.tx_cpu << ',' << r.rx_cpu << ',' << r.alloc << '\n';
     }
     trace->flush();
     need(trace->good(), "deadline CSV write failed");
@@ -314,7 +399,8 @@ void pooled(Trial trial, unsigned run, bool active = false, std::ostream* trace 
   std::sort(times.begin(), times.end());
   std::cout << (active ? "active paced=1 late_ticks=" : "pool paced=0");
   if (active) std::cout << late << " suspended=" << slots.front().sink.suspended * trial.slots;
-  std::cout << " slots=" << trial.slots << " loss_pct=" << (trial.loss ? 2 : 0)
+  std::cout << " policy=" << pool.team().ready() << " clock_rt=" << (active && timer->constrained())
+            << " provider_calls=" << provider_calls.load() << " slots=" << trial.slots << " loss_pct=" << (trial.loss ? 2 : 0)
             << " run=" << run << " workers=" << trial.workers << " ticks=" << ticks
             << " decoded=" << decoded << " plc=" << plc << " udp_equivalent_bytes=" << bytes
             << " work_p50_ms=" << percentile(times, 50) << " work_p90_ms=" << percentile(times, 90)
@@ -379,22 +465,25 @@ int main(int argc, char** argv) try {
   bool repeat = argc == 2 && std::string_view{argv[1]} == "--pool-30";
   bool active = argc == 2 && std::string_view{argv[1]} == "--active";
   bool measure = argc == 3 && std::string_view{argv[1]} == "--deadline-30";
+  if (measure || active || (argc==2 && std::string_view{argv[1]}=="--active-30"))
+    need(observe_provider(),"OpenSSL allocation observation unavailable");
   std::ofstream csv;
   if (measure) {
     csv.open(argv[2]);
-    csv << "run,tick,workers,constraint,qos,wake_ns,start_ns,send_done_ns,done_ns,process_cpu_ns\n";
+    csv << "run,tick,workers,constraint,qos,wake_ns,start_ns,send_done_ns,done_ns,process_cpu_ns,tx_cpu_ns,rx_cpu_ns,provider_allocs\n";
     need(csv.good(), "deadline CSV open failed");
   }
   bool active_repeat = measure || (argc == 2 && std::string_view{argv[1]} == "--active-30");
   need(argc == 1 || all || publishers || pool || repeat || active || active_repeat,
        "expected --matrix, --publishers, --pool[-30] --active[-30] or --deadline-30 CSV");
   pool_controls();
+  paced_controls();
   if (pool || repeat || active || active_repeat) {
 #ifdef __APPLE__
     std::optional<sealed::media_test::CallActivity> activity;
     if (active || active_repeat) activity.emplace();
 #endif
-    const auto workers = std::clamp(std::thread::hardware_concurrency(), 1U, 8U);
+    const auto workers = worker_count();
     for (unsigned run = 1; run <= (repeat || active_repeat ? 30U : 1U); ++run) {
       if (active || active_repeat) {
         pooled({50, false, workers}, run, true, measure ? &csv : nullptr);

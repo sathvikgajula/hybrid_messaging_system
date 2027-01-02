@@ -18,6 +18,10 @@
 #include <pthread.h>
 #else
 #include <semaphore>
+#ifdef __linux__
+#include <pthread.h>
+#include <sched.h>
+#endif
 #endif
 
 namespace sealed::media_test {
@@ -41,6 +45,7 @@ class TickClock {
   using Clock = std::chrono::steady_clock;
   static constexpr std::size_t limit = 30000;
   const std::size_t count_;
+  const bool hybrid_;
   std::size_t consumed_ = 0;
   std::unique_ptr<std::atomic<Stamp>[]> woke_;
   static void check(bool success, const char* message) {
@@ -68,10 +73,14 @@ class TickClock {
     return thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY,
         reinterpret_cast<thread_policy_t>(&p), THREAD_TIME_CONSTRAINT_POLICY_COUNT) == KERN_SUCCESS;
   }
-  static bool wait(Stamp t) noexcept {
+  bool wait(Stamp t) const noexcept {
+    const auto early=hybrid_ ? units(250000) : 0;
     kern_return_t rc;
-    do { rc = mach_wait_until(t); } while (rc == KERN_ABORTED);
-    return rc == KERN_SUCCESS;
+    do { rc = mach_wait_until(t-early); } while (rc == KERN_ABORTED);
+    if (rc!=KERN_SUCCESS) return false;
+    // Bound spinning to the final 250 us. Never publish before the target.
+    while (now()<t) std::atomic_signal_fence(std::memory_order_seq_cst);
+    return true;
   }
   bool critical_wait(Stamp target) noexcept {
     for (;;) {
@@ -90,7 +99,24 @@ class TickClock {
   static Stamp now() noexcept {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
   }
-  static bool realtime() noexcept { return false; }
+  bool realtime() const noexcept {
+#ifdef __linux__
+    if(hybrid_) {
+      cpu_set_t allowed;
+      if (pthread_getaffinity_np(pthread_self(),sizeof(allowed),&allowed)) return false;
+      for(int i=CPU_SETSIZE-1;i>=0;--i) if(CPU_ISSET(i,&allowed)) {
+        cpu_set_t one;
+        CPU_ZERO(&one);
+        CPU_SET(i,&one);
+        if(pthread_setaffinity_np(pthread_self(),sizeof(one),&one))return false;
+        sched_param p{};
+        p.sched_priority=sched_get_priority_min(SCHED_FIFO)+1;
+        return pthread_setschedparam(pthread_self(),SCHED_FIFO,&p)==0;
+      }
+    }
+#endif
+    return false;
+  }
   static bool wait(Stamp t) noexcept {
     std::this_thread::sleep_until(Clock::time_point(std::chrono::nanoseconds(t)));
     return true;
@@ -124,7 +150,7 @@ class TickClock {
 #endif
   }
  public:
-  explicit TickClock(std::size_t count) : count_(count) {
+  explicit TickClock(std::size_t count, bool hybrid=false) : count_(count), hybrid_(hybrid) {
     check(count && count<=limit, "invalid audio tick count");
     woke_ = std::make_unique<std::atomic<Stamp>[]>(count);
 #ifdef __APPLE__

@@ -19,6 +19,11 @@ verify 01e1167d54a096d123cf6dfbbeb19587278845c6481d2d66d545669846079551 build/op
 test -s build/opus-source/dnn/dred_rdovae_dec_data.c
 prefix="$PWD/build/opus-install"
 args=(-DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON)
+# CMake 1.6.1 recognizes "aarch64" for direct binding but misses Darwin
+# "arm64". Keep the header guards as well as the direct-dispatch macros.
+if [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]; then
+  args+=(-DCMAKE_OSX_ARCHITECTURES=arm64 -DOPUS_MAY_HAVE_NEON=ON -DOPUS_PRESUME_NEON=ON)
+fi
 if [[ ${RUNNER_OS:-} == Windows ]]; then
   prefix=$(cygpath -m "$prefix")
   args=(-A x64)

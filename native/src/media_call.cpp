@@ -188,6 +188,19 @@ View OpusCodec::encode_into(const std::array<std::int16_t, kFrameSamples>& pcm, 
 #endif
 }
 
+void OpusCodec::configure_voice_encoder(int complexity, bool dtx) {
+#if defined(SEALED_HAVE_OPUS)
+  if (complexity < 0 || complexity > 10 ||
+      opus_encoder_ctl(impl_->enc, OPUS_SET_COMPLEXITY(complexity)) != OPUS_OK ||
+      opus_encoder_ctl(impl_->enc, OPUS_SET_DTX(dtx ? 1 : 0)) != OPUS_OK)
+    throw media::MediaError("invalid Opus voice controls");
+#else
+  (void)complexity;
+  (void)dtx;
+  throw media::MediaError("Opus unavailable");
+#endif
+}
+
 void OpusCodec::reset_decoder() {
 #if defined(SEALED_HAVE_OPUS)
   if (opus_decoder_ctl(impl_->dec, OPUS_RESET_STATE) != OPUS_OK)
