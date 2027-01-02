@@ -543,6 +543,13 @@ class VideoToolboxH264Decoder {
     return st == noErr && !(info_flags & kVTDecodeInfo_FrameDropped) && result.delivered;
   }
 
+  // Observation records startup only. A surface host must also be able
+  // to enforce the current provider on every subsequent inter picture.
+  bool realtime_hardware() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return session_ && hardware_==1 && realtime_status_==noErr;
+  }
+
   void stop() {
     std::lock_guard<std::mutex> lk(mu_);
     stop_locked();

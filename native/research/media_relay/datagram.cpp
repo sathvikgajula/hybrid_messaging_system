@@ -6,6 +6,9 @@
 #include "voice.hpp"
 #include "pacer.hpp"
 #include "pair_repair.hpp"
+#ifdef SEALED_AVC_DATAGRAM
+#include "../gpu_planes/control.hpp"
+#endif
 
 #include <ngtcp2/ngtcp2_crypto_ossl.h>
 #include <ngtcp2/ngtcp2_crypto.h>
@@ -190,6 +193,10 @@ struct Endpoint {
 
 using relay_fixture::PairRepair;
 
+#ifdef SEALED_AVC_DATAGRAM
+#include "../gpu_planes/avc_transfer.inc"
+#endif
+
 void trial() {
   auto ca_key = test_pki::generate_mldsa(), leaf_key = test_pki::generate_mldsa();
   auto ca = test_pki::issue(ca_key.get(), ca_key.get(), nullptr, "isolated-ca", 1, true);
@@ -228,6 +235,12 @@ void trial() {
   Bytes too_large(max_frame + 1);
   need(!a.flush(b, &too_large), "oversized datagram");
 
+#ifdef SEALED_AVC_DATAGRAM
+  gst_init(nullptr,nullptr);
+  AvcTransfer route(a,b);
+  sealed::planes::control::exercise(route);
+  route.verify();
+#else
   namespace voice = relay_fixture::voice;
   auto key = crypto::random_secret(32);
   voice::Speaker tx(0);
@@ -362,6 +375,7 @@ void trial() {
                " sframe_opus=0,2 sframe_video_bytes=700 received=4 fec_repaired=1"
             << " last_arrival_us=" << std::chrono::duration_cast<std::chrono::microseconds>(b.arrived[b.count-1]-start).count()
             << " feedback=" << a.count << " paced_waits=" << waits << "\n";
+#endif
 }
 }  // namespace
 

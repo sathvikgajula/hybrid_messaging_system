@@ -2,7 +2,14 @@
 # RES Linux only. Use an existing native research build and a local, verified
 # ngtcp2 source release. Never install anything into the desktop host.
 set -euo pipefail
-[[ $# == 4 && $(uname -s) == Linux ]] || exit 64
+[[ $(uname -s) == Linux && ( $# == 4 || ( $# == 5 && $5 == --avc ) ) ]] || exit 64
+extra=()
+if [[ $# == 5 ]]; then
+  pkg-config --atleast-version=1.24 gstreamer-wayland-1.0
+  flags=$(pkg-config --cflags --libs gstreamer-{wayland,app,video}-1.0)
+  read -r -a extra <<< "$flags"
+  extra+=(-DSEALED_AVC_DATAGRAM -DGST_USE_UNSTABLE_API)
+fi
 archive=$(realpath "$1")
 reference=$(realpath "$4")
 native=$(realpath "$2")
@@ -29,7 +36,12 @@ cmake --install "$tmp/build"
   -I "$src" native/research/media_relay/datagram.cpp -o "$tmp/loopback" \
   "$src"/{ScreamTx,ScreamRx,ScreamV2Tx,ScreamV2TxStream}.cpp \
   -L"$tmp/prefix/lib" -L"$native" -L"$opus/lib" -lngtcp2_crypto_ossl -lngtcp2 \
-  -lsealed-transport -lsealed-media-call -lsealed-media -lsealed-crypto -lopus -lssl -lcrypto -pthread
+  -lsealed-transport -lsealed-media-call -lsealed-media -lsealed-crypto -lopus -lssl -lcrypto -pthread "${extra[@]}"
+failed=0
 for run in {1..30}; do
-  "$tmp/loopback"
+  if ! "$tmp/loopback"; then
+    echo "datagram trial $run failed" >&2
+    failed=$((failed+1))
+  fi
 done
+[[ $failed == 0 ]]

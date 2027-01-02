@@ -21,6 +21,12 @@ trap cleanup EXIT
   make -j3 libcrypto.a libssl.a
 )
 prefix="$root/build/ios-sim-provider"
+# Compile the separate hardware-only adapter against the device SDK.
+# No device execution, signing or change to the iOS 16 product target.
+xcrun --sdk iphoneos clang++ -std=c++23 -fobjc-arc -fblocks \
+  -target arm64-apple-ios17.4 -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" \
+  -I "$root/native/include" -I "$prefix/include" \
+  -c native/research/gpu_planes/ios_plane.mm -o "$d/ios-plane.o"
 cmake -S native -B "$d/libs" -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphonesimulator \
   -DCMAKE_MACOSX_BUNDLE=OFF \
   -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 \
