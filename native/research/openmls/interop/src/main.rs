@@ -303,6 +303,11 @@ fn main() {
             return;
         }
         #[cfg(unix)]
+        [mode, path, phase] if mode == "--cold-guest" => {
+            adapter::custody::enable();
+            return adapter::reciprocal::cold_guest(path, phase);
+        }
+        #[cfg(unix)]
         [mode, op, fault] if mode == "--bound-worker" => {
             return adapter::reciprocal::worker(op, fault)
         }

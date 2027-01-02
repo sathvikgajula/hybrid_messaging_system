@@ -89,3 +89,38 @@ command, rollback of both storage domains, revocation of a compromised PIN or
 physical erasure. The private tmpfs survives child termination only. Actual
 power removal, attestation, persistent supervisor integration with both MLS
 libraries, platform Keychain bindings and independent review remain open.
+
+## Two cold Linux boots with a mixed MLS group
+
+This separate RES test uses the 0x0021 OpenMLS admin and mls-rs member.
+Build the Release interop executable and adapter with SEALED_RESEARCH_MLS
+enabled. Run as an unprivileged Linux x86-64 user from the repository root.
+
+```sh
+bash native/research/custody/cold_boot.sh \
+  build/local/interop-cargo/release/sealed-mls-interop \
+  build/local/sealed-mls-interop-adapter-test
+```
+
+Set COLD_KERNEL to a trusted Linux bzImage with built-in virtio PCI, ext4
+and devtmpfs, COLD_BLOCK to its uncompressed virtio_blk.ko, SOFTHSM_MODULE
+to libsofthsm2.so and SOFTHSM_INCLUDE to the provider header directory.
+The harness uses trusted build outputs, the C++20 compiler, static BusyBox,
+cpio, gzip, OpenSSL, e2fsprogs, SoftHSM2, GNU tools and QEMU. If using an
+unpacked firmware tree, supply both COLD_FIRMWARE and COLD_BIOS. Only use
+disposable test tokens. The controller builds a private initramfs with a
+fresh test PIN and creates an empty ext4 image. Neither image is evidence
+for distribution.
+
+Two independent QEMU processes boot without NICs or shared host directories.
+The first saves both parties and leaves a commit pending. The second boots
+from scratch with the same disk, rejects a changed controller digest, resumes
+the pending epoch, checks old and fresh traffic in both directions, and checks
+replay rejection and token cleanup. The test fails for identical boot IDs.
+
+Measured on 2027-01-02 with Linux 6.12.117+deb13-cloud-amd64 under TCG.
+Two boots passed at epoch 2 with two prior messages, two fresh messages and
+three rejected replays. This assumes an honest external controller holding
+the checkpoint digest. Shutdown was clean. Physical host restarts, power
+loss during writes, rollback of the controller, hardware custody and
+independent peers remain untested here.

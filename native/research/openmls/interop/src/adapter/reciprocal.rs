@@ -498,3 +498,7 @@ pub(crate) fn run(path: &str) {
     assert!(!dir.try_exists().unwrap());
     println!("PASS reciprocal suite=0x0021 both_stores=true pending_restored=true retired_epoch=5");
 }
+
+#[path = "cold.rs"]
+mod cold;
+pub(crate) use cold::cold_guest;

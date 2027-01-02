@@ -32,18 +32,38 @@ impl Slot {
             protected: None,
         };
         if TOKEN.get().is_some() {
-            let mut h = Sha256::new();
-            h.update(b"Sealed synthetic snapshot capsule v1");
-            h.update(RS.raw_value().to_be_bytes());
-            h.update(GID);
-            h.update(role);
-            h.update(&*slot.value);
-            let ad: [u8; 32] = h.finalize().into();
+            let ad = slot.context(role);
             slot.op("create", &[], Stdio::null());
             let capsule = slot.op("mint", &[&ad], Stdio::piped());
             assert_eq!(capsule.len(), 60);
             slot.protected = Some((ad, capsule));
         }
+        slot
+    }
+    fn context(&self, role: &[u8]) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"Sealed synthetic snapshot capsule v1");
+        h.update(RS.raw_value().to_be_bytes());
+        h.update(GID);
+        h.update(role);
+        h.update(&*self.value);
+        h.finalize().into()
+    }
+    // Only token selectors and sealed capsules cross a guest shutdown.
+    // There is deliberately no serialization path for RAM-only group keys.
+    pub(super) fn checkpoint(&self) -> Vec<u8> {
+        let (_, wire) = self.protected.as_ref().expect("disposable token required");
+        assert!(TOKEN.get().is_some());
+        [self.value.as_slice(), wire.as_slice()].concat()
+    }
+    pub(super) fn restore(role: &[u8], record: &[u8]) -> Self {
+        assert!(TOKEN.get().is_some());
+        assert_eq!(record.len(), 32 + 60);
+        let mut slot = Self {
+            value: Zeroizing::new(record[..32].to_vec()),
+            protected: None,
+        };
+        slot.protected = Some((slot.context(role), record[32..].to_vec()));
         slot
     }
     fn op(&self, op: &str, parts: &[&[u8]], out: Stdio) -> Vec<u8> {

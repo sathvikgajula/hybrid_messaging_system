@@ -191,6 +191,11 @@ if(SEALED_RESEARCH_MLS)
   add_custom_target(sealed-mls-build DEPENDS "${mls_lib}")
   add_library(sealed-mls-experiment SHARED IMPORTED)
   set_target_properties(sealed-mls-experiment PROPERTIES IMPORTED_LOCATION "${mls_lib}")
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # rustc cdylib has no SONAME. Avoid embedding a build-relative path
+    # in DT_NEEDED when copying the RES adapter to a disposable guest.
+    set_target_properties(sealed-mls-experiment PROPERTIES IMPORTED_NO_SONAME TRUE)
+  endif()
   add_executable(sealed-mls-trial research/openmls/driver.cpp)
   add_dependencies(sealed-mls-trial sealed-mls-build)
   target_link_libraries(sealed-mls-trial PRIVATE sealed-mls-experiment)
@@ -207,6 +212,7 @@ if(SEALED_RESEARCH_MLS)
               "${mls_src}/interop/src/adapter.rs"
               "${mls_src}/interop/src/adapter/binding.rs"
               "${mls_src}/interop/src/adapter/custody.rs"
+              "${mls_src}/interop/src/adapter/cold.rs"
               "${mls_src}/interop/src/adapter/snapshot.rs"
               "${mls_src}/interop/src/adapter/reciprocal.rs"
               "${mls_src}/interop/Cargo.toml"
