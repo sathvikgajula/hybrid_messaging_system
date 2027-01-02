@@ -421,11 +421,13 @@ jobs:
         out=build/ci-artifacts/macos-arm64
         mkdir -p "$out"
         : > "$out/encoder-startup.csv"
+        : > "$out/duplex-clock.txt"
         for n in {01..30}; do
           build/native/sealed-media-quality-test --trace-only >build/trace.log || {
-            tail -15 build/trace.log
+            grep -v '^frame_trace,' build/trace.log | tail -15
             exit 1
           }
+          awk '/^bench audio_clock: /{print; rows++} END {if(rows!=1) exit 1}' build/trace.log >>"$out/duplex-clock.txt"
           awk '/^frame_trace,/{sub(/^frame_trace,/, ""); print}' build/trace.log >"$out/trace-$n.csv"
           awk '/^encoder_startup_us,/{print; rows++} END {if(rows!=1) exit 1}' build/trace.log >> "$out/encoder-startup.csv"
         done
@@ -455,7 +457,7 @@ jobs:
         }
         out=build/ci-artifacts/macos-arm64
         mkdir -p "$out"
-        grep '^bench vt_h264_' build/soak.log | tee "$out/soak-summary.txt"
+        grep -E '^bench (vt_h264_|audio_clock:)' build/soak.log | tee "$out/soak-summary.txt"
         awk '/^frame_trace,/{sub(/^frame_trace,/, ""); print}' build/soak.log > "$out/soak-stages.csv"
         awk -F, 'NR==1 {if ($1!="id" || NF!=11) exit 1; next}
           NF!=11 || $1!=NR-2 {exit 1}

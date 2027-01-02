@@ -30,6 +30,7 @@
 
 #if defined(__APPLE__)
 #include "vt_h264_mac.hpp"
+#include "audio_tick_clock.hpp"
 #include <CoreVideo/CoreVideo.h>
 #endif
 
@@ -336,6 +337,7 @@ int main(int argc, char** argv) {
 
 #if defined(__APPLE__)
     {
+      sealed::media_test::CallActivity active_call;
       std::atomic<int> bob_playout_frames{0};
       std::atomic<int> bob_admitted{0};
       sealed::media_test::SimulatedAudioSink sink(Clock::now());
@@ -421,7 +423,9 @@ int main(int argc, char** argv) {
           previous_id = id;
           last_remote_seq = seq;
         };
-        MediaDeadline video_timer, audio_timer, poll_timer;
+        MediaDeadline video_timer, poll_timer;
+        sealed::media_test::TickClock audio_timer(seconds * 50);
+        std::int64_t worst_wake = 0, worst_handoff = 0;
         const auto run_t0 = Clock::now();
         auto deadline = [run_t0](int slot, int hz) {
           return run_t0 + std::chrono::microseconds(slot * 1000000LL / hz);
@@ -441,9 +445,11 @@ int main(int argc, char** argv) {
           }
         });
         auto audio = std::async(std::launch::async, [&] {
-          (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+          (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
           for (int i = 0; i < seconds * 50 && !abort_workers.load(); ++i) {
-            wait_tick(audio_timer, run_t0 + std::chrono::milliseconds(20 * i));
+            const auto wake = audio_timer.next(i);
+            worst_wake = std::max(worst_wake, wake - static_cast<std::int64_t>(i) * 20000000);
+            worst_handoff = std::max(worst_handoff, audio_timer.elapsed() - wake);
             alice.send_audio_pcm(pcm);
             bob.send_audio_pcm(pcm);
           }
@@ -489,6 +495,9 @@ int main(int argc, char** argv) {
         }
         if (receiver.valid()) receiver.get();
         audio.get();
+        std::cout << "bench audio_clock: constraint=" << audio_timer.constrained()
+                  << " max_wake_us=" << worst_wake/1000
+                  << " max_handoff_us=" << worst_handoff/1000 << '\n';
         std::this_thread::sleep_for(std::chrono::milliseconds(80));
         const auto finish = Clock::now();
         const auto a_tel = alice.telemetry(false);

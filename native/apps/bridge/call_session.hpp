@@ -599,7 +599,17 @@ class NativeCallSession {
       ++sent_count;
       if (i + 1 < n && n > 4) {
         const auto due = origin + sealed::bridge_media::fragment_offset(i + 1, n);
-        if (std::chrono::steady_clock::now() < due) std::this_thread::sleep_until(due);
+        if (std::chrono::steady_clock::now() < due) {
+#if defined(__APPLE__)
+          // Producers may overlap. One event queue per sending thread avoids
+          // one frame cancelling another frame's one-shot timer.
+          thread_local sealed::media_call::MediaDeadline fragment_timer;
+          if (fragment_timer.wait_until(due) != sealed::media_call::MediaDeadline::Result::due)
+            break;
+#else
+          std::this_thread::sleep_until(due);
+#endif
+        }
       }
     }
     if (trace) {

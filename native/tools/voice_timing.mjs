@@ -45,7 +45,9 @@ export function report(input, platform) {
   });
   const total=stats(rows);
   const policy=platform==='darwin' && rows.every(r=>r.rt && r.qos);
-  return {platform,clock:platform==='darwin'?'mach_wait_until':'steady_clock',policy,
+  const clock=platform!=='darwin' ? 'steady_clock' : rows.every(r=>r.rt) ? 'mach_wait_until' :
+      rows.some(r=>r.rt) ? 'mixed' : 'kqueue_note_critical';
+  return {platform,clock,policy,
     workers:width,slots:50,trial:'synthetic 2 of 4, every tenth tick full decode',
     deadline_pass:policy && !total.work_ge_12ms && !total.finish_ge_12ms,
     csv_sha256:digest(input),total,rotate:stats(rows.filter((_,i)=>i%250===125)),

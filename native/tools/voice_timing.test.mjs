@@ -11,6 +11,11 @@ test('complete paced tick sequence and policy required',()=>{
   const valid=lines.join('\n');
   assert(report(valid,'darwin').deadline_pass);
   assert(!report(valid,'linux').deadline_pass);
+  assert.equal(report(valid,'darwin').clock,'mach_wait_until');
+  const denied=report(valid.replaceAll(',4,1,1,',',4,0,1,'),'darwin');
+  assert.equal(denied.clock,'kqueue_note_critical');
+  assert(!denied.policy && !denied.deadline_pass);
+  assert.equal(report(valid.replace('1,0,4,1,1','1,0,4,0,1'),'darwin').clock,'mixed');
   assert(!report(valid.replace('1,0,4,1,1','1,0,4,0,1'),'darwin').deadline_pass);
   assert.throws(()=>report(lines.slice(0,-1).join('\n'),'darwin'));
   assert.throws(()=>report(valid.replace('1,0,4','1,1,4'),'darwin'));

@@ -267,7 +267,7 @@ void pooled(Trial trial, unsigned run, bool active = false, std::ostream* trace 
   const bool qos = active && request_interactive();
   std::vector<double> times(ticks);
   std::size_t late = 0;
-  if (active) timer.emplace();
+  if (active) timer.emplace(ticks);
   for (; tick < ticks; ++tick) {
     auto& row = records[tick];
     if (active) {
@@ -390,6 +390,10 @@ int main(int argc, char** argv) try {
        "expected --matrix, --publishers, --pool[-30] --active[-30] or --deadline-30 CSV");
   pool_controls();
   if (pool || repeat || active || active_repeat) {
+#ifdef __APPLE__
+    std::optional<sealed::media_test::CallActivity> activity;
+    if (active || active_repeat) activity.emplace();
+#endif
     const auto workers = std::clamp(std::thread::hardware_concurrency(), 1U, 8U);
     for (unsigned run = 1; run <= (repeat || active_repeat ? 30U : 1U); ++run) {
       if (active || active_repeat) {
