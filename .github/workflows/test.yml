@@ -500,7 +500,12 @@ jobs:
         export SEALED_NATIVE_LIB_DIR="$PWD/build/native"
         export SEALED_OPUS_LIB_DIR="$PWD/build/opus-install/lib"
         export SEALED_OPENSSL_LIB_DIR="$PWD/build/provider/lib"
-        (cd native/apps/desktop-tauri && cargo test --release --locked --test window_focus)
+        # Each launch must independently bootstrap, lose key status, return
+        # to main and receive the status-only IPC. Stop on the first failure.
+        for launch in 1 2 3; do
+          echo "Real WebView focus launch $launch"
+          (cd native/apps/desktop-tauri && cargo test --release --locked --test window_focus)
+        done
         (cd native/apps/desktop-tauri && cargo rustc --release --locked --bin sealed-desktop-tauri -- \
           -C "link-arg=-Wl,-map,$RUNNER_TEMP/desktop.linkmap")
         desktop=native/apps/desktop-tauri/target/release/sealed-desktop-tauri

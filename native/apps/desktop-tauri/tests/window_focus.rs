@@ -3,8 +3,9 @@
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
+static PAGE_READY: AtomicBool = AtomicBool::new(false);
 static BOOTED: AtomicBool = AtomicBool::new(false);
 static RETURNING: AtomicBool = AtomicBool::new(false);
 static REFRESHED: AtomicBool = AtomicBool::new(false);
@@ -39,12 +40,45 @@ fn sealed_invoke(command: String, profile_token: String) -> String {
     json!({"ok": true, "data": data}).to_string()
 }
 
-fn wait_for(stage: &str, ready: impl Fn() -> bool) {
+// Tao can ignore a focus request before the NSWindow is visible. Request
+// foreground status only from the test host, after the event loop starts.
+// A request is never evidence of focus. Observe both real windows and IPC.
+fn focus(stage: &str, target: &WebviewWindow, previous: &WebviewWindow, startup: bool) {
     let start = Instant::now();
-    while !ready() {
+    let mut next_request = start;
+    let mut requests = 0;
+    loop {
+        let visible = target.is_visible().unwrap();
+        let minimized = target.is_minimized().unwrap();
+        let key = target.is_focused().unwrap();
+        let other_key = previous.is_focused().unwrap();
+        let booted = BOOTED.load(Ordering::SeqCst);
+        if visible && !minimized && key && !other_key && (!startup || booted) {
+            return;
+        }
         if start.elapsed() > Duration::from_secs(15) {
-            eprintln!("Timed out waiting for {stage}");
+            eprintln!(
+                "Timed out waiting for {stage}: visible={visible} minimized={minimized} \
+                 focused={key} other_focused={other_key} page_ready={} bootstrap={booted} \
+                 requests={requests}",
+                PAGE_READY.load(Ordering::SeqCst)
+            );
             std::process::exit(1);
+        }
+        if Instant::now() >= next_request && (!visible || minimized || !key || other_key) {
+            #[cfg(target_os = "macos")]
+            target.app_handle().show().unwrap();
+            if minimized {
+                target.unminimize().unwrap();
+            }
+            if !visible {
+                target.show().unwrap();
+            }
+            target.set_focus().unwrap();
+            let web: &tauri::Webview<_> = target.as_ref();
+            web.set_focus().unwrap();
+            requests += 1;
+            next_request = Instant::now() + Duration::from_millis(250);
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -63,34 +97,46 @@ fn main() {
         eprintln!("WebView test did not finish");
         std::process::exit(1);
     });
-    tauri::Builder::default()
+    let mut started = false;
+    let code = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![sealed_invoke])
+        .on_page_load(|webview, payload| {
+            if webview.label() == "main" {
+                PAGE_READY.store(
+                    matches!(payload.event(), tauri::webview::PageLoadEvent::Finished),
+                    Ordering::SeqCst,
+                );
+            }
+        })
         .setup(|app| {
-            let reader = app.get_webview_window("main").unwrap();
-            let other = WebviewWindowBuilder::new(
+            WebviewWindowBuilder::new(
                 app,
                 "focus-helper",
                 WebviewUrl::External("about:blank".parse()?),
             )
             .visible(false)
+            .focused(false)
             .title("Focus test")
             .build()?;
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("Tauri test host")
+        .run_return(move |app, event| {
+            if started || !matches!(event, RunEvent::MainEventsCleared) {
+                return;
+            }
+            started = true;
+            let reader = app.get_webview_window("main").unwrap();
+            let other = app.get_webview_window("focus-helper").unwrap();
             std::thread::spawn(move || {
-                reader.set_focus().unwrap();
-                wait_for("initial focus and bootstrap", || {
-                    reader.is_focused().unwrap() && BOOTED.load(Ordering::SeqCst)
-                });
-                other.show().unwrap();
+                focus("initial focus and bootstrap", &reader, &other, true);
                 // React can still be mounting when the first IPC reply leaves Rust.
                 // Repeat actual native focus transfers until the listener responds.
                 for _ in 0..5 {
-                    other.set_focus().unwrap();
-                    wait_for("loss of focus", || {
-                        other.is_focused().unwrap() && !reader.is_focused().unwrap()
-                    });
+                    focus("loss of focus", &other, &reader, false);
                     RETURNING.store(true, Ordering::SeqCst);
-                    reader.set_focus().unwrap();
-                    wait_for("return to main", || reader.is_focused().unwrap());
+                    focus("return to main", &reader, &other, false);
                     let start = Instant::now();
                     while !REFRESHED.load(Ordering::SeqCst)
                         && start.elapsed() < Duration::from_secs(1)
@@ -108,10 +154,8 @@ fn main() {
                 println!("sealed-focus-webview-ok");
                 reader.app_handle().exit(0);
             });
-            Ok(())
-        })
-        .run(tauri::generate_context!())
-        .expect("Tauri test host");
+        });
+    assert_eq!(code, 0, "Tauri test host did not exit cleanly");
     assert!(
         REFRESHED.load(Ordering::SeqCst),
         "window closed before refocus"
