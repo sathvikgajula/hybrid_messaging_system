@@ -74,8 +74,8 @@ P|
 (* Prove secrecy first, then return to
    the original game and prove three correspondences. *)
 proof {
-K|  focus "query secret fsMessage", "query secret healedMessage", "query secret replyMessage";
-P|  focus "query secret fsPayload", "query secret healedPayload", "query secret replyPayload";
+K|  focus "query secret fsMessage", "query secret healedMessage", "query secret replyMessage", "query secret followMessage";
+P|  focus "query secret fsPayload", "query secret healedPayload", "query secret replyPayload", "query secret followPayload";
   crypto uf_cma_corrupt(sign) bob;
   crypto uf_cma_corrupt(sign) alice;
   success;
@@ -111,12 +111,14 @@ query v:devpk,x:bitstring,c:kemct,k:ss;
 event contributed(sid,kemct,ss).
 event healed(sid,kemct,ss).
 query id:sid,c:kemct,k:ss; inj-event(healed(id,c,k)) ==> inj-event(contributed(id,c,k)).
-K|query secret fsMessage public_vars healedMessage, replyMessage.
-P|query secret fsPayload public_vars healedPayload, replyPayload.
-K|query secret healedMessage public_vars fsMessage, replyMessage.
-P|query secret healedPayload public_vars fsPayload, replyPayload.
-K|query secret replyMessage public_vars fsMessage, healedMessage.
-P|query secret replyPayload public_vars fsPayload, healedPayload.
+K|query secret fsMessage public_vars healedMessage, replyMessage, followMessage.
+P|query secret fsPayload public_vars healedPayload, replyPayload, followPayload.
+K|query secret healedMessage public_vars fsMessage, replyMessage, followMessage.
+P|query secret healedPayload public_vars fsPayload, replyPayload, followPayload.
+K|query secret replyMessage public_vars fsMessage, healedMessage, followMessage.
+P|query secret replyPayload public_vars fsPayload, healedPayload, followPayload.
+K|query secret followMessage public_vars fsMessage, healedMessage, replyMessage.
+P|query secret followPayload public_vars fsPayload, healedPayload, replyPayload.
 
 (* One pinned device pair, one OPK, one setup attempt per replication.
    The network supplies the known SPK secret and the rest of the transcript.
@@ -178,6 +180,11 @@ P|  out(cfs,(sign(init(rest,ct),signing(alice)),seal(fsPayload,rest,fsMessage,no
   let parts(healedMessage:msgkey,_) = hmac(ck2,mk,chainInfo(e2,e0)) in
 P|  new healedPayload:payload;
   let ckn2 = hmac(ck2,cknext,chainInfo(e2,e0)) in
+  (* A second send uses the next chain key and message index one.
+     Reveal the advanced state only after both sends. *)
+  let parts(followMessage:msgkey,_) = hmac(ckn2,mk,chainInfo(e2,e1)) in
+P|  new followPayload:payload;
+  let ckn22 = hmac(ckn2,cknext,chainInfo(e2,e1)) in
   let rk3 = hmac(extractRoot(rk2,padSalt(id),append(exposed)),
       rkstep,rootInfo(e3,b2a,kemhash(nextct,replypk),block1)) in
   let ck3 = hmac(extractRoot(rk3,padSalt(id),empty),
@@ -185,7 +192,7 @@ P|  new healedPayload:payload;
   let parts(replyMessage:msgkey,_) = hmac(ck3,mk,chainInfo(e3,e0)) in
 P|  new replyPayload:payload;
   let ckn3 = hmac(ck3,cknext,chainInfo(e3,e0)) in
-K|  out(cpcs,(ckn2,ckn3)).
-P|  out(cpcs,(ckn2,ckn3,seal(healedPayload,rest,healedMessage,nonce0),seal(replyPayload,rest,replyMessage,nonce0))).
+K|  out(cpcs,(ckn22,ckn3)).
+P|  out(cpcs,(ckn22,ckn3,seal(healedPayload,rest,healedMessage,nonce0),seal(followPayload,rest,followMessage,nonce0),seal(replyPayload,rest,replyMessage,nonce0))).
 
 process (!NFS FS)

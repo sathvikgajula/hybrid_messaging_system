@@ -146,4 +146,15 @@ run_and_check "sparse_turn.pv" \
   "RESULT not event(Confirmed(s,e,m)) is false." \
   "RESULT not event(RepliedAgain) is false."
 
-echo "ALL 41 PROVERIF FORMAL ASSERTIONS ACROSS 11 SEALED V3 MODELS PASSED."
+# The two experiments must agree on the public algebra.
+cmp <(sed '/^$/,$d' "$FORMAL_DIR/admission_swap.pv") \
+    <(sed '/^(\* Independent reachability/,$d' "$FORMAL_DIR/admission_spend.pv")
+run_and_check "admission_swap.pv" "RESULT Observational equivalence is true."
+run_and_check "admission_spend.pv" \
+  "RESULT inj-event(Accepted(e_1,r_1,n)) ==> inj-event(Issued(e_1,r_1,n)) is true." \
+  "RESULT event(Accepted(e_1,r_1,n)) ==> event(Issued(e_1,r_1,n)) is true." \
+  "RESULT not event(Both) is false." \
+  "RESULT not event(Recovered) is false." \
+  "RESULT not event(ReplayRejected) is false."
+
+echo "ALL 47 PROVERIF FORMAL ASSERTIONS ACROSS 13 SEALED V3 MODELS PASSED."

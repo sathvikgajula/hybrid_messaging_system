@@ -30,6 +30,16 @@ cmake -S native -B "$d/libs" -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphones
   -DOPENSSL_SSL_LIBRARY="$prefix/libssl.a" -DSEALED_SQLCIPHER_DIR="$root/build/vault-dep"
 cmake --build "$d/libs" --parallel 3 --target sealed-mobile
 ios="$root/native/mobile/ios"
+manifest="$ios/SealedMobile/PrivacyInfo.xcprivacy"
+plutil -lint "$manifest"
+check_reason(){
+  local path=":NSPrivacyAccessedAPITypes:$1"
+  [[ $(/usr/libexec/PlistBuddy -c "Print $path:NSPrivacyAccessedAPIType" "$manifest") == "NSPrivacyAccessedAPICategory$2" ]]
+  [[ $(/usr/libexec/PlistBuddy -c "Print $path:NSPrivacyAccessedAPITypeReasons:0" "$manifest") == "$3" ]]
+}
+check_reason 0 UserDefaults CA92.1
+check_reason 1 FileTimestamp C617.1
+(cd "$ios" && swift package dump-package | grep -F 'PrivacyInfo.xcprivacy')
 swift_target(){
   xcrun --sdk iphonesimulator swiftc -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
     -target arm64-apple-ios16.0-simulator -swift-version 5 -package-name SealedMobile \

@@ -434,6 +434,12 @@ jobs:
         node native/tools/frame_timing.mjs --startup "$out/encoder-startup.csv" | tee "$out/encoder-startup.json"
         node native/tools/frame_timing.mjs "$out"/trace-*.csv >"$out/frame-timing.json"
         node -e 'console.log(JSON.stringify(require("./"+process.argv[1]).medians))' "$out/frame-timing.json"
+    - name: Verify direct ARM64 Opus NEON dispatch and linked kernels
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        set -euo pipefail
+        bash native/tools/opus_neon.sh build/native/sealed-relay-voice-test | tee build/ci-artifacts/macos-arm64/opus-neon.txt
     - name: Separate the Apple clock, handoff and 50-slot Opus deadlines
       if: runner.os == 'macOS' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.body, '[voice-soak]')) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[voice-soak]')))
       timeout-minutes: 7
@@ -567,6 +573,7 @@ jobs:
           [[ -f "native/apps/desktop-tauri/target/release/sealed-desktop-tauri" ]] && \
             cp "native/apps/desktop-tauri/target/release/sealed-desktop-tauri" "$out/"
           node native/tools/offline/platform.mjs "$out" "${out##*/}"
+          node native/tools/licenses/apple_imports.mjs "$out" > "$out/platform-libraries.json"
           (cd "$out" && shasum -a 256 * > SHA256SUMS.txt)
         elif [[ "$RUNNER_OS" == Windows ]]; then
           out="build/ci-artifacts/windows-x64"

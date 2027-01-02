@@ -2,14 +2,14 @@ name: Isolated qualification
 on:
   workflow_dispatch:
   push:
-    branches: [v3/qualification-trials, v3/verified-paths, v3/assurance-candidate, v3/assurance-main]
+    branches: [v3/qualification-trials, v3/verified-paths, v3/assurance-candidate, v3/assurance-main, v3/dispatch-qualification]
 permissions:
   contents: read
 
 jobs:
   mixed-mls:
     # The targeted checks below do not issue fresh roster benchmarks.
-    if: ${{ !startsWith(github.ref_name, 'v3/assurance-') || github.event_name == 'workflow_dispatch' }}
+    if: ${{ (!startsWith(github.ref_name, 'v3/assurance-') && github.ref_name != 'v3/dispatch-qualification') || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -33,6 +33,7 @@ jobs:
         with:
           node-version: '22'
       - name: Check a shared epoch root, hidden paths and independent quota writers
+        if: github.ref_name != 'v3/dispatch-qualification' || github.event_name == 'workflow_dispatch'
         run: bash native/research/pq_zk_admission/epoch/check.sh
       - name: Check SFrame lengths, recovery record bounds and shard layouts
         run: |

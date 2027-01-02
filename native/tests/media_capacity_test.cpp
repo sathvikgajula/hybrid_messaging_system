@@ -26,6 +26,102 @@ struct Datagram {
   int at, bytes;
   int frame = -1;
 };
+// A fourth arm with real wire lengths, virtual link time, and one pending
+// bulk descriptor from a 4 GiB demand. A grant cannot preempt a packet whose
+// bytes are being serialized. Byte shares use accepted grants, separately
+// from the counts of whole packets that actually finished in each window.
+class SharedReplay {
+  using Packet=sealed::qos::LinkScheduler::Packet;
+  using Traffic=sealed::qos::Traffic;
+  using Time=sealed::qos::Time;
+  sealed::qos::LinkScheduler queue_{{sealed::qos::Medium::local,1500,10000000,25,
+                                      10000,sealed::qos::Power::external}};
+  std::uint64_t total_=0,bulk_=0,ticket_=0;
+  unsigned int voice_offered_=0,voice_finished_=0,video_expired_=0;
+  bool bulk_ready_=false;
+  int bits_=0;
+  Packet active_{};
+  std::array<std::uint64_t,4> bulk_completed_{};
+  std::array<std::uint64_t,7> completed_{};
+  static void check(bool ok) {
+    if(!ok) throw std::runtime_error("shared DRR/EDF capacity trace");
+  }
+  void discard(Packet p) {
+    check(p.traffic==Traffic::video);
+    ++video_expired_;
+  }
+ public:
+  void prepare(int ms) {
+    using namespace std::chrono;
+    if(ms>=duration_ms)return;
+    const Time now=Time{}+milliseconds(ms);
+    queue_.observe(capacity_kbps.at(ms/segment_ms)*1000);
+    queue_.expire(now,[&](Packet p){discard(p);});
+    if(ms%500==0)check(queue_.offer({Traffic::guardian,128,++ticket_},now));
+    if(ms%250==0)check(queue_.offer({Traffic::text,160,++ticket_},now));
+    if(ms%1000==0)check(queue_.offer({Traffic::mls,600,++ticket_},now));
+    if(ms%1000==500)check(queue_.offer({Traffic::voice_note,200,++ticket_},now));
+  }
+  void offer(Datagram d) {
+    if(d.flow==bulk)return;
+    const auto now=Time{}+std::chrono::milliseconds(d.at);
+    auto lane=d.flow==voice?Traffic::opus:Traffic::video;
+    auto deadline=now+sealed::qos::video_send_budget;
+    if(lane==Traffic::opus)++voice_offered_;
+    if(!queue_.offer({lane,static_cast<std::uint32_t>(d.bytes),++ticket_,deadline},now))
+      check(lane==Traffic::video);
+  }
+  void tick(int ms) {
+    using namespace std::chrono;
+    const auto now=Time{}+milliseconds(ms);
+    const auto window=std::min(ms,duration_ms-1)/segment_ms;
+    int budget=capacity_kbps.at(window);
+    while(budget) {
+      if(!bits_) {
+        if(!bulk_ready_ && ms<duration_ms) {
+          check(bulk_+1000<=(1ULL<<32));
+          bulk_ready_=queue_.offer({Traffic::bulk,1000,++ticket_},now);
+          check(bulk_ready_);
+        }
+        auto result=queue_.step(now,[&](Packet p) {
+          active_=p;
+          bits_=static_cast<int>(8*p.bytes);
+          total_+=p.bytes;
+          if(p.traffic==Traffic::bulk){bulk_+=p.bytes;bulk_ready_=false;}
+          return true;
+        },[&](Packet p){discard(p);});
+        if(result!=sealed::qos::LinkScheduler::Result::sent) {
+          check(ms>=duration_ms);
+          break;
+        }
+        if(ms<duration_ms)check(bulk_*10>=total_);
+      }
+      const int sent=std::min(bits_,budget);
+      bits_-=sent;
+      budget-=sent;
+      if(!bits_) {
+        ++completed_.at(static_cast<std::size_t>(active_.traffic));
+        if(active_.traffic==Traffic::bulk && ms<duration_ms)
+          bulk_completed_.at(window)+=active_.bytes;
+        if(active_.traffic==Traffic::opus) {
+          check(now+milliseconds(1)<=active_.deadline);
+          ++voice_finished_;
+        }
+      }
+    }
+  }
+  void verify() const {
+    check(voice_finished_==800 && voice_finished_==voice_offered_ && !bits_);
+    for(auto n:completed_)check(n>0);
+    for(auto n:bulk_completed_)check(n>0);
+    check(video_expired_>0);
+    std::cerr<<"shared-replay voice="<<voice_finished_<<" expired="<<video_expired_
+             <<" granted="<<total_<<" bulk="<<bulk_<<" completed_by_window=";
+    for(auto n:bulk_completed_)std::cerr<<n<<' ';
+    std::cerr<<'\n';
+  }
+};
+
 struct Result {
   int voices = 0, voice_missed = 0, fragments = 0, fragments_dropped = 0;
   int bulk_offered = 0, bulk_sent = 0;
@@ -231,9 +327,11 @@ int main() try {
   OpusCodec enc(28000);
   std::uint32_t opus_wire_bytes = 0;
   Link fifo(Policy::fifo), split(Policy::split), adaptive(Policy::adaptive);
-  auto offer = [&](Datagram p) { fifo.offer(p); split.offer(p); adaptive.offer(p); };
+  SharedReplay shared;
+  auto offer = [&](Datagram p) { shared.offer(p); fifo.offer(p); split.offer(p); adaptive.offer(p); };
   // IPv4/UDP accounting. Fixed 900 kbit/s video, synthetic 8 Mbit/s bulk.
   for (int t = 0; t < duration_ms + 1000; ++t) {
+    shared.prepare(t);
     if (t < duration_ms) {
       if (t % 20 == 0) {
         std::array<std::int16_t, 960> pcm{};
@@ -252,6 +350,7 @@ int main() try {
       }
       offer({bulk, t, 1000});
     }
+    shared.tick(t);
     fifo.tick(t);
     split.tick(t);
     adaptive.tick(t);
@@ -260,6 +359,7 @@ int main() try {
                "voice_p50_ms,voice_p95_ms,voice_p99_ms,video_fragments,video_fragments_drop,"
                "video_complete_le250ms_of120,bulk_delivered_bytes,bulk_offered_bytes,run_peak_queue_bytes,"
                "bulk_completed_in_segment_bytes,segment_bulk_max_gap_ms,run_bulk_max_gap_ms,video_expired_fragments\n";
+  shared.verify();
   int baseline = fifo.report();
   int experiment = split.report();
   adaptive.report();

@@ -33,8 +33,43 @@ struct Pair {
 
 constexpr std::array<Byte, 6> feedback{0, 0, 0, 4, 0, 1};
 
+// Reordered but authentic pictures must not roll back the playback frontier.
+void ordered_video() {
+  Pair pair;
+  LossTolerantFrameAssembler assem;
+  Bytes bytes(1700,37);
+  auto picture=[&](std::uint32_t time) {
+    return pair.tx.encrypt_video_frame(bytes,time,true,kVideoFlagCodecH264);
+  };
+  auto older=picture(UINT32_MAX-49), newer=picture(UINT32_MAX-16);
+  auto receive=[&](const auto& frame){
+    unsigned delivered=0;
+    for(const auto& packet:frame){
+      auto fragment=pair.rx.decrypt_video_packet(packet.wire);
+      require(bool(fragment),"fresh fragment rejected before reassembly");
+      if(auto f=assem.push(*fragment)){
+        require(f->payload==bytes,"out of order video bytes");
+        ++delivered;
+      }
+    }
+    return delivered;
+  };
+  require(receive(newer)==1 && !receive(older),"completed timestamp regressed");
+  require(receive(picture(16))==1,"forward timestamp wrap");
+  require(!receive(picture(16)) && !receive(picture(16+0x80000000u)),"ambiguous timestamp");
+  using Frag=CallParticipant::DecryptedMedia;
+  Frag start{{1,TrackKind::video,1,2,UINT32_MAX,0,kVideoFlagStartOfFrame|kVideoFlagCodecH264},{1}};
+  Frag last{{1,TrackKind::video,1,2,0,0,kVideoFlagEndOfFrame|kVideoFlagCodecH264},{2}};
+  require(!assem.push(last),"partial EOF");
+  auto f=assem.push(start);
+  require(f && f->payload==Bytes{1,2},"frame straddling sequence wrap");
+  require(!receive(picture(49)),"stale epoch");
+  assem.clear();
+  start.header.flags|=kVideoFlagEndOfFrame;
+  require(assem.push(start).has_value(),"frame ending at UINT32_MAX");
+}
+
 // 50 voice frames/s, 2 feedback reports/s. Drop every other report.
-// A lost report must never require inventing or recovering a voice frame.
 void clean_run() {
   Pair pair;
   JitterBuffer queue;
@@ -378,6 +413,19 @@ void codec_edges() {
     catch (const sealed::media::MediaError&) { return; }
     throw std::runtime_error("invalid audio accepted");
   };
+  reject([&] { enc.configure_voice_encoder(-1,true); });
+  reject([&] { enc.configure_voice_encoder(11,true); });
+  OpusCodec quiet(24000), receiver;
+  quiet.configure_voice_encoder(6,true);
+  unsigned comfort=0;
+  for (int i=0;i<100;++i) {
+    auto packet=quiet.encode_into(pcm,scratch);
+    if (packet.size()<=2)++comfort;
+    (void)receiver.decode_frame(packet);
+  }
+  require(comfort>0,"DTX never activated");
+  (void)receiver.decode_plc();
+  receiver.reset_decoder();
   reject([&] { (void)dec.decode_frame({}); });
   reject([&] { (void)dec.decode_fec({}); });
   reject([&] { (void)dec.decode_fec(scratch, 0); });
@@ -478,6 +526,7 @@ int main() try {
   simulated_render_clock();
   delayed_wakeups();
   capture_cadence();
+  ordered_video();
   video_boundaries();
   video_backlog();
   playout_edges();

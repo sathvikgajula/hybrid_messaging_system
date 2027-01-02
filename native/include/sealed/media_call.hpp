@@ -102,6 +102,7 @@ class OpusCodec {
   Bytes encode_frame(const std::array<std::int16_t, kFrameSamples>& pcm);
   // Codec workers own one scratch buffer per stream. The view expires on reuse.
   View encode_into(const std::array<std::int16_t, kFrameSamples>& pcm, Scratch& out);
+  void configure_voice_encoder(int complexity, bool dtx);
   void reset_decoder();
   static constexpr int dred_bps = 64000;
   void set_bitrate(int bitrate_bps);
@@ -222,17 +223,10 @@ class LossTolerantFrameAssembler {
     std::chrono::steady_clock::time_point assembled_at{};
   };
 
+  // A new call must explicitly reset the sender binding and timestamp.
   void clear() {
-    active_ts_ = 0;
-    has_active_ = false;
-    sof_seen_ = false;
-    eof_seen_ = false;
-    is_keyframe_ = false;
-    is_h264_ = false;
-    min_seq_ = 0;
-    eof_seq_ = 0;
-    total_bytes_ = 0;
-    frags_.clear();
+    bound_=false;
+    discard_fragments();
   }
 
   std::uint64_t dropped_incomplete() const noexcept { return dropped_incomplete_; }
@@ -243,58 +237,58 @@ class LossTolerantFrameAssembler {
         m.payload.size() > kMaxVideoFragmentBytes) {
       return std::nullopt;
     }
-    if (!has_active_ || m.header.timestamp_ms != active_ts_) {
-      if (has_active_) {
-        // Ignore stale late fragments from an already superseded frame when timestamps wrap forward.
-        const std::int32_t delta = static_cast<std::int32_t>(m.header.timestamp_ms - active_ts_);
-        if (delta < 0) return std::nullopt;
-        ++dropped_incomplete_;
-      }
-      clear();
-      has_active_ = true;
-      active_ts_ = m.header.timestamp_ms;
-      min_seq_ = m.header.seq;
+    const auto& h=m.header;
+    if (bound_ && (sender_!=h.sender_slot || h.epoch<epoch_)) return std::nullopt;
+    if (!bound_ || h.epoch>epoch_ || h.timestamp_ms!=frontier_) {
+      // Half-range serial arithmetic. Preserve the frontier after a complete
+      // frame, so late but authentic fragments cannot rewind presentation.
+      const auto distance=static_cast<std::uint32_t>(h.timestamp_ms-frontier_);
+      if (bound_ && h.epoch==epoch_ && distance>=0x80000000u) return std::nullopt;
+      if (has_active_) ++dropped_incomplete_;
+      discard_fragments();
+      bound_=true;
+      sender_=h.sender_slot;
+      epoch_=h.epoch;
+      frontier_=h.timestamp_ms;
+      has_active_=true;
+      newest_seq_=h.seq;
     }
-    if (m.header.seq < min_seq_) {
-      // Fragment arrived earlier than our initial guess for this frame's start seq.
-      if (min_seq_ - m.header.seq > 512) return std::nullopt;
-      min_seq_ = m.header.seq;
+    if (!has_active_ || frags_.contains(h.seq)) return std::nullopt;
+    if (static_cast<std::uint32_t>(h.seq-newest_seq_)>=0x80000000u)
       ++reordered_frags_;
-    } else if (!frags_.empty() && m.header.seq < frags_.rbegin()->first) {
-      ++reordered_frags_;
-    }
+    else newest_seq_=h.seq;
     if (frags_.size() >= 512 || total_bytes_ + m.payload.size() > kMaxFrameBytes) {
-      clear();
+      discard_fragments();
       ++dropped_incomplete_;
       return std::nullopt;
     }
-    if (frags_.find(m.header.seq) == frags_.end()) {
-      total_bytes_ += m.payload.size();
-      frags_.emplace(m.header.seq, m.payload);
-    }
+    total_bytes_ += m.payload.size();
+    frags_.emplace(h.seq,m.payload);
     if ((m.header.flags & kVideoFlagKeyframe) != 0) is_keyframe_ = true;
     if ((m.header.flags & kVideoFlagCodecH264) != 0) is_h264_ = true;
-    if ((m.header.flags & kVideoFlagStartOfFrame) != 0) sof_seen_ = true;
+    if ((m.header.flags & kVideoFlagStartOfFrame) != 0) {
+      sof_seen_ = true;
+      sof_seq_ = h.seq;
+    }
     if ((m.header.flags & kVideoFlagEndOfFrame) != 0) {
       eof_seen_ = true;
       eof_seq_ = m.header.seq;
     }
-    if (!sof_seen_ || !eof_seen_ || eof_seq_ < min_seq_) return std::nullopt;
-    const std::size_t expected_count = static_cast<std::size_t>(eof_seq_ - min_seq_) + 1;
-    if (frags_.size() != expected_count) return std::nullopt;
-    for (std::uint32_t s = min_seq_; s <= eof_seq_; ++s) {
-      if (frags_.find(s) == frags_.end()) return std::nullopt;
-    }
+    if (!sof_seen_ || !eof_seen_) return std::nullopt;
+    const std::uint32_t distance=eof_seq_-sof_seq_;
+    if(distance>=512 || frags_.size()!=distance+1) return std::nullopt;
+    for (std::uint32_t offset=0;offset<=distance;++offset)
+      if(!frags_.contains(sof_seq_+offset))return std::nullopt;
     AssembledFrame out;
-    out.timestamp_ms = active_ts_;
+    out.timestamp_ms = frontier_;
     out.is_keyframe = is_keyframe_;
     out.is_h264 = is_h264_;
     out.payload.reserve(total_bytes_);
-    for (std::uint32_t s = min_seq_; s <= eof_seq_; ++s) {
-      const auto& frag = frags_.at(s);
+    for (std::uint32_t offset=0;offset<=distance;++offset) {
+      const auto& frag = frags_.at(sof_seq_+offset);
       out.payload.insert(out.payload.end(), frag.begin(), frag.end());
     }
-    clear();
+    discard_fragments();
     if (!out.is_h264) {
       if (out.payload.size() < 4 || out.payload[0] != 0xFF || out.payload[1] != 0xD8) {
         return std::nullopt;
@@ -304,13 +298,27 @@ class LossTolerantFrameAssembler {
   }
 
  private:
-  std::uint32_t active_ts_ = 0;
+  void discard_fragments() {
+    has_active_ = false;
+    sof_seen_ = false;
+    eof_seen_ = false;
+    is_keyframe_ = false;
+    is_h264_ = false;
+    sof_seq_ = 0;
+    eof_seq_ = 0;
+    total_bytes_ = 0;
+    frags_.clear();
+  }
+
+  bool bound_ = false;
+  std::uint16_t sender_ = 0;
+  std::uint32_t epoch_ = 0, frontier_ = 0, newest_seq_ = 0;
   bool has_active_ = false;
   bool sof_seen_ = false;
   bool eof_seen_ = false;
   bool is_keyframe_ = false;
   bool is_h264_ = false;
-  std::uint32_t min_seq_ = 0;
+  std::uint32_t sof_seq_ = 0;
   std::uint32_t eof_seq_ = 0;
   std::size_t total_bytes_ = 0;
   std::map<std::uint32_t, Bytes> frags_;

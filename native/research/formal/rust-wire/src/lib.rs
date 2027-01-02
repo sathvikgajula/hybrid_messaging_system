@@ -35,6 +35,28 @@ mod proofs {
         }
     }
 
+    // All headers and payload tails up to four bytes, including short
+    // outputs. Check an arbitrary byte to cover the entire destination.
+    #[kani::proof]
+    fn sparse_tail_roundtrip() {
+        let bytes: [u8; 40] = kani::any();
+        let n = usize::from(kani::any::<u8>());
+        let cap = usize::from(kani::any::<u8>());
+        let i = usize::from(kani::any::<u8>());
+        kani::assume(n <= 40 && cap <= 40 && i < 40);
+        if let Some(f) = super::fragment::parse(&bytes[..n], 120) {
+            let mut out = [0x5a; 40];
+            let len = f.encode(120, &mut out[..cap]);
+            if cap < n {
+                assert!(len.is_none());
+                assert!(out[i] == 0x5a);
+            } else {
+                assert!(len == Some(n));
+                assert!(out[i] == if i < n { bytes[i] } else { 0x5a });
+            }
+        }
+    }
+
     // 29 bytes suffice to exercise all four frame slots with nonempty data.
     // Explore all shorter inputs, all epoch/tag values and arbitrary lengths.
     #[kani::proof]
@@ -201,6 +223,27 @@ mod tests {
                 prop_assert_eq!(parse(&out[..n], mtu), Some(p));
                 prop_assert_eq!(parse(&out[..n+1], mtu), None);
                 for len in 0..n { prop_assert_eq!(parse(&out[..len], mtu), None); }
+            }
+
+            #[test]
+            fn sparse_tail_arbitrary_origin(
+                digest in any::<[u8;32]>(), blocks in 0..=47u16,
+                data in prop::collection::vec(any::<u8>(), 1..=84), cap in 0..=120usize
+            ) {
+                use super::super::fragment::*;
+                let offset = blocks * 84;
+                let total = offset + data.len() as u16;
+                let part = Fragment { digest: &digest, total, offset, data: &data };
+                let mut out = [0x5a;120];
+                let len = HEADER + data.len();
+                if cap < len {
+                    prop_assert!(part.encode(120, &mut out[..cap]).is_none());
+                    prop_assert_eq!(out, [0x5a;120]);
+                } else {
+                    prop_assert_eq!(part.encode(120, &mut out[..cap]), Some(len));
+                    prop_assert_eq!(parse(&out[..len], 120), Some(part));
+                    prop_assert!(out[len..].iter().all(|&b| b == 0x5a));
+                }
             }
 
             #[test]

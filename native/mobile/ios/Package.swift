@@ -20,7 +20,8 @@ let package = Package(
         .target(
             name: "SealedMobile",
             dependencies: ["CSealedMobile"],
-            path: "SealedMobile"
+            path: "SealedMobile",
+            resources: [.process("PrivacyInfo.xcprivacy")]
         ),
         .executableTarget(
             name: "SealedApp",

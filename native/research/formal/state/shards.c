@@ -17,6 +17,17 @@ int main(void) {
   __CPROVER_havoc_object(&plain);
   __CPROVER_havoc_object(&ciphertext);
   __CPROVER_havoc_object(&count);
+  const uint64_t size = sealed_ciphertext_bytes(plain);
+  if (plain > SEALED_RS_MAX_PLAINTEXT) {
+    assert(!size);
+  } else {
+    assert(size >= plain + 56 && size <= plain + 40 + 4097 * 16);
+    const uint64_t tags = (size - plain - 40) / 16;
+    assert(size == plain + 40 + 16 * tags);
+    // Each segment spans at most one MiB, including header and tag.
+    assert(size <= tags * 1048576);
+    assert(size - 16 > (tags - 1) * 1048576);
+  }
   // Check all sizes at minimum, default and maximum supported chunks.
   check(plain, ciphertext, count, 4096);
   check(plain, ciphertext, count, 262144);

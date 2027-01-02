@@ -1,6 +1,7 @@
 // Isolated, uninstalled SFrame round trip for synthetic, IDR-only H.264.
 #include "sealed/media_call.hpp"
 #include "sealed/crypto.hpp"
+#include "../research/media_relay/pair_repair.hpp"
 #include <algorithm>
 #include <array>
 #include <iostream>
@@ -31,6 +32,26 @@ int main() try {
       throw std::runtime_error("truncated source frame");
     auto frame = tx.encrypt_video_frame(video, id * 1000 / 30, true, kVideoFlagCodecH264);
     if (frame.size() < 2) throw std::runtime_error("fragmentation not exercised");
+    // Erase one protected fragment per real image. Counter-width changes
+    // can make adjacent ciphertext lengths different.
+    std::size_t base=0;
+    while(base+1<frame.size() && frame[base].wire.size()!=frame[base+1].wire.size())++base;
+    if (base+1>=frame.size()) throw std::runtime_error("no full parity pair");
+    auto parity=frame[base].wire;
+    for (std::size_t j=0;j<parity.size();++j)parity[j]^=frame[base+1].wire[j];
+    const auto missing=id%2;
+    const auto available=1-missing;
+    frame[base+missing].wire.clear();
+    using Repair=relay_fixture::PairRepair;
+    const auto now=Repair::Clock::now();
+    Repair repair{now+std::chrono::milliseconds(100)};
+    const auto& present=frame[base+available].wire;
+    const bool first=(id/2)%2;
+    if (!repair.add(first?2:available,first?parity:present,now).empty())
+      throw std::runtime_error("single input released");
+    auto restored=repair.add(first?available:2,first?present:parity,now);
+    if (restored.empty()) throw std::runtime_error("missing repair");
+    frame[base+missing].wire=std::move(restored);
     std::swap(frame[0], frame[1]);
     unsigned seen = 0;
     for (const auto& p : frame) {
@@ -50,7 +71,7 @@ int main() try {
   if (!std::cout.flush() || std::cin.peek() != EOF || std::cin.bad() ||
       assembler.dropped_incomplete() || assembler.reordered_fragments() < 90)
     throw std::runtime_error("incorrect trace");
-  std::cerr << "frames=90 epochs=3 reordered=90 packets=" << packets << '\n';
+  std::cerr << "frames=90 epochs=3 reordered=90 repaired=90 packets=" << packets << '\n';
   return 0;
 } catch (const std::exception& e) {
   std::cerr << e.what() << '\n';

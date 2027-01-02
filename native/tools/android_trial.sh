@@ -78,5 +78,10 @@ timeout 120s adb -s "$serial" shell am instrument -w \
   app.sealed.mobile.test/app.sealed.mobile.OfflineQualification | tr -d '\r' | tee "$work/result"
 grep -Fxq 'INSTRUMENTATION_RESULT: sealed=offline-android-ok' "$work/result"
 grep -Fxq 'INSTRUMENTATION_CODE: -1' "$work/result"
+if grep -Eq '^INSTRUMENTATION_RESULT: surface_avc=unavailable-(encode|decode)$' "$work/result"; then
+  echo '::warning::AVC surface capability absent. No frame or hardware qualification.'
+else
+  grep -Eq '^INSTRUMENTATION_RESULT: surface_avc=frames-6 [^ ]+-(hw|sw) [^ ]+-(hw|sw)$' "$work/result"
+fi
 require_trial_airplane_mode
 echo 'PASS offline trial with airplane mode confirmed before and after instrumentation'
