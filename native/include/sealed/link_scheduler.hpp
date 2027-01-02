@@ -62,11 +62,10 @@ class LinkScheduler {
     return true;
   }
 
-  // Call only when the transport permits a send. A rejected attempt consumes
-  // no bytes or credit. Discard receives each abandoned media handle exactly
-  // once. Callbacks must neither throw nor reenter the scheduler.
-  template<class TrySend, class Discard>
-  Result step(Time now, TrySend&& send, Discard&& discard) {
+  // Run even while the socket is blocked, including before admission.
+  // Release each abandoned buffer exactly once, without advancing DRR.
+  template<class Discard>
+  void expire(Time now, Discard&& discard) {
     for (auto t : {Traffic::opus, Traffic::video}) {
       auto& q = queues_[index(t)];
       while (q.count && (q.front().deadline <= now || !limits_.allows(t, mode_))) {
@@ -74,8 +73,20 @@ class LinkScheduler {
         q.pop();
       }
     }
+  }
+
+  // Transport refusal blocks the physical path. An independently paced
+  // media class can yield to other work without accumulating service debt.
+  // Callbacks must neither throw nor reenter the scheduler.
+  template<class TrySend, class Discard>
+  Result step(Time now, TrySend&& send, Discard&& discard) {
+    return step(now, send, discard, [](const Packet&){ return true; });
+  }
+  template<class TrySend, class Discard, class Eligible>
+  Result step(Time now, TrySend&& send, Discard&& discard, Eligible&& media_ready) {
+    expire(now, discard);
     if (mode_ == Mode::offline) return Result::idle;
-    const auto other = next_nonbulk();
+    const auto other = next_nonbulk(media_ready);
     auto& bulk = queues_[bulk_index];
     if (!bulk.count) {
       credit_ = 0;
@@ -117,12 +128,17 @@ class LinkScheduler {
 
   // Weighted deficit round robin in bytes. At most four full rounds to
   // fund any MTU. An empty or suspended queue accrues no service credit.
-  std::optional<Packet> next_nonbulk() noexcept {
+  template<class Eligible>
+  std::optional<Packet> next_nonbulk(Eligible& media_ready) {
+    std::array<bool, bulk_index> paused{};
     constexpr std::array<unsigned, bulk_index> weight{4, 4, 3, 2, 1, 1};
     const auto quantum = (limits_.mtu + 3) / 4;
     for (std::size_t visit = 0; visit < 5 * bulk_index; ++visit) {
       auto& q = queues_[cursor_];
-      if (!q.count || !limits_.allows(static_cast<Traffic>(cursor_), mode_)) {
+      const auto traffic = static_cast<Traffic>(cursor_);
+      if (q.count && live(traffic) && !paused[cursor_])
+        paused[cursor_] = !media_ready(q.front());
+      if (!q.count || paused[cursor_] || !limits_.allows(traffic, mode_)) {
         q.deficit = 0;
       } else {
         if (!funded_) q.deficit += quantum * weight[cursor_];
